@@ -16,7 +16,12 @@
 //! `ProcessCpuTime` is CPU nanoseconds, so that script could be pointed here
 //! later. This process does not write the node_exporter textfile.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::messages::StorageStats;
+
+pub const MAX_XCEIVERS: u32 = 32;
 
 /// Counters and gauges the HTTP pages render.
 ///
@@ -25,6 +30,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 pub struct DnMetrics {
     inner: Arc<Mutex<Snapshot>>,
+    xceivers: Arc<AtomicU32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -61,6 +67,7 @@ impl Default for DnMetrics {
     fn default() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Snapshot::default())),
+            xceivers: Arc::new(AtomicU32::new(0)),
         }
     }
 }
@@ -88,6 +95,38 @@ impl DnMetrics {
     pub fn add_blocks_removed(&self, n: u64) {
         let mut snap = self.lock();
         snap.blocks_removed = snap.blocks_removed.saturating_add(n);
+    }
+
+    /// `None` when 32 transfers are already in progress.
+    pub fn try_enter_xceiver(&self) -> Option<XceiverGuard> {
+        let prev = self.xceivers.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_XCEIVERS {
+            self.xceivers.fetch_sub(1, Ordering::Relaxed);
+            None
+        } else {
+            Some(XceiverGuard {
+                left: Arc::clone(&self.xceivers),
+            })
+        }
+    }
+
+    #[must_use]
+    pub fn xceiver_count(&self) -> u32 {
+        self.xceivers.load(Ordering::Relaxed).min(MAX_XCEIVERS)
+    }
+
+    #[must_use]
+    pub fn storage_view(&self) -> StorageStats {
+        let snap = self.lock();
+        StorageStats {
+            capacity: snap.capacity,
+            dfs_used: snap.dfs_used,
+            remaining: snap.remaining,
+            block_pool_used: snap.dfs_used,
+            blocks: snap.num_blocks,
+            xmits_in_progress: 0,
+            xceiver_count: 0,
+        }
     }
 
     pub fn set_volume_failures(&self, n: u64) {
@@ -440,6 +479,16 @@ fn prom_line(
 
 fn json_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+pub struct XceiverGuard {
+    left: Arc<AtomicU32>,
+}
+
+impl Drop for XceiverGuard {
+    fn drop(&mut self) {
+        self.left.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn touch<'a>(rows: &'a mut Vec<NnReport>, suffix: &str) -> &'a mut NnReport {

@@ -15,8 +15,9 @@ use prost::Message;
 
 use crate::checksum::{checksum_bytes, ChecksumKind};
 
-/// Hadoop `PacketReceiver.MAX_PACKET_SIZE`.
-pub const MAX_PACKET_SIZE: usize = 16 * 1024 * 1024;
+/// One packet plus its header. The Java client default is 64 KiB. A peer
+/// cannot ask this process to buffer a 16 MiB packet on a 483 MB board.
+pub const MAX_PACKET_SIZE: usize = 1024 * 1024 + 64 * 1024;
 /// `dfs.bytes-per-checksum` default.
 pub const DEFAULT_BYTES_PER_CHECKSUM: u32 = 512;
 /// `dfs.client-write-packet-size` default. This is one packet, not a block.
@@ -53,7 +54,7 @@ impl<W: Write> PacketWriter<W> {
         if max_packet_data == 0 || max_packet_data > MAX_PACKET_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "packet size must be between 1 and 16 MiB",
+                "packet size must be between 1 byte and 1 MiB",
             ));
         }
         Ok(Self {
@@ -186,6 +187,10 @@ impl<R: Read> PacketReader<R> {
             return Ok(None);
         }
         let packet = self.read_one()?;
+        // DFSOutputStream heartbeat: seqno -1, no data, not the end of the block.
+        if packet.seqno == -1 && packet.data.is_empty() && !packet.last_in_block {
+            return Ok(Some(packet));
+        }
         if let Some(prev) = self.prev_seqno {
             if packet.seqno != prev.saturating_add(1) {
                 return Err(io::Error::new(
@@ -194,7 +199,9 @@ impl<R: Read> PacketReader<R> {
                 ));
             }
         }
-        self.prev_seqno = Some(packet.seqno);
+        if packet.seqno >= 0 {
+            self.prev_seqno = Some(packet.seqno);
+        }
         if packet.last_in_block {
             if !packet.data.is_empty() {
                 return Err(io::Error::new(

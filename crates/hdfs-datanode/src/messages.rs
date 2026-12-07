@@ -126,19 +126,38 @@ pub fn encode_heartbeat(reg: &Registration, stats: &StorageStats) -> Vec<u8> {
     .encode_to_vec()
 }
 
-pub fn encode_block_report(reg: &Registration, report_id: i64) -> Result<Vec<u8>, HdfsError> {
+/// One finalized replica in a full block report: id, length, generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportedBlock {
+    pub block_id: u64,
+    pub len: u64,
+    pub generation: u64,
+}
+
+pub fn encode_block_report(
+    reg: &Registration,
+    report_id: i64,
+    blocks: &[ReportedBlock],
+) -> Result<Vec<u8>, HdfsError> {
     if reg.block_pool_id.is_empty() {
         return Err(HdfsError::Protocol(
             "block report needs a block pool id from versionRequest".into(),
         ));
     }
+    let mut packed = Vec::with_capacity(blocks.len().saturating_mul(3));
+    for block in blocks {
+        packed.push(block.block_id);
+        packed.push(block.len);
+        packed.push(block.generation);
+    }
+    let count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
     Ok(BlockReportRequestProto {
         registration: registration_proto(reg),
         block_pool_id: reg.block_pool_id.clone(),
         reports: vec![StorageBlockReportProto {
             storage: volume(reg),
-            blocks: Vec::new(),
-            number_of_blocks: Some(0),
+            blocks: packed,
+            number_of_blocks: Some(count),
             blocks_buffers: Vec::new(),
         }],
         context: Some(BlockReportContextProto {

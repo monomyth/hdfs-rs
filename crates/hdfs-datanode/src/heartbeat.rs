@@ -71,8 +71,15 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         self.txid
     }
 
-    /// `versionRequest`, `registerDatanode`, then an empty `blockReport`.
+    /// `versionRequest`, `registerDatanode`, then a full block report.
     pub fn startup(&mut self) -> Result<ActorBeat, HdfsError> {
+        self.startup_reporting(&[])
+    }
+
+    pub fn startup_reporting(
+        &mut self,
+        blocks: &[crate::messages::ReportedBlock],
+    ) -> Result<ActorBeat, HdfsError> {
         let started = Instant::now();
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
@@ -84,7 +91,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             "datanode registered"
         );
         let report_started = Instant::now();
-        let report = encode_block_report(&self.registration, self.report_id)?;
+        let report = encode_block_report(&self.registration, self.report_id, blocks)?;
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
         let block_report_ms =
@@ -92,7 +99,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         info!(
             namenode = %self.endpoint.rpc_address,
             block_report_ms,
-            blocks = 0u64,
+            blocks = blocks.len(),
             "block report sent"
         );
         self.metrics.incr_block_report(&rpc_suffix(&self.endpoint));
@@ -120,10 +127,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             )));
         }
         if !events.is_empty() {
-            let request = encode_incremental(&self.registration, events)?;
-            decode_incremental_ack(&self.rpc.call("blockReceivedAndDeleted", &request)?)?;
-            self.metrics
-                .incr_incremental_block_report(&rpc_suffix(&self.endpoint));
+            self.send_incremental(events)?;
         }
         let request = encode_heartbeat(&self.registration, stats);
         let response = decode_heartbeat(&self.rpc.call("sendHeartbeat", &request)?)?;
@@ -152,6 +156,17 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             self.register()?;
         }
         Ok(self.beat(effects))
+    }
+
+    pub fn send_incremental(&mut self, events: &[BlockEvent]) -> Result<(), HdfsError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let request = encode_incremental(&self.registration, events)?;
+        decode_incremental_ack(&self.rpc.call("blockReceivedAndDeleted", &request)?)?;
+        self.metrics
+            .incr_incremental_block_report(&rpc_suffix(&self.endpoint));
+        Ok(())
     }
 
     fn register(&mut self) -> Result<(), HdfsError> {

@@ -1,5 +1,9 @@
 # DataNode performance
 
+The chip010 swap is held. Do not run the bench against the live cluster and do not start `hdfs-rs-datanode` on 192.168.1.50. A new DataNode UUID at the Java transfer address makes the NameNode wipe chip010's replicas. This VM has no Docker daemon, so there is no local `apache/hadoop:3.5.0` NameNode to prove the wire protocol before that swap.
+
+
+
 Two runs on chip010, same method, so the numbers compare. chip010 is armv7, about 483 MB RAM, USB data disk. The Java DataNode RSS to beat is about 142 MB.
 
 Do the Java run before stopping `hdfs@datanode`. Do the Rust run after that unit is stopped and `hdfs-rs-datanode` is up. Both runs write a temporary HDFS directory and delete it. Neither run edits the Java unit file or `/var/lib/hadoop-hdfs/data`.

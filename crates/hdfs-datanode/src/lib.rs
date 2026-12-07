@@ -15,6 +15,7 @@ mod endpoints;
 mod heartbeat;
 mod messages;
 mod metrics;
+mod replica;
 mod rpc;
 mod runtime;
 mod storage;

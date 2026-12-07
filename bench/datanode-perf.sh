@@ -55,15 +55,16 @@ HADOOP_HOME="${HADOOP_HOME:-/opt/hadoop}"
 HDFS="${HDFS:-$HADOOP_HOME/bin/hdfs}"
 export HADOOP_CONF_DIR="${HADOOP_CONF_DIR:-$HADOOP_HOME/etc/hadoop}"
 BENCH_DIR="${BENCH_DIR:-/tmp/hdfs-rs-perf-$impl}"
+export TMPDIR="${TMPDIR:-/var/tmp}"
 SINGLE_SIZES="${SINGLE_SIZES:-8M 128M 256M}"
-CONC_SIZES="${CONC_SIZES:-8M 32M}"
-CONCURRENCY="${CONCURRENCY:-3}"
+CONC_SIZES="${CONC_SIZES:-8M}"
+CONCURRENCY="${CONCURRENCY:-1}"
+export HADOOP_CLIENT_OPTS="${HADOOP_CLIENT_OPTS:--Xmx64m}"
 IDLE_SECONDS="${IDLE_SECONDS:-20}"
 LOAD_USER="${LOAD_USER:-hdfs}"
 
 pidof_dn() {
-  # shellcheck disable=SC2009
-  ps -eo pid,args | awk -v m="$match" 'index($0, m) { print $1; exit }'
+  systemctl show -p MainPID --value "$unit" 2>/dev/null || echo 0
 }
 
 sample_proc() {
@@ -97,7 +98,16 @@ startup_ms() {
 
 mkdir -p "$(dirname "$out")"
 tmp=$(mktemp)
-trap 'rm -f "$tmp"' EXIT
+work=""
+cleanup() {
+  if [ -n "${HDFS:-}" ] && [ -n "${BENCH_DIR:-}" ]; then
+    sudo -u "$LOAD_USER" "$HDFS" dfs -rm -r -skipTrash "$BENCH_DIR" >/dev/null 2>&1 || \
+      sudo -u "$LOAD_USER" "$HDFS" dfs -rm -r "$BENCH_DIR" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${work:-}"
+  rm -f "$tmp"
+}
+trap cleanup EXIT
 
 {
   echo "impl=$impl"
@@ -108,33 +118,18 @@ trap 'rm -f "$tmp"' EXIT
   echo "unit=$unit"
 } > "$out"
 
+echo "startup_note=this script does not restart a DataNode" >> "$out"
+echo "startup_register_ms=" >> "$out"
+echo "startup_first_heartbeat_ms=" >> "$out"
+echo "startup_block_report_ms=" >> "$out"
 if [ -n "$time_startup" ]; then
-  start=$(date +%s.%N)
-  systemctl restart "$unit"
-  # Wait until both a registration line and a block-report line show up, or 120s.
-  i=0
-  while [ "$i" -lt 60 ]; do
-    if journalctl -u "$unit" --since "@${start%.*}" --no-pager 2>/dev/null | grep -q "$reg_pat" \
-      && journalctl -u "$unit" --since "@${start%.*}" --no-pager 2>/dev/null | grep -q "$br_pat"; then
-      break
-    fi
-    sleep 2
-    i=$((i + 1))
-  done
-  echo "startup_register_ms=$(startup_ms "$start" "$reg_pat")" >> "$out"
-  echo "startup_first_heartbeat_ms=$(startup_ms "$start" "$hb_pat")" >> "$out"
-  echo "startup_block_report_ms=$(startup_ms "$start" "$br_pat")" >> "$out"
-else
-  echo "startup_register_ms=" >> "$out"
-  echo "startup_first_heartbeat_ms=" >> "$out"
-  echo "startup_block_report_ms=" >> "$out"
-  echo "startup_note=skipped (pass --time-startup to restart $unit and time it)" >> "$out"
+  echo "startup_flag_ignored=1" >> "$out"
 fi
 
 pid=$(pidof_dn || true)
-if [ -z "$pid" ]; then
+if [ -z "$pid" ] || [ "$pid" = "0" ]; then
   echo "error=datanode process not found" >> "$out"
-  echo "no datanode process matching $match" >&2
+  echo "no MainPID for $unit" >&2
   exit 1
 fi
 
@@ -160,27 +155,52 @@ echo "cpu_freq_khz=$3" >> "$out"
 work=$(mktemp -d)
 sudo -u "$LOAD_USER" "$HDFS" dfs -mkdir -p "$BENCH_DIR" || true
 
+bytes_of() {
+  case "$1" in
+    *M) echo $((${1%M} * 1048576)) ;;
+    *K) echo $((${1%K} * 1024)) ;;
+    *) echo "$1" ;;
+  esac
+}
+
 run_put_get() {
   label="$1"
   size="$2"
   copies="$3"
-  src="$work/blob"
-  dd if=/dev/zero of="$src" bs="$size" count=1 status=none
-  bytes=$(wc -c < "$src")
+  bytes=$(bytes_of "$size")
+  avail=$(awk '/MemAvailable:/ { print $2 }' /proc/meminfo)
+  if [ "${avail:-0}" -lt 102400 ]; then
+    echo "MemAvailable ${avail}kB is below 100MB; aborting" >&2
+    exit 1
+  fi
   t0=$(date +%s.%N)
   c=1
   while [ "$c" -le "$copies" ]; do
-    sudo -u "$LOAD_USER" "$HDFS" dfs -put -f "$src" "$BENCH_DIR/${label}-$c" &
+    if ! head -c "$bytes" /dev/zero | sudo -u "$LOAD_USER" "$HDFS" dfs -put -f - "$BENCH_DIR/${label}-$c"; then
+      echo "put $label-$c failed" >&2
+      exit 1
+    fi
     c=$((c + 1))
   done
-  wait
   t1=$(date +%s.%N)
   c=1
   while [ "$c" -le "$copies" ]; do
-    sudo -u "$LOAD_USER" "$HDFS" dfs -get -f "$BENCH_DIR/${label}-$c" "$work/out-$c" &
+    got=$(sudo -u "$LOAD_USER" "$HDFS" dfs -du "$BENCH_DIR/${label}-$c" | awk '{ print $1 }')
+    if [ "$got" != "$bytes" ]; then
+      echo "length of ${label}-$c is $got, want $bytes" >&2
+      exit 1
+    fi
+    if ! sudo -u "$LOAD_USER" "$HDFS" dfs -get -f "$BENCH_DIR/${label}-$c" "$work/out-$c"; then
+      echo "get $label-$c failed" >&2
+      exit 1
+    fi
+    local_len=$(wc -c < "$work/out-$c")
+    if [ "$local_len" != "$bytes" ]; then
+      echo "downloaded ${label}-$c is $local_len bytes" >&2
+      exit 1
+    fi
     c=$((c + 1))
   done
-  wait
   t2=$(date +%s.%N)
   put_s=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.6f", b-a }')
   get_s=$(awk -v a="$t1" -v b="$t2" 'BEGIN { printf "%.6f", b-a }')

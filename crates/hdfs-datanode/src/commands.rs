@@ -49,12 +49,27 @@ impl CommandHandler {
         };
         match action {
             block_command_proto::Action::Shutdown => CommandEffect::Shutdown,
-            block_command_proto::Action::Transfer | block_command_proto::Action::Invalidate => {
+            block_command_proto::Action::Transfer => {
                 let name = action.as_str_name();
                 if block_count == 0 {
                     CommandEffect::NoopEmptyDisk { action: name }
                 } else {
                     CommandEffect::Deferred { action: name }
+                }
+            }
+            block_command_proto::Action::Invalidate => {
+                let block_ids = block
+                    .blocks
+                    .iter()
+                    .map(|block| block.block_id)
+                    .filter(|id| *id != 0)
+                    .collect::<Vec<_>>();
+                if block_ids.is_empty() {
+                    CommandEffect::NoopEmptyDisk {
+                        action: action.as_str_name(),
+                    }
+                } else {
+                    CommandEffect::Invalidate { block_ids }
                 }
             }
         }
@@ -65,6 +80,7 @@ impl CommandHandler {
 pub enum CommandEffect {
     NoopEmptyDisk { action: &'static str },
     Deferred { action: &'static str },
+    Invalidate { block_ids: Vec<u64> },
     Reregister,
     Shutdown,
     Noted { action: &'static str },

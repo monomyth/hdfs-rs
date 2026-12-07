@@ -13,19 +13,28 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::time::Duration;
 
+use std::os::unix::fs::FileExt;
+
 use hdfs_proto::vendor::hadoop::hdfs::{
     BlockOpResponseProto, ChecksumProto, ChecksumTypeProto, DatanodeIdProto, DatanodeInfoProto,
     OpReadBlockProto, OpWriteBlockProto, PipelineAckProto, ReadOpChecksumInfoProto, Status,
 };
 use prost::Message;
 
-use crate::checksum::ChecksumKind;
-use crate::messages::Registration;
+use crate::checksum::{checksum_bytes, ChecksumKind};
+use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
-use crate::storage::BlockStorage;
-use crate::transfer::{
-    PacketReader, PacketWriter, DEFAULT_BYTES_PER_CHECKSUM, DEFAULT_PACKET_DATA,
-};
+use crate::replica::{self, ReplicaSet, Sidecar};
+use crate::transfer::{PacketReader, PacketWriter, DEFAULT_PACKET_DATA};
+
+const STAGE_APPEND: i32 = 0;
+const STAGE_APPEND_RECOVERY: i32 = 1;
+const STAGE_STREAMING_RECOVERY: i32 = 3;
+const STAGE_CLOSE: i32 = 4;
+const STAGE_CLOSE_RECOVERY: i32 = 5;
+const STAGE_CREATE: i32 = 6;
+const STAGE_TRANSFER_RBW: i32 = 7;
+const STAGE_TRANSFER_FINALIZED: i32 = 8;
 
 const DATA_TRANSFER_VERSION: u16 = 28;
 const OP_WRITE_BLOCK: u8 = 80;
@@ -33,22 +42,38 @@ const OP_READ_BLOCK: u8 = 81;
 
 pub fn handle_connection(
     mut stream: TcpStream,
-    storage: &BlockStorage,
+    replicas: &ReplicaSet,
     metrics: &DnMetrics,
     identity: &Registration,
+    block_size: u64,
 ) {
     stream.set_nodelay(true).ok();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    if let Err(err) = dispatch(&mut stream, storage, metrics, identity) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let Some(_permit) = metrics.try_enter_xceiver() else {
+        let _ = respond_busy(&mut stream);
+        return;
+    };
+    if let Err(err) = dispatch(&mut stream, replicas, metrics, identity, block_size) {
         tracing::debug!(%err, "data connection closed");
     }
 }
 
+fn respond_busy(stream: &mut TcpStream) -> io::Result<()> {
+    let mut version = [0u8; 2];
+    stream.read_exact(&mut version)?;
+    let mut op = [0u8; 1];
+    stream.read_exact(&mut op)?;
+    let _ = read_delimited(stream)?;
+    write_response(stream, Status::Error, None, None, Some("too many xceivers"))
+}
+
 fn dispatch(
     stream: &mut TcpStream,
-    storage: &BlockStorage,
+    replicas: &ReplicaSet,
     metrics: &DnMetrics,
     identity: &Registration,
+    block_size: u64,
 ) -> io::Result<()> {
     let mut version = [0u8; 2];
     stream.read_exact(&mut version)?;
@@ -62,12 +87,13 @@ fn dispatch(
     stream.read_exact(&mut op)?;
     let body = read_delimited(stream)?;
     match op[0] {
-        OP_WRITE_BLOCK => write_block(stream, &body, storage, metrics, identity),
-        OP_READ_BLOCK => read_block(stream, &body, storage, metrics),
+        OP_WRITE_BLOCK => write_block(stream, &body, replicas, metrics, identity, block_size),
+        OP_READ_BLOCK => read_block(stream, &body, replicas, metrics),
         _ => {
             write_response(
                 stream,
                 Status::ErrorUnsupported,
+                None,
                 None,
                 Some("op is not implemented"),
             )?;
@@ -79,50 +105,108 @@ fn dispatch(
 fn write_block(
     upstream: &mut TcpStream,
     body: &[u8],
-    storage: &BlockStorage,
+    replicas: &ReplicaSet,
     metrics: &DnMetrics,
     identity: &Registration,
+    block_size: u64,
 ) -> io::Result<()> {
     let op = OpWriteBlockProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let block_id = op.header.base_header.block.block_id;
+    let generation = op.header.base_header.block.generation_stamp;
     if block_id == 0 {
-        write_response(upstream, Status::ErrorInvalid, None, Some("block id 0"))?;
+        write_response(
+            upstream,
+            Status::ErrorInvalid,
+            None,
+            None,
+            Some("block id 0"),
+        )?;
+        return Ok(());
+    }
+    if matches!(op.stage, STAGE_TRANSFER_RBW | STAGE_TRANSFER_FINALIZED) {
+        write_response(
+            upstream,
+            Status::ErrorUnsupported,
+            None,
+            None,
+            Some("block transfer is not supported"),
+        )?;
         return Ok(());
     }
     let kind = kind_of(op.requested_checksum.r#type);
     let bpc = op.requested_checksum.bytes_per_checksum.max(1);
-    let mut downstream = connect_downstream(&op, identity)?;
+    let downstream = match connect_downstream(&op, identity) {
+        Ok(stream) => stream,
+        Err(link) => {
+            write_response(
+                upstream,
+                Status::Error,
+                None,
+                Some(link.as_str()),
+                Some("downstream"),
+            )?;
+            return Ok(());
+        }
+    };
+    let mut downstream = downstream;
     if let Some(next) = downstream.as_mut() {
         let status = read_response_status(next)?;
         if status != Status::Success as i32 {
-            write_response(upstream, Status::Error, None, Some("downstream refused"))?;
+            let link = op
+                .targets
+                .first()
+                .map(|target| format!("{}:{}", target.id.ip_addr, target.id.xfer_port));
+            write_response(
+                upstream,
+                Status::Error,
+                None,
+                link.as_deref(),
+                Some("downstream refused"),
+            )?;
             return Ok(());
         }
     }
-    write_response(upstream, Status::Success, None, None)?;
+    let opened = match open_replica(replicas, block_id, generation, op.stage, op.min_bytes_rcvd) {
+        Ok(file) => file,
+        Err(err) => {
+            write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
+            return Ok(());
+        }
+    };
+    let (file, mut on_disk) = opened;
+    write_response(upstream, Status::Success, None, None, None)?;
+    replicas.publish(BlockEvent {
+        block_id,
+        generation,
+        num_bytes: on_disk,
+        change: BlockChange::Receiving,
+    });
 
-    let path = storage.block_file(block_id);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .open(&path)?;
+    let mut crcs = Vec::new();
     let mut read_half = upstream.try_clone()?;
     let mut reader = PacketReader::new(&mut read_half, kind, bpc)?;
-    let mut written = 0u64;
     while let Some(packet) = reader.read_packet()? {
-        if !packet.data.is_empty() {
-            file.seek(SeekFrom::Start(packet.offset_in_block))?;
-            file.write_all(&packet.data)?;
-            written = written.saturating_add(u64::try_from(packet.data.len()).unwrap_or(0));
+        let heartbeat = packet.seqno == -1 && packet.data.is_empty();
+        if !heartbeat {
+            let data_len = u64::try_from(packet.data.len()).unwrap_or(u64::MAX);
+            if packet.offset_in_block != on_disk
+                || packet.offset_in_block.saturating_add(data_len) > block_size
+            {
+                write_ack(upstream, packet.seqno, &[Status::Error as i32])?;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "packet offset is not the replica length",
+                ));
+            }
+            if !packet.data.is_empty() {
+                file.write_all_at(&packet.data, packet.offset_in_block)?;
+                crcs.extend(checksum_bytes(kind, bpc, &packet.data));
+                on_disk = on_disk.saturating_add(data_len);
+            }
         }
         if packet.sync_block || packet.last_in_block {
-            file.flush()?;
+            file.sync_data()?;
         }
         let mut replies = vec![Status::Success as i32];
         if let Some(next) = downstream.as_mut() {
@@ -130,84 +214,238 @@ fn write_block(
             let ack = read_ack(next)?;
             replies.extend(ack.reply);
         }
+        if packet.last_in_block && !heartbeat {
+            let meta = Sidecar {
+                generation,
+                kind,
+                bpc,
+                len: on_disk,
+                crcs: crcs.clone(),
+            };
+            replica::write_sidecar(&replicas.storage().rbw_sidecar(block_id), &meta)?;
+            finalize_replica(replicas, block_id)?;
+            replicas.publish(BlockEvent {
+                block_id,
+                generation,
+                num_bytes: on_disk,
+                change: BlockChange::Received,
+            });
+            metrics.add_bytes_written(on_disk);
+        }
         write_ack(upstream, packet.seqno, &replies)?;
         if packet.last_in_block {
             break;
         }
     }
-    write_sidecar(&storage.sidecar_file(block_id), &op, written)?;
-    metrics.add_bytes_written(written);
+    Ok(())
+}
+
+fn open_replica(
+    replicas: &ReplicaSet,
+    block_id: u64,
+    generation: u64,
+    stage: i32,
+    min_bytes_rcvd: u64,
+) -> io::Result<(File, u64)> {
+    let storage = replicas.storage();
+    let rbw = storage.rbw_file(block_id);
+    if let Some(parent) = rbw.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let create = stage == STAGE_CREATE;
+    let recovery = matches!(
+        stage,
+        STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
+    );
+    if create {
+        if let Some(existing) = replica::read_sidecar(&storage.sidecar_file(block_id)) {
+            if existing.generation > generation {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "newer replica generation",
+                ));
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&rbw)?;
+        return Ok((file, 0));
+    }
+    let source = if rbw.is_file() {
+        rbw.clone()
+    } else if storage.block_file(block_id).is_file() {
+        fs::copy(storage.block_file(block_id), &rbw)?;
+        rbw.clone()
+    } else if stage == STAGE_CLOSE {
+        OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&rbw)?;
+        rbw.clone()
+    } else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "replica is not on this datanode",
+        ));
+    };
+    let file = OpenOptions::new().read(true).write(true).open(&source)?;
+    if recovery {
+        let kept = min_bytes_rcvd.min(file.metadata()?.len());
+        file.set_len(kept)?;
+        return Ok((file, kept));
+    }
+    let len = file.metadata()?.len();
+    Ok((file, len))
+}
+
+fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
+    let storage = replicas.storage();
+    fs::create_dir_all(
+        storage
+            .block_file(block_id)
+            .parent()
+            .unwrap_or(Path::new(".")),
+    )?;
+    fs::rename(storage.rbw_file(block_id), storage.block_file(block_id))?;
+    fs::rename(
+        storage.rbw_sidecar(block_id),
+        storage.sidecar_file(block_id),
+    )?;
     Ok(())
 }
 
 fn read_block(
     stream: &mut TcpStream,
     body: &[u8],
-    storage: &BlockStorage,
+    replicas: &ReplicaSet,
     metrics: &DnMetrics,
 ) -> io::Result<()> {
     let op = OpReadBlockProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let block_id = op.header.base_header.block.block_id;
-    let path = storage.block_file(block_id);
-    if !path.is_file() {
-        write_response(stream, Status::Error, None, Some("block not found"))?;
+    let path = replicas.storage().block_file(block_id);
+    let Some(meta) = replica::read_sidecar(&replicas.storage().sidecar_file(block_id)) else {
+        write_response(stream, Status::Error, None, None, Some("block not found"))?;
+        return Ok(());
+    };
+    let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let end = op.offset.saturating_add(op.len);
+    if op.header.base_header.block.generation_stamp != meta.generation
+        || op.offset > file_len
+        || end > file_len
+    {
+        write_response(
+            stream,
+            Status::ErrorInvalid,
+            None,
+            None,
+            Some("offset or generation"),
+        )?;
         return Ok(());
     }
-    let (kind, bpc) = read_sidecar(&storage.sidecar_file(block_id))
-        .unwrap_or((ChecksumKind::Crc32c, DEFAULT_BYTES_PER_CHECKSUM));
+    if !checksums_match(&path, &meta) {
+        write_response(stream, Status::ErrorChecksum, None, None, Some("checksum"))?;
+        return Ok(());
+    }
     let send_checksums = op.send_checksums.unwrap_or(true);
     let kind = if send_checksums {
-        kind
+        meta.kind
     } else {
         ChecksumKind::Null
     };
-    let chunk = u64::from(bpc.max(1));
+    let chunk = u64::from(meta.bpc.max(1));
     let chunk_offset = op.offset - (op.offset % chunk);
     let info = ReadOpChecksumInfoProto {
         checksum: ChecksumProto {
             r#type: proto_type(kind),
-            bytes_per_checksum: bpc,
+            bytes_per_checksum: meta.bpc,
         },
         chunk_offset,
     };
-    write_response(stream, Status::Success, Some(info), None)?;
+    write_response(stream, Status::Success, Some(info), None, None)?;
     let mut file = File::open(&path)?;
-    let file_len = file.metadata()?.len();
-    let end = op.offset.saturating_add(op.len).min(file_len);
-    let start = chunk_offset.min(file_len);
-    file.seek(SeekFrom::Start(start))?;
-    let mut limited = file.take(end.saturating_sub(start));
-    let mut writer = PacketWriter::with_packet_size(&mut *stream, kind, bpc, DEFAULT_PACKET_DATA)?;
-    writer.set_offset(start);
+    file.seek(SeekFrom::Start(chunk_offset))?;
+    let mut limited = file.take(end.saturating_sub(chunk_offset));
+    let mut writer =
+        PacketWriter::with_packet_size(&mut *stream, kind, meta.bpc, DEFAULT_PACKET_DATA)?;
+    writer.set_offset(chunk_offset);
     let sent = writer.write_from(&mut limited)?;
     writer.finish(false)?;
     metrics.add_bytes_read(sent);
     Ok(())
 }
 
+fn checksums_match(path: &Path, meta: &Sidecar) -> bool {
+    if meta.kind == ChecksumKind::Null {
+        return true;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let chunk = usize::try_from(meta.bpc.max(1)).unwrap_or(512);
+    let mut buf = vec![0u8; chunk];
+    let mut at = 0usize;
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        let got = checksum_bytes(meta.kind, meta.bpc, &buf[..n]);
+        let end = at.saturating_add(got.len());
+        if end > meta.crcs.len() || meta.crcs[at..end] != got {
+            return false;
+        }
+        at = end;
+    }
+    at == meta.crcs.len()
+}
+
 fn connect_downstream(
     op: &OpWriteBlockProto,
     identity: &Registration,
-) -> io::Result<Option<TcpStream>> {
+) -> Result<Option<TcpStream>, String> {
     let Some(target) = op.targets.first() else {
         return Ok(None);
     };
     let addr = format!("{}:{}", target.id.ip_addr, target.id.xfer_port);
     let socket = addr
-        .to_socket_addrs()?
+        .to_socket_addrs()
+        .map_err(|err| format!("{addr}: {err}"))?
         .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "downstream address"))?;
-    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10))?;
+        .ok_or_else(|| addr.clone())?;
+    let stream =
+        TcpStream::connect_timeout(&socket, Duration::from_secs(10)).map_err(|_| addr.clone())?;
     stream.set_nodelay(true).ok();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let mut forwarded = op.clone();
     forwarded.targets = op.targets.iter().skip(1).cloned().collect();
+    if let Some(kind) = op.target_storage_types.first().copied() {
+        forwarded.storage_type = Some(kind);
+        forwarded.target_storage_types = op.target_storage_types.iter().skip(1).copied().collect();
+    }
+    if let Some(id) = op.target_storage_ids.first() {
+        forwarded.storage_id = Some(id.clone());
+        forwarded.target_storage_ids = op.target_storage_ids.iter().skip(1).cloned().collect();
+    }
+    if let Some(pin) = op.target_pinnings.first().copied() {
+        forwarded.pinning = Some(pin);
+        forwarded.target_pinnings = op.target_pinnings.iter().skip(1).copied().collect();
+    }
     forwarded.source = Some(our_info(identity));
     let mut out = &stream;
-    out.write_all(&DATA_TRANSFER_VERSION.to_be_bytes())?;
-    out.write_all(&[OP_WRITE_BLOCK])?;
+    out.write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(|_| addr.clone())?;
+    out.write_all(&[OP_WRITE_BLOCK]).map_err(|_| addr.clone())?;
     let bytes = forwarded.encode_to_vec();
-    write_delimited(&mut out, &bytes)?;
+    write_delimited(&mut out, &bytes).map_err(|_| addr)?;
     Ok(Some(stream))
 }
 
@@ -246,11 +484,12 @@ fn write_response(
     stream: &mut impl Write,
     status: Status,
     info: Option<ReadOpChecksumInfoProto>,
+    first_bad_link: Option<&str>,
     message: Option<&str>,
 ) -> io::Result<()> {
     let msg = BlockOpResponseProto {
         status: status as i32,
-        first_bad_link: None,
+        first_bad_link: first_bad_link.map(str::to_string),
         checksum_response: None,
         read_op_checksum_info: info,
         message: message.map(str::to_string),
@@ -343,37 +582,6 @@ fn proto_type(kind: ChecksumKind) -> i32 {
     }
 }
 
-fn write_sidecar(path: &Path, op: &OpWriteBlockProto, len: u64) -> io::Result<()> {
-    let checksum = match kind_of(op.requested_checksum.r#type) {
-        ChecksumKind::Crc32 => "CRC32",
-        ChecksumKind::Crc32c => "CRC32C",
-        ChecksumKind::Null => "NULL",
-    };
-    let text = format!(
-        "gen={}\nchecksum={checksum}\nbpc={}\nlen={len}\n",
-        op.header.base_header.block.generation_stamp, op.requested_checksum.bytes_per_checksum,
-    );
-    fs::write(path, text)
-}
-
-fn read_sidecar(path: &Path) -> io::Result<(ChecksumKind, u32)> {
-    let text = fs::read_to_string(path)?;
-    let mut kind = ChecksumKind::Crc32c;
-    let mut bpc = DEFAULT_BYTES_PER_CHECKSUM;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("checksum=") {
-            kind = match rest.trim() {
-                "CRC32" => ChecksumKind::Crc32,
-                "NULL" => ChecksumKind::Null,
-                _ => ChecksumKind::Crc32c,
-            };
-        } else if let Some(rest) = line.strip_prefix("bpc=") {
-            bpc = rest.trim().parse().unwrap_or(bpc);
-        }
-    }
-    Ok((kind, bpc))
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -381,6 +589,7 @@ mod tests {
 
     use super::*;
     use crate::messages::Registration;
+    use crate::storage::BlockStorage;
 
     fn identity() -> Registration {
         Registration {
@@ -405,20 +614,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
         let metrics = DnMetrics::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let storage_bg = storage.clone();
-        let metrics_bg = DnMetrics::new();
-        // Share metrics via a leak-free channel: handle uses its own DnMetrics.
-        // The test checks the file and a second metrics updated inside the thread
-        // by using the same Arc... DnMetrics is not wrapped. Use the file length.
+        let replicas_bg = replicas.clone();
+        let metrics_bg = metrics.clone();
         let ident = identity();
         thread::spawn(move || {
             let (sock, _) = listener.accept().unwrap();
-            handle_connection(sock, &storage_bg, &metrics_bg, &ident);
+            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
             let (sock, _) = listener.accept().unwrap();
-            handle_connection(sock, &storage_bg, &metrics_bg, &ident);
+            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let payload = b"hello-block";
@@ -426,8 +633,8 @@ mod tests {
         let mut reader = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let got = send_read(&mut reader, 9, payload.len() as u64);
         assert_eq!(got, payload);
-        assert!(storage.block_file(9).is_file());
-        let _ = metrics;
+        assert!(replicas.storage().block_file(9).is_file());
+        assert_eq!(replicas.finalized().len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -520,5 +727,126 @@ mod tests {
             }
         }
         out
+    }
+
+    fn serve_n(dir: &std::path::Path, n: usize) -> u16 {
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ident = identity();
+        thread::spawn(move || {
+            for _ in 0..n {
+                let (sock, _) = listener.accept().unwrap();
+                handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn recovery_keeps_acked_bytes() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-recover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 2);
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut first, 3, b"hello-");
+        drop(first);
+        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_at(&mut second, 3, 3, 6, b"block");
+        let stored = fs::read(dir.join("blocks").join("3")).unwrap();
+        assert_eq!(stored, b"hello-block");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn huge_offset_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-sparse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 1);
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        // stage CREATE, then a packet at 1 TiB
+        let op = write_op(4, 6, 0);
+        write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+        assert_eq!(
+            read_response_status(&mut client).unwrap(),
+            Status::Success as i32
+        );
+        let mut writer = PacketWriter::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
+        writer.set_offset(1 << 40);
+        writer
+            .write_from(&mut std::io::Cursor::new(b"x".to_vec()))
+            .unwrap();
+        let ack = read_ack(&mut client).unwrap();
+        assert_eq!(ack.reply[0], Status::Error as i32);
+        let rbw = dir.join("rbw").join("4");
+        if rbw.exists() {
+            assert!(fs::metadata(&rbw).unwrap().len() < 1024);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn send_at(stream: &mut TcpStream, block: u64, stage: i32, offset: u64, data: &[u8]) {
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        stream.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let mut op = write_op(block, stage, offset);
+        op.min_bytes_rcvd = offset;
+        write_delimited(stream, &op.encode_to_vec()).unwrap();
+        assert_eq!(
+            read_response_status(stream).unwrap(),
+            Status::Success as i32
+        );
+        let mut writer = PacketWriter::new(&mut *stream, ChecksumKind::Crc32c, 512).unwrap();
+        writer.set_offset(offset);
+        writer
+            .write_from(&mut std::io::Cursor::new(data.to_vec()))
+            .unwrap();
+        writer.finish(false).unwrap();
+        let _ = read_ack(stream).unwrap();
+        let _ = read_ack(stream).unwrap();
+    }
+
+    fn write_op(block: u64, stage: i32, len: u64) -> OpWriteBlockProto {
+        OpWriteBlockProto {
+            header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
+                base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                    block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                        pool_id: "BP".into(),
+                        block_id: block,
+                        generation_stamp: 1001,
+                        num_bytes: Some(len),
+                    },
+                    token: None,
+                    trace_info: None,
+                },
+                client_name: "test".into(),
+            },
+            targets: Vec::new(),
+            source: None,
+            stage,
+            pipeline_size: 1,
+            min_bytes_rcvd: 0,
+            max_bytes_rcvd: 0,
+            latest_generation_stamp: 1001,
+            requested_checksum: ChecksumProto {
+                r#type: ChecksumTypeProto::ChecksumCrc32c as i32,
+                bytes_per_checksum: 512,
+            },
+            caching_strategy: None,
+            storage_type: None,
+            target_storage_types: Vec::new(),
+            allow_lazy_persist: None,
+            pinning: None,
+            target_pinnings: Vec::new(),
+            storage_id: None,
+            target_storage_ids: Vec::new(),
+        }
     }
 }
