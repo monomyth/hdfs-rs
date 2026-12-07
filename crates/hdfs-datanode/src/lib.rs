@@ -1,49 +1,79 @@
 #![forbid(unsafe_code)]
 
-//! DataNode. The first component to implement.
+//! DataNode. Speaks Hadoop 3.5.0 `DatanodeProtocol` and `DataTransferProtocol`.
 //!
-//! It has to speak Hadoop `DatanodeProtocol` and `DataTransferProtocol` so it
-//! can replace one Java DataNode. Nothing here connects yet.
+//! `run` loads the actor plan and returns. It does not open a socket. The
+//! cluster is HA: one `BPServiceActor` per NameNode, once those addresses are
+//! in the config. Packet bodies are streamed one packet at a time.
 
 mod auth;
 mod block_report;
+mod checksum;
 mod commands;
+mod data_xceiver;
+mod endpoints;
 mod heartbeat;
+mod messages;
+mod metrics;
 mod rpc;
+mod runtime;
 mod storage;
 mod transfer;
 
-use hdfs_config::HdfsSettings;
+use hdfs_config::LoadedConfig;
 use hdfs_proto::HdfsError;
 use tracing::info;
 
 pub use auth::AuthMode;
+pub use block_report::BlockReports;
+pub use checksum::{checksum_bytes, ChecksumKind};
+pub use commands::{CommandEffect, CommandHandler};
+pub use endpoints::{namenode_endpoints, registration_from_settings, NamenodeEndpoint};
+pub use heartbeat::{ActorBeat, BpOfferService, BpServiceActor};
+pub use messages::{BlockChange, BlockEvent, HaRole, Registration, StorageStats};
+pub use metrics::DnMetrics;
+pub use rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN, RPC_VERSION};
 pub use storage::BlockStorage;
+pub use transfer::{
+    Packet, PacketReader, PacketWriter, DEFAULT_BYTES_PER_CHECKSUM, DEFAULT_PACKET_DATA,
+};
 
-/// Construct subsystems from config and return. Does not register or bind.
-pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
+/// Register with every configured NameNode and serve the data port.
+///
+/// Returns immediately when the config has no NameNode address.
+pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
+    runtime::serve(loaded)
+}
+
+/// Log the plan and return. Used by tests that must not open sockets.
+pub fn run(loaded: &LoadedConfig) -> Result<(), HdfsError> {
+    let settings = &loaded.settings;
     let storage = BlockStorage::open(&settings.dfs_datanode_data_dir, &settings.dfs_checksum_type);
-    let rpc = rpc::NamenodeClient::new(&settings.fs_default_fs, &settings.dfs_namenode_rpc_address);
-    let heartbeat = heartbeat::Heartbeat::new(settings.dfs_heartbeat_interval_sec);
-    let reports = block_report::BlockReports::new();
-    let commands = commands::CommandHandler::new();
-    let transfer = transfer::BlockTransfer::new(&settings.dfs_datanode_address);
+    let endpoints = namenode_endpoints(settings, &loaded.extra);
+    let reports = BlockReports::new();
+    let commands = CommandHandler::new();
+    let checksum = ChecksumKind::parse(&settings.dfs_checksum_type)?;
+    let namenodes = endpoints
+        .iter()
+        .map(|endpoint| endpoint.rpc_address.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
     info!(
         data_dir = storage.data_dir(),
         checksum = storage.checksum_type(),
+        checksum_kind = ?checksum,
         storage = BlockStorage::note(),
-        namenode = %rpc.namenode(),
-        rpc = rpc::NamenodeClient::note(),
-        heartbeat_sec = heartbeat.interval_sec(),
-        heartbeats = heartbeat::Heartbeat::note(),
-        reports = block_report::BlockReports::note(),
-        commands = commands::CommandHandler::note(),
-        transfer = transfer.listen(),
-        data_transfer = transfer::BlockTransfer::note(),
+        actors = endpoints.len(),
+        namenodes = %namenodes,
+        heartbeat_sec = settings.dfs_heartbeat_interval_sec,
+        reports = BlockReports::note(),
+        commands = CommandHandler::note(),
+        transfer = %settings.dfs_datanode_address,
         auth = AuthMode::Simple.as_str(),
-        "datanode stub initialized; Hadoop RPC is not connected"
+        proto = hdfs_proto::hadoop::HADOOP_PROTO_VERSION,
+        "datanode initialized; BPServiceActors are not connected"
     );
-    let _ = (reports, commands);
+    let _ = (reports, commands, endpoints);
     Ok(())
 }
 
@@ -56,7 +86,7 @@ mod tests {
     #[test]
     fn stub_run_accepts_hadoop_defaults() {
         let loaded = load(&[], None, &LoadOptions::for_user("ada")).unwrap();
-        run(&loaded.settings).unwrap();
+        run(&loaded).unwrap();
         assert_eq!(loaded.settings.dfs_datanode_address, "0.0.0.0:9866");
         assert_eq!(loaded.settings.dfs_blocksize, 134_217_728u64);
     }

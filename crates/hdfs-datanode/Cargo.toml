@@ -11,8 +11,15 @@ rust-version.workspace = true
 clap = { workspace = true }
 hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
-tokio = { workspace = true }
+prost = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "packet"
+harness = false
 
 [lints]
 workspace = true

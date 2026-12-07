@@ -1,25 +1,459 @@
-//! Heartbeats on `DatanodeProtocol`.
+//! One `BPServiceActor` per NameNode.
 //!
-//! TODO(phase 1): sendHeartbeat on the Hadoop interval and read commands from
-//! the response. Capacity fields are byte counts (`u64`).
+//! chip-hdfs is HA with manual failover. Each actor registers, sends an empty
+//! block report, heartbeats, and sends incremental reports to its own
+//! NameNode. The heartbeat response's `haStatus` is Active, Standby, or
+//! Observer. Reports go out either way. Commands are dispatched after the
+//! heartbeat; a register command sends `registerDatanode` again.
+
+use std::time::Instant;
+
+use hdfs_proto::HdfsError;
+use tracing::info;
+
+use crate::commands::{CommandEffect, CommandHandler};
+use crate::endpoints::NamenodeEndpoint;
+use crate::messages::{
+    apply_namespace, apply_register_response, decode_block_report, decode_heartbeat,
+    decode_incremental_ack, decode_register, decode_version, encode_block_report, encode_heartbeat,
+    encode_incremental, encode_register, ha_role, version_request, BlockEvent, HaRole,
+    Registration, StorageStats,
+};
+use crate::metrics::DnMetrics;
+use crate::rpc::NamenodeRpc;
 
 #[derive(Debug)]
-pub struct Heartbeat {
-    interval_sec: u64,
+pub struct BpServiceActor<C> {
+    endpoint: NamenodeEndpoint,
+    rpc: C,
+    registration: Registration,
+    role: HaRole,
+    txid: u64,
+    report_id: i64,
+    started: bool,
+    announced_heartbeat: bool,
+    metrics: DnMetrics,
 }
 
-impl Heartbeat {
+impl<C: NamenodeRpc> BpServiceActor<C> {
     #[must_use]
-    pub fn new(interval_sec: u64) -> Self {
-        Self { interval_sec }
+    pub fn new(endpoint: NamenodeEndpoint, rpc: C, registration: Registration) -> Self {
+        Self {
+            endpoint,
+            rpc,
+            registration,
+            role: HaRole::Unknown,
+            txid: 0,
+            report_id: 1,
+            started: false,
+            announced_heartbeat: false,
+            metrics: DnMetrics::new(),
+        }
+    }
+
+    /// Use the process-wide counters the HTTP `/jmx` page renders.
+    pub fn share_metrics(&mut self, metrics: DnMetrics) {
+        self.metrics = metrics;
     }
 
     #[must_use]
-    pub fn interval_sec(&self) -> u64 {
-        self.interval_sec
+    pub fn endpoint(&self) -> &NamenodeEndpoint {
+        &self.endpoint
     }
 
-    pub const fn note() -> &'static str {
-        "heartbeats are not sent yet"
+    #[must_use]
+    pub fn role(&self) -> HaRole {
+        self.role
+    }
+
+    #[must_use]
+    pub fn txid(&self) -> u64 {
+        self.txid
+    }
+
+    /// `versionRequest`, `registerDatanode`, then an empty `blockReport`.
+    pub fn startup(&mut self) -> Result<ActorBeat, HdfsError> {
+        let started = Instant::now();
+        let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
+        apply_namespace(&mut self.registration, &info);
+        self.register()?;
+        let register_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        info!(
+            namenode = %self.endpoint.rpc_address,
+            register_ms,
+            "datanode registered"
+        );
+        let report_started = Instant::now();
+        let report = encode_block_report(&self.registration, self.report_id)?;
+        self.report_id = self.report_id.saturating_add(1);
+        let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
+        let block_report_ms =
+            u64::try_from(report_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        info!(
+            namenode = %self.endpoint.rpc_address,
+            block_report_ms,
+            blocks = 0u64,
+            "block report sent"
+        );
+        self.metrics.incr_block_report(&rpc_suffix(&self.endpoint));
+        self.started = true;
+        let mut effects = Vec::new();
+        if let Some(cmd) = response.cmd {
+            effects.push(CommandHandler::new().dispatch(&cmd, 0));
+            if effects.last() == Some(&CommandEffect::Reregister) {
+                self.register()?;
+            }
+        }
+        Ok(self.beat(effects))
+    }
+
+    /// Incremental report, if any, then `sendHeartbeat`.
+    pub fn heartbeat(
+        &mut self,
+        stats: &StorageStats,
+        events: &[BlockEvent],
+    ) -> Result<ActorBeat, HdfsError> {
+        if !self.started {
+            return Err(HdfsError::Protocol(format!(
+                "{} has not registered",
+                self.endpoint.rpc_address
+            )));
+        }
+        if !events.is_empty() {
+            let request = encode_incremental(&self.registration, events)?;
+            decode_incremental_ack(&self.rpc.call("blockReceivedAndDeleted", &request)?)?;
+            self.metrics
+                .incr_incremental_block_report(&rpc_suffix(&self.endpoint));
+        }
+        let request = encode_heartbeat(&self.registration, stats);
+        let response = decode_heartbeat(&self.rpc.call("sendHeartbeat", &request)?)?;
+        let (role, txid) = ha_role(&response.ha_status);
+        self.role = role;
+        self.txid = txid;
+        if !self.announced_heartbeat {
+            self.announced_heartbeat = true;
+            info!(
+                namenode = %self.endpoint.rpc_address,
+                role = ?self.role,
+                "first heartbeat sent"
+            );
+        }
+        let handler = CommandHandler::new();
+        let mut effects = Vec::with_capacity(response.cmds.len());
+        let mut reregister = false;
+        for cmd in &response.cmds {
+            let effect = handler.dispatch(cmd, stats.blocks);
+            if effect == CommandEffect::Reregister {
+                reregister = true;
+            }
+            effects.push(effect);
+        }
+        if reregister {
+            self.register()?;
+        }
+        Ok(self.beat(effects))
+    }
+
+    fn register(&mut self) -> Result<(), HdfsError> {
+        let response = decode_register(
+            &self
+                .rpc
+                .call("registerDatanode", &encode_register(&self.registration))?,
+        )?;
+        apply_register_response(&mut self.registration, &response);
+        Ok(())
+    }
+
+    fn beat(&self, effects: Vec<CommandEffect>) -> ActorBeat {
+        ActorBeat {
+            nameservice: self.endpoint.nameservice.clone(),
+            namenode_id: self.endpoint.namenode_id.clone(),
+            rpc_address: self.endpoint.rpc_address.clone(),
+            role: self.role,
+            txid: self.txid,
+            effects,
+        }
+    }
+}
+
+/// Both NameNodes. Actors run one after another; each has its own RPC client.
+#[derive(Debug)]
+pub struct BpOfferService<C> {
+    actors: Vec<BpServiceActor<C>>,
+}
+
+impl<C: NamenodeRpc> BpOfferService<C> {
+    #[must_use]
+    pub fn new(actors: Vec<BpServiceActor<C>>) -> Self {
+        Self { actors }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.actors.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.actors.is_empty()
+    }
+
+    pub fn startup(&mut self) -> Result<Vec<ActorBeat>, HdfsError> {
+        let mut beats = Vec::with_capacity(self.actors.len());
+        for actor in &mut self.actors {
+            beats.push(actor.startup()?);
+        }
+        Ok(beats)
+    }
+
+    /// The same storage stats and block events are sent to every NameNode.
+    pub fn heartbeat_round(
+        &mut self,
+        stats: &StorageStats,
+        events: &[BlockEvent],
+    ) -> Result<Vec<ActorBeat>, HdfsError> {
+        let mut beats = Vec::with_capacity(self.actors.len());
+        for actor in &mut self.actors {
+            beats.push(actor.heartbeat(stats, events)?);
+        }
+        Ok(beats)
+    }
+}
+
+/// `BPServiceActor.getRpcMetricSuffix`: `nameservice-nnid` when both are set.
+#[must_use]
+pub fn rpc_suffix(endpoint: &NamenodeEndpoint) -> String {
+    match (
+        endpoint.nameservice.is_empty(),
+        endpoint.namenode_id.is_empty(),
+    ) {
+        (true, true) => String::new(),
+        (true, false) => endpoint.namenode_id.clone(),
+        (false, true) => endpoint.nameservice.clone(),
+        (false, false) => format!("{}-{}", endpoint.nameservice, endpoint.namenode_id),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorBeat {
+    pub nameservice: String,
+    pub namenode_id: String,
+    pub rpc_address: String,
+    pub role: HaRole,
+    pub txid: u64,
+    pub effects: Vec<CommandEffect>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+        block_command_proto, datanode_command_proto, BlockCommandProto, BlockReportResponseProto,
+        DatanodeCommandProto, HeartbeatResponseProto, RegisterDatanodeRequestProto,
+        RegisterDatanodeResponseProto,
+    };
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        nnha_status_heartbeat_proto, NamespaceInfoProto, NnhaStatusHeartbeatProto,
+        StorageInfoProto, VersionResponseProto,
+    };
+    use prost::Message;
+
+    use crate::messages::{BlockChange, BlockEvent, StorageStats};
+
+    struct FakeNn {
+        role: i32,
+        txid: u64,
+        cmds: Vec<DatanodeCommandProto>,
+        calls: Vec<(String, Vec<u8>)>,
+    }
+
+    impl crate::rpc::NamenodeRpc for FakeNn {
+        fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
+            self.calls.push((method.to_string(), request.to_vec()));
+            match method {
+                "versionRequest" => Ok(VersionResponseProto {
+                    info: NamespaceInfoProto {
+                        build_version: "3.5.0".into(),
+                        unused: 1,
+                        block_pool_id: "BP-chip".into(),
+                        storage_info: StorageInfoProto {
+                            layout_version: 0xffff_ff80,
+                            namespce_id: 42,
+                            cluster_id: "CID-chip".into(),
+                            c_time: 9,
+                        },
+                        software_version: "3.5.0".into(),
+                        capabilities: None,
+                        state: None,
+                    },
+                }
+                .encode_to_vec()),
+                "registerDatanode" => {
+                    let req = RegisterDatanodeRequestProto::decode(request).unwrap();
+                    Ok(RegisterDatanodeResponseProto {
+                        registration: req.registration,
+                    }
+                    .encode_to_vec())
+                }
+                "blockReport" => Ok(BlockReportResponseProto { cmd: None }.encode_to_vec()),
+                "blockReceivedAndDeleted" => Ok(
+                    hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReceivedAndDeletedResponseProto {}
+                        .encode_to_vec(),
+                ),
+                "sendHeartbeat" => Ok(HeartbeatResponseProto {
+                    cmds: self.cmds.clone(),
+                    ha_status: NnhaStatusHeartbeatProto {
+                        state: self.role,
+                        txid: self.txid,
+                    },
+                    rolling_upgrade_status: None,
+                    rolling_upgrade_status_v2: None,
+                    full_block_report_lease_id: None,
+                    is_slownode: None,
+                }
+                .encode_to_vec()),
+                other => Err(HdfsError::Protocol(format!("unexpected method {other}"))),
+            }
+        }
+    }
+
+    fn actor(
+        id: &str,
+        addr: &str,
+        role: i32,
+        cmds: Vec<DatanodeCommandProto>,
+    ) -> BpServiceActor<FakeNn> {
+        let endpoint = NamenodeEndpoint {
+            nameservice: "chip-hdfs".into(),
+            namenode_id: id.into(),
+            rpc_address: addr.into(),
+        };
+        let registration = Registration {
+            ip_addr: "192.168.1.50".into(),
+            hostname: "chip010.local".into(),
+            uuid: "dn-chip010".into(),
+            xfer_port: 9866,
+            info_port: 9864,
+            ipc_port: 9867,
+            layout_version: 0,
+            namespace_id: 0,
+            cluster_id: String::new(),
+            ctime: 0,
+            block_pool_id: String::new(),
+            storage_uuid: "ds-usb".into(),
+        };
+        BpServiceActor::new(
+            endpoint,
+            FakeNn {
+                role,
+                txid: 100,
+                cmds,
+                calls: Vec::new(),
+            },
+            registration,
+        )
+    }
+
+    fn invalidate() -> DatanodeCommandProto {
+        DatanodeCommandProto {
+            cmd_type: datanode_command_proto::Type::BlockCommand as i32,
+            balancer_cmd: None,
+            blk_cmd: Some(BlockCommandProto {
+                action: block_command_proto::Action::Invalidate as i32,
+                block_pool_id: "BP-chip".into(),
+                blocks: Vec::new(),
+                targets: Vec::new(),
+                target_storage_uuids: Vec::new(),
+                target_storage_types: Vec::new(),
+            }),
+            recovery_cmd: None,
+            finalize_cmd: None,
+            key_update_cmd: None,
+            register_cmd: None,
+            blk_id_cmd: None,
+            blk_ec_reconstruction_cmd: None,
+        }
+    }
+
+    #[test]
+    fn both_namenodes_get_register_heartbeat_and_an_empty_report() {
+        let mut offer = BpOfferService::new(vec![
+            actor(
+                "nn1",
+                "192.168.1.41:8020",
+                nnha_status_heartbeat_proto::State::Active as i32,
+                Vec::new(),
+            ),
+            actor(
+                "nn2",
+                "192.168.1.42:8020",
+                nnha_status_heartbeat_proto::State::Standby as i32,
+                vec![invalidate()],
+            ),
+        ]);
+        offer.startup().unwrap();
+        let stats = StorageStats {
+            capacity: 1_000,
+            dfs_used: 0,
+            remaining: 1_000,
+            block_pool_used: 0,
+            blocks: 0,
+            xmits_in_progress: 0,
+            xceiver_count: 0,
+        };
+        let event = BlockEvent {
+            block_id: 7,
+            generation: 1001,
+            num_bytes: 4,
+            change: BlockChange::Received,
+        };
+        let beats = offer.heartbeat_round(&stats, &[event]).unwrap();
+        assert_eq!(beats[0].role, HaRole::Active);
+        assert_eq!(beats[0].rpc_address, "192.168.1.41:8020");
+        assert_eq!(beats[0].txid, 100);
+        assert!(beats[0].effects.is_empty());
+        assert_eq!(beats[1].role, HaRole::Standby);
+        assert_eq!(
+            beats[1].effects,
+            vec![CommandEffect::NoopEmptyDisk {
+                action: "INVALIDATE"
+            }]
+        );
+
+        for actor in &offer.actors {
+            let methods: Vec<&str> = actor.rpc.calls.iter().map(|(m, _)| m.as_str()).collect();
+            assert_eq!(
+                methods,
+                [
+                    "versionRequest",
+                    "registerDatanode",
+                    "blockReport",
+                    "blockReceivedAndDeleted",
+                    "sendHeartbeat",
+                ]
+            );
+            let report =
+                hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReportRequestProto::decode(
+                    actor.rpc.calls[2].1.as_slice(),
+                )
+                .unwrap();
+            assert_eq!(report.block_pool_id, "BP-chip");
+            assert!(report.reports[0].blocks.is_empty());
+            assert_eq!(report.context.as_ref().unwrap().cur_rpc, 0);
+            let heartbeat =
+                hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatRequestProto::decode(
+                    actor.rpc.calls[4].1.as_slice(),
+                )
+                .unwrap();
+            assert_eq!(heartbeat.registration.datanode_id.xfer_port, 9866);
+            assert_eq!(heartbeat.registration.storage_info.namespce_id, 42);
+            assert_eq!(heartbeat.reports[0].capacity, Some(1_000));
+            let incremental = hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReceivedAndDeletedRequestProto::decode(
+                actor.rpc.calls[3].1.as_slice(),
+            )
+            .unwrap();
+            assert_eq!(incremental.blocks[0].blocks[0].block.block_id, 7);
+            assert_eq!(incremental.blocks[0].blocks[0].block.num_bytes, Some(4));
+        }
     }
 }

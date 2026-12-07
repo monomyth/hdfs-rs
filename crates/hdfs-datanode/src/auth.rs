@@ -12,4 +12,12 @@ impl AuthMode {
             Self::Simple => "simple",
         }
     }
+
+    /// Hadoop `AuthProtocol` byte. SIMPLE with security off is `NONE` (0).
+    /// The effective user travels in the connection context, not in SASL.
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Simple => 0,
+        }
+    }
 }
