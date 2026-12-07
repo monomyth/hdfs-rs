@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package hdfs_rs;
+
+// Build identity for the Hadoop proto bundle linked into this binary.
+// DatanodeProtocol and DataTransferProtocol are generated from
+// vendor/hadoop/<version>/*.proto when that directory is populated.
+// This message is not a Hadoop protocol.
+message ProtoBundle {
+  string hadoop_version = 1;
+  bool vendored = 2;
+}

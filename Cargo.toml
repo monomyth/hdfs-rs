@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hdfs-proto",
+    "crates/hdfs-config",
+    "crates/hdfs-namenode",
+    "crates/hdfs-datanode",
+    "crates/hdfs-journalnode",
+    "crates/hdfs-client",
+    "crates/hdfs-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+rust-version = "1.89"
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+hdfs-client = { path = "crates/hdfs-client" }
+hdfs-config = { path = "crates/hdfs-config" }
+hdfs-datanode = { path = "crates/hdfs-datanode" }
+hdfs-journalnode = { path = "crates/hdfs-journalnode" }
+hdfs-namenode = { path = "crates/hdfs-namenode" }
+hdfs-proto = { path = "crates/hdfs-proto" }
+prost = "0.13"
+prost-build = "0.13"
+protoc-bin-vendored = "3"
+quick-xml = "0.37"
+schemars = { version = "0.8", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

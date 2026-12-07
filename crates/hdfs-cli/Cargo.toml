@@ -1,0 +1,25 @@
+[package]
+name = "hdfs-cli"
+description = "hdfs command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hdfs"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+thiserror = { workspace = true }
+hdfs-client = { workspace = true }
+hdfs-config = { workspace = true }
+hdfs-datanode = { workspace = true }
+hdfs-journalnode = { workspace = true }
+hdfs-namenode = { workspace = true }
+hdfs-proto = { workspace = true }
+
+[lints]
+workspace = true

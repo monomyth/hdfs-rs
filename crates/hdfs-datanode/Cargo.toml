@@ -1,0 +1,18 @@
+[package]
+name = "hdfs-datanode"
+description = "DataNode. First real component: join a Java HDFS cluster."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+hdfs-config = { workspace = true }
+hdfs-proto = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

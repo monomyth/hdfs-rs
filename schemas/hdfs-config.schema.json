@@ -1,0 +1,73 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": {
+    "type": "string"
+  },
+  "description": "Typed view of the Hadoop properties this process understands.\n\nJSON objects use these property names. Missing keys keep their defaults when a file is decoded on its own; layered loads apply only the keys that are present. See `docs/CONFIG.md`.",
+  "properties": {
+    "dfs.blocksize": {
+      "default": 134217728,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "dfs.checksum.type": {
+      "default": "CRC32C",
+      "type": "string"
+    },
+    "dfs.datanode.address": {
+      "default": "0.0.0.0:9866",
+      "type": "string"
+    },
+    "dfs.datanode.data.dir": {
+      "default": "file://${hadoop.tmp.dir}/dfs/data",
+      "type": "string"
+    },
+    "dfs.datanode.hostname": {
+      "default": "",
+      "type": "string"
+    },
+    "dfs.datanode.http.address": {
+      "default": "0.0.0.0:9864",
+      "type": "string"
+    },
+    "dfs.datanode.ipc.address": {
+      "default": "0.0.0.0:9867",
+      "type": "string"
+    },
+    "dfs.heartbeat.interval": {
+      "default": 3,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "dfs.journalnode.edits.dir": {
+      "default": "/tmp/hadoop/dfs/journalnode/",
+      "type": "string"
+    },
+    "dfs.journalnode.rpc-address": {
+      "default": "0.0.0.0:8485",
+      "type": "string"
+    },
+    "dfs.namenode.name.dir": {
+      "default": "file://${hadoop.tmp.dir}/dfs/name",
+      "type": "string"
+    },
+    "dfs.namenode.rpc-address": {
+      "default": "",
+      "type": "string"
+    },
+    "dfs.replication": {
+      "default": 3,
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "fs.defaultFS": {
+      "default": "file:///",
+      "type": "string"
+    }
+  },
+  "title": "HdfsSettings",
+  "type": "object"
+}

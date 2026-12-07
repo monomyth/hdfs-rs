@@ -1,3 +1,101 @@
-# New repo
+# hdfs-rs
 
-This repo was created by a Cursor cloud agent.
+A Rust implementation of HDFS, aimed at replacing one Java DataNode in an existing cluster and, later, the rest of the system. Upstream reference: Apache Hadoop 3.5.0, with the DataNode wire version selected per cluster. See [docs/VERSIONS.md](docs/VERSIONS.md).
+
+This is not an Apache project and it does not link Hadoop's Java code.
+
+## Architecture
+
+Phase 1 is the DataNode. It has to speak the Java NameNode's protocols. The NameNode and JournalNode in this repo are stubs.
+
+```
+Java NameNode
+    ^
+    |  DatanodeProtocol (Hadoop RPC, protobuf)
+    |  register, heartbeat, block reports, commands
+    |
+hdfs-rs DataNode  <---- DataTransferProtocol ---->  Java client / Java DataNode
+                     reads, pipeline writes, checksums
+```
+
+Later, an hdfs-rs NameNode would own the namespace, block map, edit log, and leases, and would journal through JournalNodes. Those paths use a small native protocol until phase 6. Details and the reason: [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+```
+hdfs client -- native ClientProtocol --> NameNode -- native journal --> JournalNode
+```
+
+Drop-in, in three layers:
+
+- DataNode wire compatibility is phase 1 ([docs/ROADMAP.md](docs/ROADMAP.md)).
+- Configuration reads Hadoop XML and JSON ([docs/CONFIG.md](docs/CONFIG.md)).
+- The `hdfs` command accepts `dfs -ls/-put/-get/-mkdir/-rm/-cat`, plus `namenode`, `datanode`, `journalnode`, `dfsadmin`, and `config convert`. Filesystem commands are not implemented yet. On-disk block layout matching Java is later; phase 1 starts from an empty data directory.
+
+## Layout
+
+```
+crates/hdfs-proto        block ids, errors, native messages, prost bundle
+crates/hdfs-config       Hadoop XML and JSON -> one typed config
+crates/hdfs-datanode     DataNode binary and subsystem stubs
+crates/hdfs-namenode     NameNode stub
+crates/hdfs-journalnode  JournalNode stub (epoch fencing rule included)
+crates/hdfs-client       client library (operations return "not implemented")
+crates/hdfs-cli          `hdfs` binary
+```
+
+Server binaries are `hdfs-datanode`, `hdfs-namenode`, and `hdfs-journalnode`. The same entry points run as `hdfs datanode`, `hdfs namenode`, and `hdfs journalnode`.
+
+## Build and run
+
+Requires Rust 1.89 or newer (stable is fine).
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+The server commands load config, construct their subsystems, log, and exit. They do not listen yet.
+
+```sh
+cargo run -p hdfs-datanode -- --config examples/hdfs.json
+cargo run -p hdfs-cli -- datanode --config examples/hdfs.json
+cargo run -p hdfs-cli -- dfs -ls /
+cargo run -p hdfs-cli -- config convert \
+  --core-site examples/core-site.xml \
+  --hdfs-site examples/hdfs-site.xml \
+  --out /tmp/hdfs.json
+```
+
+`dfs -ls` exits non-zero until the client is implemented. `config convert` works.
+
+### Cross builds
+
+Every crate is meant to build for:
+
+- `x86_64-unknown-linux-gnu`
+- `aarch64-unknown-linux-gnu`
+- `armv7-unknown-linux-gnueabihf` (likely chip010)
+- `i686-unknown-linux-gnu`
+
+Block lengths and offsets are `u64`, not `usize`. This tree does not use `AtomicU64`. Keep the DataNode streaming: these boards may have little RAM.
+
+```sh
+rustup target add armv7-unknown-linux-gnueabihf aarch64-unknown-linux-gnu i686-unknown-linux-gnu
+cargo install cargo-zigbuild   # and put zig on PATH
+cargo zigbuild --workspace --target armv7-unknown-linux-gnueabihf
+cargo zigbuild --workspace --target aarch64-unknown-linux-gnu
+cargo zigbuild --workspace --target i686-unknown-linux-gnu
+```
+
+CI runs those builds. See `.github/workflows/ci.yml`.
+
+To compile Hadoop protos for a specific release:
+
+```sh
+# copy DatanodeProtocol.proto, datatransfer.proto, and their imports to
+# crates/hdfs-proto/vendor/hadoop/<version>/
+HDFS_HADOOP_VERSION=<version> cargo build -p hdfs-proto
+```
+
+`vendor/VERSION` is `unset` until then.

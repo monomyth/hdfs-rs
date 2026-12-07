@@ -1,0 +1,39 @@
+# Protocol
+
+## Decision
+
+The DataNode speaks Hadoop's wire protocols from the first deployment. The NameNode client protocol and the quorum journal stay a small native protocol until a NameNode exists.
+
+A replacement for one Java DataNode has to register, heartbeat, send block reports, and serve block reads and pipeline writes to the Java processes already in the cluster. Those conversations are `DatanodeProtocol` (Hadoop RPC, protobuf) and `DataTransferProtocol` (a length-prefixed packet stream with protobuf headers). Inventing a private protocol and translating later would not let the process join the cluster.
+
+`ClientProtocol` (`ClientNamenodeProtocol`) and `QJournalProtocol` are different. Nothing in phase 1 speaks them. The messages in `hdfs-proto::protocol` are a temporary native encoding (a big-endian `u32` length and a JSON body) for the client and the journal stub. They are not Hadoop IPC.
+
+Authentication for the DataNode is Hadoop `SIMPLE` first. Kerberos is later.
+
+## Pluggable Hadoop version
+
+The cluster's Hadoop version is not known yet and may be older than 3.5.0. Proto sources are chosen at build time, not compiled into a single hard-coded version.
+
+1. Set `HDFS_HADOOP_VERSION` or write the version as the first non-comment line of `crates/hdfs-proto/vendor/VERSION`. The default is `unset`.
+2. Put that release's `.proto` files in `crates/hdfs-proto/vendor/hadoop/<version>/`.
+3. `build.rs` runs `prost-build` on `proto/bundle.proto` and, when the directory exists, on every `.proto` in the vendor directory.
+
+Until a version is vendored, `hadoop::HADOOP_PROTOS_VENDORED` is false and the DataNode binary only loads config and exits. It does not pretend to speak RPC.
+
+Files to copy for the DataNode, from the matching tag (paths as in the Hadoop tree):
+
+- `hadoop-hdfs-project/hadoop-hdfs/src/main/proto/DatanodeProtocol.proto`
+- `hadoop-hdfs-project/hadoop-hdfs-client/src/main/proto/datatransfer.proto`
+- the protos those files import (`hdfs.proto`, and any others the compiler asks for)
+
+Do not vendor a newer tree than the cluster runs. Generated field numbers have to match the Java NameNode.
+
+## What phase 1 must implement on that wire
+
+- Hadoop RPC client: connection header, call id, protobuf payload, `SIMPLE` auth.
+- `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`.
+- Heartbeat response commands (`DNA_*`), including a no-op path while the disk is empty.
+- `DataTransferProtocol` read and write: packets, checksums from `dfs.checksum.type`, offsets and lengths as `u64`.
+- Stream packets. Do not buffer a whole block.
+
+On-disk layout is not part of this. Phase 1 uses an empty data directory and lets the cluster re-replicate. Java's `blk_*` / `blk_*_*.meta` directory layout is a later phase. See `docs/VERSIONS.md` for the 3.5.0 names we will match then, and `docs/ROADMAP.md` for the done-when check.

@@ -1,0 +1,45 @@
+#![forbid(unsafe_code)]
+
+//! NameNode process. A stub until the DataNode can join a Java cluster.
+
+mod blockmap;
+mod editlog;
+mod lease;
+mod namespace;
+mod registry;
+
+use hdfs_config::HdfsSettings;
+use hdfs_proto::HdfsError;
+use tracing::info;
+
+pub use blockmap::BlockMap;
+pub use editlog::EditLog;
+pub use lease::LeaseManager;
+pub use namespace::Namespace;
+pub use registry::DatanodeRegistry;
+
+/// Load-time check only. Does not open a socket.
+pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
+    let namespace = Namespace::new();
+    let block_map = BlockMap::new();
+    let edit_log = EditLog::open(&settings.dfs_namenode_name_dir);
+    let leases = LeaseManager::new();
+    let registry = DatanodeRegistry::new(settings.dfs_heartbeat_interval_sec);
+    let rpc = if settings.dfs_namenode_rpc_address.is_empty() {
+        "0.0.0.0:8020"
+    } else {
+        settings.dfs_namenode_rpc_address.as_str()
+    };
+    info!(
+        rpc,
+        name_dir = edit_log.dir(),
+        namespace = Namespace::note(),
+        blocks = BlockMap::note(),
+        edits = EditLog::note(),
+        leases = leases.hard_limit_ms(),
+        heartbeat_sec = registry.heartbeat_interval_sec(),
+        "namenode stub initialized; it does not serve RPC"
+    );
+    let _ = (namespace, block_map);
+    Ok(())
+}

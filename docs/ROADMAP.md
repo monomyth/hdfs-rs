@@ -1,0 +1,53 @@
+# Roadmap
+
+The drop-in goal has three parts, and they are not the same phase:
+
+- **DataNode wire compatibility** is phase 1. The process replaces one Java DataNode.
+- **Config compatibility** is in the scaffold: Hadoop XML and JSON, same property keys. See `docs/CONFIG.md`.
+- **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
+- **NameNode, edit log, and QJM** come after that.
+
+Out of scope until explicitly picked up: Secondary NameNode, Standby NameNode, ZKFC, Router-based federation.
+
+## Phase 1 — DataNode on one node of a live Java cluster
+
+Target node: chip010. The nodes are likely 32-bit ARM. The Hadoop version is unknown and may be older than 3.5.0.
+
+Done when all of the following are true:
+
+- The binary is built for the node's architecture (`armv7-unknown-linux-gnueabihf` unless the board is something else).
+- `vendor/VERSION` is that cluster's `hadoop version`, and prost generates `DatanodeProtocol` and `DataTransferProtocol` from that tree.
+- The process registers with the Java NameNode (`registerDatanode`) using `SIMPLE` auth.
+- Heartbeats continue for several intervals, and a full block report is accepted. An empty data directory reports no blocks.
+- Incremental block reports (`blockReceivedAndDeleted`) are sent when a block is received or deleted.
+- Commands in the heartbeat response are dispatched. While the disk is empty, transfer and invalidate can no-op, but they must not break the heartbeat.
+- A Java client can read a block stored here, and a pipeline write from a Java client or Java DataNode completes, with checksums.
+- Packet bodies are streamed. Offsets and lengths are `u64`.
+- Deployed as the DataNode on chip010. The Java NameNode shows the node live, and the cluster re-replicates blocks onto the empty directory.
+- If the cluster is HA, the DataNode uses the active NameNode address from the site XML (those keys are preserved today and not interpreted yet).
+
+## Phase 2 — DataNode on-disk layout
+
+Done when a data directory written by this process matches the Java DataNode layout for the same Hadoop version (`blk_<id>`, `blk_<id>_<generationStamp>.meta`, block-pool subdirs, `VERSION`), so a disk can be reused without re-replication.
+
+## Phase 3 — NameNode and a single-node put/get
+
+The NameNode stays a stub until phase 1 is done.
+
+Done when one hdfs-rs NameNode and one hdfs-rs DataNode on localhost complete `hdfs dfs -put` and `hdfs dfs -get` with identical bytes, replication 1. The namespace may be memory-only. This may still use the native client protocol.
+
+## Phase 4 — Edit log and fsimage
+
+Done when a NameNode restart restores the namespace from an fsimage plus later edits, and a crash does not discard a transaction that was already acknowledged. File names follow `docs/VERSIONS.md`. Byte-for-byte compatibility with Hadoop's image can wait for phase 6.
+
+## Phase 5 — Quorum journal
+
+Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. Automatic failover, ZKFC, and a standby NameNode are still out of scope.
+
+## Phase 6 — Client wire, CLI, and image compatibility
+
+Done when a Hadoop client of the chosen version can `-ls`, `-put`, and `-get` against an hdfs-rs NameNode, and hdfs-rs can read an fsimage, an edit segment, and a `blk_*` / `.meta` pair produced by that version.
+
+CLI work that belongs here, not in phase 1: Hadoop's listing format, the rest of the `hdfs dfs` flag set, and `hdfs dfsadmin`. The command names (`-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`, `namenode`, `datanode`, `journalnode`, `dfsadmin`, `config convert`) already parse.
+
+Config work that belongs here: the key set covers HA and the DataNode properties a real `hdfs-site.xml` uses; `hdfs config convert` round-trips that directory for the keys we model; the opt-in XML policy is covered by tests (the warn policy and the drop-in override already are).

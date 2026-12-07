@@ -1,0 +1,16 @@
+{
+  "dfs.blocksize": 134217728,
+  "dfs.checksum.type": "CRC32C",
+  "dfs.datanode.address": "127.0.0.1:9866",
+  "dfs.datanode.data.dir": "file:///tmp/hdfs-rs/data",
+  "dfs.datanode.hostname": "",
+  "dfs.datanode.http.address": "127.0.0.1:9864",
+  "dfs.datanode.ipc.address": "127.0.0.1:9867",
+  "dfs.heartbeat.interval": 3,
+  "dfs.journalnode.edits.dir": "file:///tmp/hdfs-rs/journal",
+  "dfs.journalnode.rpc-address": "127.0.0.1:8485",
+  "dfs.namenode.name.dir": "file:///tmp/hdfs-rs/name",
+  "dfs.namenode.rpc-address": "127.0.0.1:8020",
+  "dfs.replication": 1,
+  "fs.defaultFS": "hdfs://127.0.0.1:8020"
+}

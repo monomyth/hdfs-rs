@@ -1,0 +1,42 @@
+pub const FS_DEFAULT_FS: &str = "fs.defaultFS";
+pub const DFS_REPLICATION: &str = "dfs.replication";
+pub const DFS_BLOCKSIZE: &str = "dfs.blocksize";
+pub const DFS_NAMENODE_RPC_ADDRESS: &str = "dfs.namenode.rpc-address";
+pub const DFS_NAMENODE_NAME_DIR: &str = "dfs.namenode.name.dir";
+pub const DFS_DATANODE_DATA_DIR: &str = "dfs.datanode.data.dir";
+pub const DFS_DATANODE_ADDRESS: &str = "dfs.datanode.address";
+pub const DFS_DATANODE_IPC_ADDRESS: &str = "dfs.datanode.ipc.address";
+pub const DFS_DATANODE_HTTP_ADDRESS: &str = "dfs.datanode.http.address";
+pub const DFS_DATANODE_HOSTNAME: &str = "dfs.datanode.hostname";
+pub const DFS_JOURNALNODE_RPC_ADDRESS: &str = "dfs.journalnode.rpc-address";
+pub const DFS_JOURNALNODE_EDITS_DIR: &str = "dfs.journalnode.edits.dir";
+pub const DFS_HEARTBEAT_INTERVAL: &str = "dfs.heartbeat.interval";
+pub const DFS_CHECKSUM_TYPE: &str = "dfs.checksum.type";
+pub const HADOOP_TMP_DIR: &str = "hadoop.tmp.dir";
+
+pub fn is_numeric(key: &str) -> bool {
+    matches!(
+        key,
+        DFS_REPLICATION | DFS_BLOCKSIZE | DFS_HEARTBEAT_INTERVAL
+    )
+}
+
+pub fn is_typed(key: &str) -> bool {
+    matches!(
+        key,
+        FS_DEFAULT_FS
+            | DFS_REPLICATION
+            | DFS_BLOCKSIZE
+            | DFS_NAMENODE_RPC_ADDRESS
+            | DFS_NAMENODE_NAME_DIR
+            | DFS_DATANODE_DATA_DIR
+            | DFS_DATANODE_ADDRESS
+            | DFS_DATANODE_IPC_ADDRESS
+            | DFS_DATANODE_HTTP_ADDRESS
+            | DFS_DATANODE_HOSTNAME
+            | DFS_JOURNALNODE_RPC_ADDRESS
+            | DFS_JOURNALNODE_EDITS_DIR
+            | DFS_HEARTBEAT_INTERVAL
+            | DFS_CHECKSUM_TYPE
+    )
+}

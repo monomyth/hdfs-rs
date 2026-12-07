@@ -1,0 +1,15 @@
+[package]
+name = "hdfs-client"
+description = "Client library for hdfs-rs filesystem operations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hdfs-config = { workspace = true }
+hdfs-proto = { workspace = true }
+
+[lints]
+workspace = true

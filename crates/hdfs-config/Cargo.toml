@@ -1,0 +1,23 @@
+[package]
+name = "hdfs-config"
+description = "Hadoop XML and JSON configuration for hdfs-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+quick-xml = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+jsonschema = "0.18"
+
+[lints]
+workspace = true
