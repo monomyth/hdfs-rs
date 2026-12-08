@@ -299,6 +299,16 @@ fn open_replica(
     };
     let file = OpenOptions::new().read(true).write(true).open(&source)?;
     if recovery {
+        let existing = replica::read_sidecar(&storage.sidecar_file(block_id))
+            .or_else(|| replica::read_sidecar(&storage.rbw_sidecar(block_id)));
+        if let Some(existing) = existing {
+            if existing.generation > generation {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "newer replica generation",
+                ));
+            }
+        }
         let kept = min_bytes_rcvd.min(file.metadata()?.len());
         file.set_len(kept)?;
         return Ok((file, kept));
@@ -905,6 +915,30 @@ mod tests {
         send_at(&mut second, 3, 3, 6, b"block");
         let stored = fs::read(dir.join("blocks").join("3")).unwrap();
         assert_eq!(stored, b"hello-block");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_recovery_does_not_truncate_a_newer_replica() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 2);
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut first, 3, b"hello-");
+        drop(first);
+        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        second
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        second.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let mut op = write_op(3, 3, 0);
+        op.header.base_header.block.generation_stamp = 1000;
+        op.latest_generation_stamp = 1000;
+        op.min_bytes_rcvd = 0;
+        write_delimited(&mut second, &op.encode_to_vec()).unwrap();
+        let status = read_response_status(&mut second).unwrap();
+        assert_ne!(status, Status::Success as i32);
+        assert_eq!(fs::read(dir.join("blocks").join("3")).unwrap(), b"hello-");
         let _ = fs::remove_dir_all(&dir);
     }
 
