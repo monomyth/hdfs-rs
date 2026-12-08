@@ -1,6 +1,6 @@
 # DataNode performance
 
-The chip010 swap is held. Do not run the bench against the live cluster and do not start `hdfs-rs-datanode` on 192.168.1.50. A new DataNode UUID at the Java transfer address makes the NameNode wipe chip010's replicas. A throwaway Hadoop 3.5.0 NameNode on WayStation accepted register, heartbeat, incremental `addStoredBlock`, and a CRC32C put/get. A non-empty full `blockReport` and `hdfs dfs -checksum` still have to pass a rerun before the swap is considered.
+The chip010 swap is held. Do not run the bench against the live cluster and do not start `hdfs-rs-datanode` on 192.168.1.50. A new DataNode UUID at the Java transfer address makes the NameNode wipe chip010's replicas. A throwaway Hadoop 3.5.0 NameNode on WayStation accepted register, heartbeat, an empty block report, checksum, and a CRC32C put/get. A non-empty full `blockReport` still has to pass a rerun before the swap is considered. The report uses Hadoop's buffer encoding (`numberOfBlocks` and `blocksBuffers` only).
 
 
 

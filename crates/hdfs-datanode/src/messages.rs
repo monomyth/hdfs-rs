@@ -144,25 +144,29 @@ pub fn encode_block_report(
             "block report needs a block pool id from versionRequest".into(),
         ));
     }
-    let mut packed = Vec::with_capacity(blocks.len().saturating_mul(3));
+    // Hadoop 3.5 DataNodes send `BlockListAsLongs.Builder`: `numberOfBlocks`
+    // plus `blocksBuffers` of protobuf varints, and they leave `blocks` empty.
+    // Setting both is what `DatanodeProtocolServerSideTranslatorPB` rejects.
+    // Each replica is zigzag(blockId), raw varint length, raw varint
+    // generation stamp, raw varint replica state (`FINALIZED` is 0). An empty
+    // report is a zero count and no buffers, which skips the longs decoder.
+    let mut buffer = Vec::new();
     for block in blocks {
-        packed.push(block.block_id);
-        packed.push(block.len);
-        packed.push(block.generation);
+        append_block_report_replica(&mut buffer, block.block_id, block.len, block.generation, 0);
     }
-    // Hadoop 3.5 treats a present `numberOfBlocks` as a buffer report
-    // (`blocksBuffers`) and throws if `blocks` is also set. Leave the field
-    // unset so the NameNode decodes this packed list. An empty list with the
-    // field set to 0 is accepted, which is why a startup report of no blocks
-    // succeeded and a report after restart did not.
+    let count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
     Ok(BlockReportRequestProto {
         registration: registration_proto(reg),
         block_pool_id: reg.block_pool_id.clone(),
         reports: vec![StorageBlockReportProto {
             storage: volume(reg),
-            blocks: packed,
-            number_of_blocks: None,
-            blocks_buffers: Vec::new(),
+            blocks: Vec::new(),
+            number_of_blocks: Some(count),
+            blocks_buffers: if buffer.is_empty() {
+                Vec::new()
+            } else {
+                vec![buffer]
+            },
         }],
         context: Some(BlockReportContextProto {
             total_rpcs: 1,
@@ -303,6 +307,38 @@ fn storage_report(reg: &Registration, stats: &StorageStats) -> StorageReportProt
     }
 }
 
+/// One replica in a `blocksBuffers` blob, matching `BlockListAsLongs.Builder.add`.
+fn append_block_report_replica(
+    out: &mut Vec<u8>,
+    block_id: u64,
+    len: u64,
+    generation: u64,
+    state: u64,
+) {
+    write_varint(out, zigzag_i64(block_id as i64));
+    write_varint(out, len);
+    write_varint(out, generation);
+    write_varint(out, state);
+}
+
+fn zigzag_i64(n: i64) -> u64 {
+    ((n << 1) ^ (n >> 63)) as u64
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
 fn volume(reg: &Registration) -> DatanodeStorageProto {
     DatanodeStorageProto {
         storage_uuid: reg.storage_uuid.clone(),
@@ -345,23 +381,125 @@ mod tests {
     }
 
     #[test]
-    fn block_report_sends_the_list_without_number_of_blocks() {
+    fn block_report_matches_block_list_as_longs_buffers() {
         let reg = registration();
+        let empty = decode_report(&encode_block_report(&reg, 1, &[]).unwrap());
+        assert!(empty.blocks.is_empty());
+        assert_eq!(empty.number_of_blocks, Some(0));
+        assert!(empty.blocks_buffers.is_empty());
+
         let blocks = [ReportedBlock {
             block_id: 7,
             len: 4096,
             generation: 1001,
         }];
-        for reported in [blocks.as_slice(), &[][..]] {
-            let bytes = encode_block_report(&reg, 1, reported).unwrap();
-            let decoded = BlockReportRequestProto::decode(bytes.as_slice()).unwrap();
-            let report = &decoded.reports[0];
-            assert!(report.number_of_blocks.is_none());
-            assert!(report.blocks_buffers.is_empty());
-            assert_eq!(report.blocks.len(), reported.len() * 3);
+        let report = decode_report(&encode_block_report(&reg, 1, &blocks).unwrap());
+        assert!(report.blocks.is_empty());
+        assert_eq!(report.number_of_blocks, Some(1));
+        // Builder.add: zigzag(7)=14, varint(4096)=80 20, varint(1001)=e9 07, FINALIZED=0.
+        assert_eq!(
+            report.blocks_buffers,
+            vec![vec![0x0e, 0x80, 0x20, 0xe9, 0x07, 0x00]]
+        );
+        let decoded = decode_hadoop_buffers(1, &report.blocks_buffers[0]);
+        assert_eq!(
+            legacy_longs(&decoded),
+            vec![1, 0, 7, 4096, 1001, -1, -1, -1]
+        );
+    }
+
+    #[test]
+    fn buffer_decoder_keeps_finalized_then_uc_with_the_delimiter() {
+        let mut buffer = Vec::new();
+        append_block_report_replica(&mut buffer, 7, 4096, 1001, 0);
+        append_block_report_replica(&mut buffer, 9, 10, 3, 1);
+        let decoded = decode_hadoop_buffers(2, &buffer);
+        assert_eq!(
+            legacy_longs(&decoded),
+            vec![1, 1, 7, 4096, 1001, -1, -1, -1, 9, 10, 3, 1]
+        );
+    }
+
+    fn decode_report(bytes: &[u8]) -> StorageBlockReportProto {
+        let decoded = BlockReportRequestProto::decode(bytes).unwrap();
+        decoded.reports.into_iter().next().unwrap()
+    }
+
+    struct DecodedReplica {
+        id: i64,
+        len: u64,
+        generation: u64,
+        state: u64,
+    }
+
+    /// `BlockListAsLongs.BufferDecoder`: zigzag block id, 48-bit length, generation, 4-bit state.
+    fn decode_hadoop_buffers(num_blocks: usize, buf: &[u8]) -> Vec<DecodedReplica> {
+        const NUM_BYTES_MASK: u64 = u64::MAX >> 16;
+        const STATE_MASK: u64 = 0xf;
+        let mut index = 0usize;
+        let mut out = Vec::with_capacity(num_blocks);
+        for _ in 0..num_blocks {
+            let id = zigzag_decode(read_varint(buf, &mut index));
+            let len = read_varint(buf, &mut index) & NUM_BYTES_MASK;
+            let generation = read_varint(buf, &mut index);
+            let state = read_varint(buf, &mut index) & STATE_MASK;
+            out.push(DecodedReplica {
+                id,
+                len,
+                generation,
+                state,
+            });
         }
-        let bytes = encode_block_report(&reg, 1, &blocks).unwrap();
-        let decoded = BlockReportRequestProto::decode(bytes.as_slice()).unwrap();
-        assert_eq!(decoded.reports[0].blocks, vec![7, 4096, 1001]);
+        assert_eq!(index, buf.len());
+        out
+    }
+
+    /// `BufferDecoder.getBlockListAsLongs`: counts, finalized triples, three -1s, then UC quads.
+    fn legacy_longs(replicas: &[DecodedReplica]) -> Vec<i64> {
+        let finalized = replicas.iter().filter(|replica| replica.state == 0).count();
+        let uc = replicas.len() - finalized;
+        let mut longs = vec![0i64; 2 + 3 * (finalized + 1) + 4 * uc];
+        longs[0] = i64::try_from(finalized).unwrap();
+        longs[1] = i64::try_from(uc).unwrap();
+        let mut idx = 2usize;
+        let mut uc_idx = idx + 3 * finalized;
+        longs[uc_idx] = -1;
+        longs[uc_idx + 1] = -1;
+        longs[uc_idx + 2] = -1;
+        uc_idx += 3;
+        for replica in replicas {
+            if replica.state == 0 {
+                longs[idx] = replica.id;
+                longs[idx + 1] = i64::try_from(replica.len).unwrap();
+                longs[idx + 2] = i64::try_from(replica.generation).unwrap();
+                idx += 3;
+            } else {
+                longs[uc_idx] = replica.id;
+                longs[uc_idx + 1] = i64::try_from(replica.len).unwrap();
+                longs[uc_idx + 2] = i64::try_from(replica.generation).unwrap();
+                longs[uc_idx + 3] = i64::try_from(replica.state).unwrap();
+                uc_idx += 4;
+            }
+        }
+        longs
+    }
+
+    fn read_varint(data: &[u8], index: &mut usize) -> u64 {
+        let mut value = 0u64;
+        let mut shift = 0;
+        for _ in 0..10 {
+            let byte = data[*index];
+            *index += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value;
+            }
+            shift += 7;
+        }
+        panic!("varint");
+    }
+
+    fn zigzag_decode(n: u64) -> i64 {
+        ((n >> 1) as i64) ^ -((n & 1) as i64)
     }
 }
