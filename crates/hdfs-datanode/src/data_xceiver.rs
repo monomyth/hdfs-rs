@@ -16,12 +16,14 @@ use std::time::Duration;
 use std::os::unix::fs::FileExt;
 
 use hdfs_proto::vendor::hadoop::hdfs::{
-    BlockOpResponseProto, ChecksumProto, ChecksumTypeProto, DatanodeIdProto, DatanodeInfoProto,
-    OpReadBlockProto, OpWriteBlockProto, PipelineAckProto, ReadOpChecksumInfoProto, Status,
+    BlockChecksumOptionsProto, BlockChecksumTypeProto, BlockOpResponseProto, ChecksumProto,
+    ChecksumTypeProto, DatanodeIdProto, DatanodeInfoProto, OpBlockChecksumProto,
+    OpBlockChecksumResponseProto, OpReadBlockProto, OpWriteBlockProto, PipelineAckProto,
+    ReadOpChecksumInfoProto, Status,
 };
 use prost::Message;
 
-use crate::checksum::{checksum_bytes, ChecksumKind};
+use crate::checksum::{checksum_bytes, md5, ChecksumKind, RunningCrc};
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
 use crate::replica::{self, ReplicaSet, Sidecar};
@@ -39,6 +41,7 @@ const STAGE_TRANSFER_FINALIZED: i32 = 8;
 const DATA_TRANSFER_VERSION: u16 = 28;
 const OP_WRITE_BLOCK: u8 = 80;
 const OP_READ_BLOCK: u8 = 81;
+const OP_BLOCK_CHECKSUM: u8 = 85;
 
 pub fn handle_connection(
     mut stream: TcpStream,
@@ -89,6 +92,7 @@ fn dispatch(
     match op[0] {
         OP_WRITE_BLOCK => write_block(stream, &body, replicas, metrics, identity, block_size),
         OP_READ_BLOCK => read_block(stream, &body, replicas, metrics),
+        OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas),
         _ => {
             write_response(
                 stream,
@@ -480,6 +484,150 @@ fn our_info(identity: &Registration) -> DatanodeInfoProto {
     }
 }
 
+/// `OP_BLOCK_CHECKSUM` (85). `hdfs dfs -checksum` asks for `MD5CRC`: the MD5
+/// of the stored chunk CRCs. `COMPOSITE_CRC` is one CRC per stripe of the
+/// block bytes. The reply status is `SUCCESS`, with `checksumResponse` set.
+fn block_checksum(stream: &mut TcpStream, body: &[u8], replicas: &ReplicaSet) -> io::Result<()> {
+    let op = match OpBlockChecksumProto::decode(body) {
+        Ok(op) => op,
+        Err(err) => {
+            return write_response(
+                stream,
+                Status::ErrorInvalid,
+                None,
+                None,
+                Some(&err.to_string()),
+            );
+        }
+    };
+    let block = &op.header.block;
+    let Some(meta) = replica::read_sidecar(&replicas.storage().sidecar_file(block.block_id)) else {
+        return write_response(
+            stream,
+            Status::ErrorInvalid,
+            None,
+            None,
+            Some("block not found"),
+        );
+    };
+    if block.generation_stamp != meta.generation {
+        return write_response(
+            stream,
+            Status::ErrorInvalid,
+            None,
+            None,
+            Some("generation stamp does not match"),
+        );
+    }
+    let requested = block.num_bytes.unwrap_or(meta.len).min(meta.len);
+    let options = op
+        .block_checksum_options
+        .unwrap_or(BlockChecksumOptionsProto {
+            block_checksum_type: Some(BlockChecksumTypeProto::Md5crc as i32),
+            stripe_length: None,
+        });
+    let checksum_type = options
+        .block_checksum_type
+        .unwrap_or(BlockChecksumTypeProto::Md5crc as i32);
+    let digest = if checksum_type == BlockChecksumTypeProto::CompositeCrc as i32 {
+        composite_crc(
+            &replicas.storage().block_file(block.block_id),
+            meta.kind,
+            requested,
+            options.stripe_length.unwrap_or(0),
+        )?
+    } else {
+        md5(&md5crc_bytes(
+            &meta,
+            requested,
+            &replicas.storage().block_file(block.block_id),
+        )?)
+        .to_vec()
+    };
+    let crc_per_block =
+        u64::try_from(meta.crcs.len().checked_div(meta.kind.width()).unwrap_or(0)).unwrap_or(0);
+    let response = OpBlockChecksumResponseProto {
+        bytes_per_crc: meta.bpc,
+        crc_per_block,
+        block_checksum: digest,
+        crc_type: Some(proto_type(meta.kind)),
+        block_checksum_options: Some(options),
+    };
+    let msg = BlockOpResponseProto {
+        status: Status::Success as i32,
+        first_bad_link: None,
+        checksum_response: Some(response),
+        read_op_checksum_info: None,
+        message: None,
+        short_circuit_access_version: None,
+    };
+    write_delimited(stream, &msg.encode_to_vec())
+}
+
+/// Bytes Hadoop feeds to `MD5Hash.digest` for an `MD5CRC` block checksum.
+fn md5crc_bytes(meta: &Sidecar, requested: u64, path: &Path) -> io::Result<Vec<u8>> {
+    if meta.kind == ChecksumKind::Null || requested >= meta.len {
+        return Ok(meta.crcs.clone());
+    }
+    let chunk = u64::from(meta.bpc.max(1));
+    let width = u64::try_from(meta.kind.width()).unwrap_or(0);
+    let full = requested / chunk;
+    let partial = requested % chunk;
+    let prefix = usize::try_from(full.saturating_mul(width)).unwrap_or(usize::MAX);
+    let mut out = meta
+        .crcs
+        .get(..prefix.min(meta.crcs.len()))
+        .unwrap_or(&[])
+        .to_vec();
+    if partial > 0 && meta.kind.width() > 0 {
+        let start = full.saturating_mul(chunk);
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = vec![0u8; usize::try_from(partial).unwrap_or(0)];
+        file.read_exact(&mut buf)?;
+        out.extend_from_slice(&meta.kind.of_chunk(&buf).to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// `COMPOSITE_CRC`: one big-endian CRC per stripe of the block bytes.
+fn composite_crc(path: &Path, kind: ChecksumKind, len: u64, stripe: u64) -> io::Result<Vec<u8>> {
+    if kind == ChecksumKind::Null || len == 0 {
+        return Ok(Vec::new());
+    }
+    let stripe = if stripe == 0 || stripe > len {
+        len
+    } else {
+        stripe
+    };
+    let mut file = File::open(path)?;
+    let mut out = Vec::new();
+    let mut left = len;
+    let mut buf = [0u8; 64 * 1024];
+    while left > 0 {
+        let this = left.min(stripe);
+        let Some(mut running) = RunningCrc::new(kind) else {
+            return Ok(Vec::new());
+        };
+        let mut stripe_left = this;
+        while stripe_left > 0 {
+            let want = usize::try_from(stripe_left.min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = file.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "block shorter than its sidecar",
+                ));
+            }
+            running.update(&buf[..n]);
+            stripe_left -= u64::try_from(n).unwrap_or(0);
+        }
+        out.extend_from_slice(&running.finish().to_be_bytes());
+        left -= this;
+    }
+    Ok(out)
+}
+
 fn write_response(
     stream: &mut impl Write,
     status: Status,
@@ -848,5 +996,73 @@ mod tests {
             storage_id: None,
             target_storage_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn block_checksum_matches_md5_of_the_chunk_crcs() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-sum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 3);
+        let data = b"hello-block";
+        let mut writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut writer, 9, data);
+        drop(writer);
+
+        let md5_sum = ask_checksum(
+            &port,
+            9,
+            data.len() as u64,
+            BlockChecksumTypeProto::Md5crc as i32,
+        );
+        let expect = md5(&checksum_bytes(ChecksumKind::Crc32c, 512, data));
+        assert_eq!(md5_sum.bytes_per_crc, 512);
+        assert_eq!(md5_sum.crc_per_block, 1);
+        assert_eq!(md5_sum.block_checksum, expect);
+
+        let composite = ask_checksum(
+            &port,
+            9,
+            data.len() as u64,
+            BlockChecksumTypeProto::CompositeCrc as i32,
+        );
+        assert_eq!(
+            composite.block_checksum,
+            ChecksumKind::Crc32c.of_chunk(data).to_be_bytes()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ask_checksum(
+        port: &u16,
+        block: u64,
+        len: u64,
+        checksum_type: i32,
+    ) -> OpBlockChecksumResponseProto {
+        let mut stream = TcpStream::connect(("127.0.0.1", *port)).unwrap();
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        stream.write_all(&[OP_BLOCK_CHECKSUM]).unwrap();
+        let op = OpBlockChecksumProto {
+            header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                    pool_id: "BP".into(),
+                    block_id: block,
+                    generation_stamp: 1001,
+                    num_bytes: Some(len),
+                },
+                token: None,
+                trace_info: None,
+            },
+            block_checksum_options: Some(BlockChecksumOptionsProto {
+                block_checksum_type: Some(checksum_type),
+                stripe_length: None,
+            }),
+        };
+        write_delimited(&mut stream, &op.encode_to_vec()).unwrap();
+        let bytes = read_delimited(&mut stream).unwrap();
+        let resp = BlockOpResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(resp.status, Status::Success as i32);
+        resp.checksum_response.unwrap()
     }
 }

@@ -150,14 +150,18 @@ pub fn encode_block_report(
         packed.push(block.len);
         packed.push(block.generation);
     }
-    let count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
+    // Hadoop 3.5 treats a present `numberOfBlocks` as a buffer report
+    // (`blocksBuffers`) and throws if `blocks` is also set. Leave the field
+    // unset so the NameNode decodes this packed list. An empty list with the
+    // field set to 0 is accepted, which is why a startup report of no blocks
+    // succeeded and a report after restart did not.
     Ok(BlockReportRequestProto {
         registration: registration_proto(reg),
         block_pool_id: reg.block_pool_id.clone(),
         reports: vec![StorageBlockReportProto {
             storage: volume(reg),
             blocks: packed,
-            number_of_blocks: Some(count),
+            number_of_blocks: None,
             blocks_buffers: Vec::new(),
         }],
         context: Some(BlockReportContextProto {
@@ -316,5 +320,48 @@ fn received_storage(
         storage_uuid: reg.storage_uuid.clone(),
         blocks,
         storage: Some(volume(reg)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registration() -> Registration {
+        Registration {
+            ip_addr: "192.168.1.50".into(),
+            hostname: "chip010.local".into(),
+            uuid: "dn".into(),
+            xfer_port: 9866,
+            info_port: 9864,
+            ipc_port: 9867,
+            layout_version: 0,
+            namespace_id: 1,
+            cluster_id: "CID".into(),
+            ctime: 1,
+            block_pool_id: "BP-1".into(),
+            storage_uuid: "DS-1".into(),
+        }
+    }
+
+    #[test]
+    fn block_report_sends_the_list_without_number_of_blocks() {
+        let reg = registration();
+        let blocks = [ReportedBlock {
+            block_id: 7,
+            len: 4096,
+            generation: 1001,
+        }];
+        for reported in [blocks.as_slice(), &[][..]] {
+            let bytes = encode_block_report(&reg, 1, reported).unwrap();
+            let decoded = BlockReportRequestProto::decode(bytes.as_slice()).unwrap();
+            let report = &decoded.reports[0];
+            assert!(report.number_of_blocks.is_none());
+            assert!(report.blocks_buffers.is_empty());
+            assert_eq!(report.blocks.len(), reported.len() * 3);
+        }
+        let bytes = encode_block_report(&reg, 1, &blocks).unwrap();
+        let decoded = BlockReportRequestProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(decoded.reports[0].blocks, vec![7, 4096, 1001]);
     }
 }

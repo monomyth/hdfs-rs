@@ -1,6 +1,6 @@
 # DataNode performance
 
-The chip010 swap is held. Do not run the bench against the live cluster and do not start `hdfs-rs-datanode` on 192.168.1.50. A new DataNode UUID at the Java transfer address makes the NameNode wipe chip010's replicas. This VM has no Docker daemon, so there is no local `apache/hadoop:3.5.0` NameNode to prove the wire protocol before that swap.
+The chip010 swap is held. Do not run the bench against the live cluster and do not start `hdfs-rs-datanode` on 192.168.1.50. A new DataNode UUID at the Java transfer address makes the NameNode wipe chip010's replicas. A throwaway Hadoop 3.5.0 NameNode on WayStation accepted register, heartbeat, incremental `addStoredBlock`, and a CRC32C put/get. A non-empty full `blockReport` and `hdfs dfs -checksum` still have to pass a rerun before the swap is considered.
 
 
 
