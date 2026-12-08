@@ -21,8 +21,7 @@ struct Args {
     allow_xml: bool,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     init_tracing();
     let args = Args::parse();
     match start(&args) {
@@ -44,6 +43,6 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         allow_xml: args.allow_xml,
     })?;
     report_warnings(&loaded.warnings);
-    hdfs_datanode::run(&loaded.settings)?;
+    hdfs_datanode::serve(&loaded)?;
     Ok(())
 }

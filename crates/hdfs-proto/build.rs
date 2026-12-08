@@ -14,24 +14,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vendor_dir = manifest.join("vendor/hadoop").join(&version);
     let vendored = version != "unset" && vendor_dir.is_dir();
 
-    let mut protos = vec![manifest.join("proto/bundle.proto")];
-    let mut includes = vec![manifest.join("proto")];
+    let bundle = manifest.join("proto/bundle.proto");
+    let bundle_dir = manifest.join("proto");
+    prost_build::compile_protos(&[bundle.as_path()], &[bundle_dir.as_path()])?;
+
+    let out = PathBuf::from(env::var("OUT_DIR")?);
+    // Hadoop files go in a subdirectory so their include tree does not replace
+    // the native bundle module at OUT_DIR/hdfs_rs.rs.
     if vendored {
         println!("cargo:rerun-if-changed={}", vendor_dir.display());
-        includes.push(vendor_dir.clone());
+        let mut hadoop_protos = Vec::new();
         for entry in fs::read_dir(&vendor_dir)? {
             let path = entry?.path();
             if path.extension().and_then(|ext| ext.to_str()) == Some("proto") {
-                protos.push(path);
+                hadoop_protos.push(path);
             }
         }
+        hadoop_protos.sort();
+        let gen = out.join("hadoop_gen");
+        fs::create_dir_all(&gen)?;
+        let mut config = prost_build::Config::new();
+        config.out_dir(&gen);
+        config.include_file("mod.rs");
+        config.btree_map(["."]);
+        let proto_refs: Vec<&Path> = hadoop_protos.iter().map(PathBuf::as_path).collect();
+        config.compile_protos(&proto_refs, &[vendor_dir.as_path()])?;
     }
-
-    let proto_refs: Vec<&Path> = protos.iter().map(PathBuf::as_path).collect();
-    let include_refs: Vec<&Path> = includes.iter().map(PathBuf::as_path).collect();
-    prost_build::compile_protos(&proto_refs, &include_refs)?;
-
-    let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(
         out.join("hadoop_bundle_meta.rs"),
         format!(
@@ -39,6 +47,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              pub const HADOOP_PROTOS_VENDORED: bool = {vendored};\n"
         ),
     )?;
+    let vendor_mod = if vendored {
+        "#[allow(clippy::all, dead_code, deprecated)]\n\
+         pub mod vendor {\n    \
+         include!(\"hadoop_gen/mod.rs\");\n}\n"
+    } else {
+        "pub mod vendor {}\n"
+    };
+    fs::write(out.join("hadoop_vendor_mod.rs"), vendor_mod)?;
     Ok(())
 }
 

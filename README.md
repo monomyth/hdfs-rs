@@ -98,4 +98,6 @@ To compile Hadoop protos for a specific release:
 HDFS_HADOOP_VERSION=<version> cargo build -p hdfs-proto
 ```
 
-`vendor/VERSION` is `unset` until then.
+`vendor/VERSION` is `3.5.0` (chip010, checked 2026-12-07). Override it only for a different cluster.
+
+The DataNode serves Hadoop-shaped metrics on its HTTP port: `/prom`, `/metrics`, and `/jmx` (`DataNodeActivity`, `FSDatasetState`, `JvmMetrics`). See [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

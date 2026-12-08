@@ -118,7 +118,7 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
         Command::Namenode(args) => run_server(&args, hdfs_namenode::run),
-        Command::Datanode(args) => run_server(&args, hdfs_datanode::run),
+        Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_server(&args, hdfs_journalnode::run),
         Command::Dfsadmin { args } => {
             let _ = args;
@@ -153,6 +153,20 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+fn run_datanode(args: &ServerArgs) -> Result<(), CliError> {
+    let loaded = load_from_flags(&ConfigFlags {
+        config: args.config.clone(),
+        core_site: args.core_site.clone(),
+        hdfs_site: args.hdfs_site.clone(),
+        extra_xml: Vec::new(),
+        drop_in: !args.no_drop_in,
+        allow_xml: args.allow_xml,
+    })?;
+    report_warnings(&loaded.warnings);
+    hdfs_datanode::serve(&loaded)?;
+    Ok(())
 }
 
 fn run_server(

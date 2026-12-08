@@ -1,0 +1,15 @@
+[Unit]
+Description=hdfs-rs DataNode
+After=network-online.target
+Wants=network-online.target
+Conflicts=hdfs@datanode.service
+
+[Service]
+Type=simple
+User=hdfs
+Group=hdfs
+Environment=HADOOP_CONF_DIR=/opt/hadoop/etc/hadoop
+Environment=USER=hdfs
+ExecStart=/usr/local/bin/hdfs-datanode --config /etc/hdfs-rs/datanode.json
+Restart=on-failure
+RestartSec=2

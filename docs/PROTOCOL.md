@@ -12,7 +12,7 @@ Authentication for the DataNode is Hadoop `SIMPLE` first. Kerberos is later.
 
 ## Pluggable Hadoop version
 
-The cluster's Hadoop version is not known yet and may be older than 3.5.0. Proto sources are chosen at build time, not compiled into a single hard-coded version.
+chip010 runs Hadoop 3.5.0. Proto sources are still chosen at build time. `vendor/VERSION` is `3.5.0` for this cluster.
 
 1. Set `HDFS_HADOOP_VERSION` or write the version as the first non-comment line of `crates/hdfs-proto/vendor/VERSION`. The default is `unset`.
 2. Put that release's `.proto` files in `crates/hdfs-proto/vendor/hadoop/<version>/`.
