@@ -156,10 +156,10 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
     }
 
     fn blocks_for_report(&self, blocks: &[ReportedBlock]) -> Vec<ReportedBlock> {
-        if self.adopted_pools.is_empty() {
-            return blocks.to_vec();
-        }
         let pool = &self.registration.block_pool_id;
+        if pool.is_empty() {
+            return Vec::new();
+        }
         blocks
             .iter()
             .filter(|block| block.block_pool_id == *pool)

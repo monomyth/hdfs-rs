@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use hdfs_proto::HdfsError;
 
 use crate::checksum::ChecksumKind;
-use crate::java_layout::{JavaIdentity, JavaVolume, ReplicaState, StoredReplica};
+use crate::java_layout::{JavaIdentity, JavaVolume, StoredReplica};
 
 pub const JAVA_DATA_DIR: &str = "/var/lib/hadoop-hdfs/data";
 
@@ -101,12 +101,7 @@ impl BlockStorage {
         match &self.layout {
             Layout::Java(volume) => volume.current_meta(block_id),
             Layout::Native => {
-                let finalized = self.root.join("blocks").join(format!("{block_id}.chk"));
-                if finalized.is_file() {
-                    return Some(finalized);
-                }
-                let rbw = self.root.join("rbw").join(format!("{block_id}.chk"));
-                rbw.is_file().then_some(rbw)
+                crate::replica::locate_native(&self.root, block_id).map(|replica| replica.meta)
             }
         }
     }
@@ -133,9 +128,9 @@ impl BlockStorage {
     ) -> Result<StoredReplica, HdfsError> {
         match &self.layout {
             Layout::Java(volume) => volume.recover_rbw(block_id, new_generation, new_length),
-            Layout::Native => Err(HdfsError::Protocol(
-                "lease recovery of the phase-1 layout is not implemented".into(),
-            )),
+            Layout::Native => {
+                crate::replica::recover_native(&self.root, block_id, new_generation, new_length)
+            }
         }
     }
 
@@ -233,33 +228,7 @@ impl BlockStorage {
 }
 
 fn native_locate(storage: &BlockStorage, block_id: u64) -> Option<StoredReplica> {
-    let candidates = [
-        (
-            storage.root.join("blocks").join(block_id.to_string()),
-            storage.root.join("blocks").join(format!("{block_id}.chk")),
-            ReplicaState::Finalized,
-        ),
-        (
-            storage.root.join("rbw").join(block_id.to_string()),
-            storage.root.join("rbw").join(format!("{block_id}.chk")),
-            ReplicaState::Rbw,
-        ),
-    ];
-    for (data, meta, state) in candidates {
-        if data.is_file() && meta.is_file() {
-            let length = fs::metadata(&data).map(|meta| meta.len()).unwrap_or(0);
-            return Some(StoredReplica {
-                block_id,
-                generation: 0,
-                length,
-                state,
-                block_pool_id: String::new(),
-                data,
-                meta,
-            });
-        }
-    }
-    None
+    crate::replica::locate_native(&storage.root, block_id)
 }
 
 pub fn prepare_data_root(raw: &str) -> Result<PathBuf, HdfsError> {
