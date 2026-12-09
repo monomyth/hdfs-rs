@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -30,6 +30,9 @@ struct Member {
 pub struct Quorum {
     members: usize,
     journals: Vec<Member>,
+    /// Directory whose edit bytes are the history a member must match or prefix
+    /// before it can resume, append, or finalize for the current epoch.
+    authority: Mutex<Option<PathBuf>>,
     #[cfg(test)]
     wait_for_all: AtomicBool,
 }
@@ -47,8 +50,18 @@ impl Quorum {
         }
         let mut seen_paths = HashSet::new();
         let mut seen_inodes = HashSet::new();
+        let mut to_open = Vec::new();
+        let mut failure = None;
         for dir in edits_dirs {
-            let canonical = storage::canonical_member(dir.as_ref(), journal_id)?;
+            let canonical = match storage::canonical_member(dir.as_ref(), journal_id) {
+                Ok(path) => path,
+                Err(err) => {
+                    if failure.is_none() {
+                        failure = Some(err);
+                    }
+                    continue;
+                }
+            };
             if !seen_paths.insert(canonical.clone()) {
                 return Err(HdfsError::InvalidArgument(format!(
                     "journal {} is listed twice",
@@ -56,22 +69,30 @@ impl Quorum {
                 )));
             }
             if canonical.exists() {
-                let meta = std::fs::metadata(&canonical)
-                    .map_err(|err| storage::io_err(&canonical, &err))?;
-                let inode = (meta.dev(), meta.ino());
-                if !seen_inodes.insert(inode) {
-                    return Err(HdfsError::InvalidArgument(format!(
-                        "journal {} is an alias of another member",
-                        canonical.display()
-                    )));
+                match std::fs::metadata(&canonical) {
+                    Ok(meta) => {
+                        let inode = (meta.dev(), meta.ino());
+                        if !seen_inodes.insert(inode) {
+                            return Err(HdfsError::InvalidArgument(format!(
+                                "journal {} is an alias of another member",
+                                canonical.display()
+                            )));
+                        }
+                    }
+                    Err(err) => {
+                        if failure.is_none() {
+                            failure = Some(storage::io_err(&canonical, &err));
+                        }
+                        continue;
+                    }
                 }
             }
+            to_open.push(dir.as_ref());
         }
         let members = edits_dirs.len();
         let mut journals = Vec::new();
-        let mut failure = None;
-        for dir in edits_dirs {
-            match Journal::open(dir.as_ref(), journal_id, format) {
+        for dir in to_open {
+            match Journal::open(dir, journal_id, format) {
                 Ok(journal) => {
                     #[cfg(test)]
                     let stalled = journal.stall_flag();
@@ -100,6 +121,7 @@ impl Quorum {
         Ok(Self {
             members,
             journals,
+            authority: Mutex::new(None),
             #[cfg(test)]
             wait_for_all: AtomicBool::new(true),
         })
@@ -119,12 +141,16 @@ impl Quorum {
             .iter()
             .filter_map(|(index, result)| result.is_ok().then_some(*index))
             .collect::<Vec<_>>();
-        self.reconcile(&promised)?;
+        self.reconcile(&promised, epoch.get())?;
         Ok(())
     }
 
     pub fn start_segment(&self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
-        let results = self.drive(move |journal| journal.start_segment(epoch, txid));
+        let authority = self.authority_dir();
+        let results = self.drive(move |journal| {
+            gate(journal, authority.as_deref())?;
+            journal.start_segment(epoch, txid)
+        });
         self.require_majority("start segment", &results)
     }
 
@@ -138,8 +164,14 @@ impl Quorum {
         records: &[u8],
     ) -> Result<(), HdfsError> {
         let owned = records.to_vec();
-        let results =
-            self.drive(move |journal| journal.journal(epoch, segment_txid, first_txid, &owned));
+        let authority = self.authority_dir();
+        let results = self.drive(move |journal| {
+            journal.reopen_in_progress(segment_txid)?;
+            if journal.extends_segment(segment_txid, first_txid) {
+                gate(journal, authority.as_deref())?;
+            }
+            journal.journal(epoch, segment_txid, first_txid, &owned)
+        });
         let mut stored = Vec::new();
         let mut agreed = None;
         for (index, result) in &results {
@@ -163,20 +195,23 @@ impl Quorum {
             )));
         }
         let last = agreed.expect("a majority stored the batch");
-        let commits = self.drive(move |journal| {
-            if journal.is_out_of_sync() {
-                return Err(HdfsError::Protocol("journal is out of sync".into()));
+        let mut committed_on = 0usize;
+        for index in &stored {
+            let result = {
+                let mut guard = self.journals[*index]
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                if guard.is_out_of_sync() {
+                    Err(HdfsError::Protocol("journal is out of sync".into()))
+                } else {
+                    guard.note_committed(epoch, last)
+                }
+            };
+            if result.is_ok() {
+                committed_on += 1;
             }
-            journal.note_committed(epoch, last)
-        });
-        let committed_on = stored
-            .iter()
-            .filter(|index| {
-                commits
-                    .iter()
-                    .any(|(commit_index, result)| commit_index == *index && result.is_ok())
-            })
-            .count();
+        }
         if committed_on < need {
             return Err(HdfsError::Protocol(format!(
                 "commit txid {last} has {committed_on} of {} journals; need {need}",
@@ -192,8 +227,13 @@ impl Quorum {
         start_txid: u64,
         end_txid: u64,
     ) -> Result<(), HdfsError> {
-        let results =
-            self.drive(move |journal| journal.finalize_segment(epoch, start_txid, end_txid));
+        let authority = self.authority_dir();
+        let results = self.drive(move |journal| {
+            if !journal.already_finalized(start_txid, end_txid)? {
+                gate(journal, authority.as_deref())?;
+            }
+            journal.finalize_segment(epoch, start_txid, end_txid)
+        });
         self.require_majority("finalize segment", &results)
     }
 
@@ -331,7 +371,14 @@ impl Quorum {
         }
     }
 
-    fn reconcile(&self, indexes: &[usize]) -> Result<(), HdfsError> {
+    fn authority_dir(&self) -> Option<PathBuf> {
+        self.authority
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn reconcile(&self, indexes: &[usize], epoch: u64) -> Result<(), HdfsError> {
         let mut groups: BTreeMap<(u64, u32), Vec<usize>> = BTreeMap::new();
         for index in indexes {
             let history = self.journals[*index]
@@ -359,31 +406,72 @@ impl Quorum {
             return Ok(());
         }
         let authority_index = authority.1[0];
+        let authority_dir = self.journals[authority_index]
+            .journal
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .current_dir()
+            .to_path_buf();
+        *self.authority.lock().unwrap_or_else(|err| err.into_inner()) = Some(authority_dir.clone());
+        for index in &authority.1 {
+            self.journals[*index]
+                .journal
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .admit(epoch);
+        }
         for (history, members) in &groups {
             if members.len() == authority.1.len() && *history == authority.0 {
                 continue;
             }
             for index in members {
                 let prefix = {
-                    let guard = self.journals[authority_index]
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner());
-                    let (len, _) = guard.history()?;
+                    let (len, _) = segment::directory_history(&authority_dir)?;
                     history.0 <= len
-                        && segment::history_prefix_crc(guard.current_dir(), history.0)? == history.1
+                        && segment::history_prefix_crc(&authority_dir, history.0)? == history.1
                 };
-                if !prefix {
-                    self.journals[*index]
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .mark_out_of_sync()?;
+                let mut guard = self.journals[*index]
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                if prefix {
+                    guard.admit(epoch);
+                } else {
+                    guard.mark_out_of_sync()?;
                 }
             }
         }
         Ok(())
     }
+}
+
+fn gate(journal: &mut Journal, authority: Option<&Path>) -> Result<(), HdfsError> {
+    let epoch = journal.last_promised_epoch();
+    if journal.is_admitted(epoch) {
+        return Ok(());
+    }
+    let Some(dir) = authority else {
+        return Err(HdfsError::Protocol(
+            "journal has not been reconciled for this epoch".into(),
+        ));
+    };
+    let (mine_len, mine_crc) = journal.history()?;
+    let (auth_len, auth_crc) = segment::directory_history(dir)?;
+    let matches = if mine_len == auth_len {
+        mine_crc == auth_crc
+    } else if mine_len < auth_len {
+        segment::history_prefix_crc(dir, mine_len)? == mine_crc
+    } else {
+        false
+    };
+    if !matches {
+        journal.mark_out_of_sync()?;
+        return Err(HdfsError::Protocol(
+            "journal history diverges from the quorum".into(),
+        ));
+    }
+    journal.admit(epoch);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -939,5 +1027,117 @@ mod tests {
             quorum.with_journal(1, |journal| journal.committed_txid()),
             2
         );
+    }
+
+    #[test]
+    fn a_duplicate_open_does_not_drop_the_process_lock() {
+        if std::env::var_os("HDFS_RS_JN_LOCK_PROBE").is_some() {
+            let edits = std::env::var("HDFS_RS_JN_LOCK_DIR").unwrap();
+            let opened = Journal::open(
+                Path::new(&edits),
+                "ns1",
+                &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+            );
+            let expect_locked =
+                std::env::var("HDFS_RS_JN_LOCK_EXPECT").ok().as_deref() == Some("locked");
+            let matched = if expect_locked {
+                opened.is_err()
+            } else {
+                opened.is_ok()
+            };
+            std::process::exit(if matched { 0 } else { 2 });
+        }
+        let scratch = Scratch::new("proclock");
+        let edits = scratch.0.join("edits");
+        let held = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        assert!(Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).is_err());
+        let locked = probe_journal_lock(&edits, "locked");
+        assert!(locked.success(), "a second process took the live lock");
+        drop(held);
+        let free = probe_journal_lock(&edits, "free");
+        assert!(
+            free.success(),
+            "the lock stayed held after the handle dropped"
+        );
+    }
+
+    fn probe_journal_lock(edits: &Path, expect: &str) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("quorum::tests::a_duplicate_open_does_not_drop_the_process_lock")
+            .arg("--exact")
+            .env("HDFS_RS_JN_LOCK_PROBE", "1")
+            .env("HDFS_RS_JN_LOCK_EXPECT", expect)
+            .env("HDFS_RS_JN_LOCK_DIR", edits)
+            .status()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_late_divergent_member_cannot_finalize_its_tail() {
+        let scratch = Scratch::new("late");
+        let quorum = three(&scratch);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &encode_marker(SegmentMarker::Start, 1))
+            .unwrap();
+        quorum.with_journal_mut(1, |journal| journal.set_accepting(false));
+        quorum.with_journal_mut(2, |journal| journal.set_accepting(false));
+        assert!(quorum
+            .journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2))
+            .is_err());
+        quorum.with_journal_mut(1, |journal| journal.set_accepting(true));
+        quorum.with_journal_mut(2, |journal| journal.set_accepting(true));
+        quorum.set_wait_for_all(false);
+        quorum.set_member_stalled(0, true);
+        quorum.new_epoch(Epoch::new(2), "ns1").unwrap();
+        quorum.set_member_stalled(0, false);
+        quorum.with_journal(0, |_| ());
+        quorum.start_segment(Epoch::new(2), 1).unwrap();
+        let other = encode_marker(SegmentMarker::Start, 2);
+        quorum.journal(Epoch::new(2), 1, 2, &other).unwrap();
+        assert!(quorum.with_journal(0, |journal| journal.is_out_of_sync()));
+        assert_eq!(
+            quorum.with_journal(0, |journal| journal.committed_txid()),
+            1
+        );
+        assert_eq!(
+            quorum.with_journal(1, |journal| journal.committed_txid()),
+            2
+        );
+    }
+
+    #[test]
+    fn a_restart_retries_the_commit_without_start_segment() {
+        let scratch = Scratch::new("recommit");
+        let edits = scratch.0.join("edits");
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let mut journal = Journal::open(&edits, "ns1", &format).unwrap();
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal.start_segment(Epoch::new(1), 1).unwrap();
+        journal
+            .journal(Epoch::new(1), 1, 1, &marker_batch())
+            .unwrap();
+        drop(journal);
+        let mut again = Journal::open(&edits, "ns1", &format).unwrap();
+        again.journal(Epoch::new(1), 1, 1, &marker_batch()).unwrap();
+        again.note_committed(Epoch::new(1), 2).unwrap();
+        assert_eq!(again.committed_txid(), 2);
+        assert_eq!(again.highest_txid(), 2);
+    }
+
+    #[test]
+    fn an_unreadable_identity_does_not_block_the_other_members() {
+        let scratch = Scratch::new("identity");
+        let hidden = scratch.0.join("hidden");
+        fs::create_dir_all(hidden.join("ns1")).unwrap();
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+        let opened = Quorum::open(
+            &[scratch.0.join("a"), hidden.clone(), scratch.0.join("b")],
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        );
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        opened.unwrap().new_epoch(Epoch::new(1), "ns1").unwrap();
     }
 }

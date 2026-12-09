@@ -91,7 +91,13 @@ pub(crate) fn open_storage(
     let root = edits_dir.join(journal_id);
     if root.exists() {
         refuse_pending(&root)?;
+    } else {
+        create_private_dir(&root)?;
     }
+    // Lock before reading or writing VERSION, epochs, or segments. A second
+    // open in this process must fail before it opens another descriptor:
+    // closing that descriptor would drop the process-owned F_SETLK.
+    let lock = lock_storage(&root)?;
     let current = root.join("current");
     let version_path = current.join("VERSION");
     let on_disk = if version_path.is_file() {
@@ -102,7 +108,6 @@ pub(crate) fn open_storage(
             current.display()
         )));
     } else {
-        create_private_dir(&root)?;
         create_private_dir(&current)?;
         create_private_dir(&current.join("paxos"))?;
         write_version(&version_path, format)?;
@@ -115,7 +120,6 @@ pub(crate) fn open_storage(
         sync_dir(&current)?;
         format.clone()
     };
-    let lock = lock_storage(&root)?;
     Ok((
         StoragePaths {
             root,
@@ -254,6 +258,16 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
 
 fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
     let path = root.join("in_use.lock");
+    let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
+    if let Ok(meta) = fs::metadata(&path) {
+        let key = (meta.dev(), meta.ino());
+        if open.contains(&key) {
+            return Err(HdfsError::Protocol(format!(
+                "{} is already open in this process",
+                path.display()
+            )));
+        }
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -265,8 +279,10 @@ fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
     let meta = file.metadata().map_err(|err| io_err(&path, &err))?;
     let key = (meta.dev(), meta.ino());
-    let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
     if open.contains(&key) {
+        // Opening this descriptor and then closing it would release the
+        // process-owned lock held by the live handle. Keep the descriptor.
+        std::mem::forget(file);
         return Err(HdfsError::Protocol(format!(
             "{} is already open in this process",
             path.display()

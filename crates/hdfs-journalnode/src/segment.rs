@@ -43,6 +43,10 @@ pub const OP_START_LOG_SEGMENT: u8 = 24;
 const MIN_BODY_LEN: i32 = 12;
 const CHECKSUM_LEN: usize = 4;
 
+/// `dfs.namenode.max.op.size` default. A declared length above this is rejected
+/// before any buffer of that size is allocated.
+const MAX_OP_BYTES: usize = 50 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentMarker {
     Start,
@@ -317,8 +321,13 @@ pub fn finalized_name(start_txid: u64, end_txid: u64) -> String {
 
 #[must_use]
 pub fn encode_marker(marker: SegmentMarker, txid: u64) -> Vec<u8> {
+    encode_framed(marker.code(), txid)
+}
+
+#[must_use]
+pub(crate) fn encode_framed(code: u8, txid: u64) -> Vec<u8> {
     let mut frame = Vec::with_capacity(17);
-    frame.push(marker.code());
+    frame.push(code);
     frame.extend_from_slice(&MIN_BODY_LEN.to_be_bytes());
     frame.extend_from_slice(&txid.to_be_bytes());
     let sum = crc32(&frame);
@@ -481,7 +490,8 @@ fn take_frame(records: &[u8]) -> Result<Frame, HdfsError> {
         return Ok(Frame::Torn);
     }
     let code = records[0];
-    if code == 0x00 || code == 0xff {
+    // `0xff` is `OP_INVALID`, the preallocation terminator. `0x00` is `OP_ADD`.
+    if code == 0xff {
         if records.iter().all(|byte| *byte == 0x00 || *byte == 0xff) {
             return Ok(Frame::Padding);
         }
@@ -604,67 +614,29 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
         if got == 0 {
             break;
         }
-        if probe[0] == 0x00 || probe[0] == 0xff {
-            if !rest_is_padding(file, path, probe[0])? {
-                if allow_tail {
+        if probe[0] == 0xff {
+            match padding_tail(file, path)? {
+                true => {
+                    if !allow_tail {
+                        return Err(HdfsError::Protocol(format!(
+                            "{} has preallocation padding",
+                            path.display()
+                        )));
+                    }
                     break;
                 }
-                return Err(HdfsError::Protocol(format!(
-                    "{} has a torn tail",
-                    path.display()
-                )));
-            }
-            if !allow_tail {
-                return Err(HdfsError::Protocol(format!(
-                    "{} has preallocation padding",
-                    path.display()
-                )));
-            }
-            break;
-        }
-        let mut rest = vec![0u8; 16];
-        let got = read_some(file, &mut rest, path)?;
-        if got < 4 {
-            if allow_tail {
-                break;
-            }
-            return Err(HdfsError::Protocol(format!(
-                "{} has a torn tail",
-                path.display()
-            )));
-        }
-        let length = i32::from_be_bytes(rest[..4].try_into().expect("4 length bytes"));
-        if length < MIN_BODY_LEN {
-            return Err(HdfsError::Protocol(format!(
-                "{} edit op length {length} is below {MIN_BODY_LEN}",
-                path.display()
-            )));
-        }
-        let length = usize::try_from(length).map_err(|_| {
-            HdfsError::Protocol(format!(
-                "{} edit op length {length} does not fit",
-                path.display()
-            ))
-        })?;
-        let total = 1 + length + CHECKSUM_LEN;
-        let mut frame = Vec::with_capacity(total);
-        frame.push(probe[0]);
-        frame.extend_from_slice(&rest[..got.min(length + CHECKSUM_LEN)]);
-        while frame.len() < total {
-            let mut byte = [0u8; 1];
-            if read_some(file, &mut byte, path)? == 0 {
-                if allow_tail {
-                    return finish_scan(layout, header_len, first_txid, last_txid, valid_len, crc);
+                false if allow_tail => break,
+                false => {
+                    return Err(HdfsError::Protocol(format!(
+                        "{} has a corrupt tail",
+                        path.display()
+                    )));
                 }
-                return Err(HdfsError::Protocol(format!(
-                    "{} has a torn tail",
-                    path.display()
-                )));
             }
-            frame.push(byte[0]);
         }
-        match take_frame(&frame)? {
-            Frame::Op(op, size) if size == frame.len() => {
+        match read_op(file, path, probe[0], allow_tail, &mut crc)? {
+            None => break,
+            Some((op, frame_len)) => {
                 if let Some(prev) = previous {
                     if op.txid != prev + 1 {
                         return Err(HdfsError::Protocol(format!(
@@ -679,14 +651,7 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
                     first_txid = Some(op.txid);
                 }
                 last_txid = Some(op.txid);
-                crc.update(&frame);
-                valid_len += u64::try_from(frame.len()).unwrap_or(0);
-            }
-            Frame::Op(_, _) | Frame::Padding | Frame::Torn => {
-                return Err(HdfsError::Protocol(format!(
-                    "{} has a corrupt edit",
-                    path.display()
-                )));
+                valid_len += u64::try_from(frame_len).unwrap_or(0);
             }
         }
     }
@@ -718,11 +683,9 @@ fn finish_scan(
     })
 }
 
-fn rest_is_padding(file: &mut File, path: &Path, first: u8) -> Result<bool, HdfsError> {
-    if first != 0x00 && first != 0xff {
-        return Ok(false);
-    }
-    let mut buf = [0u8; 4096];
+/// `true` when every byte still in the file is preallocation (`0x00` or `0xff`).
+fn padding_tail(file: &mut File, path: &Path) -> Result<bool, HdfsError> {
+    let mut buf = [0u8; 8192];
     loop {
         let got = read_some(file, &mut buf, path)?;
         if got == 0 {
@@ -731,6 +694,103 @@ fn rest_is_padding(file: &mut File, path: &Path, first: u8) -> Result<bool, Hdfs
         if buf[..got].iter().any(|byte| *byte != 0x00 && *byte != 0xff) {
             return Ok(false);
         }
+    }
+}
+
+/// Stream one edit. `None` means a torn tail that an in-progress log may keep
+/// as a prefix. The logical CRC covers the opcode through the body, not the
+/// checksum, and never allocates the frame.
+fn read_op(
+    file: &mut File,
+    path: &Path,
+    opcode: u8,
+    allow_tail: bool,
+    logical: &mut Crc32,
+) -> Result<Option<(ParsedOp, usize)>, HdfsError> {
+    let mut len_buf = [0u8; 4];
+    if read_some(file, &mut len_buf, path)? < 4 {
+        return torn(allow_tail, path);
+    }
+    let length = i32::from_be_bytes(len_buf);
+    if length < MIN_BODY_LEN {
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op length {length} is below {MIN_BODY_LEN}",
+            path.display()
+        )));
+    }
+    let length = usize::try_from(length).map_err(|_| {
+        HdfsError::Protocol(format!(
+            "{} edit op length {length} does not fit",
+            path.display()
+        ))
+    })?;
+    let total = 1usize
+        .checked_add(length)
+        .and_then(|sum| sum.checked_add(CHECKSUM_LEN))
+        .ok_or_else(|| {
+            HdfsError::Protocol(format!("{} edit op length overflows", path.display()))
+        })?;
+    if total > MAX_OP_BYTES {
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op is {total} bytes; max is {MAX_OP_BYTES}",
+            path.display()
+        )));
+    }
+    let mut txid_buf = [0u8; 8];
+    if read_some(file, &mut txid_buf, path)? < 8 {
+        return torn(allow_tail, path);
+    }
+    let txid = u64::from_be_bytes(txid_buf);
+    if txid == 0 || txid > i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(format!(
+            "{} txid {txid} is outside Java's positive long range",
+            path.display()
+        )));
+    }
+    let mut op_crc = Crc32::new();
+    op_crc.update(&[opcode]);
+    op_crc.update(&len_buf);
+    op_crc.update(&txid_buf);
+    logical.update(&[opcode]);
+    logical.update(&len_buf);
+    logical.update(&txid_buf);
+    let mut left = length - 12;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let n = left.min(buf.len());
+        let got = read_some(file, &mut buf[..n], path)?;
+        if got < n {
+            return torn(allow_tail, path);
+        }
+        op_crc.update(&buf[..got]);
+        logical.update(&buf[..got]);
+        left -= got;
+    }
+    let mut sum = [0u8; 4];
+    if read_some(file, &mut sum, path)? < 4 {
+        return torn(allow_tail, path);
+    }
+    let stored = u32::from_be_bytes(sum);
+    if stored != op_crc.finish() {
+        if allow_tail && padding_tail(file, path)? {
+            return Ok(None);
+        }
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op checksum is {stored:08x}",
+            path.display()
+        )));
+    }
+    Ok(Some((ParsedOp { code: opcode, txid }, total)))
+}
+
+fn torn(allow_tail: bool, path: &Path) -> Result<Option<(ParsedOp, usize)>, HdfsError> {
+    if allow_tail {
+        Ok(None)
+    } else {
+        Err(HdfsError::Protocol(format!(
+            "{} has a torn tail",
+            path.display()
+        )))
     }
 }
 
@@ -752,7 +812,7 @@ fn read_stored_slice(
     loop {
         let start = file.stream_position().map_err(|err| io_err(path, &err))?;
         let mut probe = [0u8; 1];
-        if read_some(file, &mut probe, path)? == 0 || probe[0] == 0x00 || probe[0] == 0xff {
+        if read_some(file, &mut probe, path)? == 0 || probe[0] == 0xff {
             return Ok(false);
         }
         let mut len_buf = [0u8; 4];
@@ -873,5 +933,43 @@ mod tests {
         let mut frame = encode_marker(SegmentMarker::End, 2);
         frame[16] ^= 0xff;
         assert!(parse_ops(&frame).is_err());
+    }
+
+    #[test]
+    fn an_add_op_before_padding_is_kept() {
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-add-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(in_progress_name(1));
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.extend(encode_marker(SegmentMarker::Start, 1));
+        bytes.extend(encode_framed(0, 2));
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff]);
+        fs::write(&path, &bytes).unwrap();
+        let scan = scan_segment(&path, true).unwrap();
+        assert_eq!(scan.last_txid, Some(2));
+        assert_eq!(scan.valid_len, (bytes.len() - 3) as u64);
+        let segment = OpenSegment::resume(&dir, 1, LAYOUT_VERSION).unwrap();
+        assert_eq!(segment.next_txid(), 3);
+        assert_eq!(fs::metadata(&path).unwrap().len(), scan.valid_len);
+        drop(segment);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_huge_declared_length_is_rejected_without_allocating_it() {
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-huge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edits_0000000000000000001-0000000000000000001");
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.push(0);
+        bytes.extend_from_slice(&(MAX_OP_BYTES as i32).to_be_bytes());
+        bytes.extend_from_slice(&1u64.to_be_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let err = scan_segment(&path, false).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("max"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

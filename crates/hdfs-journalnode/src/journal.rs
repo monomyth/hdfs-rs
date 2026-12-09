@@ -39,6 +39,7 @@ pub struct Journal {
     segment: Option<OpenSegment>,
     accepting: bool,
     out_of_sync: bool,
+    admitted_epoch: Option<u64>,
     stalled: Arc<AtomicBool>,
     fail_commits: u32,
 }
@@ -72,6 +73,7 @@ impl Journal {
             segment: None,
             accepting: true,
             out_of_sync,
+            admitted_epoch: None,
             stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
         })
@@ -170,8 +172,52 @@ impl Journal {
         let path = self.paths.current.join("last-promised-epoch");
         storage::store_long(&path, epoch.get())?;
         self.last_promised = epoch.get();
+        self.admitted_epoch = None;
         self.segment = None;
         Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn is_admitted(&self, epoch: u64) -> bool {
+        self.admitted_epoch == Some(epoch)
+    }
+
+    pub(crate) fn admit(&mut self, epoch: u64) {
+        self.admitted_epoch = Some(epoch);
+    }
+
+    /// Reopen the in-progress segment after a restart so a stored batch can be
+    /// compared and its commit retried without `start_segment`.
+    pub(crate) fn reopen_in_progress(&mut self, segment_txid: u64) -> Result<(), HdfsError> {
+        if self.segment.is_some() {
+            return Ok(());
+        }
+        let path = self
+            .paths
+            .current
+            .join(segment::in_progress_name(segment_txid));
+        if !path.is_file() {
+            return Ok(());
+        }
+        let segment = OpenSegment::resume(
+            &self.paths.current,
+            segment_txid,
+            self.format.layout_version,
+        )?;
+        self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
+        self.segment = Some(segment);
+        Ok(())
+    }
+
+    /// True when this batch would append bytes that are not already stored.
+    #[must_use]
+    pub(crate) fn extends_segment(&self, segment_txid: u64, first_txid: u64) -> bool {
+        match &self.segment {
+            Some(segment) if segment.start_txid() == segment_txid => {
+                first_txid >= segment.next_txid()
+            }
+            _ => true,
+        }
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
@@ -225,6 +271,7 @@ impl Journal {
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
+        self.reopen_in_progress(segment_txid)?;
         let segment = self
             .segment
             .as_mut()
@@ -386,6 +433,14 @@ impl Journal {
             });
         }
         Ok(())
+    }
+
+    pub(crate) fn already_finalized(
+        &self,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<bool, HdfsError> {
+        finalized_matches(&self.paths.current, start_txid, end_txid)
     }
 }
 
