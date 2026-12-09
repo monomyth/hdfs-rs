@@ -4,13 +4,14 @@
 //! stream one packet at a time. A write with downstream targets is forwarded
 //! on a second connection; this process does not buffer the block.
 //!
-//! Files land under `blocks/` in the data directory. That is not Java's
-//! `blk_*` layout.
+//! Phase-1 files land under `blocks/`. An adopted Java volume writes
+//! `blk_<id>` and `blk_<id>_<generation>.meta` instead, and does not rewrite
+//! a block file that was already there.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use std::os::unix::fs::FileExt;
@@ -21,9 +22,11 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     OpBlockChecksumResponseProto, OpReadBlockProto, OpWriteBlockProto, PipelineAckProto,
     ReadOpChecksumInfoProto, Status,
 };
+use hdfs_proto::HdfsError;
 use prost::Message;
 
-use crate::checksum::{checksum_bytes, md5, ChecksumKind, RunningCrc};
+use crate::checksum::{checksum_bytes, md5, stored_checksums_match, ChecksumKind, RunningCrc};
+use crate::java_layout;
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
 use crate::replica::{self, ReplicaSet, Sidecar};
@@ -226,7 +229,7 @@ fn write_block(
                 len: on_disk,
                 crcs: crcs.clone(),
             };
-            replica::write_sidecar(&replicas.storage().rbw_sidecar(block_id), &meta)?;
+            replica::write_sidecar(&io_path(replicas.storage().rbw_sidecar(block_id))?, &meta)?;
             finalize_replica(replicas, block_id)?;
             replicas.publish(BlockEvent {
                 block_id,
@@ -252,7 +255,14 @@ fn open_replica(
     min_bytes_rcvd: u64,
 ) -> io::Result<(File, u64)> {
     let storage = replicas.storage();
-    let rbw = storage.rbw_file(block_id);
+    storage.note_generation(block_id, generation);
+    if storage.is_protected(block_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to rewrite an existing Java block file",
+        ));
+    }
+    let rbw = io_path(storage.rbw_file(block_id))?;
     if let Some(parent) = rbw.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -262,7 +272,7 @@ fn open_replica(
         STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
     );
     if create {
-        if let Some(existing) = replica::read_sidecar(&storage.sidecar_file(block_id)) {
+        if let Some(existing) = replica::read_sidecar(&io_path(storage.sidecar_file(block_id))?) {
             if existing.generation > generation {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -280,8 +290,8 @@ fn open_replica(
     }
     let source = if rbw.is_file() {
         rbw.clone()
-    } else if storage.block_file(block_id).is_file() {
-        fs::copy(storage.block_file(block_id), &rbw)?;
+    } else if io_path(storage.block_file(block_id))?.is_file() {
+        fs::copy(io_path(storage.block_file(block_id))?, &rbw)?;
         rbw.clone()
     } else if stage == STAGE_CLOSE {
         OpenOptions::new()
@@ -299,8 +309,13 @@ fn open_replica(
     };
     let file = OpenOptions::new().read(true).write(true).open(&source)?;
     if recovery {
-        let existing = replica::read_sidecar(&storage.sidecar_file(block_id))
-            .or_else(|| replica::read_sidecar(&storage.rbw_sidecar(block_id)));
+        let existing =
+            replica::read_sidecar(&io_path(storage.sidecar_file(block_id))?).or_else(|| {
+                storage
+                    .rbw_sidecar(block_id)
+                    .ok()
+                    .and_then(|path| replica::read_sidecar(&path))
+            });
         if let Some(existing) = existing {
             if existing.generation > generation {
                 return Err(io::Error::new(
@@ -319,18 +334,32 @@ fn open_replica(
 
 fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
     let storage = replicas.storage();
-    fs::create_dir_all(
-        storage
-            .block_file(block_id)
-            .parent()
-            .unwrap_or(Path::new(".")),
-    )?;
-    fs::rename(storage.rbw_file(block_id), storage.block_file(block_id))?;
-    fs::rename(
-        storage.rbw_sidecar(block_id),
-        storage.sidecar_file(block_id),
-    )?;
+    if storage.is_protected(block_id) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to rewrite an existing Java block file",
+        ));
+    }
+    let data_dst = io_path(storage.block_file(block_id))?;
+    let meta_dst = io_path(storage.sidecar_file(block_id))?;
+    let data_src = io_path(storage.rbw_file(block_id))?;
+    let meta_src = io_path(storage.rbw_sidecar(block_id))?;
+    if let Some(parent) = data_dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(&data_src, &data_dst)?;
+    if let Err(err) = fs::rename(&meta_src, &meta_dst) {
+        let _ = fs::rename(&data_dst, &data_src);
+        return Err(err);
+    }
+    storage
+        .note_finalized(block_id)
+        .map_err(|err| io::Error::other(err.to_string()))?;
     Ok(())
+}
+
+fn io_path(result: Result<PathBuf, HdfsError>) -> io::Result<PathBuf> {
+    result.map_err(|err| io::Error::other(err.to_string()))
 }
 
 fn read_block(
@@ -342,8 +371,12 @@ fn read_block(
     let op = OpReadBlockProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let block_id = op.header.base_header.block.block_id;
-    let path = replicas.storage().block_file(block_id);
-    let Some(meta) = replica::read_sidecar(&replicas.storage().sidecar_file(block_id)) else {
+    let Some(located) = replicas.storage().locate(block_id) else {
+        write_response(stream, Status::Error, None, None, Some("block not found"))?;
+        return Ok(());
+    };
+    let path = located.data;
+    let Some(meta) = replica::read_sidecar(&located.meta) else {
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
         return Ok(());
     };
@@ -362,7 +395,12 @@ fn read_block(
         )?;
         return Ok(());
     }
-    if !checksums_match(&path, &meta) {
+    let checksum_ok = if located.meta.extension().and_then(|ext| ext.to_str()) == Some("meta") {
+        java_layout::verify_block(&path, &located.meta).is_ok()
+    } else {
+        checksums_match(&path, &meta)
+    };
+    if !checksum_ok {
         write_response(stream, Status::ErrorChecksum, None, None, Some("checksum"))?;
         return Ok(());
     }
@@ -395,30 +433,10 @@ fn read_block(
 }
 
 fn checksums_match(path: &Path, meta: &Sidecar) -> bool {
-    if meta.kind == ChecksumKind::Null {
-        return true;
-    }
-    let Ok(mut file) = File::open(path) else {
+    let Ok(file) = File::open(path) else {
         return false;
     };
-    let chunk = usize::try_from(meta.bpc.max(1)).unwrap_or(512);
-    let mut buf = vec![0u8; chunk];
-    let mut at = 0usize;
-    loop {
-        let Ok(n) = file.read(&mut buf) else {
-            return false;
-        };
-        if n == 0 {
-            break;
-        }
-        let got = checksum_bytes(meta.kind, meta.bpc, &buf[..n]);
-        let end = at.saturating_add(got.len());
-        if end > meta.crcs.len() || meta.crcs[at..end] != got {
-            return false;
-        }
-        at = end;
-    }
-    at == meta.crcs.len()
+    stored_checksums_match(file, meta.kind, meta.bpc, &meta.crcs)
 }
 
 fn connect_downstream(
@@ -511,7 +529,16 @@ fn block_checksum(stream: &mut TcpStream, body: &[u8], replicas: &ReplicaSet) ->
         }
     };
     let block = &op.header.block;
-    let Some(meta) = replica::read_sidecar(&replicas.storage().sidecar_file(block.block_id)) else {
+    let Some(located) = replicas.storage().locate(block.block_id) else {
+        return write_response(
+            stream,
+            Status::ErrorInvalid,
+            None,
+            None,
+            Some("block not found"),
+        );
+    };
+    let Some(meta) = replica::read_sidecar(&located.meta) else {
         return write_response(
             stream,
             Status::ErrorInvalid,
@@ -541,18 +568,13 @@ fn block_checksum(stream: &mut TcpStream, body: &[u8], replicas: &ReplicaSet) ->
         .unwrap_or(BlockChecksumTypeProto::Md5crc as i32);
     let digest = if checksum_type == BlockChecksumTypeProto::CompositeCrc as i32 {
         composite_crc(
-            &replicas.storage().block_file(block.block_id),
+            &located.data,
             meta.kind,
             requested,
             options.stripe_length.unwrap_or(0),
         )?
     } else {
-        md5(&md5crc_bytes(
-            &meta,
-            requested,
-            &replicas.storage().block_file(block.block_id),
-        )?)
-        .to_vec()
+        md5(&md5crc_bytes(&meta, requested, &located.data)?).to_vec()
     };
     let crc_per_block =
         u64::try_from(meta.crcs.len().checked_div(meta.kind.width()).unwrap_or(0)).unwrap_or(0);
@@ -791,8 +813,56 @@ mod tests {
         let mut reader = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let got = send_read(&mut reader, 9, payload.len() as u64);
         assert_eq!(got, payload);
-        assert!(replicas.storage().block_file(9).is_file());
+        assert!(replicas.storage().block_file(9).unwrap().is_file());
         assert_eq!(replicas.finalized().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopted_volume_write_uses_the_java_block_file() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-xceiver-java-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let before = fs::read(&sample.existing_data).unwrap();
+        let before_meta = fs::read(&sample.existing_meta).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let metrics_bg = metrics.clone();
+        let ident = identity();
+        thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+            let (sock, _) = listener.accept().unwrap();
+            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+        });
+        let new_id = 76_290u64;
+        let payload = b"pipeline-block";
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut client, new_id, payload);
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
+        let (outer, inner_dir) = crate::java_layout::subdir_indexes(new_id, -58).unwrap();
+        let written = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner_dir}"))
+            .join(format!("blk_{new_id}"));
+        let meta = written.with_file_name(format!("blk_{new_id}_1001.meta"));
+        assert_eq!(fs::read(&written).unwrap(), payload);
+        crate::java_layout::verify_block(&written, &meta).unwrap();
+        let mut reader = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let got = send_read(&mut reader, new_id, payload.len() as u64);
+        assert_eq!(got, payload);
         let _ = fs::remove_dir_all(&dir);
     }
 

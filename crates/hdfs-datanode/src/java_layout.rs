@@ -1,0 +1,1183 @@
+//! Java DataNode volume, adopted in place.
+//!
+//! A directory with `current/VERSION` is the Java DataNode's storage. This
+//! process reads that file and every `current/BP-*/current/VERSION`, then
+//! serves the `blk_<id>` and `blk_<id>_<generation>.meta` files already under
+//! `finalized/subdir*/subdir*` and `rbw/`. Nothing in those trees is moved,
+//! deleted, or rewritten.
+//!
+//! New blocks are written in that same layout: `BlockMetadataHeader` version
+//! 1 (a big-endian short), the checksum type as one byte (`NULL` 0, `CRC32`
+//! 1, `CRC32C` 2), a big-endian `bytesPerChecksum`, then one big-endian
+//! checksum per chunk. Finalized files go to the block-id directory Hadoop
+//! 3.5 uses (`(id >> 16) & 0x1f` / `(id >> 8) & 0x1f` when the block-pool
+//! layout version is -57 or newer). A Java DataNode started later on this
+//! directory sees the adopted blocks and the blocks written here. `previous/`
+//! is left untouched, so this is not Hadoop's upgrade `-rollback`.
+//!
+//! A directory without `current/VERSION` stays on the phase-1 `blocks/` and
+//! `.chk` layout.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use hdfs_proto::HdfsError;
+
+use crate::checksum::{checksum_bytes, stored_checksums_match, ChecksumKind};
+use crate::transfer::DEFAULT_BYTES_PER_CHECKSUM;
+
+/// `BlockMetadataHeader.VERSION` in Hadoop 3.5.
+pub const META_VERSION: i16 = 1;
+
+/// On-disk checksum type ids from `DataChecksum.Type`.
+const TYPE_NULL: u8 = 0;
+const TYPE_CRC32: u8 = 1;
+const TYPE_CRC32C: u8 = 2;
+
+/// Header is a short version, one type byte, and a 4-byte chunk size.
+pub const META_HEADER_LEN: usize = 7;
+
+/// Layout that places a block by id in a 32 by 32 `subdir` tree.
+const LAYOUT_32_BY_32: i32 = -57;
+/// Layout that places a block by id in a 64 by 64 tree.
+const LAYOUT_BLOCK_ID: i32 = -56;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicaState {
+    Finalized = 0,
+    Rbw = 1,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JavaBlockPool {
+    pub block_pool_id: String,
+    pub layout_version: i32,
+    pub namespace_id: Option<i32>,
+    pub c_time: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JavaIdentity {
+    pub datanode_uuid: String,
+    pub storage_id: String,
+    pub cluster_id: String,
+    pub layout_version: i32,
+    pub block_pools: Vec<JavaBlockPool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredReplica {
+    pub block_id: u64,
+    pub generation: u64,
+    pub length: u64,
+    pub state: ReplicaState,
+    pub block_pool_id: String,
+    pub data: PathBuf,
+    pub meta: PathBuf,
+}
+
+#[derive(Clone, Debug)]
+pub struct JavaVolume {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Clone, Debug)]
+struct Pool {
+    block_pool_id: String,
+    layout_version: i32,
+    namespace_id: Option<i32>,
+    c_time: Option<i64>,
+    current: PathBuf,
+}
+
+#[derive(Debug)]
+struct Inner {
+    datanode_uuid: String,
+    storage_id: String,
+    cluster_id: String,
+    layout_version: i32,
+    pools: Vec<Pool>,
+    replicas: Vec<StoredReplica>,
+    protected_ids: BTreeSet<u64>,
+    pending_generation: BTreeMap<u64, u64>,
+}
+
+impl JavaVolume {
+    pub fn open(root: &Path) -> Result<Self, HdfsError> {
+        let version_path = root.join("current").join("VERSION");
+        let fields = load_properties(&version_path)?;
+        let storage_type = require(&fields, "storageType", &version_path)?;
+        if storage_type != "DATA_NODE" {
+            return Err(HdfsError::Protocol(format!(
+                "{} storageType is {storage_type}",
+                version_path.display()
+            )));
+        }
+        let layout_version = require_i32(&fields, "layoutVersion", &version_path)?;
+        let storage_id = require(&fields, "storageID", &version_path)?.to_string();
+        let cluster_id = require(&fields, "clusterID", &version_path)?.to_string();
+        let datanode_uuid = require(&fields, "datanodeUuid", &version_path)?.to_string();
+        let pools = read_block_pools(root)?;
+        if pools.is_empty() {
+            return Err(HdfsError::Protocol(format!(
+                "{} has no block pool under current/BP-*",
+                root.display()
+            )));
+        }
+        let mut replicas = Vec::new();
+        let mut protected_ids = BTreeSet::new();
+        for pool in &pools {
+            scan_pool(pool, &mut replicas, &mut protected_ids)?;
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(Inner {
+                datanode_uuid,
+                storage_id,
+                cluster_id,
+                layout_version,
+                pools,
+                replicas,
+                protected_ids,
+                pending_generation: BTreeMap::new(),
+            })),
+        })
+    }
+
+    pub fn identity(&self) -> JavaIdentity {
+        let inner = self.lock();
+        JavaIdentity {
+            datanode_uuid: inner.datanode_uuid.clone(),
+            storage_id: inner.storage_id.clone(),
+            cluster_id: inner.cluster_id.clone(),
+            layout_version: inner.layout_version,
+            block_pools: inner
+                .pools
+                .iter()
+                .map(|pool| JavaBlockPool {
+                    block_pool_id: pool.block_pool_id.clone(),
+                    layout_version: pool.layout_version,
+                    namespace_id: pool.namespace_id,
+                    c_time: pool.c_time,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn replicas(&self) -> Vec<StoredReplica> {
+        self.lock().replicas.clone()
+    }
+
+    pub fn is_protected(&self, block_id: u64) -> bool {
+        self.lock().protected_ids.contains(&block_id)
+    }
+
+    pub fn note_generation(&self, block_id: u64, generation: u64) {
+        self.lock().pending_generation.insert(block_id, generation);
+    }
+
+    pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
+        let inner = self.lock();
+        let mut found: Vec<&StoredReplica> = inner
+            .replicas
+            .iter()
+            .filter(|replica| replica.block_id == block_id)
+            .collect();
+        found.sort_by_key(|replica| match replica.state {
+            ReplicaState::Finalized => 0,
+            ReplicaState::Rbw => 1,
+        });
+        found.first().map(|replica| (*replica).clone())
+    }
+
+    pub fn data_files(&self) -> Vec<PathBuf> {
+        self.lock()
+            .replicas
+            .iter()
+            .map(|replica| replica.data.clone())
+            .collect()
+    }
+
+    pub fn rbw_data(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        if let Some(existing) = self.locate_state(block_id, ReplicaState::Rbw) {
+            return Ok(existing);
+        }
+        Ok(self
+            .pool_for(block_id)?
+            .current
+            .join("rbw")
+            .join(block_name(block_id)))
+    }
+
+    pub fn rbw_meta(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        if let Some(existing) = self.locate_meta(block_id, ReplicaState::Rbw) {
+            return Ok(existing);
+        }
+        let generation = self.pending(block_id);
+        Ok(self
+            .pool_for(block_id)?
+            .current
+            .join("rbw")
+            .join(meta_name(block_id, generation)))
+    }
+
+    pub fn finalized_data(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        if let Some(existing) = self.locate_state(block_id, ReplicaState::Finalized) {
+            return Ok(existing);
+        }
+        Ok(self.finalized_dir(block_id)?.join(block_name(block_id)))
+    }
+
+    pub fn finalized_meta(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        if let Some(existing) = self.locate_meta(block_id, ReplicaState::Finalized) {
+            return Ok(existing);
+        }
+        let generation = self.pending(block_id);
+        Ok(self
+            .finalized_dir(block_id)?
+            .join(meta_name(block_id, generation)))
+    }
+
+    /// Write one new finalized block. Existing files are not opened for write.
+    pub fn write_new_block(
+        &self,
+        block_id: u64,
+        generation: u64,
+        data: &[u8],
+        kind: ChecksumKind,
+    ) -> Result<(), HdfsError> {
+        if block_id == 0 {
+            return Err(HdfsError::id("block id must be non-zero"));
+        }
+        if self.is_protected(block_id) {
+            return Err(HdfsError::Protocol(format!(
+                "refusing to rewrite adopted block {block_id}"
+            )));
+        }
+        self.note_generation(block_id, generation);
+        let pool = self.pool_for(block_id)?;
+        let data_path = self.finalized_data(block_id)?;
+        let meta_path = self.finalized_meta(block_id)?;
+        if data_path.exists() || meta_path.exists() {
+            return Err(HdfsError::Protocol(format!(
+                "refusing to rewrite {}",
+                data_path.display()
+            )));
+        }
+        let crcs = checksum_bytes(kind, DEFAULT_BYTES_PER_CHECKSUM, data);
+        let meta = encode_meta(&MetaHeader {
+            version: META_VERSION,
+            kind,
+            bytes_per_checksum: DEFAULT_BYTES_PER_CHECKSUM,
+            crcs,
+        })?;
+        create_new(&data_path, data)?;
+        if let Err(err) = create_new(&meta_path, &meta) {
+            let _ = fs::remove_file(&data_path);
+            return Err(err);
+        }
+        self.lock().replicas.push(StoredReplica {
+            block_id,
+            generation,
+            length: u64::try_from(data.len()).unwrap_or(u64::MAX),
+            state: ReplicaState::Finalized,
+            block_pool_id: pool.block_pool_id,
+            data: data_path,
+            meta: meta_path,
+        });
+        Ok(())
+    }
+
+    pub fn note_finalized(&self, block_id: u64) -> Result<(), HdfsError> {
+        let data = self.finalized_data(block_id)?;
+        let meta = self.finalized_meta(block_id)?;
+        let generation = self.pending(block_id);
+        let length = fs::metadata(&data)
+            .map(|meta| meta.len())
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", data.display())))?;
+        let pool = self.pool_for(block_id)?;
+        let replica = StoredReplica {
+            block_id,
+            generation,
+            length,
+            state: ReplicaState::Finalized,
+            block_pool_id: pool.block_pool_id,
+            data,
+            meta,
+        };
+        let mut inner = self.lock();
+        let protected = inner.protected_ids.contains(&block_id);
+        if protected {
+            return Ok(());
+        }
+        inner.replicas.retain(|existing| {
+            !(existing.block_id == block_id && existing.state == ReplicaState::Rbw)
+        });
+        if let Some(slot) = inner.replicas.iter_mut().find(|existing| {
+            existing.block_id == block_id && existing.state == ReplicaState::Finalized
+        }) {
+            *slot = replica;
+        } else {
+            inner.replicas.push(replica);
+        }
+        Ok(())
+    }
+
+    pub fn forget(&self, block_id: u64) {
+        let mut inner = self.lock();
+        if inner.protected_ids.contains(&block_id) {
+            return;
+        }
+        inner
+            .replicas
+            .retain(|replica| replica.block_id != block_id);
+        inner.pending_generation.remove(&block_id);
+    }
+
+    fn pending(&self, block_id: u64) -> u64 {
+        self.lock()
+            .pending_generation
+            .get(&block_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn locate_state(&self, block_id: u64, state: ReplicaState) -> Option<PathBuf> {
+        self.lock().replicas.iter().find_map(|replica| {
+            (replica.block_id == block_id && replica.state == state).then(|| replica.data.clone())
+        })
+    }
+
+    fn locate_meta(&self, block_id: u64, state: ReplicaState) -> Option<PathBuf> {
+        self.lock().replicas.iter().find_map(|replica| {
+            (replica.block_id == block_id && replica.state == state).then(|| replica.meta.clone())
+        })
+    }
+
+    fn finalized_dir(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        let pool = self.pool_for(block_id)?;
+        let (outer, inner) = subdir_indexes(block_id, pool.layout_version)?;
+        Ok(pool
+            .current
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner}")))
+    }
+
+    fn pool_for(&self, block_id: u64) -> Result<Pool, HdfsError> {
+        let inner = self.lock();
+        if let Some(replica) = inner
+            .replicas
+            .iter()
+            .find(|replica| replica.block_id == block_id)
+        {
+            return inner
+                .pools
+                .iter()
+                .find(|pool| pool.block_pool_id == replica.block_pool_id)
+                .cloned()
+                .ok_or_else(|| {
+                    HdfsError::Protocol(format!(
+                        "block {block_id} is in unknown pool {}",
+                        replica.block_pool_id
+                    ))
+                });
+        }
+        if inner.pools.len() == 1 {
+            return Ok(inner.pools[0].clone());
+        }
+        Err(HdfsError::Protocol(format!(
+            "block {block_id} has no adopted pool, and this volume has {} block pools",
+            inner.pools.len()
+        )))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+pub(crate) struct MetaHeader {
+    pub version: i16,
+    pub kind: ChecksumKind,
+    pub bytes_per_checksum: u32,
+    pub crcs: Vec<u8>,
+}
+
+pub fn encode_meta(header: &MetaHeader) -> Result<Vec<u8>, HdfsError> {
+    if header.version != META_VERSION {
+        return Err(HdfsError::Protocol(format!(
+            "meta header version {} is not {META_VERSION}",
+            header.version
+        )));
+    }
+    if header.kind != ChecksumKind::Null && header.bytes_per_checksum == 0 {
+        return Err(HdfsError::Protocol(
+            "bytesPerChecksum must be non-zero".into(),
+        ));
+    }
+    let width = header.kind.width();
+    if width != 0 && !header.crcs.len().is_multiple_of(width) {
+        return Err(HdfsError::Protocol(
+            "checksum bytes are not a whole number of chunks".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(META_HEADER_LEN + header.crcs.len());
+    out.extend_from_slice(&header.version.to_be_bytes());
+    out.push(type_id(header.kind));
+    out.extend_from_slice(&header.bytes_per_checksum.to_be_bytes());
+    out.extend_from_slice(&header.crcs);
+    Ok(out)
+}
+
+pub fn read_meta(path: &Path) -> Result<MetaHeader, HdfsError> {
+    let bytes =
+        fs::read(path).map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+    if bytes.len() < META_HEADER_LEN {
+        return Err(HdfsError::Protocol(format!(
+            "{} is shorter than a block meta header",
+            path.display()
+        )));
+    }
+    let version = i16::from_be_bytes([bytes[0], bytes[1]]);
+    if version != META_VERSION {
+        return Err(HdfsError::Protocol(format!(
+            "{} meta version {version} is not {META_VERSION}",
+            path.display()
+        )));
+    }
+    let kind = kind_from_id(bytes[2])
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+    let bytes_per_checksum = u32::from_be_bytes([bytes[3], bytes[4], bytes[5], bytes[6]]);
+    if kind != ChecksumKind::Null && bytes_per_checksum == 0 {
+        return Err(HdfsError::Protocol(format!(
+            "{} has bytesPerChecksum 0",
+            path.display()
+        )));
+    }
+    let crcs = bytes[META_HEADER_LEN..].to_vec();
+    let width = kind.width();
+    if width != 0 && !crcs.len().is_multiple_of(width) {
+        return Err(HdfsError::Protocol(format!(
+            "{} checksum trailer is not a whole number of chunks",
+            path.display()
+        )));
+    }
+    Ok(MetaHeader {
+        version,
+        kind,
+        bytes_per_checksum,
+        crcs,
+    })
+}
+
+/// Check the block bytes against the checksums stored in its `.meta` file.
+pub fn verify_block(data: &Path, meta: &Path) -> Result<(), HdfsError> {
+    let header = read_meta(meta)?;
+    let file = File::open(data)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", data.display())))?;
+    if stored_checksums_match(file, header.kind, header.bytes_per_checksum, &header.crcs) {
+        Ok(())
+    } else {
+        Err(HdfsError::Protocol(format!(
+            "{} does not match {}",
+            data.display(),
+            meta.display()
+        )))
+    }
+}
+
+pub fn generation_from_meta_name(name: &str) -> Option<u64> {
+    parse_meta_name(name).map(|(_, generation)| generation)
+}
+
+pub fn subdir_indexes(block_id: u64, layout_version: i32) -> Result<(u64, u64), HdfsError> {
+    let mask = if layout_version <= LAYOUT_32_BY_32 {
+        0x1f
+    } else if layout_version == LAYOUT_BLOCK_ID {
+        0x3f
+    } else {
+        return Err(HdfsError::Protocol(format!(
+            "layout version {layout_version} has no block-id subdir rule"
+        )));
+    };
+    Ok((((block_id >> 16) & mask), (block_id >> 8) & mask))
+}
+
+fn type_id(kind: ChecksumKind) -> u8 {
+    match kind {
+        ChecksumKind::Null => TYPE_NULL,
+        ChecksumKind::Crc32 => TYPE_CRC32,
+        ChecksumKind::Crc32c => TYPE_CRC32C,
+    }
+}
+
+fn kind_from_id(id: u8) -> Result<ChecksumKind, HdfsError> {
+    match id {
+        TYPE_NULL => Ok(ChecksumKind::Null),
+        TYPE_CRC32 => Ok(ChecksumKind::Crc32),
+        TYPE_CRC32C => Ok(ChecksumKind::Crc32c),
+        other => Err(HdfsError::Protocol(format!(
+            "unsupported checksum type id {other}"
+        ))),
+    }
+}
+
+fn block_name(block_id: u64) -> String {
+    format!("blk_{block_id}")
+}
+
+fn meta_name(block_id: u64, generation: u64) -> String {
+    format!("blk_{block_id}_{generation}.meta")
+}
+
+fn create_new(path: &Path, bytes: &[u8]) -> Result<(), HdfsError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| {
+            HdfsError::Protocol(format!("cannot create {}: {err}", parent.display()))
+        })?;
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                HdfsError::Protocol(format!("refusing to rewrite {}", path.display()))
+            } else {
+                HdfsError::Protocol(format!("cannot create {}: {err}", path.display()))
+            }
+        })?;
+    file.write_all(bytes)
+        .map_err(|err| HdfsError::Protocol(format!("cannot write {}: {err}", path.display())))?;
+    file.sync_all()
+        .map_err(|err| HdfsError::Protocol(format!("cannot sync {}: {err}", path.display())))?;
+    Ok(())
+}
+
+fn read_block_pools(root: &Path) -> Result<Vec<Pool>, HdfsError> {
+    let current = root.join("current");
+    let entries = fs::read_dir(&current)
+        .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", current.display())))?;
+    let mut pools = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            HdfsError::Protocol(format!("cannot read {}: {err}", current.display()))
+        })?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("BP-") {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|err| {
+            HdfsError::Protocol(format!("cannot stat {}: {err}", entry.path().display()))
+        })?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let version_path = entry.path().join("current").join("VERSION");
+        if !version_path.is_file() {
+            continue;
+        }
+        let fields = load_properties(&version_path)?;
+        let block_pool_id = require(&fields, "blockpoolID", &version_path)?.to_string();
+        let layout_version = require_i32(&fields, "layoutVersion", &version_path)?;
+        pools.push(Pool {
+            block_pool_id,
+            layout_version,
+            namespace_id: optional_i32(&fields, "namespaceID"),
+            c_time: optional_i64(&fields, "cTime"),
+            current: entry.path().join("current"),
+        });
+    }
+    pools.sort_by(|left, right| left.block_pool_id.cmp(&right.block_pool_id));
+    Ok(pools)
+}
+
+fn scan_pool(
+    pool: &Pool,
+    replicas: &mut Vec<StoredReplica>,
+    protected_ids: &mut BTreeSet<u64>,
+) -> Result<(), HdfsError> {
+    let mut finalized = Vec::new();
+    collect_files(&pool.current.join("finalized"), true, &mut finalized)?;
+    let mut rbw = Vec::new();
+    collect_files(&pool.current.join("rbw"), false, &mut rbw)?;
+    push_pairs(
+        pool,
+        ReplicaState::Finalized,
+        &finalized,
+        replicas,
+        protected_ids,
+    );
+    push_pairs(pool, ReplicaState::Rbw, &rbw, replicas, protected_ids);
+    Ok(())
+}
+
+struct FoundFile {
+    name: String,
+    path: PathBuf,
+}
+
+fn collect_files(dir: &Path, recurse: bool, out: &mut Vec<FoundFile>) -> Result<(), HdfsError> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir)
+        .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", dir.display())))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", dir.display())))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|err| HdfsError::Protocol(format!("cannot stat {}: {err}", path.display())))?;
+        if file_type.is_dir() {
+            if recurse && name.starts_with("subdir") {
+                collect_files(&path, true, out)?;
+            }
+            continue;
+        }
+        if file_type.is_file() || file_type.is_symlink() {
+            out.push(FoundFile {
+                name: name.to_string(),
+                path,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn push_pairs(
+    pool: &Pool,
+    state: ReplicaState,
+    files: &[FoundFile],
+    replicas: &mut Vec<StoredReplica>,
+    protected_ids: &mut BTreeSet<u64>,
+) {
+    let mut data_files: BTreeMap<u64, PathBuf> = BTreeMap::new();
+    let mut metas: BTreeMap<u64, Vec<(u64, PathBuf)>> = BTreeMap::new();
+    for file in files {
+        if let Some(block_id) = parse_block_name(&file.name) {
+            protected_ids.insert(block_id);
+            data_files
+                .entry(block_id)
+                .or_insert_with(|| file.path.clone());
+        } else if let Some((block_id, generation)) = parse_meta_name(&file.name) {
+            protected_ids.insert(block_id);
+            metas
+                .entry(block_id)
+                .or_default()
+                .push((generation, file.path.clone()));
+        }
+    }
+    for (block_id, data) in data_files {
+        let Some(choices) = metas.get_mut(&block_id) else {
+            continue;
+        };
+        choices.sort_by_key(|(generation, _)| *generation);
+        let Some((generation, meta)) = choices.last() else {
+            continue;
+        };
+        let length = fs::metadata(&data).map(|meta| meta.len()).unwrap_or(0);
+        replicas.push(StoredReplica {
+            block_id,
+            generation: *generation,
+            length,
+            state,
+            block_pool_id: pool.block_pool_id.clone(),
+            data,
+            meta: meta.clone(),
+        });
+    }
+}
+
+fn parse_block_name(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("blk_")?;
+    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let id = rest.parse().ok()?;
+    (id != 0).then_some(id)
+}
+
+fn parse_meta_name(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix("blk_")?.strip_suffix(".meta")?;
+    let (id, generation) = rest.split_once('_')?;
+    if id.is_empty()
+        || generation.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+        || !generation.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let id = id.parse().ok()?;
+    let generation = generation.parse().ok()?;
+    (id != 0).then_some((id, generation))
+}
+
+fn load_properties(path: &Path) -> Result<BTreeMap<String, String>, HdfsError> {
+    let bytes = fs::read(path)
+        .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", path.display())))?;
+    let text = String::from_utf8(bytes).unwrap_or_else(|err| {
+        err.into_bytes()
+            .iter()
+            .map(|byte| char::from(*byte))
+            .collect()
+    });
+    Ok(parse_properties(&text))
+}
+
+fn parse_properties(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in logical_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        if let Some((key, value)) = split_property(trimmed) {
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+fn logical_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+    for raw in text.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        let piece = if continuing {
+            raw.trim_start_matches([' ', '\t'])
+        } else {
+            raw
+        };
+        let (body, continues) = split_continuation(piece);
+        current.push_str(body);
+        if continues {
+            continuing = true;
+            continue;
+        }
+        out.push(std::mem::take(&mut current));
+        continuing = false;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn split_continuation(line: &str) -> (&str, bool) {
+    let mut count = 0usize;
+    for byte in line.bytes().rev() {
+        if byte != b'\\' {
+            break;
+        }
+        count += 1;
+    }
+    if count % 2 == 1 {
+        (&line[..line.len() - 1], true)
+    } else {
+        (line, false)
+    }
+}
+
+fn split_property(line: &str) -> Option<(String, String)> {
+    let mut index = 0;
+    let mut escaped = false;
+    for ch in line.chars() {
+        let width = ch.len_utf8();
+        if escaped {
+            escaped = false;
+            index += width;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            index += width;
+            continue;
+        }
+        if ch == '=' || ch == ':' || ch == ' ' || ch == '\t' || ch == '\u{c}' {
+            let key = unescape(&line[..index]);
+            if key.is_empty() {
+                return None;
+            }
+            let mut rest = &line[index + width..];
+            if ch == ' ' || ch == '\t' || ch == '\u{c}' {
+                rest = rest.trim_start_matches([' ', '\t', '\u{c}']);
+                if rest.starts_with(['=', ':']) {
+                    rest = &rest[1..];
+                }
+            }
+            rest = rest.trim_start_matches([' ', '\t', '\u{c}']);
+            return Some((key, unescape(rest)));
+        }
+        index += width;
+    }
+    let key = unescape(line);
+    if key.is_empty() {
+        None
+    } else {
+        Some((key, String::new()))
+    }
+}
+
+fn unescape(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let code = u32::from_str_radix(&hex, 16).unwrap_or(0);
+                out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+            }
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('f') => out.push('\u{c}'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn require<'a>(
+    fields: &'a BTreeMap<String, String>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a str, HdfsError> {
+    match fields.get(key).map(String::as_str) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(HdfsError::Protocol(format!(
+            "{} is missing {key}",
+            path.display()
+        ))),
+    }
+}
+
+fn require_i32(
+    fields: &BTreeMap<String, String>,
+    key: &str,
+    path: &Path,
+) -> Result<i32, HdfsError> {
+    let raw = require(fields, key, path)?;
+    raw.parse()
+        .map_err(|_| HdfsError::Protocol(format!("{} {key} is not an integer", path.display())))
+}
+
+fn optional_i32(fields: &BTreeMap<String, String>, key: &str) -> Option<i32> {
+    fields.get(key)?.parse().ok()
+}
+
+fn optional_i64(fields: &BTreeMap<String, String>, key: &str) -> Option<i64> {
+    fields.get(key)?.parse().ok()
+}
+
+/// Fields and block bytes used by the layout tests.
+#[cfg(test)]
+pub(crate) struct SampleVolume {
+    pub root: PathBuf,
+    pub uuid: String,
+    pub storage_id: String,
+    pub cluster_id: String,
+    pub pool_id: String,
+    pub existing_id: u64,
+    pub existing_generation: u64,
+    pub existing_data: PathBuf,
+    pub existing_meta: PathBuf,
+    pub existing_bytes: Vec<u8>,
+    pub rbw_id: u64,
+    pub rbw_generation: u64,
+}
+
+#[cfg(test)]
+pub(crate) fn write_sample_volume(root: &Path) -> SampleVolume {
+    let uuid = "e0118dff-3e6a-4c9a-982d-3f14a50ef9c9".to_string();
+    let storage_id = "DS-8a7b6c5d-4e3f-4a2b-9c1d-0e1f2a3b4c5d".to_string();
+    let cluster_id = "CID-4154b77c-772b-4409-857d-17c63c02e43c".to_string();
+    let pool_id = "BP-1301908658-192.168.1.41-1796600000000".to_string();
+    let existing_id = 76_288u64;
+    let existing_generation = 1_239u64;
+    let rbw_id = 42u64;
+    let rbw_generation = 1_001u64;
+    let existing_bytes = b"123456789".to_vec();
+    fs::create_dir_all(root.join("current")).unwrap();
+    fs::write(
+        root.join("current").join("VERSION"),
+        format!(
+            "# sample Java storage\n\
+             storageType=DATA_NODE\n\
+             clusterID={cluster_id}\n\
+             cTime=0\n\
+             layoutVersion=-57\n\
+             storageID={storage_id}\n\
+             datanodeUuid={uuid}\n"
+        ),
+    )
+    .unwrap();
+    let current = root.join("current").join(&pool_id).join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(
+        current.join("VERSION"),
+        format!(
+            "# block pool\n\
+             namespaceID=1301908658\n\
+             cTime=0\n\
+             layoutVersion=-58\n\
+             blockpoolID={pool_id}\n"
+        ),
+    )
+    .unwrap();
+    let (outer, inner) = subdir_indexes(existing_id, -58).unwrap();
+    let finalized = current
+        .join("finalized")
+        .join(format!("subdir{outer}"))
+        .join(format!("subdir{inner}"));
+    fs::create_dir_all(&finalized).unwrap();
+    let existing_data = finalized.join(block_name(existing_id));
+    let existing_meta = finalized.join(meta_name(existing_id, existing_generation));
+    fs::write(&existing_data, &existing_bytes).unwrap();
+    let crcs = checksum_bytes(ChecksumKind::Crc32c, 512, &existing_bytes);
+    let meta = encode_meta(&MetaHeader {
+        version: META_VERSION,
+        kind: ChecksumKind::Crc32c,
+        bytes_per_checksum: 512,
+        crcs,
+    })
+    .unwrap();
+    fs::write(&existing_meta, meta).unwrap();
+    let rbw = current.join("rbw");
+    fs::create_dir_all(&rbw).unwrap();
+    let rbw_bytes = b"rbw-replica";
+    fs::write(rbw.join(block_name(rbw_id)), rbw_bytes).unwrap();
+    let rbw_crcs = checksum_bytes(ChecksumKind::Crc32c, 512, rbw_bytes);
+    fs::write(
+        rbw.join(meta_name(rbw_id, rbw_generation)),
+        encode_meta(&MetaHeader {
+            version: META_VERSION,
+            kind: ChecksumKind::Crc32c,
+            bytes_per_checksum: 512,
+            crcs: rbw_crcs,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let previous = root
+        .join("current")
+        .join(&pool_id)
+        .join("previous")
+        .join("finalized")
+        .join("subdir0")
+        .join("subdir0");
+    fs::create_dir_all(&previous).unwrap();
+    fs::write(previous.join("blk_99"), b"old-rollback-snapshot").unwrap();
+    fs::write(previous.join("blk_99_1.meta"), b"not-a-live-block").unwrap();
+    SampleVolume {
+        root: root.to_path_buf(),
+        uuid,
+        storage_id,
+        cluster_id,
+        pool_id,
+        existing_id,
+        existing_generation,
+        existing_data,
+        existing_meta,
+        existing_bytes,
+        rbw_id,
+        rbw_generation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-java-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn properties_keep_continuations_and_unicode_escapes() {
+        let parsed = parse_properties(
+            "# comment\n\
+             !also\n\
+             \n\
+             clusterID=CID\\u002dtest\n\
+             datanodeUuid=aaaa\\\n\
+             \tbbbb\n",
+        );
+        assert_eq!(
+            parsed.get("clusterID").map(String::as_str),
+            Some("CID-test")
+        );
+        assert_eq!(
+            parsed.get("datanodeUuid").map(String::as_str),
+            Some("aaaabbbb")
+        );
+    }
+
+    #[test]
+    fn meta_header_matches_the_crc32c_vector() {
+        let crcs = checksum_bytes(ChecksumKind::Crc32c, 512, b"123456789");
+        assert_eq!(crcs, 0xE306_9283u32.to_be_bytes());
+        let encoded = encode_meta(&MetaHeader {
+            version: META_VERSION,
+            kind: ChecksumKind::Crc32c,
+            bytes_per_checksum: 512,
+            crcs,
+        })
+        .unwrap();
+        assert_eq!(
+            encoded,
+            [
+                0x00, 0x01, // version 1
+                0x02, // CRC32C
+                0x00, 0x00, 0x02, 0x00, // 512
+                0xE3, 0x06, 0x92, 0x83,
+            ]
+        );
+        let dir = scratch("meta");
+        let data = dir.join("blk_1");
+        let meta = dir.join("blk_1_1001.meta");
+        fs::write(&data, b"123456789").unwrap();
+        fs::write(&meta, &encoded).unwrap();
+        verify_block(&data, &meta).unwrap();
+        let mut flipped = fs::read(&data).unwrap();
+        flipped[0] ^= 0xff;
+        fs::write(&data, &flipped).unwrap();
+        assert!(verify_block(&data, &meta).is_err());
+        assert_eq!(fs::read(&meta).unwrap(), encoded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_reports_adopted_blocks_and_new_writes_stay_in_java_layout() {
+        let dir = scratch("adopt");
+        let sample = write_sample_volume(&dir);
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        let identity = volume.identity();
+        assert_eq!(identity.datanode_uuid, sample.uuid);
+        assert_eq!(identity.storage_id, sample.storage_id);
+        assert_eq!(identity.cluster_id, sample.cluster_id);
+        assert_eq!(identity.layout_version, -57);
+        assert_eq!(identity.block_pools.len(), 1);
+        assert_eq!(identity.block_pools[0].block_pool_id, sample.pool_id);
+        assert_eq!(identity.block_pools[0].layout_version, -58);
+        assert_eq!(identity.block_pools[0].namespace_id, Some(1_301_908_658));
+
+        let listed = volume.replicas();
+        assert!(listed.iter().all(|replica| replica.block_id != 99));
+        let finalized = listed
+            .iter()
+            .find(|replica| replica.block_id == sample.existing_id)
+            .unwrap();
+        assert_eq!(finalized.state, ReplicaState::Finalized);
+        assert_eq!(finalized.generation, sample.existing_generation);
+        assert_eq!(finalized.length, sample.existing_bytes.len() as u64);
+        assert_eq!(finalized.data, sample.existing_data);
+        verify_block(&finalized.data, &finalized.meta).unwrap();
+        let rbw = listed
+            .iter()
+            .find(|replica| replica.block_id == sample.rbw_id)
+            .unwrap();
+        assert_eq!(rbw.state, ReplicaState::Rbw);
+        assert_eq!(rbw.generation, sample.rbw_generation);
+        assert!(rbw.data.ends_with("rbw/blk_42"));
+        verify_block(&rbw.data, &rbw.meta).unwrap();
+
+        let before_data = fs::read(&sample.existing_data).unwrap();
+        let before_meta = fs::read(&sample.existing_meta).unwrap();
+        assert!(volume
+            .write_new_block(sample.existing_id, 2_000, b"nope", ChecksumKind::Crc32c)
+            .is_err());
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before_data);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
+
+        let new_id = 76_289u64;
+        let new_bytes = b"written-by-rust";
+        volume
+            .write_new_block(new_id, 1_500, new_bytes, ChecksumKind::Crc32c)
+            .unwrap();
+        let (outer, inner) = subdir_indexes(new_id, -58).unwrap();
+        let new_data = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner}"))
+            .join(format!("blk_{new_id}"));
+        let new_meta = new_data.with_file_name(format!("blk_{new_id}_1500.meta"));
+        assert_eq!(fs::read(&new_data).unwrap(), new_bytes);
+        verify_block(&new_data, &new_meta).unwrap();
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before_data);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
+        assert!(volume.is_protected(sample.existing_id));
+        assert!(!volume.is_protected(new_id));
+
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare()
+                .unwrap();
+        let replicas = crate::replica::ReplicaSet::new(storage);
+        assert!(sample.existing_data.is_file());
+        assert!(replicas
+            .storage()
+            .root()
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("rbw")
+            .join("blk_42")
+            .is_file());
+        let report = replicas.block_report();
+        let finalized = report
+            .iter()
+            .find(|block| block.block_id == sample.existing_id)
+            .unwrap();
+        assert_eq!(finalized.state, 0);
+        assert_eq!(finalized.block_pool_id, sample.pool_id);
+        let rbw = report
+            .iter()
+            .find(|block| block.block_id == sample.rbw_id)
+            .unwrap();
+        assert_eq!(rbw.state, 1);
+        assert!(!replicas.invalidate(sample.existing_id));
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before_data);
+        let fresh = 76_290u64;
+        replicas
+            .storage()
+            .write_new_block(fresh, 1_501, b"also-new")
+            .unwrap();
+        assert!(replicas.invalidate(fresh));
+        assert!(replicas.storage().locate(fresh).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subdir_mask_follows_the_layout_version() {
+        assert_eq!(subdir_indexes(76_288, -57).unwrap(), (1, 10));
+        assert_eq!(subdir_indexes(76_288, -58).unwrap(), (1, 10));
+        assert_eq!(subdir_indexes(76_288, -56).unwrap(), (1, 42));
+        assert!(subdir_indexes(76_288, -55).is_err());
+    }
+}

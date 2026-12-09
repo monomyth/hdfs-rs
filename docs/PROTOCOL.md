@@ -36,4 +36,4 @@ Do not vendor a newer tree than the cluster runs. Generated field numbers have t
 - `DataTransferProtocol` read and write: packets, checksums from `dfs.checksum.type`, offsets and lengths as `u64`.
 - Stream packets. Do not buffer a whole block.
 
-On-disk layout is not part of this. Phase 1 uses an empty data directory and lets the cluster re-replicate. Java's `blk_*` / `blk_*_*.meta` directory layout is a later phase. See `docs/VERSIONS.md` for the 3.5.0 names we will match then, and `docs/ROADMAP.md` for the done-when check.
+A directory without `current/VERSION` still starts empty and lets the cluster re-replicate. A directory that already has Java's `current/VERSION` is adopted in place: the process reads `datanodeUuid`, `storageID`, `clusterID`, and `layoutVersion` from that file and `blockpoolID` from each `current/BP-*/current/VERSION`, serves the existing `blk_<id>` and `blk_<id>_<generation>.meta` files, and writes new blocks in that same layout. See `crates/hdfs-datanode/src/java_layout.rs`. `HDFS_RS_NEW_DATANODE` is not used for an adopted volume.

@@ -1,7 +1,7 @@
 //! Full block reports and incremental block reports.
 //!
-//! Phase 1 starts from an empty data directory, so the full report lists no
-//! blocks and the NameNode re-replicates. Java's `blk_*` layout is not written.
+//! A phase-1 directory starts empty, so the full report lists no blocks.
+//! An adopted Java volume reports the finalized and `rbw` replicas it found.
 //! Received and deleted blocks wait here until the next actor round.
 
 use crate::messages::BlockEvent;

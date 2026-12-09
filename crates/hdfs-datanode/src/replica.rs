@@ -1,17 +1,21 @@
 //! Finalized replicas and the per-NameNode incremental-report queue.
 //!
-//! A block is reported only after it is renamed from `rbw/` into `blocks/`.
-//! Each actor keeps its own queue until `blockReceivedAndDeleted` succeeds.
+//! On the phase-1 layout a block is reported after it is renamed from `rbw/`
+//! into `blocks/`. An adopted Java volume reports the `blk_*` files it found,
+//! including `rbw`, and does not delete those files. Each actor keeps its own
+//! queue until `blockReceivedAndDeleted` succeeds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use std::os::unix::fs::MetadataExt;
 
 use crate::checksum::ChecksumKind;
+use crate::java_layout::{self, MetaHeader, ReplicaState, META_VERSION};
 use crate::messages::{BlockChange, BlockEvent, ReportedBlock};
 use crate::storage::BlockStorage;
 
@@ -29,10 +33,12 @@ struct Queues {
 impl ReplicaSet {
     #[must_use]
     pub fn new(storage: BlockStorage) -> Self {
-        let root = storage.root();
-        let _ = fs::remove_dir_all(root.join("rbw"));
-        let _ = fs::create_dir_all(root.join("blocks"));
-        let _ = fs::create_dir_all(root.join("rbw"));
+        if !storage.is_java() {
+            let root = storage.root();
+            let _ = fs::remove_dir_all(root.join("rbw"));
+            let _ = fs::create_dir_all(root.join("blocks"));
+            let _ = fs::create_dir_all(root.join("rbw"));
+        }
         Self {
             storage,
             inner: Arc::new(Mutex::new(Queues {
@@ -56,6 +62,41 @@ impl ReplicaSet {
     }
 
     pub fn finalized(&self) -> Vec<ReportedBlock> {
+        self.report(false)
+    }
+
+    /// Finalized replicas plus Java `rbw` replicas. Phase-1 storage has no
+    /// `rbw` left at startup, so this matches [`Self::finalized`] there.
+    pub fn block_report(&self) -> Vec<ReportedBlock> {
+        if self.storage.is_java() {
+            self.report(true)
+        } else {
+            self.finalized()
+        }
+    }
+
+    fn report(&self, include_rbw: bool) -> Vec<ReportedBlock> {
+        if let Some(replicas) = self.storage.java_replicas() {
+            let finalized_ids: BTreeSet<u64> = replicas
+                .iter()
+                .filter(|replica| replica.state == ReplicaState::Finalized)
+                .map(|replica| replica.block_id)
+                .collect();
+            return replicas
+                .into_iter()
+                .filter(|replica| match replica.state {
+                    ReplicaState::Finalized => true,
+                    ReplicaState::Rbw => include_rbw && !finalized_ids.contains(&replica.block_id),
+                })
+                .map(|replica| ReportedBlock {
+                    block_id: replica.block_id,
+                    len: replica.length,
+                    generation: replica.generation,
+                    state: replica.state as u64,
+                    block_pool_id: replica.block_pool_id,
+                })
+                .collect();
+        }
         let dir = self.storage.root().join("blocks");
         let Ok(entries) = fs::read_dir(&dir) else {
             return Vec::new();
@@ -73,11 +114,16 @@ impl ReplicaSet {
             if id == 0 {
                 continue;
             }
-            if let Some(meta) = read_sidecar(&self.storage.sidecar_file(id)) {
+            let Ok(sidecar) = self.storage.sidecar_file(id) else {
+                continue;
+            };
+            if let Some(meta) = read_sidecar(&sidecar) {
                 out.push(ReportedBlock {
                     block_id: id,
                     len: meta.len,
                     generation: meta.generation,
+                    state: ReplicaState::Finalized as u64,
+                    block_pool_id: String::new(),
                 });
             }
         }
@@ -87,6 +133,13 @@ impl ReplicaSet {
     /// Bytes actually allocated, not the sparse logical size.
     #[must_use]
     pub fn allocated_bytes(&self) -> u64 {
+        if let Some(files) = self.storage.java_data_files() {
+            return files
+                .iter()
+                .filter_map(|path| fs::metadata(path).ok())
+                .map(|meta| meta.blocks().saturating_mul(512))
+                .fold(0u64, u64::saturating_add);
+        }
         let mut total = 0u64;
         for sub in ["blocks", "rbw"] {
             let dir = self.storage.root().join(sub);
@@ -133,14 +186,21 @@ impl ReplicaSet {
     }
 
     pub fn invalidate(&self, block_id: u64) -> bool {
-        let data = self.storage.block_file(block_id);
-        let side = self.storage.sidecar_file(block_id);
-        let meta = read_sidecar(&side);
-        let existed = data.exists() || side.exists();
+        if self.storage.is_protected(block_id) {
+            tracing::warn!(block_id, "leaving an adopted Java block file in place");
+            return false;
+        }
+        let data = self.storage.block_file(block_id).unwrap_or_default();
+        let side = self.storage.sidecar_file(block_id).unwrap_or_default();
+        let rbw = self.storage.rbw_file(block_id).unwrap_or_default();
+        let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
+        let meta = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side));
+        let existed = data.exists() || side.exists() || rbw.exists() || rbw_side.exists();
         let _ = fs::remove_file(&data);
         let _ = fs::remove_file(&side);
-        let _ = fs::remove_file(self.storage.rbw_file(block_id));
-        let _ = fs::remove_file(self.storage.rbw_sidecar(block_id));
+        let _ = fs::remove_file(&rbw);
+        let _ = fs::remove_file(&rbw_side);
+        self.storage.forget(block_id);
         if existed {
             self.publish(BlockEvent {
                 block_id,
@@ -167,6 +227,9 @@ pub struct Sidecar {
 }
 
 pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
+        return write_meta_sidecar(path, meta);
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -184,6 +247,9 @@ pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
 }
 
 pub fn read_sidecar(path: &Path) -> Option<Sidecar> {
+    if path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
+        return read_meta_sidecar(path);
+    }
     let text = fs::read_to_string(path).ok()?;
     let mut generation = 0u64;
     let mut kind = ChecksumKind::Crc32c;
@@ -214,6 +280,50 @@ pub fn read_sidecar(path: &Path) -> Option<Sidecar> {
         len,
         crcs,
     })
+}
+
+fn write_meta_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let bytes = java_layout::encode_meta(&MetaHeader {
+        version: META_VERSION,
+        kind: meta.kind,
+        bytes_per_checksum: meta.bpc,
+        crcs: meta.crcs.clone(),
+    })
+    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    let tmp = path.with_extension("meta.tmp");
+    {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    fs::rename(tmp, path)
+}
+
+fn read_meta_sidecar(path: &Path) -> Option<Sidecar> {
+    let header = java_layout::read_meta(path).ok()?;
+    let generation = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(java_layout::generation_from_meta_name)?;
+    let data = data_path_for_meta(path, generation)?;
+    let len = fs::metadata(data).map(|meta| meta.len()).unwrap_or(0);
+    Some(Sidecar {
+        generation,
+        kind: header.kind,
+        bpc: header.bytes_per_checksum,
+        len,
+        crcs: header.crcs,
+    })
+}
+
+fn data_path_for_meta(path: &Path, generation: u64) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let marker = format!("_{generation}.meta");
+    let block = name.strip_suffix(&marker)?;
+    Some(path.parent()?.join(block))
 }
 
 fn checksum_name(kind: ChecksumKind) -> &'static str {

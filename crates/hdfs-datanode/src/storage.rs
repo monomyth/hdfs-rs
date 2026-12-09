@@ -1,21 +1,33 @@
 //! Local block storage.
 //!
-//! Phase 1 does not use Java's `blk_*` / `current/BP-*` layout. The Java
-//! directory `/var/lib/hadoop-hdfs/data` is refused, including paths that only
-//! look different until they are canonicalized.
+//! A directory with `current/VERSION` is adopted in place (`java_layout`).
+//! Anything else keeps the phase-1 `blocks/` and `.chk` files. The Java
+//! directory `/var/lib/hadoop-hdfs/data` is still refused unless it already
+//! has that VERSION file, including paths that only look different until
+//! they are canonicalized.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use hdfs_proto::HdfsError;
 
+use crate::checksum::ChecksumKind;
+use crate::java_layout::{JavaIdentity, JavaVolume, ReplicaState, StoredReplica};
+
 pub const JAVA_DATA_DIR: &str = "/var/lib/hadoop-hdfs/data";
+
+#[derive(Clone, Debug)]
+enum Layout {
+    Native,
+    Java(JavaVolume),
+}
 
 #[derive(Clone, Debug)]
 pub struct BlockStorage {
     data_dir: String,
     checksum: String,
     root: PathBuf,
+    layout: Layout,
 }
 
 impl BlockStorage {
@@ -27,16 +39,25 @@ impl BlockStorage {
             data_dir,
             checksum: checksum.into(),
             root,
+            layout: Layout::Native,
         }
     }
 
-    /// Create the directory, resolve symlinks, and refuse the Java data dir.
+    /// Create the directory, resolve symlinks, and adopt `current/VERSION`
+    /// when it is already there. A Java data directory without that file is
+    /// refused and is not created.
     pub fn prepare(&self) -> Result<Self, HdfsError> {
         let root = prepare_data_root(&self.data_dir)?;
+        let layout = if root.join("current").join("VERSION").is_file() {
+            Layout::Java(JavaVolume::open(&root)?)
+        } else {
+            Layout::Native
+        };
         Ok(Self {
             data_dir: root.display().to_string(),
             checksum: self.checksum.clone(),
             root,
+            layout,
         })
     }
 
@@ -51,7 +72,86 @@ impl BlockStorage {
     }
 
     pub const fn note() -> &'static str {
-        "phase 1 files under blocks/; Java blk_* layout is not created"
+        "phase-1 blocks/ layout, or an adopted Java current/BP-* volume"
+    }
+
+    #[must_use]
+    pub fn is_java(&self) -> bool {
+        matches!(self.layout, Layout::Java(_))
+    }
+
+    #[must_use]
+    pub fn java_identity(&self) -> Option<JavaIdentity> {
+        match &self.layout {
+            Layout::Java(volume) => Some(volume.identity()),
+            Layout::Native => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_protected(&self, block_id: u64) -> bool {
+        match &self.layout {
+            Layout::Java(volume) => volume.is_protected(block_id),
+            Layout::Native => false,
+        }
+    }
+
+    pub fn note_generation(&self, block_id: u64, generation: u64) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.note_generation(block_id, generation);
+        }
+    }
+
+    pub fn note_finalized(&self, block_id: u64) -> Result<(), HdfsError> {
+        match &self.layout {
+            Layout::Java(volume) => volume.note_finalized(block_id),
+            Layout::Native => Ok(()),
+        }
+    }
+
+    pub fn forget(&self, block_id: u64) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.forget(block_id);
+        }
+    }
+
+    #[must_use]
+    pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
+        match &self.layout {
+            Layout::Java(volume) => volume.locate(block_id),
+            Layout::Native => native_locate(self, block_id),
+        }
+    }
+
+    #[must_use]
+    pub fn java_replicas(&self) -> Option<Vec<StoredReplica>> {
+        match &self.layout {
+            Layout::Java(volume) => Some(volume.replicas()),
+            Layout::Native => None,
+        }
+    }
+
+    #[must_use]
+    pub fn java_data_files(&self) -> Option<Vec<PathBuf>> {
+        match &self.layout {
+            Layout::Java(volume) => Some(volume.data_files()),
+            Layout::Native => None,
+        }
+    }
+
+    pub fn write_new_block(
+        &self,
+        block_id: u64,
+        generation: u64,
+        data: &[u8],
+    ) -> Result<(), HdfsError> {
+        let Layout::Java(volume) = &self.layout else {
+            return Err(HdfsError::Protocol(
+                "write_new_block is for an adopted Java volume".into(),
+            ));
+        };
+        let kind = ChecksumKind::parse(&self.checksum)?;
+        volume.write_new_block(block_id, generation, data, kind)
     }
 
     pub fn ensure_not_java_dir(&self) -> Result<(), HdfsError> {
@@ -66,25 +166,63 @@ impl BlockStorage {
         self.root.clone()
     }
 
-    #[must_use]
-    pub fn block_file(&self, block_id: u64) -> PathBuf {
-        self.root.join("blocks").join(block_id.to_string())
+    pub fn block_file(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        match &self.layout {
+            Layout::Java(volume) => volume.finalized_data(block_id),
+            Layout::Native => Ok(self.root.join("blocks").join(block_id.to_string())),
+        }
     }
 
-    #[must_use]
-    pub fn rbw_file(&self, block_id: u64) -> PathBuf {
-        self.root.join("rbw").join(block_id.to_string())
+    pub fn rbw_file(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        match &self.layout {
+            Layout::Java(volume) => volume.rbw_data(block_id),
+            Layout::Native => Ok(self.root.join("rbw").join(block_id.to_string())),
+        }
     }
 
-    #[must_use]
-    pub fn sidecar_file(&self, block_id: u64) -> PathBuf {
-        self.root.join("blocks").join(format!("{block_id}.chk"))
+    pub fn sidecar_file(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        match &self.layout {
+            Layout::Java(volume) => volume.finalized_meta(block_id),
+            Layout::Native => Ok(self.root.join("blocks").join(format!("{block_id}.chk"))),
+        }
     }
 
-    #[must_use]
-    pub fn rbw_sidecar(&self, block_id: u64) -> PathBuf {
-        self.root.join("rbw").join(format!("{block_id}.chk"))
+    pub fn rbw_sidecar(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
+        match &self.layout {
+            Layout::Java(volume) => volume.rbw_meta(block_id),
+            Layout::Native => Ok(self.root.join("rbw").join(format!("{block_id}.chk"))),
+        }
     }
+}
+
+fn native_locate(storage: &BlockStorage, block_id: u64) -> Option<StoredReplica> {
+    let candidates = [
+        (
+            storage.root.join("blocks").join(block_id.to_string()),
+            storage.root.join("blocks").join(format!("{block_id}.chk")),
+            ReplicaState::Finalized,
+        ),
+        (
+            storage.root.join("rbw").join(block_id.to_string()),
+            storage.root.join("rbw").join(format!("{block_id}.chk")),
+            ReplicaState::Rbw,
+        ),
+    ];
+    for (data, meta, state) in candidates {
+        if data.is_file() && meta.is_file() {
+            let length = fs::metadata(&data).map(|meta| meta.len()).unwrap_or(0);
+            return Some(StoredReplica {
+                block_id,
+                generation: 0,
+                length,
+                state,
+                block_pool_id: String::new(),
+                data,
+                meta,
+            });
+        }
+    }
+    None
 }
 
 pub fn prepare_data_root(raw: &str) -> Result<PathBuf, HdfsError> {
@@ -93,7 +231,8 @@ pub fn prepare_data_root(raw: &str) -> Result<PathBuf, HdfsError> {
         return Err(HdfsError::Protocol("dfs.datanode.data.dir is empty".into()));
     }
     for entry in &entries {
-        if conflicts_with_java(&lexical_data_path(entry)) {
+        let lexical = lexical_data_path(entry);
+        if conflicts_with_java(&lexical) && !lexical.join("current").join("VERSION").is_file() {
             return Err(java_dir_error());
         }
     }
@@ -102,14 +241,8 @@ pub fn prepare_data_root(raw: &str) -> Result<PathBuf, HdfsError> {
         .map_err(|err| HdfsError::Protocol(format!("cannot create {}: {err}", path.display())))?;
     let canon = fs::canonicalize(&path)
         .map_err(|err| HdfsError::Protocol(format!("cannot resolve {}: {err}", path.display())))?;
-    if conflicts_with_java(&canon) {
+    if conflicts_with_java(&canon) && !canon.join("current").join("VERSION").is_file() {
         return Err(java_dir_error());
-    }
-    if canon.join("current").join("VERSION").is_file() || canon.join("in_use.lock").exists() {
-        return Err(HdfsError::Protocol(format!(
-            "{} looks like a Java DataNode storage directory",
-            canon.display()
-        )));
     }
     Ok(canon)
 }
@@ -206,7 +339,16 @@ mod tests {
         if Path::new(JAVA_DATA_DIR).exists() {
             std::os::unix::fs::symlink(JAVA_DATA_DIR, scratch.join("java-link")).unwrap();
             let via = BlockStorage::open(scratch.join("java-link").display().to_string(), "CRC32C");
-            assert!(via.prepare().is_err());
+            let prepared = via.prepare();
+            if Path::new(JAVA_DATA_DIR)
+                .join("current")
+                .join("VERSION")
+                .is_file()
+            {
+                assert!(prepared.unwrap().java_identity().is_some());
+            } else {
+                assert!(prepared.is_err());
+            }
         }
         let _ = fs::remove_dir_all(&scratch);
     }

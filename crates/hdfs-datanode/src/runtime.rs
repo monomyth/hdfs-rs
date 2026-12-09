@@ -46,8 +46,17 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         info!("no namenode endpoints; not connecting");
         return Ok(());
     }
-    let root = storage.root();
-    let (dn_uuid, storage_uuid) = load_or_create_ids(&root)?;
+    if let Some(identity) = storage.java_identity() {
+        info!(
+            datanode_uuid = %identity.datanode_uuid,
+            storage_id = %identity.storage_id,
+            cluster_id = %identity.cluster_id,
+            layout_version = identity.layout_version,
+            block_pools = identity.block_pools.len(),
+            "adopted Java DataNode storage; HDFS_RS_NEW_DATANODE is not used"
+        );
+    }
+    let (dn_uuid, storage_uuid) = load_or_create_ids(&storage)?;
     let registration = registration_from_settings(settings, &dn_uuid, &storage_uuid)?;
     let metrics = DnMetrics::new();
     let replicas = ReplicaSet::new(storage.clone());
@@ -105,7 +114,10 @@ fn actor_loop(
                 let wake = replicas.register_actor(&addr);
                 let mut actor = BpServiceActor::new(endpoint.clone(), rpc, registration.clone());
                 actor.share_metrics(metrics.clone());
-                let initial = replicas.finalized();
+                if let Some(identity) = replicas.storage().java_identity() {
+                    actor.expect_java_volume(&identity);
+                }
+                let initial = replicas.block_report();
                 if let Err(err) = actor.startup_reporting(&initial) {
                     warn!(namenode = %addr, %err, "register failed");
                     thread::sleep(interval);
@@ -357,7 +369,21 @@ fn parse_bytes(raw: &str) -> u64 {
         .saturating_mul(factor)
 }
 
-fn load_or_create_ids(root: &std::path::Path) -> Result<(String, String), HdfsError> {
+fn load_or_create_ids(storage: &BlockStorage) -> Result<(String, String), HdfsError> {
+    if let Some(identity) = storage.java_identity() {
+        if let Ok(from_env) = std::env::var("HDFS_RS_DATANODE_UUID") {
+            let from_env = from_env.trim();
+            if !from_env.is_empty() && from_env != identity.datanode_uuid {
+                warn!(
+                    version = %identity.datanode_uuid,
+                    env = %from_env,
+                    "HDFS_RS_DATANODE_UUID differs from current/VERSION; using the VERSION datanodeUuid"
+                );
+            }
+        }
+        return Ok((identity.datanode_uuid, identity.storage_id));
+    }
+    let root = storage.root();
     let path = root.join("dnid");
     if let Ok(text) = fs::read_to_string(&path) {
         let mut lines = text.lines();
@@ -400,3 +426,24 @@ fn hex_id() -> String {
 
 // Protocol constant is referenced so the handshake target stays visible here.
 const _PROTOCOL: &str = DATANODE_PROTOCOL;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopted_version_does_not_require_a_new_datanode_flag() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-adopt-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let (uuid, storage_id) = load_or_create_ids(&storage).unwrap();
+        assert_eq!(uuid, sample.uuid);
+        assert_eq!(storage_id, sample.storage_id);
+        assert!(!dir.join("dnid").exists());
+        assert!(sample.existing_data.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
