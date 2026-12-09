@@ -144,6 +144,50 @@ mod tests {
     }
 
     #[test]
+    fn roll_edits_calls_the_active_roll_rpc_and_prints_the_txid() {
+        let mut standby = Seq::new(|_, _| {
+            Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.StandbyException".into(),
+                message: "standby".into(),
+            })
+        });
+        let mut active = Seq::new(|method, request| {
+            assert_eq!(method, "rollEdits");
+            let _request =
+                hdfs_proto::vendor::hadoop::hdfs::RollEditsRequestProto::decode(request).unwrap();
+            Ok(hdfs_proto::vendor::hadoop::hdfs::RollEditsResponseProto {
+                new_segment_tx_id: 9001,
+            }
+            .encode_to_vec())
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn2".into(),
+                    rpc: &mut standby,
+                },
+                Peer {
+                    id: "nn1".into(),
+                    rpc: &mut active,
+                },
+            ],
+        };
+        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        assert_eq!(
+            text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
+        );
+        assert_eq!(standby.calls, vec!["rollEdits".to_string()]);
+        assert_eq!(active.calls, vec!["rollEdits".to_string()]);
+    }
+
+    #[test]
     fn fsck_status_follows_missing_and_corrupt_counts() {
         let mut healthy = stats_peer(0, 3, 0);
         let mut names = Names {

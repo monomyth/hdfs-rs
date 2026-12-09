@@ -28,7 +28,7 @@ Drop-in, in three layers:
 
 - DataNode wire compatibility is phase 1 ([docs/ROADMAP.md](docs/ROADMAP.md)).
 - Configuration reads Hadoop XML and JSON ([docs/CONFIG.md](docs/CONFIG.md)).
-- The `hdfs` command runs `dfs` (`-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`), `dfsadmin` (`-report`, `-safemode`), `fsck`, and `haadmin` against the NameNodes in Hadoop XML or JSON. `-setrep`, `fsck -delete`, `fsck -move`, and `haadmin -failover` are refused. On-disk block layout matching Java is later; phase 1 starts from an empty data directory.
+- The `hdfs` command runs `dfs` (`-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`), `dfsadmin` (`-report`, `-safemode`, `-rollEdits`), `fsck`, and `haadmin` against the NameNodes in Hadoop XML or JSON. `-setrep`, `fsck -delete`, `fsck -move`, and `haadmin -failover` are refused. On-disk block layout matching Java is later; phase 1 starts from an empty data directory.
 
 ## Layout
 

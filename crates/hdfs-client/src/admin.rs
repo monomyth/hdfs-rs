@@ -1,7 +1,8 @@
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, DatanodeReportTypeProto, GetDatanodeReportRequestProto,
     GetDatanodeReportResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    SafeModeActionProto, SetSafeModeRequestProto, SetSafeModeResponseProto,
+    RollEditsRequestProto, RollEditsResponseProto, SafeModeActionProto, SetSafeModeRequestProto,
+    SetSafeModeResponseProto,
 };
 use hdfs_proto::HdfsError;
 
@@ -18,6 +19,7 @@ pub enum SafeMode {
 pub enum AdminAction {
     Report,
     Safemode(SafeMode),
+    RollEdits,
 }
 
 pub fn admin_text<R: Rpc>(
@@ -27,6 +29,7 @@ pub fn admin_text<R: Rpc>(
     match action {
         AdminAction::Report => report(names),
         AdminAction::Safemode(mode) => safemode(names, mode),
+        AdminAction::RollEdits => roll_edits(names),
     }
 }
 
@@ -108,4 +111,12 @@ fn safemode<R: Rpc>(names: &mut Names<'_, R>, mode: SafeMode) -> Result<String, 
     )?;
     let word = if response.result { "ON" } else { "OFF" };
     Ok(format!("Safe mode is {word}\n"))
+}
+
+fn roll_edits<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
+    let response: RollEditsResponseProto = request(names, "rollEdits", &RollEditsRequestProto {})?;
+    Ok(format!(
+        "Successfully rolled edit logs.\nNew segment starts at txid {}\n",
+        response.new_segment_tx_id
+    ))
 }

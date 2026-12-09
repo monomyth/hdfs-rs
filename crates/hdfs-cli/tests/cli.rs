@@ -65,6 +65,25 @@ fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
 }
 
 #[test]
+fn unknown_dfsadmin_command_still_fails_before_a_connection() {
+    let output = hdfs().args(["dfsadmin", "-notACommand"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        err.contains("unknown dfsadmin command -notACommand"),
+        "{err}"
+    );
+    assert!(output.stdout.is_empty());
+
+    let rolled = hdfs().args(["dfsadmin", "-rollEdits"]).output().unwrap();
+    assert_eq!(rolled.status.code(), Some(2));
+    let err = String::from_utf8(rolled.stderr).unwrap();
+    assert!(err.contains("no namenode address"), "{err}");
+    assert!(!err.contains("unknown dfsadmin command"), "{err}");
+    assert!(rolled.stdout.is_empty());
+}
+
+#[test]
 fn convert_examples_to_json() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = std::env::temp_dir().join(format!("hdfs-rs-convert-{}.json", std::process::id()));
