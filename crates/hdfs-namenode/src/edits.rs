@@ -1,0 +1,405 @@
+//! Apply one Hadoop 3.5.0 edit-log body.
+//!
+//! An opcode this standby does not fully apply is an error. The caller then
+//! writes no checkpoint, so a Java NameNode never loads an image that dropped
+//! an edit.
+
+use hdfs_journalnode::{OP_END_LOG_SEGMENT, OP_START_LOG_SEGMENT};
+use hdfs_proto::HdfsError;
+
+use crate::namespace::{Namespace, NewFile, Symlink};
+use crate::wire::{self, Cursor};
+
+const OP_ADD: u8 = 0;
+const OP_RENAME_OLD: u8 = 1;
+const OP_DELETE: u8 = 2;
+const OP_MKDIR: u8 = 3;
+const OP_SET_REPLICATION: u8 = 4;
+const OP_SET_PERMISSIONS: u8 = 7;
+const OP_SET_OWNER: u8 = 8;
+const OP_CLOSE: u8 = 9;
+const OP_SET_GENSTAMP_V1: u8 = 10;
+const OP_SET_NS_QUOTA: u8 = 11;
+const OP_CLEAR_NS_QUOTA: u8 = 12;
+const OP_TIMES: u8 = 13;
+const OP_SET_QUOTA: u8 = 14;
+const OP_RENAME: u8 = 15;
+const OP_CONCAT_DELETE: u8 = 16;
+const OP_SYMLINK: u8 = 17;
+const OP_REASSIGN_LEASE: u8 = 22;
+const OP_UPDATE_BLOCKS: u8 = 25;
+const OP_SET_GENSTAMP_V2: u8 = 31;
+const OP_ALLOCATE_BLOCK_ID: u8 = 32;
+const OP_ADD_BLOCK: u8 = 33;
+const OP_TRUNCATE: u8 = 46;
+const OP_APPEND: u8 = 47;
+const OP_SET_STORAGE_POLICY: u8 = 45;
+
+pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<(), HdfsError> {
+    match code {
+        OP_START_LOG_SEGMENT | OP_END_LOG_SEGMENT => empty(body),
+        OP_MKDIR => mkdir(namespace, body),
+        OP_ADD => add(namespace, body),
+        OP_CLOSE => close(namespace, body),
+        OP_APPEND => append(namespace, body),
+        OP_ADD_BLOCK => add_block(namespace, body),
+        OP_UPDATE_BLOCKS => update_blocks(namespace, body),
+        OP_SET_REPLICATION => set_replication(namespace, body),
+        OP_DELETE => delete(namespace, body),
+        OP_RENAME_OLD => rename_old(namespace, body),
+        OP_RENAME => rename(namespace, body),
+        OP_SET_PERMISSIONS => set_permissions(namespace, body),
+        OP_SET_OWNER => set_owner(namespace, body),
+        OP_TIMES => times(namespace, body),
+        OP_SET_GENSTAMP_V1 => set_genstamp_v1(namespace, body),
+        OP_SET_GENSTAMP_V2 => set_genstamp_v2(namespace, body),
+        OP_ALLOCATE_BLOCK_ID => allocate_block_id(namespace, body),
+        OP_SET_QUOTA => set_quota(namespace, body),
+        OP_SET_NS_QUOTA => set_ns_quota(namespace, body),
+        OP_CLEAR_NS_QUOTA => clear_ns_quota(namespace, body),
+        OP_SYMLINK => symlink(namespace, body),
+        OP_CONCAT_DELETE => concat(namespace, body),
+        OP_TRUNCATE => truncate(namespace, body),
+        OP_REASSIGN_LEASE => reassign_lease(namespace, body),
+        OP_SET_STORAGE_POLICY => set_storage_policy(namespace, body),
+        other => Err(HdfsError::Protocol(format!(
+            "opcode {other} is not applied by this standby, so no checkpoint was written"
+        ))),
+    }
+}
+
+fn empty(body: &[u8]) -> Result<(), HdfsError> {
+    Cursor::new(body).finish()
+}
+
+fn mkdir(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let inode_id = wire::positive_long(cursor.u64()?, "inode id")?;
+    let path = cursor.utf8()?;
+    let timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let _atime = wire::non_negative_long(cursor.u64()?, "atime")?;
+    let (user, group, mode) = cursor.permission()?;
+    cursor.empty_acl()?;
+    cursor.empty_xattrs()?;
+    cursor.finish()?;
+    namespace.mkdir(inode_id, &path, timestamp, &user, &group, mode)
+}
+
+fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let file = read_add_prefix(&mut cursor, false)?;
+    cursor.empty_acl()?;
+    cursor.empty_xattrs()?;
+    let client_name = cursor.utf8()?;
+    let client_machine = cursor.utf8()?;
+    let overwrite = cursor.bool()?;
+    let storage_policy = u32::from(cursor.u8()?);
+    let erasure = cursor.u8()?;
+    if erasure != 0 {
+        return Err(HdfsError::Protocol(
+            "erasure-coded create is not checkpointed".into(),
+        ));
+    }
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.add_file(NewFile {
+        client_name,
+        client_machine,
+        overwrite,
+        storage_policy,
+        under_construction: true,
+        ..file
+    })
+}
+
+fn close(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    // Java's logCloseFile leaves the inode id at 0 and the loader resolves the
+    // file by path.
+    let file = read_add_prefix(&mut cursor, true)?;
+    cursor.finish()?;
+    namespace.close_file(file)
+}
+
+fn read_add_prefix(cursor: &mut Cursor<'_>, allow_zero_inode: bool) -> Result<NewFile, HdfsError> {
+    let raw_id = cursor.u64()?;
+    let inode_id = if raw_id == 0 && allow_zero_inode {
+        0
+    } else {
+        wire::positive_long(raw_id, "inode id")?
+    };
+    let path = cursor.utf8()?;
+    let replication = u32::from(cursor.u16()?);
+    let mtime = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let atime = wire::non_negative_long(cursor.u64()?, "atime")?;
+    let block_size = wire::positive_long(cursor.u64()?, "block size")?;
+    let blocks = cursor.raw_blocks()?;
+    let (user, group, mode) = cursor.permission()?;
+    Ok(NewFile {
+        inode_id,
+        path,
+        replication,
+        mtime,
+        atime,
+        block_size,
+        blocks,
+        user,
+        group,
+        mode,
+        client_name: String::new(),
+        client_machine: String::new(),
+        overwrite: false,
+        storage_policy: 0,
+        under_construction: false,
+    })
+}
+
+fn append(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let client = cursor.utf8()?;
+    let machine = cursor.utf8()?;
+    let _new_block = cursor.bool()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.append(&path, &client, &machine)
+}
+
+fn add_block(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let blocks = cursor.compact_blocks()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    let (penultimate, last) = match blocks.as_slice() {
+        [last] => (None, last.clone()),
+        [penultimate, last] => (Some(penultimate.clone()), last.clone()),
+        _ => {
+            return Err(HdfsError::Protocol(
+                "addBlock must carry one or two blocks".into(),
+            ));
+        }
+    };
+    namespace.add_block(&path, penultimate, last)
+}
+
+fn update_blocks(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let blocks = cursor.compact_blocks()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.update_blocks(&path, blocks)
+}
+
+fn set_replication(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let replication = u32::from(cursor.u16()?);
+    cursor.finish()?;
+    namespace.set_replication(&path, replication)
+}
+
+fn delete(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.delete(&path)
+}
+
+fn rename_old(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let src = cursor.utf8()?;
+    let dst = cursor.utf8()?;
+    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.rename(&src, &dst, false)
+}
+
+fn rename(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let src = cursor.utf8()?;
+    let dst = cursor.utf8()?;
+    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let options = cursor.u32()?;
+    if options > 8 {
+        return Err(HdfsError::Protocol(format!(
+            "rename option list is {options} bytes"
+        )));
+    }
+    let mut overwrite = false;
+    for _ in 0..options {
+        let flag = cursor.u8()?;
+        if flag == 1 {
+            overwrite = true;
+        }
+    }
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.rename(&src, &dst, overwrite)
+}
+
+fn set_permissions(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let mode = cursor.u16()?;
+    cursor.finish()?;
+    namespace.set_permission(&path, mode)
+}
+
+fn set_owner(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let user = cursor.utf8()?;
+    let group = cursor.utf8()?;
+    cursor.finish()?;
+    namespace.set_owner(
+        &path,
+        if user.is_empty() {
+            None
+        } else {
+            Some(user.as_str())
+        },
+        if group.is_empty() {
+            None
+        } else {
+            Some(group.as_str())
+        },
+    )
+}
+
+fn times(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let mtime = cursor.u64()? as i64;
+    let atime = cursor.u64()? as i64;
+    cursor.finish()?;
+    namespace.set_times(&path, mtime, atime)
+}
+
+fn set_genstamp_v1(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let stamp = wire::non_negative_long(cursor.u64()?, "generation stamp")?;
+    cursor.finish()?;
+    namespace.set_genstamp_v1(stamp);
+    Ok(())
+}
+
+fn set_genstamp_v2(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let stamp = wire::non_negative_long(cursor.u64()?, "generation stamp")?;
+    cursor.finish()?;
+    namespace.set_genstamp_v2(stamp);
+    Ok(())
+}
+
+fn allocate_block_id(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let id = wire::positive_long(cursor.u64()?, "block id")?;
+    cursor.finish()?;
+    namespace.allocate_block_id(id)
+}
+
+fn set_quota(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let ns_quota = cursor.u64()? as i64;
+    let ds_quota = cursor.u64()? as i64;
+    cursor.finish()?;
+    namespace.set_quota(&path, ns_quota, ds_quota)
+}
+
+fn set_ns_quota(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let ns_quota = cursor.u64()? as i64;
+    cursor.finish()?;
+    namespace.set_ns_quota(&path, ns_quota)
+}
+
+fn clear_ns_quota(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    cursor.finish()?;
+    namespace.clear_ns_quota(&path)
+}
+
+fn symlink(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let inode_id = wire::positive_long(cursor.u64()?, "inode id")?;
+    let path = cursor.utf8()?;
+    let target = cursor.utf8()?;
+    let mtime = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let atime = wire::non_negative_long(cursor.u64()?, "atime")?;
+    let (user, group, mode) = cursor.permission()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.symlink(Symlink {
+        inode_id,
+        path,
+        target,
+        mtime,
+        atime,
+        user,
+        group,
+        mode,
+    })
+}
+
+fn concat(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let target = cursor.utf8()?;
+    let count = cursor.u32()?;
+    if count > 1024 {
+        return Err(HdfsError::Protocol(format!("concat has {count} sources")));
+    }
+    let mut sources = Vec::new();
+    for _ in 0..count {
+        sources.push(cursor.utf8()?);
+    }
+    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.concat(&target, &sources)
+}
+
+fn truncate(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let client = cursor.utf8()?;
+    let machine = cursor.utf8()?;
+    let new_length = wire::non_negative_long(cursor.u64()?, "length")?;
+    let mtime = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let blocks = cursor.compact_blocks()?;
+    cursor.finish()?;
+    let recovery = match blocks.as_slice() {
+        [] => None,
+        [block] => Some(block.clone()),
+        _ => {
+            return Err(HdfsError::Protocol(
+                "truncate carries more than one block".into(),
+            ));
+        }
+    };
+    namespace.truncate(&path, new_length, mtime, &client, &machine, recovery)
+}
+
+fn reassign_lease(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let _old = cursor.utf8()?;
+    let path = cursor.utf8()?;
+    let holder = cursor.utf8()?;
+    cursor.finish()?;
+    namespace.reassign_lease(&path, &holder)
+}
+
+fn set_storage_policy(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let policy = u32::from(cursor.u8()?);
+    cursor.finish()?;
+    namespace.set_storage_policy(&path, policy)
+}

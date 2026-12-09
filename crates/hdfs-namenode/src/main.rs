@@ -7,7 +7,10 @@ use clap::Parser;
 use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
 
 #[derive(Parser)]
-#[command(name = "hdfs-namenode", about = "hdfs-rs NameNode (stub)")]
+#[command(
+    name = "hdfs-namenode",
+    about = "hdfs-rs NameNode. --standby tails a journal quorum and writes a checkpoint. It does not fail over."
+)]
 struct Args {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -19,6 +22,13 @@ struct Args {
     no_drop_in: bool,
     #[arg(long = "allow-xml")]
     allow_xml: bool,
+    /// Tail the journal quorum and write one fsimage. Does not become active.
+    #[arg(long)]
+    standby: bool,
+    /// Journal directory, repeated once per quorum member. The directory that
+    /// contains `current/`, or `current` itself.
+    #[arg(long = "journal", value_name = "DIR")]
+    journal: Vec<PathBuf>,
 }
 
 #[tokio::main]
@@ -44,6 +54,20 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         allow_xml: args.allow_xml,
     })?;
     report_warnings(&loaded.warnings);
+    if args.standby {
+        let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
+        let checkpoint = hdfs_namenode::checkpoint(&args.journal, &name_dir)?;
+        tracing::info!(
+            txid = checkpoint.txid,
+            wrote = checkpoint.wrote,
+            image = checkpoint
+                .image
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            "standby checkpoint"
+        );
+        return Ok(());
+    }
     hdfs_namenode::run(&loaded.settings)?;
     Ok(())
 }

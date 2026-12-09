@@ -7,7 +7,7 @@ The drop-in goal has three parts, and they are not the same phase:
 - **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
 - **NameNode, edit log, and QJM** come after that.
 
-Out of scope until explicitly picked up: Secondary NameNode, Standby NameNode, ZKFC, Router-based federation.
+The standby NameNode tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over. ZKFC, automatic failover, and router-based federation stay out of scope.
 
 ## Phase 1 — DataNode on one node of a live Java cluster
 
