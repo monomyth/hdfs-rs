@@ -15,10 +15,10 @@ use crate::commands::{CommandEffect, CommandHandler};
 use crate::endpoints::NamenodeEndpoint;
 use crate::java_layout::JavaIdentity;
 use crate::messages::{
-    apply_namespace, apply_register_response, decode_block_report, decode_heartbeat,
-    decode_incremental_ack, decode_register, decode_version, encode_block_report, encode_heartbeat,
-    encode_incremental, encode_register, ha_role, version_request, BlockEvent, HaRole,
-    Registration, ReportedBlock, StorageStats,
+    apply_namespace, apply_register_response, decode_block_report, decode_commit_ack,
+    decode_heartbeat, decode_incremental_ack, decode_register, decode_version, encode_block_report,
+    encode_commit_block_synchronization, encode_heartbeat, encode_incremental, encode_register,
+    ha_role, version_request, BlockEvent, HaRole, Registration, ReportedBlock, StorageStats,
 };
 use crate::metrics::DnMetrics;
 use crate::rpc::NamenodeRpc;
@@ -211,6 +211,26 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         Ok(self.beat(effects))
     }
 
+    /// Tell the NameNode that lease recovery finished at `new_length`.
+    pub fn commit_block_synchronization(
+        &mut self,
+        pool_id: &str,
+        block_id: u64,
+        generation: u64,
+        new_generation: u64,
+        new_length: u64,
+    ) -> Result<(), HdfsError> {
+        let request = encode_commit_block_synchronization(
+            &self.registration,
+            pool_id,
+            block_id,
+            generation,
+            new_generation,
+            new_length,
+        );
+        decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
+    }
+
     pub fn send_incremental(&mut self, events: &[BlockEvent]) -> Result<(), HdfsError> {
         if events.is_empty() {
             return Ok(());
@@ -366,6 +386,10 @@ mod tests {
                 "blockReport" => Ok(BlockReportResponseProto { cmd: None }.encode_to_vec()),
                 "blockReceivedAndDeleted" => Ok(
                     hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReceivedAndDeletedResponseProto {}
+                        .encode_to_vec(),
+                ),
+                "commitBlockSynchronization" => Ok(
+                    hdfs_proto::vendor::hadoop::hdfs::datanode::CommitBlockSynchronizationResponseProto {}
                         .encode_to_vec(),
                 ),
                 "sendHeartbeat" => Ok(HeartbeatResponseProto {

@@ -26,6 +26,8 @@ pub const RPC_VERSION: u8 = 9;
 pub const CLIENT_ID_LEN: usize = 16;
 /// `RpcConstants.CONNECTION_CONTEXT_CALL_ID`.
 pub const CONNECTION_CONTEXT_CALL_ID: i32 = -3;
+/// `RpcConstants.PING_CALL_ID`. A ping gets an empty success and no request body.
+pub const PING_CALL_ID: i32 = -4;
 /// `RpcConstants.INVALID_RETRY_COUNT`, sent with the connection context.
 pub const INVALID_RETRY_COUNT: i32 = -1;
 /// Largest RPC frame we will write or accept (16 MiB).
@@ -192,7 +194,7 @@ fn request_header(call_id: i32, client_id: &[u8], retry_count: i32) -> RpcReques
     }
 }
 
-fn write_delimited_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(crate) fn write_delimited_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     let mut value = len;
     loop {
@@ -209,7 +211,7 @@ fn write_delimited_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn write_frame(out: &mut impl Write, payload: &[u8]) -> Result<(), HdfsError> {
+pub(crate) fn write_frame(out: &mut impl Write, payload: &[u8]) -> Result<(), HdfsError> {
     let len = u32::try_from(payload.len())
         .map_err(|_| HdfsError::Protocol(format!("RPC frame is {} bytes", payload.len())))?;
     if payload.len() > MAX_RPC_FRAME {
@@ -223,7 +225,7 @@ fn write_frame(out: &mut impl Write, payload: &[u8]) -> Result<(), HdfsError> {
     Ok(())
 }
 
-fn read_frame(input: &mut impl Read) -> Result<Vec<u8>, HdfsError> {
+pub(crate) fn read_frame(input: &mut impl Read) -> Result<Vec<u8>, HdfsError> {
     let mut len_buf = [0u8; 4];
     input.read_exact(&mut len_buf).map_err(io_err)?;
     let len = i32::from_be_bytes(len_buf);
@@ -266,7 +268,7 @@ fn decode_success(call_id: i32, frame: &[u8]) -> Result<Vec<u8>, HdfsError> {
     Ok(body)
 }
 
-fn split_delimited(buf: &[u8]) -> Result<(Vec<u8>, usize), HdfsError> {
+pub(crate) fn split_delimited(buf: &[u8]) -> Result<(Vec<u8>, usize), HdfsError> {
     if buf.is_empty() {
         return Ok((Vec::new(), 0));
     }

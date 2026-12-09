@@ -77,6 +77,10 @@ impl<W: Write> PacketWriter<W> {
         self.offset = offset;
     }
 
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+
     /// One data packet with `syncBlock`, not the last packet of the block.
     ///
     /// This is the `hsync` packet: the DataNode must persist checksums for the

@@ -30,9 +30,47 @@ impl CommandHandler {
         match kind {
             datanode_command_proto::Type::BlockCommand => self.block_command(cmd, block_count),
             datanode_command_proto::Type::RegisterCommand => CommandEffect::Reregister,
-            other => CommandEffect::Noted {
-                action: other.as_str_name(),
+            datanode_command_proto::Type::BlockRecoveryCommand => self.recovery_command(cmd),
+            datanode_command_proto::Type::BalancerBandwidthCommand
+            | datanode_command_proto::Type::FinalizeCommand
+            | datanode_command_proto::Type::KeyUpdateCommand
+            | datanode_command_proto::Type::UnusedUpgradeCommand
+            | datanode_command_proto::Type::NullDatanodeCommand
+            | datanode_command_proto::Type::BlockIdCommand
+            | datanode_command_proto::Type::BlockEcReconstructionCommand => CommandEffect::Noted {
+                action: kind.as_str_name(),
             },
+        }
+    }
+
+    fn recovery_command(&self, cmd: &DatanodeCommandProto) -> CommandEffect {
+        let Some(recovery) = cmd.recovery_cmd.as_ref() else {
+            return CommandEffect::Noted {
+                action: "BlockRecoveryCommand",
+            };
+        };
+        let blocks = recovery
+            .blocks
+            .iter()
+            .filter_map(|block| {
+                let extended = &block.block.b;
+                if extended.block_id == 0 {
+                    return None;
+                }
+                Some(RecoveryRequest {
+                    block_id: extended.block_id,
+                    pool_id: extended.pool_id.clone(),
+                    generation: extended.generation_stamp,
+                    new_generation: block.new_gen_stamp,
+                })
+            })
+            .collect::<Vec<_>>();
+        if blocks.is_empty() {
+            CommandEffect::Noted {
+                action: "BlockRecoveryCommand",
+            }
+        } else {
+            CommandEffect::Recover { blocks }
         }
     }
 
@@ -83,5 +121,15 @@ pub enum CommandEffect {
     Invalidate { block_ids: Vec<u64> },
     Reregister,
     Shutdown,
+    Recover { blocks: Vec<RecoveryRequest> },
     Noted { action: &'static str },
+}
+
+/// One block from a NameNode `BlockRecoveryCommand`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryRequest {
+    pub block_id: u64,
+    pub pool_id: String,
+    pub generation: u64,
+    pub new_generation: u64,
 }

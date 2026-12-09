@@ -14,8 +14,10 @@
 //! 3.5 uses (`(id >> 16) & 0x1f` / `(id >> 8) & 0x1f` when the block-pool
 //! layout version is -57 or newer). A newer generation keeps its stamp in
 //! the meta filename (`blk_<id>_<new stamp>.meta`); the previous meta file
-//! this process wrote is removed so Java does not see two. `previous/` is
-//! left untouched, so this is not Hadoop's upgrade `-rollback`.
+//! this process wrote is removed so Java does not see two. Lease recovery
+//! may move an RBW replica this process wrote into `finalized` under the
+//! recovery stamp. A finalized block found at startup is not rewritten.
+//! `previous/` is left untouched, so this is not Hadoop's upgrade `-rollback`.
 //!
 //! Opening the volume takes an `fcntl` `F_SETLK` exclusive lock on
 //! `in_use.lock`, the same lock Java's `FileChannel.tryLock` uses, and holds
@@ -39,7 +41,7 @@ use hdfs_proto::HdfsError;
 
 use rustix::fs::{fcntl_lock, FlockOperation};
 
-use crate::checksum::{checksum_bytes, stored_checksums_match, ChecksumKind};
+use crate::checksum::{checksum_bytes, checksum_reader, stored_checksums_match, ChecksumKind};
 use crate::transfer::DEFAULT_BYTES_PER_CHECKSUM;
 
 /// `BlockMetadataHeader.VERSION` in Hadoop 3.5.
@@ -215,6 +217,115 @@ impl JavaVolume {
 
     pub fn note_generation(&self, block_id: u64, generation: u64) {
         self.lock().pending_generation.insert(block_id, generation);
+    }
+
+    /// Point an in-memory RBW replica at the meta file just written.
+    pub fn retarget_rbw(&self, block_id: u64, meta: PathBuf, generation: u64, length: u64) {
+        let mut inner = self.lock();
+        if let Some(slot) = inner
+            .replicas
+            .iter_mut()
+            .find(|replica| replica.block_id == block_id && replica.state == ReplicaState::Rbw)
+        {
+            slot.meta = meta;
+            slot.generation = generation;
+            slot.length = length;
+        }
+    }
+
+    /// Move an RBW replica to `finalized` at `new_generation`.
+    ///
+    /// The data bytes stay as they are when `new_length` is the file length.
+    /// A shorter recovery truncates this RBW file and rewrites its checksums.
+    /// A finalized replica found at startup is not modified.
+    pub fn recover_rbw(
+        &self,
+        block_id: u64,
+        new_generation: u64,
+        new_length: u64,
+    ) -> Result<StoredReplica, HdfsError> {
+        let replica = self.locate(block_id).ok_or_else(|| {
+            HdfsError::Protocol(format!("replica {block_id} is not on this datanode"))
+        })?;
+        if replica.state == ReplicaState::Finalized {
+            if replica.length == new_length && replica.generation == new_generation {
+                return Ok(replica);
+            }
+            return Err(HdfsError::Protocol(format!(
+                "refusing to rewrite finalized block {block_id}"
+            )));
+        }
+        if new_generation < replica.generation {
+            return Err(HdfsError::Protocol(format!(
+                "recovery stamp {new_generation} is older than {}",
+                replica.generation
+            )));
+        }
+        if new_length > replica.length {
+            return Err(HdfsError::Protocol(format!(
+                "recovery length {new_length} is past the {} bytes on disk",
+                replica.length
+            )));
+        }
+        if new_length < replica.length {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&replica.data)
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", replica.data.display())))?;
+            file.set_len(new_length)
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", replica.data.display())))?;
+            file.sync_all()
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", replica.data.display())))?;
+            rewrite_meta_checksums(&replica.meta, &replica.data)?;
+        }
+        self.note_generation(block_id, new_generation);
+        let data_dst = self.finalized_data(block_id)?;
+        let meta_dst = self.finalized_meta(block_id)?;
+        if data_dst.exists() || (meta_dst.exists() && meta_dst != replica.meta) {
+            return Err(HdfsError::Protocol(format!(
+                "refusing to rewrite {}",
+                data_dst.display()
+            )));
+        }
+        if let Some(parent) = data_dst.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                HdfsError::Protocol(format!("cannot create {}: {err}", parent.display()))
+            })?;
+        }
+        if replica.data != data_dst {
+            fs::rename(&replica.data, &data_dst).map_err(|err| {
+                HdfsError::Protocol(format!(
+                    "cannot move {} to {}: {err}",
+                    replica.data.display(),
+                    data_dst.display()
+                ))
+            })?;
+        }
+        if replica.meta != meta_dst {
+            if let Err(err) = fs::rename(&replica.meta, &meta_dst) {
+                let _ = fs::rename(&data_dst, &replica.data);
+                return Err(HdfsError::Protocol(format!(
+                    "cannot move {} to {}: {err}",
+                    replica.meta.display(),
+                    meta_dst.display()
+                )));
+            }
+        }
+        if let Some(rbw_dir) = replica.meta.parent() {
+            if rbw_dir != meta_dst.parent().unwrap_or(rbw_dir) {
+                delete_other_metas(rbw_dir, block_id, &meta_dst);
+            }
+        }
+        if let Some(dir) = meta_dst.parent() {
+            delete_other_metas(dir, block_id, &meta_dst);
+        }
+        {
+            let mut inner = self.lock();
+            inner.protected_ids.remove(&block_id);
+        }
+        self.note_finalized(block_id)?;
+        self.locate(block_id)
+            .ok_or_else(|| HdfsError::Protocol(format!("recovered replica {block_id} is missing")))
     }
 
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
@@ -465,6 +576,53 @@ impl JavaVolume {
 fn meta_generation(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     generation_from_meta_name(name)
+}
+
+fn delete_other_metas(dir: &Path, block_id: u64, keep: &Path) {
+    let prefix = format!("blk_{}_", block_id as i64);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.starts_with(&prefix) && name.ends_with(".meta") {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn rewrite_meta_checksums(meta: &Path, data: &Path) -> Result<(), HdfsError> {
+    let header = read_meta(meta)?;
+    let file = File::open(data)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", data.display())))?;
+    let crcs = checksum_reader(file, header.kind, header.bytes_per_checksum)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", data.display())))?;
+    let bytes = encode_meta(&MetaHeader {
+        version: header.version,
+        kind: header.kind,
+        bytes_per_checksum: header.bytes_per_checksum,
+        crcs,
+    })?;
+    let tmp = meta.with_extension("tmp");
+    {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+        out.write_all(&bytes)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+        out.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+    }
+    fs::rename(&tmp, meta).map_err(|err| HdfsError::Protocol(format!("{}: {err}", meta.display())))
 }
 
 fn remove_stale_meta(path: &Path, keep: &Path) {
