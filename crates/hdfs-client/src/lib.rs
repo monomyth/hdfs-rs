@@ -150,11 +150,11 @@ mod tests {
     #[test]
     fn roll_edits_calls_the_active_roll_rpc_and_prints_the_txid() {
         let mut standby = Seq::new(|method, _| {
-            assert_eq!(method, "getServiceStatus");
+            assert_eq!(method, "getHAServiceState");
             Ok(service_status(HaServiceStateProto::Standby))
         });
         let mut active = Seq::new(|method, request| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => {
                 let _request =
                     hdfs_proto::vendor::hadoop::hdfs::RollEditsRequestProto::decode(request)
@@ -189,10 +189,10 @@ mod tests {
             "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
         );
         assert!(report.warnings.is_empty());
-        assert_eq!(standby.calls, vec!["getServiceStatus".to_string()]);
+        assert_eq!(standby.calls, vec!["getHAServiceState".to_string()]);
         assert_eq!(
             active.calls,
-            vec!["getServiceStatus".to_string(), "rollEdits".to_string()]
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
         );
     }
 
@@ -213,11 +213,11 @@ mod tests {
 
         let mut blue = Seq::new(|_, _| Ok(roll_response(111)));
         let mut green_standby = Seq::new(|method, _| {
-            assert_eq!(method, "getServiceStatus");
+            assert_eq!(method, "getHAServiceState");
             Ok(service_status(HaServiceStateProto::Standby))
         });
         let mut green_active = Seq::new(|method, _| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => Ok(roll_response(9001)),
             other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
@@ -252,28 +252,64 @@ mod tests {
             "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
         );
         assert!(blue.calls.is_empty());
-        assert_eq!(green_standby.calls, vec!["getServiceStatus".to_string()]);
+        assert_eq!(green_standby.calls, vec!["getHAServiceState".to_string()]);
         assert_eq!(
             green_active.calls,
-            vec!["getServiceStatus".to_string(), "rollEdits".to_string()]
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
         );
     }
 
     #[test]
     fn roll_edits_refuses_when_no_nameservice_is_named() {
         let extra = two_nameservices();
-        for fs in ["file:///", "hdfs://other", "hdfs://green:8020"] {
-            let err = roll_edits_targets(fs, "", &extra).unwrap_err();
-            assert!(
-                err.to_string().contains("more than one nameservice"),
-                "{fs} {err}"
-            );
-        }
-        let mut one = extra;
+        let err = roll_edits_targets("file:///", "", &extra).unwrap_err();
+        assert!(err.to_string().contains("does not name"), "{err}");
+        let physical = roll_edits_targets("hdfs://other:8020", "", &extra).unwrap();
+        assert_eq!(physical[0].address, "other:8020");
+        assert!(physical[0].nameservice.is_empty());
+        let mut one = extra.clone();
         one.insert("dfs.nameservices".into(), "green".into());
-        let targets = roll_edits_targets("file:///", "", &one).unwrap();
-        assert_eq!(targets.len(), 2);
-        assert!(targets.iter().all(|target| target.nameservice == "green"));
+        let err = roll_edits_targets("file:///", "", &one).unwrap_err();
+        assert!(err.to_string().contains("does not name"), "{err}");
+        let targets = roll_edits_targets("hdfs://blue-nn:8020", "", &one).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].address, "blue-nn:8020");
+        assert!(targets[0].nameservice.is_empty());
+        assert_ne!(targets[0].address, "10.0.0.2:8020");
+    }
+
+    #[test]
+    fn roll_edits_rolls_a_standalone_namenode_when_ha_is_disabled() {
+        let mut nn = Seq::new(|method, _| match method {
+            "getHAServiceState" => Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                message: "HA for namenode is not enabled".into(),
+            }),
+            "rollEdits" => Ok(roll_response(5)),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn".into(),
+                nameservice: String::new(),
+                rpc: &mut nn,
+            }],
+        };
+        let report = roll_edits_report(&mut names).unwrap();
+        assert_eq!(
+            report.text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 5\n"
+        );
+        assert_eq!(
+            nn.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
     }
 
     #[test]
@@ -288,14 +324,14 @@ mod tests {
     #[test]
     fn roll_edits_fails_over_a_restarting_peer_and_rejects_a_missing_txid() {
         let mut restarting = Seq::new(|method, _| {
-            assert_eq!(method, "getServiceStatus");
+            assert_eq!(method, "getHAServiceState");
             Err(hdfs_proto::HdfsError::Remote {
                 class: "org.apache.hadoop.ipc.RetriableException".into(),
                 message: "Namenode is in startup mode".into(),
             })
         });
         let mut active = Seq::new(|method, _| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => Ok(roll_response(9001)),
             other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
@@ -324,19 +360,19 @@ mod tests {
             report.text,
             "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
         );
-        assert_eq!(restarting.calls, vec!["getServiceStatus".to_string()]);
+        assert_eq!(restarting.calls, vec!["getHAServiceState".to_string()]);
         assert_eq!(
             active.calls,
-            vec!["getServiceStatus".to_string(), "rollEdits".to_string()]
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
         );
 
         let mut lost = Seq::new(|method, _| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => Err(hdfs_proto::HdfsError::Protocol("connection reset".into())),
             other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
         let mut other = Seq::new(|method, _| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => Ok(roll_response(42)),
             other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
@@ -364,7 +400,7 @@ mod tests {
         assert!(!other.calls.iter().any(|call| call == "rollEdits"));
 
         let mut empty = Seq::new(|method, _| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => Ok(Vec::new()),
             other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
@@ -388,11 +424,14 @@ mod tests {
     #[test]
     fn roll_edits_succeeds_when_a_standby_probe_times_out() {
         let mut silent = Seq::new(|method, _| {
-            assert_eq!(method, "getServiceStatus");
-            Err(hdfs_proto::HdfsError::Protocol("timed out".into()))
+            assert_eq!(method, "getHAServiceState");
+            Err(hdfs_proto::HdfsError::from_io(&std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable (os error 11)",
+            )))
         });
         let mut active = Seq::new(|method, _| match method {
-            "getServiceStatus" => Ok(service_status(HaServiceStateProto::Active)),
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
             "rollEdits" => Ok(roll_response(77)),
             other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
@@ -429,22 +468,25 @@ mod tests {
             "{:?}",
             report.warnings
         );
-        assert_eq!(silent.calls, vec!["getServiceStatus".to_string()]);
+        assert_eq!(silent.calls, vec!["getHAServiceState".to_string()]);
         assert_eq!(
             active.calls,
-            vec!["getServiceStatus".to_string(), "rollEdits".to_string()]
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
         );
     }
 
     #[test]
     fn roll_edits_does_not_roll_when_nobody_is_active() {
         let mut nn1 = Seq::new(|method, _| {
-            assert_eq!(method, "getServiceStatus");
+            assert_eq!(method, "getHAServiceState");
             Ok(service_status(HaServiceStateProto::Standby))
         });
         let mut nn2 = Seq::new(|method, _| {
-            assert_eq!(method, "getServiceStatus");
-            Err(hdfs_proto::HdfsError::Protocol("timed out".into()))
+            assert_eq!(method, "getHAServiceState");
+            Err(hdfs_proto::HdfsError::from_io(&std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable (os error 11)",
+            )))
         });
         let client = "hdfs-rs";
         let mut names = Names {
@@ -473,10 +515,8 @@ mod tests {
     }
 
     fn service_status(state: HaServiceStateProto) -> Vec<u8> {
-        GetServiceStatusResponseProto {
+        hdfs_proto::vendor::hadoop::hdfs::HaServiceStateResponseProto {
             state: state as i32,
-            ready_to_become_active: None,
-            not_ready_reason: None,
         }
         .encode_to_vec()
     }

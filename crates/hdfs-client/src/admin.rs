@@ -1,13 +1,11 @@
 use std::collections::BTreeMap;
 
-use hdfs_proto::vendor::hadoop::common::{
-    GetServiceStatusRequestProto, GetServiceStatusResponseProto, HaServiceStateProto,
-};
+use hdfs_proto::vendor::hadoop::common::HaServiceStateProto;
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, DatanodeReportTypeProto, GetDatanodeReportRequestProto,
     GetDatanodeReportResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    RollEditsRequestProto, RollEditsResponseProto, SafeModeActionProto, SetSafeModeRequestProto,
-    SetSafeModeResponseProto,
+    HaServiceStateRequestProto, HaServiceStateResponseProto, RollEditsRequestProto,
+    RollEditsResponseProto, SafeModeActionProto, SetSafeModeRequestProto, SetSafeModeResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -132,6 +130,7 @@ pub fn roll_edits_report<R: Rpc>(names: &mut Names<'_, R>) -> Result<RollReport,
     let selected = names.nameservice;
     let mut warnings = Vec::new();
     let mut active = None;
+    let mut standalone = None;
     for index in 0..names.peers.len() {
         if !in_nameservice(&names.peers[index].nameservice, selected) {
             continue;
@@ -140,13 +139,14 @@ pub fn roll_edits_report<R: Rpc>(names: &mut Names<'_, R>) -> Result<RollReport,
         match ha_state(&mut names.peers[index]) {
             Ok(HaServiceStateProto::Active) if active.is_none() => active = Some(index),
             Ok(_) => {}
+            Err(err) if service_failed(&err) && standalone.is_none() => standalone = Some(index),
             Err(err) if silent_probe(&err) => {
                 warnings.push(format!("{id} did not answer; skipping a silent standby"))
             }
             Err(_) => {}
         }
     }
-    let Some(index) = active else {
+    let Some(index) = active.or(standalone) else {
         return Err(HdfsError::Protocol("no active namenode".into()));
     };
     let response: RollEditsResponseProto = call_peer(
@@ -169,8 +169,8 @@ pub fn roll_edits_report<R: Rpc>(names: &mut Names<'_, R>) -> Result<RollReport,
 }
 
 fn ha_state<R: Rpc>(peer: &mut Peer<R>) -> Result<HaServiceStateProto, HdfsError> {
-    let response: GetServiceStatusResponseProto =
-        call_peer(peer, "getServiceStatus", &GetServiceStatusRequestProto {})?;
+    let response: HaServiceStateResponseProto =
+        call_peer(peer, "getHAServiceState", &HaServiceStateRequestProto {})?;
     HaServiceStateProto::try_from(response.state)
         .map_err(|_| HdfsError::Protocol(format!("ha state {}", response.state)))
 }
@@ -185,16 +185,11 @@ where
 }
 
 fn silent_probe(err: &HdfsError) -> bool {
-    let HdfsError::Protocol(message) = err else {
-        return false;
-    };
-    let lower = message.to_ascii_lowercase();
-    lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("connection refused")
-        || lower.contains("connection reset")
-        || lower.contains("network is unreachable")
-        || lower.contains("no route to host")
+    matches!(err, HdfsError::Unanswered(_))
+}
+
+fn service_failed(err: &HdfsError) -> bool {
+    matches!(err, HdfsError::Remote { class, .. } if class.ends_with("ServiceFailedException"))
 }
 
 /// NameNodes `dfsadmin -rollEdits` may contact.
@@ -219,22 +214,28 @@ pub fn roll_edits_targets(
         .map(|value| csv(value))
         .unwrap_or_default();
     let named = named_nameservice(fs_default_fs, &services);
-    if services.len() > 1 && named.is_none() {
+    if let Some(nameservice) = named {
+        let targets = nameservice_targets(&nameservice, extra);
+        if targets.is_empty() {
+            return Err(HdfsError::InvalidArgument(format!(
+                "no namenode address for {nameservice}"
+            )));
+        }
+        return Ok(targets);
+    }
+    if let Some(authority) = hdfs_authority(fs_default_fs) {
+        return Ok(vec![RollTarget {
+            nameservice: String::new(),
+            namenode_id: String::new(),
+            address: with_port(&authority),
+        }]);
+    }
+    if !services.is_empty() {
         return Err(HdfsError::InvalidArgument(
-            "more than one nameservice is configured; set fs.defaultFS to hdfs://<nameservice>"
-                .into(),
+            "fs.defaultFS does not name the configured nameservice".into(),
         ));
     }
-    let Some(nameservice) = named.or_else(|| services.first().cloned()) else {
-        return single_namenode(fs_default_fs, namenode_rpc_address);
-    };
-    let targets = nameservice_targets(&nameservice, extra);
-    if targets.is_empty() {
-        return Err(HdfsError::InvalidArgument(format!(
-            "no namenode address for {nameservice}"
-        )));
-    }
-    Ok(targets)
+    single_namenode(fs_default_fs, namenode_rpc_address)
 }
 
 fn single_namenode(

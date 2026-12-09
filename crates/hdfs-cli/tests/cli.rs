@@ -1,15 +1,15 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hdfs_proto::vendor::hadoop::common::{
-    rpc_response_header_proto, GetServiceStatusResponseProto, HaServiceStateProto,
-    RpcResponseHeaderProto,
+    rpc_response_header_proto, HaServiceStateProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
 };
-use hdfs_proto::vendor::hadoop::hdfs::RollEditsResponseProto;
+use hdfs_proto::vendor::hadoop::hdfs::{HaServiceStateResponseProto, RollEditsResponseProto};
 use prost::Message;
 
 fn hdfs() -> Command {
@@ -134,9 +134,12 @@ fn roll_edits_exits_zero_when_a_standby_probe_times_out() {
     let active_addr = active.local_addr().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let active_calls = Arc::clone(&calls);
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let active_accepts = Arc::clone(&accepts);
     thread::spawn(move || accept_for(silent, Duration::from_secs(8), hang));
     thread::spawn(move || {
         accept_for(active, Duration::from_secs(8), move |stream| {
+            active_accepts.fetch_add(1, Ordering::SeqCst);
             serve_namenode(stream, HaServiceStateProto::Active, 77, &active_calls);
         });
     });
@@ -156,7 +159,15 @@ fn roll_edits_exits_zero_when_a_standby_probe_times_out() {
     assert!(err.contains("standby"), "{err}");
     assert!(out.contains("New segment starts at txid 77"), "{out}");
     let seen = calls.lock().unwrap().clone();
-    assert!(seen.contains(&"rollEdits".to_string()), "{seen:?}");
+    assert_eq!(accepts.load(Ordering::SeqCst), 1, "{seen:?}");
+    assert!(seen.contains(&"getHAServiceState".to_string()), "{seen:?}");
+    assert_eq!(
+        seen.iter()
+            .filter(|call| call.as_str() == "rollEdits")
+            .count(),
+        1,
+        "{seen:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -234,9 +245,16 @@ fn accept_for(listener: TcpListener, limit: Duration, mut handle: impl FnMut(Tcp
 }
 
 fn hang(mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = [0u8; 8];
-    let _ = stream.read(&mut buf);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    thread::sleep(Duration::from_secs(4));
 }
 
 fn serve_namenode(
@@ -257,34 +275,54 @@ fn serve_namenode(
         let text = String::from_utf8_lossy(&frame);
         let method = if text.contains("rollEdits") {
             "rollEdits"
-        } else if text.contains("getServiceStatus") {
-            "getServiceStatus"
+        } else if text.contains("getHAServiceState") {
+            "getHAServiceState"
         } else {
             "other"
         };
         calls.lock().unwrap().push(method.to_string());
+        let call_id = request_call_id(&frame);
         let body = if method == "rollEdits" {
             RollEditsResponseProto {
                 new_segment_tx_id: txid,
             }
             .encode_to_vec()
         } else {
-            GetServiceStatusResponseProto {
+            HaServiceStateResponseProto {
                 state: state as i32,
-                ready_to_become_active: None,
-                not_ready_reason: None,
             }
             .encode_to_vec()
         };
-        if stream.write_all(&success_frame(&body)).is_err() {
+        if stream.write_all(&success_frame(call_id, &body)).is_err() {
             return;
         }
     }
 }
 
-fn success_frame(message: &[u8]) -> Vec<u8> {
+fn request_call_id(frame: &[u8]) -> u32 {
+    let header = RpcRequestHeaderProto::decode(first_delimited(frame)).unwrap();
+    u32::try_from(header.call_id).unwrap_or(0)
+}
+
+fn first_delimited(buf: &[u8]) -> &[u8] {
+    let mut value = 0usize;
+    let mut index = 0;
+    let mut shift = 0;
+    loop {
+        let byte = buf[index];
+        value |= usize::from(byte & 0x7f) << shift;
+        index += 1;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    &buf[index..index + value]
+}
+
+fn success_frame(call_id: u32, message: &[u8]) -> Vec<u8> {
     let header = RpcResponseHeaderProto {
-        call_id: 0,
+        call_id,
         status: rpc_response_header_proto::RpcStatusProto::Success as i32,
         server_ipc_version_num: Some(9),
         exception_class_name: None,

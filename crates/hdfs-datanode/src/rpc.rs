@@ -117,6 +117,10 @@ impl<S: Read + Write> RpcClient<S> {
     pub fn into_inner(self) -> S {
         self.stream
     }
+
+    pub fn get_mut(&mut self) -> &mut S {
+        &mut self.stream
+    }
 }
 
 /// `NamenodeRpc` for in-memory tests and for [`RpcClient`].
@@ -295,7 +299,7 @@ fn read_varint(buf: &[u8]) -> Result<(u64, usize), HdfsError> {
 }
 
 fn io_err(err: std::io::Error) -> HdfsError {
-    HdfsError::Protocol(err.to_string())
+    HdfsError::from_io(&err)
 }
 
 fn encode_err(err: prost::EncodeError) -> HdfsError {

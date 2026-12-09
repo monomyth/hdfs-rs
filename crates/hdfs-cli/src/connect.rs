@@ -1,10 +1,11 @@
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use hdfs_client::{
-    BlockLoc, Blocks, DataNode, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL,
-    HA_PROTOCOL_VERSION,
+    BlockLoc, Blocks, DataNode, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
 };
 use hdfs_datanode::{
     client_read_block, client_write_block, NamenodeEndpoint, RpcClient, TransferNode,
@@ -146,13 +147,12 @@ pub(crate) fn dial_timeout(
     Ok(Wire { rpc })
 }
 
-/// HA probe and client roll use different protocols, so each opens when it
-/// is first called. A probe that does not answer stays on the HA socket.
+/// One ClientProtocol connection. `getHAServiceState` and `rollEdits` share it,
+/// so the roll is not resolved to a different address than the probe.
 pub(crate) struct NamenodeLink {
     address: String,
     user: String,
-    ha: Option<Wire<TcpStream>>,
-    client: Option<Wire<TcpStream>>,
+    rpc: Option<RpcClient<ProbeStream>>,
 }
 
 impl NamenodeLink {
@@ -160,45 +160,113 @@ impl NamenodeLink {
         Self {
             address,
             user,
-            ha: None,
-            client: None,
+            rpc: None,
         }
     }
 }
 
 impl Rpc for NamenodeLink {
     fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
-        if method == "getServiceStatus" {
-            if self.ha.is_none() {
-                self.ha = Some(
-                    dial_timeout(
-                        &self.address,
-                        &self.user,
-                        HA_PROTOCOL,
-                        HA_PROTOCOL_VERSION,
-                        PROBE_TIMEOUT,
-                        PROBE_TIMEOUT,
-                    )
-                    .map_err(|err| HdfsError::Protocol(err.to_string()))?,
-                );
-            }
-            return self.ha.as_mut().expect("ha probe").call(method, request);
+        if self.rpc.is_none() {
+            self.rpc = Some(connect_probe(&self.address, &self.user)?);
         }
-        if self.client.is_none() {
-            self.client = Some(
-                dial(
-                    &self.address,
-                    &self.user,
-                    CLIENT_PROTOCOL,
-                    CLIENT_PROTOCOL_VERSION,
-                )
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?,
-            );
+        let rpc = self.rpc.as_mut().expect("probe connection");
+        let result = rpc.call(method, request);
+        if method == "getHAServiceState" {
+            rpc.get_mut().relax_after_probe();
         }
-        self.client
-            .as_mut()
-            .expect("client roll")
-            .call(method, request)
+        result
+    }
+}
+
+fn connect_probe(address: &str, user: &str) -> Result<RpcClient<ProbeStream>, HdfsError> {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let socket = resolve_until(address, deadline)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(HdfsError::Unanswered("probe deadline".into()));
+    }
+    let stream =
+        TcpStream::connect_timeout(&socket, remaining).map_err(|err| HdfsError::from_io(&err))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|err| HdfsError::from_io(&err))?;
+    let bounded = ProbeStream {
+        stream,
+        deadline: Some(deadline),
+    };
+    RpcClient::handshake(
+        bounded,
+        user,
+        client_id(),
+        CLIENT_PROTOCOL,
+        CLIENT_PROTOCOL_VERSION,
+    )
+}
+
+fn resolve_until(address: &str, deadline: Instant) -> Result<std::net::SocketAddr, HdfsError> {
+    let owned = address.to_string();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let resolved = owned.to_socket_addrs().map(|mut addrs| addrs.next());
+        let _ = tx.send(resolved);
+    });
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        return Err(HdfsError::Unanswered("probe deadline".into()));
+    }
+    match rx.recv_timeout(wait) {
+        Ok(Ok(Some(addr))) => Ok(addr),
+        Ok(Ok(None)) => Err(HdfsError::Protocol(format!("{address} did not resolve"))),
+        Ok(Err(err)) => Err(HdfsError::from_io(&err)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(HdfsError::Unanswered("probe deadline".into())),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(HdfsError::Protocol("name resolution stopped".into()))
+        }
+    }
+}
+
+struct ProbeStream {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl ProbeStream {
+    fn relax_after_probe(&mut self) {
+        self.deadline = None;
+    }
+
+    fn timeout(&self) -> std::io::Result<Duration> {
+        let Some(deadline) = self.deadline else {
+            return Ok(Duration::from_secs(20));
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "probe deadline",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+impl Read for ProbeStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.timeout()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for ProbeStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.timeout()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
     }
 }
 
@@ -230,6 +298,58 @@ fn transfer_nodes(nodes: &[DataNode]) -> Vec<TransferNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn would_block_is_an_unanswered_probe() {
+        let err = std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Resource temporarily unavailable (os error 11)",
+        );
+        assert!(matches!(HdfsError::from_io(&err), HdfsError::Unanswered(_)));
+        let timed = std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out");
+        assert!(matches!(
+            HdfsError::from_io(&timed),
+            HdfsError::Unanswered(_)
+        ));
+    }
+
+    #[test]
+    fn probe_resolution_stays_inside_the_deadline() {
+        let started = Instant::now();
+        let err = resolve_until("127.0.0.1:1", Instant::now()).unwrap_err();
+        assert!(matches!(err, HdfsError::Unanswered(_)), "{err}");
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn probe_read_stops_when_bytes_trickle_past_the_deadline() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            for _ in 0..64 {
+                thread::sleep(Duration::from_millis(80));
+                if stream.write_all(&[1]).is_err() {
+                    break;
+                }
+            }
+        });
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut probe = ProbeStream {
+            stream,
+            deadline: Some(Instant::now() + Duration::from_millis(200)),
+        };
+        let started = Instant::now();
+        let mut buf = [0u8; 64];
+        let err = Read::read_exact(&mut probe, &mut buf).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "trickle held the probe for {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(HdfsError::from_io(&err), HdfsError::Unanswered(_)));
+    }
 
     #[test]
     fn one_reachable_namenode_is_enough() {
