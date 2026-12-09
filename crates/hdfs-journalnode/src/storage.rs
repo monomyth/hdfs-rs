@@ -259,14 +259,18 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
 fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
     let path = root.join("in_use.lock");
     let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
-    if let Ok(meta) = fs::metadata(&path) {
-        let key = (meta.dev(), meta.ino());
-        if open.contains(&key) {
-            return Err(HdfsError::Protocol(format!(
-                "{} is already open in this process",
-                path.display()
-            )));
+    match fs::metadata(&path) {
+        Ok(meta) => {
+            let key = (meta.dev(), meta.ino());
+            if open.contains(&key) {
+                return Err(HdfsError::Protocol(format!(
+                    "{} is already open in this process",
+                    path.display()
+                )));
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_err(&path, &err)),
     }
     let file = OpenOptions::new()
         .read(true)
@@ -277,7 +281,15 @@ fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
         .open(&path)
         .map_err(|err| io_err(&path, &err))?;
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
-    let meta = file.metadata().map_err(|err| io_err(&path, &err))?;
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            // A failed stat must not close this descriptor. If the inode is
+            // already locked, closing any descriptor for it drops F_SETLK.
+            std::mem::forget(file);
+            return Err(io_err(&path, &err));
+        }
+    };
     let key = (meta.dev(), meta.ino());
     if open.contains(&key) {
         // Opening this descriptor and then closing it would release the

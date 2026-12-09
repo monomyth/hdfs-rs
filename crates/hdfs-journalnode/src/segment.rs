@@ -742,6 +742,13 @@ fn read_op(
     }
     let txid = u64::from_be_bytes(txid_buf);
     if txid == 0 || txid > i64::MAX as u64 {
+        // A crash can leave the txid bytes as preallocation (0xff, or 0x00).
+        // An in-progress log keeps the validated prefix. A finalized log and
+        // any tail that is not padding stay errors.
+        let unwritten = txid_buf.iter().all(|byte| *byte == 0x00 || *byte == 0xff);
+        if allow_tail && unwritten && padding_tail(file, path)? {
+            return Ok(None);
+        }
         return Err(HdfsError::InvalidArgument(format!(
             "{} txid {txid} is outside Java's positive long range",
             path.display()
@@ -970,6 +977,39 @@ mod tests {
         let err = scan_segment(&path, false).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("max"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preallocated_txid_keeps_the_valid_prefix() {
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(in_progress_name(1));
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.extend(encode_marker(SegmentMarker::Start, 1));
+        let prefix = bytes.len() as u64;
+        bytes.push(0);
+        bytes.extend_from_slice(&12i32.to_be_bytes());
+        bytes.extend_from_slice(&[0xff; 8]);
+        bytes.extend_from_slice(&[0xff; 16]);
+        fs::write(&path, &bytes).unwrap();
+        let scan = scan_segment(&path, true).unwrap();
+        assert_eq!(scan.last_txid, Some(1));
+        assert_eq!(scan.valid_len, prefix);
+        assert!(scan_segment(&path, false).is_err());
+        let segment = OpenSegment::resume(&dir, 1, LAYOUT_VERSION).unwrap();
+        assert_eq!(segment.next_txid(), 2);
+        assert_eq!(fs::metadata(&path).unwrap().len(), prefix);
+        drop(segment);
+        let interior = dir.join("edits_0000000000000000001-0000000000000000001");
+        let mut corrupt = bytes[..prefix as usize].to_vec();
+        corrupt.push(0);
+        corrupt.extend_from_slice(&12i32.to_be_bytes());
+        corrupt.extend_from_slice(&[0xff; 8]);
+        corrupt.push(0x01);
+        fs::write(&interior, &corrupt).unwrap();
+        assert!(scan_segment(&interior, true).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }
