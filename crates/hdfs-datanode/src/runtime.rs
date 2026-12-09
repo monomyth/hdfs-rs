@@ -128,6 +128,7 @@ fn actor_loop(
                 let wake = replicas.register_actor(&addr);
                 let mut actor = BpServiceActor::new(endpoint.clone(), rpc, registration.clone());
                 actor.share_metrics(metrics.clone());
+                actor.guard_copied_uuid();
                 if let Some(identity) = replicas.storage().java_identity() {
                     actor.expect_java_volume(&identity);
                 }
@@ -162,6 +163,23 @@ fn actor_loop(
                     stats.block_pool_used = stats.dfs_used;
                     match actor.heartbeat(&stats, &[]) {
                         Ok(beat) => {
+                            if replicas.needs_adoption() && replicas.try_begin_adoption() {
+                                let (adoption, me) = actor.adoption_context();
+                                let worker = replicas.clone();
+                                let namenode = addr.clone();
+                                match thread::Builder::new().name("adopt".into()).spawn(move || {
+                                    let _done = crate::replica::AdoptionDone(&worker);
+                                    crate::nn_blocks::adopt_after_heartbeat(
+                                        &worker, &namenode, &adoption, &me,
+                                    );
+                                }) {
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        replicas.end_adoption();
+                                        warn!(%err, "adoption worker did not start");
+                                    }
+                                }
+                            }
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
                                 apply_recovery(&mut actor, &replicas, &beat.effects);

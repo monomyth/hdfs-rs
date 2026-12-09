@@ -1,18 +1,25 @@
 //! Block ids the NameNode itself knows.
 //!
 //! `DatanodeProtocol` has no lookup by block id. This walks `ClientProtocol`
-//! `getListing` (with locations) and `getBlockLocations`, and keeps the
-//! generation and length the NameNode returns. Another DataNode's bytes are
-//! read with `client_read_block`. The local sidecar CRC is not that proof.
+//! `getListing` (with locations) only for the untagged block ids the DataNode
+//! already has. It does not read replica bytes and does not keep the rest of
+//! the namespace. A peer compare, when one is needed, happens later, one
+//! block at a time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::MetadataExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+/// NameNode listing walks. Startup, which is before register, must stay at zero.
+pub static LISTING_WALKS: AtomicUsize = AtomicUsize::new(0);
+
 use hdfs_proto::vendor::hadoop::hdfs::{
-    hdfs_file_status_proto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+    hdfs_file_status_proto, DatanodeReportTypeProto, GetBlockLocationsRequestProto,
+    GetBlockLocationsResponseProto, GetDatanodeReportRequestProto, GetDatanodeReportResponseProto,
     GetListingRequestProto, GetListingResponseProto, HdfsFileStatusProto, LocatedBlockProto,
     LocatedBlocksProto,
 };
@@ -20,9 +27,17 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 use tracing::warn;
 
-use crate::data_xceiver::{client_read_block, TransferNode};
-use crate::replica::{NnBlock, PeerReplica};
+use crate::data_xceiver::{remote_matches_reader, TransferNode};
+use crate::replica::{open_read_nofollow, NativeAdoption, NnBlock, PeerReplica, ReplicaSet};
 use crate::rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN};
+
+/// One DataNode from `getDatanodeReport`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveNode {
+    pub uuid: String,
+    pub ip: String,
+    pub xfer_port: u32,
+}
 
 /// This DataNode, so its own address is not treated as another replica.
 pub struct SelfDataNode {
@@ -35,11 +50,29 @@ const CLIENT_PROTOCOL: &str = "org.apache.hadoop.hdfs.protocol.ClientProtocol";
 const CLIENT_PROTOCOL_VERSION: u64 = 1;
 const LISTING_LIMIT: u64 = 100_000;
 
-/// NameNode generation and length for every block id the namespace lists.
-/// A failed connection or a failed page returns an empty map: untagged
-/// replicas then stay hidden.
-pub fn namenode_block_index(addr: &str, me: &SelfDataNode) -> BTreeMap<u64, NnBlock> {
-    match connect(addr).and_then(|mut rpc| index_blocks(&mut rpc, me)) {
+/// Stop the adoption pass below this much available memory. The DataNode stays up.
+pub const ADOPTION_STOP_BELOW: u64 = 100 * 1024 * 1024;
+
+/// NameNode metadata for one wanted block. Peer addresses only; no block bytes.
+#[derive(Clone, Debug)]
+pub struct BlockSight {
+    pub pool: String,
+    pub generation: u64,
+    pub length: u64,
+    pub peers: Vec<TransferNode>,
+}
+
+/// Lookup only `wanted` block ids. Does not read replica bytes.
+pub fn lookup_candidates(
+    addr: &str,
+    me: &SelfDataNode,
+    wanted: &BTreeSet<u64>,
+) -> BTreeMap<u64, BlockSight> {
+    if wanted.is_empty() {
+        return BTreeMap::new();
+    }
+    LISTING_WALKS.fetch_add(1, Ordering::Relaxed);
+    match connect(addr).and_then(|mut rpc| index_blocks(&mut rpc, me, wanted)) {
         Ok(found) => found,
         Err(err) => {
             warn!(
@@ -55,86 +88,236 @@ pub fn namenode_block_index(addr: &str, me: &SelfDataNode) -> BTreeMap<u64, NnBl
 pub fn index_blocks(
     rpc: &mut impl NamenodeRpc,
     me: &SelfDataNode,
-) -> Result<BTreeMap<u64, NnBlock>, HdfsError> {
+    wanted: &BTreeSet<u64>,
+) -> Result<BTreeMap<u64, BlockSight>, HdfsError> {
+    if wanted.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let mut pending_dirs = vec!["/".to_string()];
-    let mut located = BTreeMap::new();
+    let mut found = BTreeMap::new();
     let mut seen = 0u64;
     while let Some(dir) = pending_dirs.pop() {
-        for status in list_dir(rpc, &dir)? {
-            seen = seen.saturating_add(1);
-            if seen > LISTING_LIMIT {
-                return Err(HdfsError::Protocol(
-                    "NameNode listing exceeded 100000 entries".into(),
-                ));
-            }
-            let child = child_path(&dir, &status.path);
-            match hdfs_file_status_proto::FileType::try_from(status.file_type) {
-                Ok(hdfs_file_status_proto::FileType::IsDir) => pending_dirs.push(child),
-                Ok(hdfs_file_status_proto::FileType::IsFile) => {
-                    record_file(rpc, &child, &status, &mut located)?;
-                }
-                Ok(hdfs_file_status_proto::FileType::IsSymlink) | Err(_) => {}
-            }
+        if found.len() == wanted.len() {
+            break;
         }
-    }
-    let mut found = BTreeMap::new();
-    for (block_id, item) in located {
-        found.insert(block_id, resolve_peer(me, block_id, item));
+        let mut start_after = Vec::new();
+        loop {
+            if found.len() == wanted.len() {
+                break;
+            }
+            let page = listing_page(rpc, &dir, &start_after)?;
+            let Some(page) = page else {
+                break;
+            };
+            if page.partial_listing.is_empty() {
+                break;
+            }
+            let next = page
+                .partial_listing
+                .last()
+                .map(|status| status.path.clone())
+                .unwrap_or_default();
+            if next == start_after {
+                break;
+            }
+            let remaining = page.remaining_entries;
+            for status in page.partial_listing {
+                seen = seen.saturating_add(1);
+                if seen > LISTING_LIMIT {
+                    return Err(HdfsError::Protocol(
+                        "NameNode listing exceeded 100000 entries".into(),
+                    ));
+                }
+                let child = child_path(&dir, &status.path);
+                match hdfs_file_status_proto::FileType::try_from(status.file_type) {
+                    Ok(hdfs_file_status_proto::FileType::IsDir) => pending_dirs.push(child),
+                    Ok(hdfs_file_status_proto::FileType::IsFile) => {
+                        record_file(rpc, &child, &status, me, wanted, &mut found)?;
+                    }
+                    Ok(hdfs_file_status_proto::FileType::IsSymlink) | Err(_) => {}
+                }
+                if found.len() == wanted.len() {
+                    break;
+                }
+            }
+            if remaining == 0 {
+                break;
+            }
+            start_after = next;
+        }
     }
     Ok(found)
 }
 
-struct Located {
-    pool: String,
-    generation: u64,
-    length: u64,
-    peers: Vec<TransferNode>,
-}
-
-fn resolve_peer(me: &SelfDataNode, block_id: u64, item: Located) -> NnBlock {
-    NnBlock {
-        generation: item.generation,
-        length: item.length,
-        peer: peer_listed_elsewhere(
-            me,
-            &item.pool,
-            block_id,
-            item.generation,
-            item.length,
-            &item.peers,
-        ),
+/// Available memory in bytes, from `MemAvailable` when the host exposes it.
+pub fn available_memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("MemAvailable:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return Some(kb.saturating_mul(1024));
     }
+    None
 }
 
-/// Read one other live replica with the data-transfer client.
+pub fn memory_low(available: Option<u64>) -> bool {
+    available.is_some_and(|bytes| bytes < ADOPTION_STOP_BELOW)
+}
+
+/// After the first heartbeat: adopt untagged sidecars only.
 ///
-/// An empty peer list is [`PeerReplica::None`]. A listed peer that cannot
-/// be read is [`PeerReplica::Unreadable`]. The bytes are that replica's
-/// block, not this DataNode's sidecar checksum.
-pub fn peer_bytes(
+/// A low-memory reading stops this pass and leaves the DataNode registered.
+pub fn adopt_after_heartbeat(
+    replicas: &ReplicaSet,
+    namenode: &str,
+    adoption: &NativeAdoption,
+    me: &SelfDataNode,
+) {
+    adopt_pass(replicas, namenode, adoption, me, available_memory_bytes);
+}
+
+pub fn adopt_pass<F>(
+    replicas: &ReplicaSet,
+    namenode: &str,
+    adoption: &NativeAdoption,
+    me: &SelfDataNode,
+    mut memory: F,
+) -> usize
+where
+    F: FnMut() -> Option<u64>,
+{
+    let wanted = replicas.adoption_ids();
+    if wanted.is_empty() {
+        return 0;
+    }
+    if memory_low(memory()) {
+        warn!(
+            "stopping native adoption; available memory is under 100 MB; datanode stays registered"
+        );
+        return 0;
+    }
+    let sights = lookup_candidates(namenode, me, &wanted);
+    adopt_known(replicas, adoption, &sights, memory)
+}
+
+pub fn adopt_known<F>(
+    replicas: &ReplicaSet,
+    adoption: &NativeAdoption,
+    sights: &BTreeMap<u64, BlockSight>,
+    mut memory: F,
+) -> usize
+where
+    F: FnMut() -> Option<u64>,
+{
+    let mut adopted = 0usize;
+    for block_id in replicas.adoption_ids() {
+        if memory_low(memory()) {
+            warn!(
+                block_id,
+                "stopping native adoption; available memory is under 100 MB; datanode stays registered"
+            );
+            break;
+        }
+        let Some(sight) = sights.get(&block_id) else {
+            continue;
+        };
+        let Some(data) = replicas.adoption_data(block_id, sight.generation, sight.length) else {
+            continue;
+        };
+        let peer = if sight.peers.is_empty() {
+            PeerReplica::None
+        } else {
+            confirm_one(
+                &data,
+                &sight.pool,
+                block_id,
+                sight.generation,
+                sight.length,
+                &sight.peers,
+            )
+        };
+        let mut one = BTreeMap::new();
+        one.insert(
+            block_id,
+            NnBlock {
+                generation: sight.generation,
+                length: sight.length,
+                peer,
+            },
+        );
+        if replicas.adopt_one(adoption, block_id, &mut one) {
+            adopted += 1;
+        }
+        drop(one);
+    }
+    adopted
+}
+
+fn confirm_one(
+    data: &std::path::Path,
     pool: &str,
     block_id: u64,
     generation: u64,
     length: u64,
     peers: &[TransferNode],
 ) -> PeerReplica {
-    if peers.is_empty() {
-        return PeerReplica::None;
-    }
+    let Ok(mut file) = open_read_nofollow(data) else {
+        return PeerReplica::Unreadable;
+    };
+    let Some(data_ino) = file.metadata().ok().map(|meta| meta.ino()) else {
+        return PeerReplica::Unreadable;
+    };
+    let Some(meta_ino) = std::fs::symlink_metadata(data.with_extension("chk"))
+        .ok()
+        .map(|meta| meta.ino())
+    else {
+        return PeerReplica::Unreadable;
+    };
     for peer in peers {
-        if let Ok(bytes) = client_read_block(
-            "hdfs-rs",
-            pool,
-            block_id,
-            generation,
-            std::slice::from_ref(peer),
-            0,
-            length,
-        ) {
-            return PeerReplica::Bytes(bytes);
+        match remote_matches_reader(&mut file, pool, block_id, generation, length, peer) {
+            Ok(true) => {
+                return PeerReplica::Matches { data_ino, meta_ino };
+            }
+            Ok(false) => return PeerReplica::Differs,
+            Err(err) => {
+                warn!(block_id, %err, "could not read another replica");
+            }
+        }
+        if file.rewind().is_err() {
+            return PeerReplica::Unreadable;
         }
     }
     PeerReplica::Unreadable
+}
+
+pub fn uuid_conflict(uuid: &str, ip: &str, port: u32, live: &[LiveNode]) -> Option<LiveNode> {
+    if uuid.is_empty() {
+        return None;
+    }
+    live.iter()
+        .find(|node| node.uuid == uuid && (node.ip != ip || node.xfer_port != port))
+        .cloned()
+}
+
+pub fn fetch_live_nodes(addr: &str) -> Result<Vec<LiveNode>, HdfsError> {
+    let mut rpc = connect(addr)?;
+    let request = GetDatanodeReportRequestProto {
+        r#type: DatanodeReportTypeProto::Live as i32,
+    };
+    let bytes = rpc.call("getDatanodeReport", &request.encode_to_vec())?;
+    let response = GetDatanodeReportResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(response
+        .di
+        .into_iter()
+        .map(|info| LiveNode {
+            uuid: info.id.datanode_uuid,
+            ip: info.id.ip_addr,
+            xfer_port: info.id.xfer_port,
+        })
+        .collect())
 }
 
 fn connect(addr: &str) -> Result<RpcClient<TcpStream>, HdfsError> {
@@ -168,50 +351,32 @@ fn client_id() -> [u8; CLIENT_ID_LEN] {
     id
 }
 
-fn list_dir(rpc: &mut impl NamenodeRpc, path: &str) -> Result<Vec<HdfsFileStatusProto>, HdfsError> {
-    let mut start_after = Vec::new();
-    let mut entries = Vec::new();
-    loop {
-        let request = GetListingRequestProto {
-            src: path.to_string(),
-            start_after: start_after.clone(),
-            need_location: true,
-        };
-        let bytes = rpc.call("getListing", &request.encode_to_vec())?;
-        let response = GetListingResponseProto::decode(bytes.as_slice())
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        let Some(page) = response.dir_list else {
-            break;
-        };
-        if page.partial_listing.is_empty() {
-            break;
-        }
-        let next = page
-            .partial_listing
-            .last()
-            .map(|status| status.path.clone())
-            .unwrap_or_default();
-        if next == start_after {
-            break;
-        }
-        let remaining = page.remaining_entries;
-        entries.extend(page.partial_listing);
-        if remaining == 0 {
-            break;
-        }
-        start_after = next;
-    }
-    Ok(entries)
+fn listing_page(
+    rpc: &mut impl NamenodeRpc,
+    path: &str,
+    start_after: &[u8],
+) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::DirectoryListingProto>, HdfsError> {
+    let request = GetListingRequestProto {
+        src: path.to_string(),
+        start_after: start_after.to_vec(),
+        need_location: true,
+    };
+    let bytes = rpc.call("getListing", &request.encode_to_vec())?;
+    let response = GetListingResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(response.dir_list)
 }
 
 fn record_file(
     rpc: &mut impl NamenodeRpc,
     path: &str,
     status: &HdfsFileStatusProto,
-    found: &mut BTreeMap<u64, Located>,
+    me: &SelfDataNode,
+    wanted: &BTreeSet<u64>,
+    found: &mut BTreeMap<u64, BlockSight>,
 ) -> Result<(), HdfsError> {
     if let Some(locations) = &status.locations {
-        record_located(locations, found);
+        record_located(locations, me, wanted, found);
         return Ok(());
     }
     if status.length == 0 {
@@ -226,25 +391,35 @@ fn record_file(
     let response = GetBlockLocationsResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     if let Some(locations) = response.locations {
-        record_located(&locations, found);
+        record_located(&locations, me, wanted, found);
     }
     Ok(())
 }
 
-fn record_located(locations: &LocatedBlocksProto, found: &mut BTreeMap<u64, Located>) {
+fn record_located(
+    locations: &LocatedBlocksProto,
+    me: &SelfDataNode,
+    wanted: &BTreeSet<u64>,
+    found: &mut BTreeMap<u64, BlockSight>,
+) {
     for block in &locations.blocks {
-        record_block(block, found);
+        record_block(block, me, wanted, found);
     }
     if let Some(block) = &locations.last_block {
-        record_block(block, found);
+        record_block(block, me, wanted, found);
     }
 }
 
-fn record_block(block: &LocatedBlockProto, found: &mut BTreeMap<u64, Located>) {
-    if block.b.block_id == 0 {
+fn record_block(
+    block: &LocatedBlockProto,
+    me: &SelfDataNode,
+    wanted: &BTreeSet<u64>,
+    found: &mut BTreeMap<u64, BlockSight>,
+) {
+    if block.b.block_id == 0 || !wanted.contains(&block.b.block_id) {
         return;
     }
-    let peers = block
+    let locations = block
         .locs
         .iter()
         .map(|info| TransferNode {
@@ -255,10 +430,11 @@ fn record_block(block: &LocatedBlockProto, found: &mut BTreeMap<u64, Located>) {
             info_port: info.id.info_port,
             ipc_port: info.id.ipc_port,
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let peers = peers_elsewhere(me, &locations);
     found.insert(
         block.b.block_id,
-        Located {
+        BlockSight {
             pool: block.b.pool_id.clone(),
             generation: block.b.generation_stamp,
             length: block.b.num_bytes.unwrap_or(0),
@@ -278,24 +454,15 @@ fn is_self(me: &SelfDataNode, id: &hdfs_proto::vendor::hadoop::hdfs::DatanodeIdP
     !me.uuid.is_empty() && id.datanode_uuid == me.uuid
 }
 
-/// Drop this process's own address, then read any location that remains.
+/// Locations whose transfer address is not this DataNode.
 ///
-/// A UUID match is not enough to drop a location whose transfer address
-/// differs. An empty location list is [`PeerReplica::None`].
-pub fn peer_listed_elsewhere(
-    me: &SelfDataNode,
-    pool: &str,
-    block_id: u64,
-    generation: u64,
-    length: u64,
-    locations: &[TransferNode],
-) -> PeerReplica {
-    let peers = locations
+/// A copied UUID at a different address is kept. This does not read bytes.
+pub fn peers_elsewhere(me: &SelfDataNode, locations: &[TransferNode]) -> Vec<TransferNode> {
+    locations
         .iter()
         .filter(|node| !is_self(me, &datanode_id(node)))
         .cloned()
-        .collect::<Vec<_>>();
-    peer_bytes(pool, block_id, generation, length, &peers)
+        .collect()
 }
 
 fn datanode_id(node: &TransferNode) -> hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto {
@@ -366,24 +533,32 @@ mod tests {
             xfer_port: 9866,
             uuid: "dn".into(),
         };
-        let found = index_blocks(&mut rpc, &me).unwrap();
+        let before =
+            crate::data_xceiver::PEER_CONTENT_READS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut wanted = BTreeSet::new();
+        wanted.insert(1_073_742_032);
+        wanted.insert(1_073_742_510);
+        wanted.insert(99);
+        let found = index_blocks(&mut rpc, &me, &wanted).unwrap();
         assert_eq!(
-            found.get(&1_073_742_032),
-            Some(&NnBlock {
-                generation: 1_796_284_080,
-                length: 12,
-                peer: PeerReplica::None,
-            })
+            found.get(&1_073_742_032).map(|sight| sight.generation),
+            Some(1_796_284_080)
         );
         assert_eq!(
-            found.get(&1_073_742_510),
-            Some(&NnBlock {
-                generation: 4,
-                length: 11,
-                peer: PeerReplica::None,
-            })
+            found.get(&1_073_742_032).map(|sight| sight.length),
+            Some(12)
         );
+        assert!(found.get(&1_073_742_032).unwrap().peers.is_empty());
+        assert_eq!(
+            found.get(&1_073_742_510).map(|sight| sight.length),
+            Some(11)
+        );
+        assert!(!found.contains_key(&99));
         assert!(rpc.calls.contains(&"getBlockLocations".to_string()));
+        assert_eq!(
+            crate::data_xceiver::PEER_CONTENT_READS.load(std::sync::atomic::Ordering::Relaxed),
+            before
+        );
     }
 
     #[test]
@@ -401,14 +576,8 @@ mod tests {
             info_port: 0,
             ipc_port: 0,
         };
-        assert_eq!(
-            peer_listed_elsewhere(&me, "BP", 1_073_742_032, 1, 0, &[here]),
-            PeerReplica::None
-        );
-        assert_eq!(
-            peer_listed_elsewhere(&me, "BP", 1_073_742_510, 1, 0, &[]),
-            PeerReplica::None
-        );
+        assert!(peers_elsewhere(&me, &[here]).is_empty());
+        assert!(peers_elsewhere(&me, &[]).is_empty());
     }
 
     fn listing(partial_listing: Vec<HdfsFileStatusProto>) -> Vec<u8> {

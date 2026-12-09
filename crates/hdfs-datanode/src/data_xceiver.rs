@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use std::os::unix::fs::FileExt;
@@ -33,6 +34,15 @@ use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
 use crate::replica::{self, ReplicaSet, Sidecar};
 use crate::transfer::{PacketReader, PacketWriter, DEFAULT_PACKET_DATA};
+
+/// Window for comparing a peer replica with the local file.
+pub const COMPARE_CHUNK: usize = 64 * 1024;
+
+/// Times adoption has read another replica's bytes. Startup must stay at zero.
+pub static PEER_CONTENT_READS: AtomicUsize = AtomicUsize::new(0);
+
+static PEER_READ_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+static PEER_READ_MAX_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 const STAGE_APPEND: i32 = 0;
 const STAGE_APPEND_RECOVERY: i32 = 1;
@@ -1042,19 +1052,141 @@ fn expect_success(stream: &mut impl Read, block_id: u64) -> Result<(), HdfsError
     Ok(())
 }
 
-pub fn client_read_block(
+/// Compare `local` with one peer in [`COMPARE_CHUNK`] windows.
+///
+/// One packet is held at a time and dropped before the next packet is read.
+/// The block is not assembled.
+pub fn remote_matches_reader(
+    local: &mut impl Read,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    length: u64,
+    peer: &TransferNode,
+) -> Result<bool, HdfsError> {
+    let _guard = PeerReadGuard::enter();
+    let mut stream = connect_transfer(peer)?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_READ_BLOCK]).map_err(transfer_io)?;
+    let op = read_block_op("hdfs-rs", pool_id, block_id, generation, length);
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
+    let resp = BlockOpResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if resp.status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "read block {block_id} status {}",
+            resp.status
+        )));
+    }
+    let info = resp.read_op_checksum_info.ok_or_else(|| {
+        HdfsError::Protocol(format!("read block {block_id} omitted checksum info"))
+    })?;
+    let kind = kind_of(info.checksum.r#type);
+    let bpc = info.checksum.bytes_per_checksum.max(1);
+    let packets = PacketReader::new(&mut stream, kind, bpc).map_err(transfer_io)?;
+    let mut remote = PacketStream {
+        packets,
+        current: Vec::new(),
+        at: 0,
+        done: false,
+    };
+    readers_match(local, &mut remote, length).map_err(transfer_io)
+}
+
+/// Byte-for-byte compare using two fixed [`COMPARE_CHUNK`] windows.
+pub fn readers_match(left: &mut impl Read, right: &mut impl Read, len: u64) -> io::Result<bool> {
+    let mut local_buf = [0u8; COMPARE_CHUNK];
+    let mut remote_buf = [0u8; COMPARE_CHUNK];
+    let mut compared = 0u64;
+    while compared < len {
+        let want =
+            usize::try_from((len - compared).min(COMPARE_CHUNK as u64)).unwrap_or(COMPARE_CHUNK);
+        left.read_exact(&mut local_buf[..want])?;
+        right.read_exact(&mut remote_buf[..want])?;
+        if local_buf[..want] != remote_buf[..want] {
+            return Ok(false);
+        }
+        compared = compared.saturating_add(want as u64);
+    }
+    Ok(true)
+}
+
+struct PeerReadGuard;
+
+impl PeerReadGuard {
+    fn enter() -> Self {
+        PEER_CONTENT_READS.fetch_add(1, Ordering::Relaxed);
+        let now = PEER_READ_IN_FLIGHT
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        PEER_READ_MAX_IN_FLIGHT.fetch_max(now, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for PeerReadGuard {
+    fn drop(&mut self) {
+        PEER_READ_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct PacketStream<R> {
+    packets: PacketReader<R>,
+    current: Vec<u8>,
+    at: usize,
+    done: bool,
+}
+
+impl<R: Read> Read for PacketStream<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at >= self.current.len() {
+            if self.done {
+                return Ok(0);
+            }
+            match self.packets.read_packet()? {
+                Some(packet) if packet.data.is_empty() => {
+                    if packet.last_in_block {
+                        self.done = true;
+                        self.current = Vec::new();
+                        self.at = 0;
+                        return Ok(0);
+                    }
+                    continue;
+                }
+                Some(packet) => {
+                    self.current = packet.data;
+                    self.at = 0;
+                }
+                None => {
+                    self.done = true;
+                    self.current = Vec::new();
+                    self.at = 0;
+                    return Ok(0);
+                }
+            }
+        }
+        let n = buf.len().min(self.current.len() - self.at);
+        buf[..n].copy_from_slice(&self.current[self.at..self.at + n]);
+        self.at += n;
+        if self.at >= self.current.len() {
+            self.current = Vec::new();
+            self.at = 0;
+        }
+        Ok(n)
+    }
+}
+
+fn read_block_op(
     client_name: &str,
     pool_id: &str,
     block_id: u64,
     generation: u64,
-    nodes: &[TransferNode],
-    offset: u64,
     length: u64,
-) -> Result<Vec<u8>, HdfsError> {
-    if nodes.is_empty() {
-        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
-    }
-    let op = OpReadBlockProto {
+) -> OpReadBlockProto {
+    OpReadBlockProto {
         header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
             base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
                 block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
@@ -1068,10 +1200,31 @@ pub fn client_read_block(
             },
             client_name: client_name.to_string(),
         },
-        offset,
+        offset: 0,
         len: length,
         send_checksums: Some(true),
         caching_strategy: None,
+    }
+}
+
+pub fn client_read_block(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    nodes: &[TransferNode],
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    let _guard = PeerReadGuard::enter();
+    let op = read_block_op(client_name, pool_id, block_id, generation, length);
+    let op = OpReadBlockProto {
+        offset,
+        len: length,
+        ..op
     };
     let mut stream = connect_transfer(&nodes[0])?;
     stream
@@ -1270,6 +1423,36 @@ mod tests {
         assert!(replicas.storage().block_file(9).unwrap().is_file());
         assert_eq!(replicas.finalized().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chunked_compare_stays_under_the_board_budget() {
+        assert_eq!(COMPARE_CHUNK, 64 * 1024);
+        let bytes = vec![7u8; 8 * 1024 * 1024];
+        let before = rss_bytes();
+        assert!(readers_match(&mut &bytes[..], &mut &bytes[..], bytes.len() as u64).unwrap());
+        let after = rss_bytes();
+        let growth = after.saturating_sub(before);
+        assert!(
+            growth < 80 * 1024 * 1024,
+            "compare grew resident memory by {growth} bytes"
+        );
+        assert!(
+            growth < 4 * 1024 * 1024,
+            "compare held the block: resident memory grew by {growth} bytes"
+        );
+    }
+
+    fn rss_bytes() -> u64 {
+        let text = std::fs::read_to_string("/proc/self/status").unwrap();
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("VmRSS:") else {
+                continue;
+            };
+            let kb: u64 = rest.split_whitespace().next().unwrap().parse().unwrap();
+            return kb.saturating_mul(1024);
+        }
+        0
     }
 
     #[test]

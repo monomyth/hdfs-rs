@@ -169,6 +169,12 @@ impl BlockStorage {
         }
     }
 
+    pub fn index_java_replica(&self, replica: StoredReplica) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.index_linked(replica);
+        }
+    }
+
     pub fn forget(&self, block_id: u64) {
         if let Layout::Java(volume) = &self.layout {
             volume.forget(block_id);
