@@ -1612,7 +1612,7 @@ mod tests {
     use crate::java_layout::ReplicaState;
     use crate::messages::Registration;
     use crate::metrics::DnMetrics;
-    use crate::nn_blocks::peer_bytes;
+    use crate::nn_blocks::{peer_bytes, peer_listed_elsewhere, SelfDataNode};
     use crate::storage::BlockStorage;
 
     /// Same startup `runtime::serve` uses: prepare the data directory, then
@@ -2343,6 +2343,71 @@ mod tests {
         started.note_block_report_sent();
         assert!(started.invalidate(3));
         assert!(!dir.join("blocks").join("3").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copied_dnid_does_not_hide_the_live_replica() {
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let mut remote = serve_block(1_073_742_825, 1001, pool, b"BBBB");
+        remote.uuid = "copied-from-43".into();
+        let me = SelfDataNode {
+            ip: "192.168.1.42".into(),
+            xfer_port: 9866,
+            uuid: "copied-from-43".into(),
+        };
+        let peer = peer_listed_elsewhere(&me, pool, 1_073_742_825, 1001, 4, &[remote]);
+        assert_eq!(peer, super::PeerReplica::Bytes(b"BBBB".to_vec()));
+
+        let dir = scratch("copied-dnid");
+        write_native(&dir, "blocks", 1_073_742_826, 1, b"tagged", pool);
+        let data = dir.join("blocks").join("1073741825");
+        fs_create(&data, b"AAAA");
+        let crcs = checksum_bytes(ChecksumKind::Crc32, 512, b"AAAA");
+        let meta = dir.join("blocks").join("1073741825.chk");
+        write_sidecar(
+            &meta,
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32,
+                bpc: 512,
+                len: 4,
+                crcs,
+                block_pool_id: String::new(),
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&meta).unwrap();
+        std::fs::write(
+            &meta,
+            text.lines()
+                .filter(|line| !line.starts_with("pool="))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let sidecar_before = std::fs::read(&meta).unwrap();
+        let started = start_datanode(&dir);
+        let mut known = BTreeMap::new();
+        known.insert(
+            1_073_742_825,
+            super::NnBlock {
+                generation: 1001,
+                length: 4,
+                peer,
+            },
+        );
+        assert_eq!(
+            started.adopt_native_pool(&volume_adoption(pool), &mut known),
+            0
+        );
+        assert_eq!(std::fs::read(&data).unwrap(), b"AAAA");
+        assert_eq!(std::fs::read(&meta).unwrap(), sidecar_before);
+        assert!(started
+            .namenode_block_report()
+            .iter()
+            .all(|block| block.block_id != 1_073_742_825));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

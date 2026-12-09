@@ -71,7 +71,7 @@ pub fn index_blocks(
             match hdfs_file_status_proto::FileType::try_from(status.file_type) {
                 Ok(hdfs_file_status_proto::FileType::IsDir) => pending_dirs.push(child),
                 Ok(hdfs_file_status_proto::FileType::IsFile) => {
-                    record_file(rpc, &child, &status, me, &mut located)?;
+                    record_file(rpc, &child, &status, &mut located)?;
                 }
                 Ok(hdfs_file_status_proto::FileType::IsSymlink) | Err(_) => {}
             }
@@ -79,7 +79,7 @@ pub fn index_blocks(
     }
     let mut found = BTreeMap::new();
     for (block_id, item) in located {
-        found.insert(block_id, resolve_peer(block_id, item));
+        found.insert(block_id, resolve_peer(me, block_id, item));
     }
     Ok(found)
 }
@@ -91,22 +91,18 @@ struct Located {
     peers: Vec<TransferNode>,
 }
 
-fn resolve_peer(block_id: u64, item: Located) -> NnBlock {
-    let peer = if item.peers.is_empty() {
-        PeerReplica::None
-    } else {
-        peer_bytes(
+fn resolve_peer(me: &SelfDataNode, block_id: u64, item: Located) -> NnBlock {
+    NnBlock {
+        generation: item.generation,
+        length: item.length,
+        peer: peer_listed_elsewhere(
+            me,
             &item.pool,
             block_id,
             item.generation,
             item.length,
             &item.peers,
-        )
-    };
-    NnBlock {
-        generation: item.generation,
-        length: item.length,
-        peer,
+        ),
     }
 }
 
@@ -212,11 +208,10 @@ fn record_file(
     rpc: &mut impl NamenodeRpc,
     path: &str,
     status: &HdfsFileStatusProto,
-    me: &SelfDataNode,
     found: &mut BTreeMap<u64, Located>,
 ) -> Result<(), HdfsError> {
     if let Some(locations) = &status.locations {
-        record_located(locations, me, found);
+        record_located(locations, found);
         return Ok(());
     }
     if status.length == 0 {
@@ -231,32 +226,27 @@ fn record_file(
     let response = GetBlockLocationsResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     if let Some(locations) = response.locations {
-        record_located(&locations, me, found);
+        record_located(&locations, found);
     }
     Ok(())
 }
 
-fn record_located(
-    locations: &LocatedBlocksProto,
-    me: &SelfDataNode,
-    found: &mut BTreeMap<u64, Located>,
-) {
+fn record_located(locations: &LocatedBlocksProto, found: &mut BTreeMap<u64, Located>) {
     for block in &locations.blocks {
-        record_block(block, me, found);
+        record_block(block, found);
     }
     if let Some(block) = &locations.last_block {
-        record_block(block, me, found);
+        record_block(block, found);
     }
 }
 
-fn record_block(block: &LocatedBlockProto, me: &SelfDataNode, found: &mut BTreeMap<u64, Located>) {
+fn record_block(block: &LocatedBlockProto, found: &mut BTreeMap<u64, Located>) {
     if block.b.block_id == 0 {
         return;
     }
     let peers = block
         .locs
         .iter()
-        .filter(|info| !is_self(me, &info.id))
         .map(|info| TransferNode {
             ip: info.id.ip_addr.clone(),
             host: info.id.host_name.clone(),
@@ -278,10 +268,46 @@ fn record_block(block: &LocatedBlockProto, me: &SelfDataNode, found: &mut BTreeM
 }
 
 fn is_self(me: &SelfDataNode, id: &hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto) -> bool {
-    if !me.uuid.is_empty() && id.datanode_uuid == me.uuid {
-        return true;
+    let me_has_address = !me.ip.is_empty();
+    let id_has_address = !id.ip_addr.is_empty();
+    if me_has_address && id_has_address {
+        // A copied dnid repeats the live node's UUID at another address.
+        // The address is what decides whether this location is us.
+        return id.ip_addr == me.ip && id.xfer_port == me.xfer_port;
     }
-    !me.ip.is_empty() && id.ip_addr == me.ip && id.xfer_port == me.xfer_port
+    !me.uuid.is_empty() && id.datanode_uuid == me.uuid
+}
+
+/// Drop this process's own address, then read any location that remains.
+///
+/// A UUID match is not enough to drop a location whose transfer address
+/// differs. An empty location list is [`PeerReplica::None`].
+pub fn peer_listed_elsewhere(
+    me: &SelfDataNode,
+    pool: &str,
+    block_id: u64,
+    generation: u64,
+    length: u64,
+    locations: &[TransferNode],
+) -> PeerReplica {
+    let peers = locations
+        .iter()
+        .filter(|node| !is_self(me, &datanode_id(node)))
+        .cloned()
+        .collect::<Vec<_>>();
+    peer_bytes(pool, block_id, generation, length, &peers)
+}
+
+fn datanode_id(node: &TransferNode) -> hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto {
+    hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto {
+        ip_addr: node.ip.clone(),
+        host_name: node.host.clone(),
+        datanode_uuid: node.uuid.clone(),
+        xfer_port: node.xfer_port,
+        info_port: node.info_port,
+        ipc_port: node.ipc_port,
+        info_secure_port: None,
+    }
 }
 
 fn child_path(parent: &str, name: &[u8]) -> String {
@@ -358,6 +384,31 @@ mod tests {
             })
         );
         assert!(rpc.calls.contains(&"getBlockLocations".to_string()));
+    }
+
+    #[test]
+    fn a_copied_uuid_at_the_same_address_is_self_and_nowhere_else_is_local_only() {
+        let me = SelfDataNode {
+            ip: "192.168.1.42".into(),
+            xfer_port: 9866,
+            uuid: "copied-from-43".into(),
+        };
+        let here = TransferNode {
+            ip: "192.168.1.42".into(),
+            host: "dn42".into(),
+            uuid: "copied-from-43".into(),
+            xfer_port: 9866,
+            info_port: 0,
+            ipc_port: 0,
+        };
+        assert_eq!(
+            peer_listed_elsewhere(&me, "BP", 1_073_742_032, 1, 0, &[here]),
+            PeerReplica::None
+        );
+        assert_eq!(
+            peer_listed_elsewhere(&me, "BP", 1_073_742_510, 1, 0, &[]),
+            PeerReplica::None
+        );
     }
 
     fn listing(partial_listing: Vec<HdfsFileStatusProto>) -> Vec<u8> {
