@@ -272,7 +272,11 @@ fn open_replica(
         STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
     );
     if create {
-        if let Some(existing) = replica::read_sidecar(&io_path(storage.sidecar_file(block_id))?) {
+        if let Some(existing) = storage
+            .current_meta(block_id)
+            .as_deref()
+            .and_then(replica::read_sidecar)
+        {
             if existing.generation > generation {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -309,13 +313,10 @@ fn open_replica(
     };
     let file = OpenOptions::new().read(true).write(true).open(&source)?;
     if recovery {
-        let existing =
-            replica::read_sidecar(&io_path(storage.sidecar_file(block_id))?).or_else(|| {
-                storage
-                    .rbw_sidecar(block_id)
-                    .ok()
-                    .and_then(|path| replica::read_sidecar(&path))
-            });
+        let existing = storage
+            .current_meta(block_id)
+            .as_deref()
+            .and_then(replica::read_sidecar);
         if let Some(existing) = existing {
             if existing.generation > generation {
                 return Err(io::Error::new(
@@ -866,7 +867,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn close_recovery_keeps_the_new_generation_after_restart() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-xceiver-gs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let metrics_bg = metrics.clone();
+        let ident = identity();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+            }
+        });
+        let block_id = 76_291u64;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_stage_write(&mut client, block_id, 1001, STAGE_CREATE, 0, b"first-gen");
+        let mut recovery = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_stage_write(
+            &mut recovery,
+            block_id,
+            1002,
+            STAGE_CLOSE_RECOVERY,
+            0,
+            b"second-generation",
+        );
+        server.join().unwrap();
+        drop(replicas);
+        let reopened = crate::java_layout::JavaVolume::open(&sample.root).unwrap();
+        let replica = reopened
+            .replicas()
+            .into_iter()
+            .find(|replica| replica.block_id == block_id)
+            .unwrap();
+        let (outer, inner_dir) = crate::java_layout::subdir_indexes(block_id, -58).unwrap();
+        let dir = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner_dir}"));
+        let new_meta = dir.join(format!("blk_{block_id}_1002.meta"));
+        let old_meta = dir.join(format!("blk_{block_id}_1001.meta"));
+        assert_eq!(
+            replica.generation,
+            1002,
+            "restart reported {}",
+            replica.meta.display()
+        );
+        assert_eq!(replica.meta, new_meta);
+        assert!(new_meta.is_file());
+        assert!(
+            !old_meta.exists(),
+            "stale meta still at {}",
+            old_meta.display()
+        );
+        assert_eq!(fs::read(&replica.data).unwrap(), b"second-generation");
+        crate::java_layout::verify_block(&replica.data, &new_meta).unwrap();
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
     fn send_write(stream: &mut TcpStream, block: u64, data: &[u8]) {
+        send_stage_write(stream, block, 1001, STAGE_CREATE, 0, data);
+    }
+
+    fn send_stage_write(
+        stream: &mut TcpStream,
+        block: u64,
+        generation: u64,
+        stage: i32,
+        min_bytes_rcvd: u64,
+        data: &[u8],
+    ) {
         stream
             .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
             .unwrap();
@@ -877,7 +959,7 @@ mod tests {
                     block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
                         pool_id: "BP".into(),
                         block_id: block,
-                        generation_stamp: 1001,
+                        generation_stamp: generation,
                         num_bytes: Some(data.len() as u64),
                     },
                     token: None,
@@ -887,11 +969,11 @@ mod tests {
             },
             targets: Vec::new(),
             source: None,
-            stage: 6,
+            stage,
             pipeline_size: 1,
-            min_bytes_rcvd: 0,
-            max_bytes_rcvd: 0,
-            latest_generation_stamp: 1001,
+            min_bytes_rcvd,
+            max_bytes_rcvd: data.len() as u64,
+            latest_generation_stamp: generation,
             requested_checksum: ChecksumProto {
                 r#type: ChecksumTypeProto::ChecksumCrc32c as i32,
                 bytes_per_checksum: 512,

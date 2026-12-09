@@ -3,17 +3,27 @@
 //! A directory with `current/VERSION` is the Java DataNode's storage. This
 //! process reads that file and every `current/BP-*/current/VERSION`, then
 //! serves the `blk_<id>` and `blk_<id>_<generation>.meta` files already under
-//! `finalized/subdir*/subdir*` and `rbw/`. Nothing in those trees is moved,
-//! deleted, or rewritten.
+//! `finalized/subdir*/subdir*` and `rbw/`. Block files found at startup are
+//! not moved, deleted, or rewritten.
 //!
 //! New blocks are written in that same layout: `BlockMetadataHeader` version
 //! 1 (a big-endian short), the checksum type as one byte (`NULL` 0, `CRC32`
 //! 1, `CRC32C` 2), a big-endian `bytesPerChecksum`, then one big-endian
 //! checksum per chunk. Finalized files go to the block-id directory Hadoop
 //! 3.5 uses (`(id >> 16) & 0x1f` / `(id >> 8) & 0x1f` when the block-pool
-//! layout version is -57 or newer). A Java DataNode started later on this
-//! directory sees the adopted blocks and the blocks written here. `previous/`
-//! is left untouched, so this is not Hadoop's upgrade `-rollback`.
+//! layout version is -57 or newer). A newer generation keeps its stamp in
+//! the meta filename (`blk_<id>_<new stamp>.meta`); the previous meta file
+//! this process wrote is removed so Java does not see two. `previous/` is
+//! left untouched, so this is not Hadoop's upgrade `-rollback`.
+//!
+//! Opening the volume takes an `fcntl` `F_SETLK` exclusive lock on
+//! `in_use.lock`, the same lock Java's `FileChannel.tryLock` uses, and holds
+//! it until the volume is dropped. A graceful Java shutdown writes
+//! `BP-*/current/replicas`. Java trusts that cache for about five minutes and
+//! otherwise waits for the six-hour directory scan, so it would miss blocks
+//! written here. Startup and shutdown delete that cache file (and
+//! `replicas.tmp`). Block files are not deleted. The next Java start scans
+//! the directory.
 //!
 //! A directory without `current/VERSION` stays on the phase-1 `blocks/` and
 //! `.chk` layout.
@@ -25,6 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use hdfs_proto::HdfsError;
+
+use rustix::fs::{fcntl_lock, FlockOperation};
 
 use crate::checksum::{checksum_bytes, stored_checksums_match, ChecksumKind};
 use crate::transfer::DEFAULT_BYTES_PER_CHECKSUM;
@@ -81,7 +93,28 @@ pub struct StoredReplica {
 
 #[derive(Clone, Debug)]
 pub struct JavaVolume {
-    inner: Arc<Mutex<Inner>>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug)]
+struct Shared {
+    inner: Mutex<Inner>,
+    /// Held for the life of the volume. Closing it releases the `fcntl` lock.
+    _lock: File,
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let pools = self
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pools
+            .clone();
+        for pool in pools {
+            remove_replica_cache(&pool.current);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +140,7 @@ struct Inner {
 
 impl JavaVolume {
     pub fn open(root: &Path) -> Result<Self, HdfsError> {
+        let lock_file = lock_storage(root)?;
         let version_path = root.join("current").join("VERSION");
         let fields = load_properties(&version_path)?;
         let storage_type = require(&fields, "storageType", &version_path)?;
@@ -131,18 +165,22 @@ impl JavaVolume {
         let mut protected_ids = BTreeSet::new();
         for pool in &pools {
             scan_pool(pool, &mut replicas, &mut protected_ids)?;
+            remove_replica_cache(&pool.current);
         }
         Ok(Self {
-            inner: Arc::new(Mutex::new(Inner {
-                datanode_uuid,
-                storage_id,
-                cluster_id,
-                layout_version,
-                pools,
-                replicas,
-                protected_ids,
-                pending_generation: BTreeMap::new(),
-            })),
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner {
+                    datanode_uuid,
+                    storage_id,
+                    cluster_id,
+                    layout_version,
+                    pools,
+                    replicas,
+                    protected_ids,
+                    pending_generation: BTreeMap::new(),
+                }),
+                _lock: lock_file,
+            }),
         })
     }
 
@@ -212,10 +250,12 @@ impl JavaVolume {
     }
 
     pub fn rbw_meta(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
-        if let Some(existing) = self.locate_meta(block_id, ReplicaState::Rbw) {
-            return Ok(existing);
-        }
         let generation = self.pending(block_id);
+        if let Some(existing) = self.locate_meta(block_id, ReplicaState::Rbw) {
+            if generation == 0 || meta_generation(&existing) == Some(generation) {
+                return Ok(existing);
+            }
+        }
         Ok(self
             .pool_for(block_id)?
             .current
@@ -231,13 +271,21 @@ impl JavaVolume {
     }
 
     pub fn finalized_meta(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
-        if let Some(existing) = self.locate_meta(block_id, ReplicaState::Finalized) {
-            return Ok(existing);
-        }
         let generation = self.pending(block_id);
+        if let Some(existing) = self.locate_meta(block_id, ReplicaState::Finalized) {
+            if generation == 0 || meta_generation(&existing) == Some(generation) {
+                return Ok(existing);
+            }
+        }
         Ok(self
             .finalized_dir(block_id)?
             .join(meta_name(block_id, generation)))
+    }
+
+    /// Meta file currently stored for this block, ignoring a generation that
+    /// is about to be written.
+    pub fn current_meta(&self, block_id: u64) -> Option<PathBuf> {
+        self.locate(block_id).map(|replica| replica.meta)
     }
 
     /// Write one new finalized block. Existing files are not opened for write.
@@ -305,22 +353,33 @@ impl JavaVolume {
             state: ReplicaState::Finalized,
             block_pool_id: pool.block_pool_id,
             data,
-            meta,
+            meta: meta.clone(),
         };
-        let mut inner = self.lock();
-        let protected = inner.protected_ids.contains(&block_id);
-        if protected {
-            return Ok(());
-        }
-        inner.replicas.retain(|existing| {
-            !(existing.block_id == block_id && existing.state == ReplicaState::Rbw)
-        });
-        if let Some(slot) = inner.replicas.iter_mut().find(|existing| {
-            existing.block_id == block_id && existing.state == ReplicaState::Finalized
-        }) {
-            *slot = replica;
-        } else {
-            inner.replicas.push(replica);
+        let stale = {
+            let mut inner = self.lock();
+            if inner.protected_ids.contains(&block_id) {
+                return Ok(());
+            }
+            let stale: Vec<PathBuf> = inner
+                .replicas
+                .iter()
+                .filter(|existing| existing.block_id == block_id && existing.meta != meta)
+                .map(|existing| existing.meta.clone())
+                .collect();
+            inner.replicas.retain(|existing| {
+                !(existing.block_id == block_id && existing.state == ReplicaState::Rbw)
+            });
+            if let Some(slot) = inner.replicas.iter_mut().find(|existing| {
+                existing.block_id == block_id && existing.state == ReplicaState::Finalized
+            }) {
+                *slot = replica;
+            } else {
+                inner.replicas.push(replica);
+            }
+            stale
+        };
+        for path in stale {
+            remove_stale_meta(&path, &meta);
         }
         Ok(())
     }
@@ -395,7 +454,66 @@ impl JavaVolume {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|err| err.into_inner())
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+fn meta_generation(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    generation_from_meta_name(name)
+}
+
+fn remove_stale_meta(path: &Path, keep: &Path) {
+    if path == keep || path.extension().and_then(|ext| ext.to_str()) != Some("meta") {
+        return;
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// Java's replica cache. Missing or expired, the DataNode scans the block
+/// directories instead of trusting the file for the next five minutes.
+fn remove_replica_cache(current: &Path) {
+    for name in ["replicas", "replicas.tmp"] {
+        let path = current.join(name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() || meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn lock_storage(root: &Path) -> Result<File, HdfsError> {
+    let path = root.join("in_use.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|err| HdfsError::Protocol(format!("cannot open {}: {err}", path.display())))?;
+    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(err) => {
+            let io_err = std::io::Error::from(err);
+            if io_err.kind() == std::io::ErrorKind::WouldBlock
+                || io_err.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                Err(HdfsError::Protocol(format!(
+                    "{} is locked by another DataNode",
+                    path.display()
+                )))
+            } else {
+                Err(HdfsError::Protocol(format!(
+                    "cannot lock {}: {io_err}",
+                    path.display()
+                )))
+            }
+        }
     }
 }
 
@@ -1133,6 +1251,7 @@ mod tests {
         assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
         assert!(volume.is_protected(sample.existing_id));
         assert!(!volume.is_protected(new_id));
+        drop(volume);
 
         let storage =
             crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
@@ -1171,6 +1290,69 @@ mod tests {
         assert!(replicas.invalidate(fresh));
         assert!(replicas.storage().locate(fresh).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replica_cache_is_removed_without_touching_block_files() {
+        let dir = scratch("replicas");
+        let sample = write_sample_volume(&dir);
+        let current = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current");
+        let cache = current.join("replicas");
+        let tmp = current.join("replicas.tmp");
+        fs::write(&cache, b"stale java replica cache").unwrap();
+        fs::write(&tmp, b"partial").unwrap();
+        let before = fs::read(&sample.existing_data).unwrap();
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        assert!(!cache.exists());
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        assert!(sample.existing_meta.is_file());
+        fs::write(&cache, b"recreated while rust is up").unwrap();
+        drop(volume);
+        assert!(!cache.exists());
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_use_lock_excludes_another_process() {
+        if std::env::var_os("HDFS_RS_LOCK_PROBE").is_some() {
+            let root = std::env::var("HDFS_RS_LOCK_DIR").unwrap();
+            let opened = JavaVolume::open(Path::new(&root));
+            let expect_locked =
+                std::env::var("HDFS_RS_LOCK_EXPECT").ok().as_deref() == Some("locked");
+            let matched = if expect_locked {
+                opened.is_err()
+            } else {
+                opened.is_ok()
+            };
+            std::process::exit(if matched { 0 } else { 2 });
+        }
+        let dir = scratch("lock");
+        let sample = write_sample_volume(&dir);
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        let locked = probe_lock(&sample.root, "locked");
+        assert!(locked.success(), "a second process opened a locked volume");
+        assert!(sample.existing_data.is_file());
+        drop(volume);
+        let free = probe_lock(&sample.root, "free");
+        assert!(free.success(), "the volume stayed locked after shutdown");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn probe_lock(root: &Path, expect: &str) -> std::process::ExitStatus {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("java_layout::tests::in_use_lock_excludes_another_process")
+            .arg("--exact")
+            .env("HDFS_RS_LOCK_PROBE", "1")
+            .env("HDFS_RS_LOCK_EXPECT", expect)
+            .env("HDFS_RS_LOCK_DIR", root)
+            .status()
+            .unwrap()
     }
 
     #[test]

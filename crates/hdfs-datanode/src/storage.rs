@@ -96,6 +96,21 @@ impl BlockStorage {
         }
     }
 
+    #[must_use]
+    pub fn current_meta(&self, block_id: u64) -> Option<PathBuf> {
+        match &self.layout {
+            Layout::Java(volume) => volume.current_meta(block_id),
+            Layout::Native => {
+                let finalized = self.root.join("blocks").join(format!("{block_id}.chk"));
+                if finalized.is_file() {
+                    return Some(finalized);
+                }
+                let rbw = self.root.join("rbw").join(format!("{block_id}.chk"));
+                rbw.is_file().then_some(rbw)
+            }
+        }
+    }
+
     pub fn note_generation(&self, block_id: u64, generation: u64) {
         if let Layout::Java(volume) = &self.layout {
             volume.note_generation(block_id, generation);
