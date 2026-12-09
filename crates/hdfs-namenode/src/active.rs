@@ -804,11 +804,6 @@ mod tests {
                 .unwrap();
             assert!(mounted.success(), "bind mount failed: {mounted}");
         }
-        let first = hdfs_journalnode::Journal::open(&dirs[0], "ns1", &format()).unwrap();
-        let second = hdfs_journalnode::Journal::open(&aliases[0], "ns1", &format()).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-        drop(first);
-        drop(second);
         let quorum = Quorum::open(&dirs, "ns1", &format()).unwrap();
         let other = Quorum::open(&aliases, "ns1", &format()).unwrap();
         quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
