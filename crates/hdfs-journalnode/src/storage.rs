@@ -1,21 +1,58 @@
 //! Journal storage directory Java's JournalNode can open again.
 //!
-//! `current/VERSION` is a Java `Properties` file (`storageType=JOURNAL`).
-//! `last-promised-epoch`, `last-writer-epoch`, and `committed-txid` are the
-//! decimal files `PersistentLongFile` writes: UTF-8 digits and a newline,
-//! replaced by a rename after `fsync`.
+//! `current/VERSION` is a Java `Properties` file (`storageType=JOURNAL_NODE`).
+//! `last-promised-epoch` and `last-writer-epoch` are the decimal files
+//! `PersistentLongFile` writes. `committed-txid` is `BestEffortLongFile`:
+//! eight big-endian bytes, or missing/empty for Java's `INVALID_TXID`.
+//! `in_use.lock` is held with the same exclusive `fcntl` lock Java uses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use hdfs_proto::HdfsError;
+use rustix::fs::{fcntl_lock, FlockOperation};
 
-use crate::segment::LAYOUT_VERSION;
+use crate::segment::{layout_is_supported, LAYOUT_VERSION};
+
+/// `NodeType.JOURNAL_NODE` in Hadoop 3.5.0.
+pub(crate) const STORAGE_TYPE: &str = "JOURNAL_NODE";
+
+const DIR_MODE: u32 = 0o700;
+const FILE_MODE: u32 = 0o600;
+
+/// Directories Hadoop uses while an upgrade or rollback is unfinished.
+const PENDING_TRANSITIONS: &[&str] = &[
+    "previous.tmp",
+    "removed.tmp",
+    "finalized.tmp",
+    "lastcheckpoint.tmp",
+];
+
+static OPEN_JOURNALS: LazyLock<Mutex<HashSet<(u64, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub(crate) struct StoragePaths {
+    #[allow(dead_code)]
+    pub root: PathBuf,
     pub current: PathBuf,
+    _lock: LockGuard,
+}
+
+struct LockGuard {
+    file: Option<File>,
+    key: (u64, u64),
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
+        self.file.take();
+        open.remove(&self.key);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,47 +82,117 @@ pub(crate) fn open_storage(
 ) -> Result<(StoragePaths, JournalFormat), HdfsError> {
     check_name("journal id", journal_id)?;
     check_cluster_id(&format.cluster_id)?;
-    let current = edits_dir.join(journal_id).join("current");
-    fs::create_dir_all(&current).map_err(|err| io_err(&current, &err))?;
-    fs::create_dir_all(current.join("paxos")).map_err(|err| io_err(&current, &err))?;
+    if !layout_is_supported(format.layout_version) {
+        return Err(HdfsError::InvalidArgument(format!(
+            "layout {} is not a length-prefixed edit log this writer implements",
+            format.layout_version
+        )));
+    }
+    let root = edits_dir.join(journal_id);
+    if root.exists() {
+        refuse_pending(&root)?;
+    }
+    let current = root.join("current");
     let version_path = current.join("VERSION");
     let on_disk = if version_path.is_file() {
         read_format(&version_path, format)?
+    } else if current.exists() {
+        return Err(HdfsError::Protocol(format!(
+            "{} exists without VERSION",
+            current.display()
+        )));
     } else {
+        create_private_dir(&root)?;
+        create_private_dir(&current)?;
+        create_private_dir(&current.join("paxos"))?;
         write_version(&version_path, format)?;
+        for name in ["last-promised-epoch", "last-writer-epoch"] {
+            let path = current.join(name);
+            if !path.exists() {
+                store_long(&path, 0)?;
+            }
+        }
+        sync_dir(&current)?;
         format.clone()
     };
-    for (name, default) in [
-        ("last-promised-epoch", 0u64),
-        ("last-writer-epoch", 0),
-        ("committed-txid", 0),
-    ] {
-        let path = current.join(name);
-        if !path.exists() {
-            store_long(&path, default)?;
-        }
+    let lock = lock_storage(&root)?;
+    Ok((
+        StoragePaths {
+            root,
+            current,
+            _lock: lock,
+        },
+        on_disk,
+    ))
+}
+
+pub(crate) fn canonical_member(edits_dir: &Path, journal_id: &str) -> Result<PathBuf, HdfsError> {
+    let root = edits_dir.join(journal_id);
+    if root.exists() {
+        return root.canonicalize().map_err(|err| io_err(&root, &err));
     }
-    sync_dir(&current)?;
-    Ok((StoragePaths { current }, on_disk))
+    let parent = edits_dir
+        .parent()
+        .filter(|path| path.exists())
+        .map(|path| path.canonicalize())
+        .transpose()
+        .map_err(|err| io_err(edits_dir, &err))?;
+    match (parent, edits_dir.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.join(name).join(journal_id)),
+        _ => Ok(root),
+    }
+}
+
+pub(crate) fn positive_java_long(value: u64, what: &str) -> Result<(), HdfsError> {
+    if value == 0 || value > i64::MAX as u64 {
+        Err(HdfsError::InvalidArgument(format!(
+            "{what} {value} is outside Java's positive long range"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Missing or empty is Java's `INVALID_TXID`. Any other length is corrupt.
+pub(crate) fn load_committed(path: &Path) -> Result<Option<u64>, HdfsError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|err| io_err(path, &err))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() != 8 {
+        return Err(HdfsError::Protocol(format!(
+            "{} is {} bytes; Java's committed-txid is 8",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    let value = i64::from_be_bytes(bytes.try_into().expect("8 committed bytes"));
+    if value < 0 {
+        Ok(None)
+    } else {
+        Ok(Some(value as u64))
+    }
+}
+
+pub(crate) fn store_committed(path: &Path, value: u64) -> Result<(), HdfsError> {
+    positive_java_long(value, "committed txid")?;
+    let bytes = (value as i64).to_be_bytes();
+    write_atomic(path, &bytes)
 }
 
 pub(crate) fn store_long(path: &Path, value: u64) -> Result<(), HdfsError> {
-    let tmp = temp_path(path)?;
-    {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .map_err(|err| io_err(&tmp, &err))?;
-        writeln!(file, "{value}").map_err(|err| io_err(&tmp, &err))?;
-        file.sync_all().map_err(|err| io_err(&tmp, &err))?;
+    if value > i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(format!(
+            "{} value {value} does not fit a Java long",
+            path.display()
+        )));
     }
-    fs::rename(&tmp, path).map_err(|err| io_err(path, &err))?;
-    if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
-    }
-    Ok(())
+    let mut body = value.to_string();
+    body.push('\n');
+    write_atomic(path, body.as_bytes())
 }
 
 pub(crate) fn load_long(path: &Path) -> Result<u64, HdfsError> {
@@ -98,37 +205,118 @@ pub(crate) fn load_long(path: &Path) -> Result<u64, HdfsError> {
         .map_err(|_| HdfsError::Protocol(format!("{} is not a decimal long", path.display())))
 }
 
-fn write_version(path: &Path, format: &JournalFormat) -> Result<(), HdfsError> {
-    let body = format!(
-        "# hdfs-rs journal storage\n\
-         layoutVersion={}\n\
-         storageType=JOURNAL\n\
-         namespaceID={}\n\
-         clusterID={}\n\
-         cTime={}\n",
-        format.layout_version, format.namespace_id, format.cluster_id, format.ctime
-    );
+fn refuse_pending(root: &Path) -> Result<(), HdfsError> {
+    for name in PENDING_TRANSITIONS {
+        let path = root.join(name);
+        if path.exists() {
+            return Err(HdfsError::Protocol(format!(
+                "{} has unfinished Java storage {}",
+                root.display(),
+                name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<(), HdfsError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(path)
+        .map_err(|err| io_err(path, &err))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
+        .map_err(|err| io_err(path, &err))?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
     let tmp = temp_path(path)?;
     {
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
+            .mode(FILE_MODE)
             .open(&tmp)
             .map_err(|err| io_err(&tmp, &err))?;
-        file.write_all(body.as_bytes())
-            .map_err(|err| io_err(&tmp, &err))?;
+        file.write_all(body).map_err(|err| io_err(&tmp, &err))?;
         file.sync_all().map_err(|err| io_err(&tmp, &err))?;
     }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE));
     fs::rename(&tmp, path).map_err(|err| io_err(path, &err))?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(FILE_MODE));
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
     Ok(())
+}
+
+fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
+    let path = root.join("in_use.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(FILE_MODE)
+        .open(&path)
+        .map_err(|err| io_err(&path, &err))?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
+    let meta = file.metadata().map_err(|err| io_err(&path, &err))?;
+    let key = (meta.dev(), meta.ino());
+    let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
+    if open.contains(&key) {
+        return Err(HdfsError::Protocol(format!(
+            "{} is already open in this process",
+            path.display()
+        )));
+    }
+    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            open.insert(key);
+            Ok(LockGuard {
+                file: Some(file),
+                key,
+            })
+        }
+        Err(err) => {
+            let io = std::io::Error::from(err);
+            if io.kind() == std::io::ErrorKind::WouldBlock
+                || io.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                Err(HdfsError::Protocol(format!(
+                    "{} is locked by another JournalNode",
+                    path.display()
+                )))
+            } else {
+                Err(HdfsError::Protocol(format!(
+                    "cannot lock {}: {io}",
+                    path.display()
+                )))
+            }
+        }
+    }
+}
+
+fn write_version(path: &Path, format: &JournalFormat) -> Result<(), HdfsError> {
+    let body = format!(
+        "# hdfs-rs journal storage\n\
+         layoutVersion={}\n\
+         storageType={STORAGE_TYPE}\n\
+         namespaceID={}\n\
+         clusterID={}\n\
+         cTime={}\n",
+        format.layout_version, format.namespace_id, format.cluster_id, format.ctime
+    );
+    write_atomic(path, body.as_bytes())
 }
 
 fn read_format(path: &Path, expected: &JournalFormat) -> Result<JournalFormat, HdfsError> {
     let text = fs::read_to_string(path).map_err(|err| io_err(path, &err))?;
     let fields = parse_properties(&text);
     let storage_type = require(&fields, "storageType", path)?;
-    if storage_type != "JOURNAL" {
+    if storage_type != STORAGE_TYPE {
         return Err(HdfsError::Protocol(format!(
             "{} storageType is {storage_type}",
             path.display()
@@ -148,6 +336,12 @@ fn read_format(path: &Path, expected: &JournalFormat) -> Result<JournalFormat, H
     let ctime = require(&fields, "cTime", path)?
         .parse::<i64>()
         .map_err(|_| HdfsError::Protocol(format!("{} cTime is not a long", path.display())))?;
+    if !layout_is_supported(layout_version) {
+        return Err(HdfsError::Protocol(format!(
+            "{} layoutVersion {layout_version} is not a length-prefixed edit log",
+            path.display()
+        )));
+    }
     if namespace_id != expected.namespace_id || cluster_id != expected.cluster_id {
         return Err(HdfsError::Protocol(format!(
             "{} is namespace {namespace_id} cluster {cluster_id}",
@@ -342,9 +536,12 @@ mod tests {
 
     #[test]
     fn properties_reader_accepts_a_java_version_file() {
-        let text = "#Mon Dec 08 06:12:00 UTC 2026\nstorageType=JOURNAL\nclusterID=CID-ab\nnamespaceID=7\nlayoutVersion=-67\ncTime=0\n";
+        let text = "#Mon Dec 08 06:12:00 UTC 2026\nstorageType=JOURNAL_NODE\nclusterID=CID-ab\nnamespaceID=7\nlayoutVersion=-67\ncTime=0\n";
         let map = parse_properties(text);
-        assert_eq!(map.get("storageType").map(String::as_str), Some("JOURNAL"));
+        assert_eq!(
+            map.get("storageType").map(String::as_str),
+            Some("JOURNAL_NODE")
+        );
         assert_eq!(map.get("namespaceID").map(String::as_str), Some("7"));
         assert_eq!(map.get("clusterID").map(String::as_str), Some("CID-ab"));
     }

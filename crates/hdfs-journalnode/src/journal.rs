@@ -7,11 +7,13 @@
 //! after a majority has the bytes.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use hdfs_proto::HdfsError;
 
 use crate::epoch::Epoch;
-use crate::segment::{self, OpenSegment};
+use crate::segment::{self, AppendFate, OpenSegment};
 use crate::storage::{self, JournalFormat, StoragePaths};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,10 +34,13 @@ pub struct Journal {
     format: JournalFormat,
     last_promised: u64,
     last_writer: u64,
-    committed: u64,
+    committed: Option<u64>,
     highest: u64,
     segment: Option<OpenSegment>,
     accepting: bool,
+    out_of_sync: bool,
+    stalled: Arc<AtomicBool>,
+    fail_commits: u32,
 }
 
 impl Journal {
@@ -47,14 +52,9 @@ impl Journal {
         let (paths, format) = storage::open_storage(edits_dir, journal_id, format)?;
         let last_promised = storage::load_long(&paths.current.join("last-promised-epoch"))?;
         let last_writer = storage::load_long(&paths.current.join("last-writer-epoch"))?;
-        let committed = storage::load_long(&paths.current.join("committed-txid"))?;
+        let committed = storage::load_committed(&paths.current.join("committed-txid"))?;
         let highest = highest_txid(&paths.current)?;
-        if committed > highest {
-            return Err(HdfsError::Protocol(format!(
-                "{} committed-txid {committed} is past the last stored txid {highest}",
-                paths.current.display()
-            )));
-        }
+        let out_of_sync = paths.current.join("out-of-sync").is_file();
         if last_writer > last_promised {
             return Err(HdfsError::Protocol(format!(
                 "{} last-writer-epoch {last_writer} is above last-promised-epoch {last_promised}",
@@ -71,6 +71,9 @@ impl Journal {
             highest,
             segment: None,
             accepting: true,
+            out_of_sync,
+            stalled: Arc::new(AtomicBool::new(false)),
+            fail_commits: 0,
         })
     }
 
@@ -83,7 +86,7 @@ impl Journal {
             cluster_id: self.format.cluster_id.clone(),
             last_promised_epoch: self.last_promised,
             last_writer_epoch: self.last_writer,
-            committed_txid: self.committed,
+            committed_txid: self.committed_txid(),
             highest_txid: self.highest,
         }
     }
@@ -99,8 +102,41 @@ impl Journal {
     }
 
     #[must_use]
+    /// `0` means Java's `INVALID_TXID`: no commit has been recorded.
+    /// A non-zero value is the cluster watermark and may be ahead of this
+    /// journal's locally stored tail.
     pub fn committed_txid(&self) -> u64 {
-        self.committed
+        self.committed.unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_out_of_sync(&self) -> bool {
+        self.out_of_sync
+    }
+
+    pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
+        segment::directory_history(&self.paths.current)
+    }
+
+    pub(crate) fn mark_out_of_sync(&mut self) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("out-of-sync");
+        if !path.exists() {
+            storage::store_long(&path, 1)?;
+        }
+        self.out_of_sync = true;
+        self.segment = None;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stalled)
+    }
+
+    /// Test hook. The next `count` commit writes fail after the bytes are stored.
+    #[cfg(test)]
+    pub(crate) fn fail_next_commits(&mut self, count: u32) {
+        self.fail_commits = count;
     }
 
     #[must_use]
@@ -121,8 +157,10 @@ impl Journal {
     }
 
     pub fn new_epoch(&mut self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
+        self.wait_stall();
         self.ensure_accepting()?;
         self.ensure_namespace(namespace)?;
+        storage::positive_java_long(epoch.get(), "epoch")?;
         if !epoch.fences(Epoch::new(self.last_promised)) {
             return Err(HdfsError::StaleEpoch {
                 offered: epoch.get(),
@@ -137,13 +175,11 @@ impl Journal {
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.wait_stall();
         self.ensure_accepting()?;
+        self.ensure_in_sync()?;
         self.ensure_writer(epoch)?;
-        if txid == 0 {
-            return Err(HdfsError::InvalidArgument(
-                "segment txid must be at least 1".into(),
-            ));
-        }
+        storage::positive_java_long(txid, "segment txid")?;
         if let Some(segment) = &self.segment {
             if segment.start_txid() == txid {
                 return Ok(());
@@ -159,11 +195,7 @@ impl Journal {
                 self.paths.current.display()
             )));
         }
-        if finalized_covers(&self.paths.current, txid)? {
-            return Err(HdfsError::AlreadyExists(format!(
-                "finalized segment starting at {txid}"
-            )));
-        }
+        ensure_no_overlap(&self.paths.current, txid)?;
         if self.last_writer != epoch.get() {
             let path = self.paths.current.join("last-writer-epoch");
             storage::store_long(&path, epoch.get())?;
@@ -189,7 +221,9 @@ impl Journal {
         first_txid: u64,
         records: &[u8],
     ) -> Result<u64, HdfsError> {
+        self.wait_stall();
         self.ensure_accepting()?;
+        self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
         let segment = self
             .segment
@@ -201,28 +235,46 @@ impl Journal {
                 segment.start_txid()
             )));
         }
-        let last = segment.append(records, first_txid)?;
-        self.highest = self.highest.max(last);
-        Ok(last)
+        match segment.append(records, first_txid)? {
+            AppendFate::Written(last) | AppendFate::Replay(last) => {
+                self.highest = self.highest.max(last);
+                Ok(last)
+            }
+            AppendFate::Conflict => {
+                self.mark_out_of_sync()?;
+                Err(HdfsError::Protocol(
+                    "journal already stored different bytes for this txid".into(),
+                ))
+            }
+        }
     }
 
     /// Record a commit the quorum has already reached. Refuses a txid this
     /// journal has not stored, and never moves `committed-txid` backward.
     pub fn note_committed(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.wait_stall();
         self.ensure_accepting()?;
+        self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
+        storage::positive_java_long(txid, "committed txid")?;
+        if self.fail_commits > 0 {
+            self.fail_commits -= 1;
+            return Err(HdfsError::Protocol(
+                "committed-txid could not be replaced".into(),
+            ));
+        }
+        if self.committed.is_some_and(|current| txid <= current) {
+            return Ok(());
+        }
         if txid > self.highest {
             return Err(HdfsError::InvalidArgument(format!(
                 "cannot commit txid {txid}; this journal has stored through {}",
                 self.highest
             )));
         }
-        if txid <= self.committed {
-            return Ok(());
-        }
         let path = self.paths.current.join("committed-txid");
-        storage::store_long(&path, txid)?;
-        self.committed = txid;
+        storage::store_committed(&path, txid)?;
+        self.committed = Some(txid);
         Ok(())
     }
 
@@ -232,8 +284,27 @@ impl Journal {
         start_txid: u64,
         end_txid: u64,
     ) -> Result<(), HdfsError> {
+        self.wait_stall();
         self.ensure_accepting()?;
+        self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
+        if finalized_matches(&self.paths.current, start_txid, end_txid)? {
+            self.segment = None;
+            return Ok(());
+        }
+        if self.segment.is_none()
+            && self
+                .paths
+                .current
+                .join(segment::in_progress_name(start_txid))
+                .is_file()
+        {
+            self.segment = Some(OpenSegment::resume(
+                &self.paths.current,
+                start_txid,
+                self.format.layout_version,
+            )?);
+        }
         let Some(segment) = self.segment.as_ref() else {
             return Err(HdfsError::InvalidArgument(
                 "journal has no open segment to finalize".into(),
@@ -278,7 +349,25 @@ impl Journal {
         }
     }
 
+    fn ensure_in_sync(&self) -> Result<(), HdfsError> {
+        if self.out_of_sync {
+            Err(HdfsError::Protocol(format!(
+                "journal {} is out of sync with the quorum",
+                self.journal_id
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait_stall(&self) {
+        while self.stalled.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn ensure_writer(&self, epoch: Epoch) -> Result<(), HdfsError> {
+        storage::positive_java_long(epoch.get(), "epoch")?;
         if epoch.get() != self.last_promised {
             return Err(HdfsError::StaleEpoch {
                 offered: epoch.get(),
@@ -302,53 +391,64 @@ impl Journal {
 
 fn highest_txid(current: &Path) -> Result<u64, HdfsError> {
     let mut highest = 0u64;
-    let entries = std::fs::read_dir(current).map_err(|err| storage::io_err(current, &err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| storage::io_err(current, &err))?;
-        if !entry
-            .file_type()
-            .map(|kind| kind.is_file())
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("edits_") {
-            continue;
-        }
-        let (_layout, ops) = segment::read_segment(&entry.path())?;
-        if let Some(op) = ops.last() {
-            highest = highest.max(op.txid);
+    for path in segment::logical_files(current)? {
+        let scan = segment::scan_segment(&path, true)?;
+        if let Some(txid) = scan.last_txid {
+            highest = highest.max(txid);
         }
     }
     Ok(highest)
 }
 
 fn in_progress_conflict(current: &Path, txid: u64) -> Result<bool, HdfsError> {
-    let wanted = segment::in_progress_name(txid);
-    let entries = std::fs::read_dir(current).map_err(|err| storage::io_err(current, &err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| storage::io_err(current, &err))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("edits_inprogress_") && name != wanted {
-            return Ok(true);
+    for path in segment::logical_files(current)? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if let Some(start) = segment::parse_in_progress_name(name) {
+            if start != txid {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
 }
 
-fn finalized_covers(current: &Path, start_txid: u64) -> Result<bool, HdfsError> {
-    let prefix = format!("edits_{start_txid:019}-");
-    let entries = std::fs::read_dir(current).map_err(|err| storage::io_err(current, &err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| storage::io_err(current, &err))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(&prefix) {
-            return Ok(true);
+fn ensure_no_overlap(current: &Path, txid: u64) -> Result<(), HdfsError> {
+    let mut max_end = None;
+    for path in segment::logical_files(current)? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((start, end)) = segment::parse_finalized_name(name) else {
+            continue;
+        };
+        if start <= txid && txid <= end {
+            return Err(HdfsError::AlreadyExists(format!(
+                "txid {txid} is already in {name}"
+            )));
+        }
+        max_end = Some(max_end.map_or(end, |current: u64| current.max(end)));
+    }
+    let resuming = current.join(segment::in_progress_name(txid)).is_file();
+    if let Some(end) = max_end {
+        let next = end
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {end} has no successor")))?;
+        if txid != next && !resuming {
+            return Err(HdfsError::InvalidArgument(format!(
+                "next segment must start at {next}"
+            )));
         }
     }
-    Ok(false)
+    Ok(())
+}
+
+fn finalized_matches(current: &Path, start_txid: u64, end_txid: u64) -> Result<bool, HdfsError> {
+    let path = current.join(segment::finalized_name(start_txid, end_txid));
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let scan = segment::scan_segment(&path, false)?;
+    Ok(scan.first_txid == Some(start_txid) && scan.last_txid == Some(end_txid))
 }

@@ -537,6 +537,7 @@ dependencies = [
  "clap",
  "hdfs-config",
  "hdfs-proto",
+ "rustix",
  "tokio",
  "tracing",
 ]

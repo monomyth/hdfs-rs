@@ -31,13 +31,13 @@ public final class ReadEdits {
         try (InputStream in = new FileInputStream(new File(current, "VERSION"))) {
             props.load(in);
         }
-        if (!"JOURNAL".equals(props.getProperty("storageType"))) {
+        if (!"JOURNAL_NODE".equals(props.getProperty("storageType"))) {
             throw new IOException("storageType=" + props.getProperty("storageType"));
         }
         int layout = Integer.parseInt(props.getProperty("layoutVersion"));
         long promised = readLong(new File(current, "last-promised-epoch"));
         long writer = readLong(new File(current, "last-writer-epoch"));
-        long committed = readLong(new File(current, "committed-txid"));
+        long committed = readCommitted(new File(current, "committed-txid"));
         try (DataInputStream in = new DataInputStream(
                 new BufferedInputStream(new FileInputStream(new File(current, args[1]))))) {
             int version = in.readInt();
@@ -85,6 +85,24 @@ public final class ReadEdits {
         System.out.println("writer " + writer);
         System.out.println("committed " + committed);
         System.out.println("layout " + layout);
+    }
+
+    private static long readCommitted(File file) throws IOException {
+        if (!file.isFile()) {
+            return -1L;
+        }
+        byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+        if (bytes.length == 0) {
+            return -1L;
+        }
+        if (bytes.length != 8) {
+            throw new IOException("committed-txid is " + bytes.length + " bytes");
+        }
+        long value = 0L;
+        for (byte piece : bytes) {
+            value = (value << 8) | (piece & 0xffL);
+        }
+        return value;
     }
 
     private static long readLong(File file) throws IOException {

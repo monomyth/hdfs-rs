@@ -6,16 +6,32 @@
 //! is two. `committed-txid` is advanced only on journals that stored the
 //! batch, and only after that majority exists. One journal can be down.
 
+use std::collections::{BTreeMap, HashSet};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 use hdfs_proto::{HdfsError, JournalRequest};
 
 use crate::epoch::Epoch;
 use crate::journal::Journal;
-use crate::storage::JournalFormat;
+use crate::segment;
+use crate::storage::{self, JournalFormat};
+
+struct Member {
+    journal: Arc<Mutex<Journal>>,
+    #[cfg(test)]
+    stalled: Arc<AtomicBool>,
+}
 
 pub struct Quorum {
-    journals: Vec<Journal>,
+    members: usize,
+    journals: Vec<Member>,
+    #[cfg(test)]
+    wait_for_all: AtomicBool,
 }
 
 impl Quorum {
@@ -29,97 +45,159 @@ impl Quorum {
                 "a quorum needs at least one journal directory".into(),
             ));
         }
-        let mut journals = Vec::with_capacity(edits_dirs.len());
+        let mut seen_paths = HashSet::new();
+        let mut seen_inodes = HashSet::new();
         for dir in edits_dirs {
-            journals.push(Journal::open(dir.as_ref(), journal_id, format)?);
+            let canonical = storage::canonical_member(dir.as_ref(), journal_id)?;
+            if !seen_paths.insert(canonical.clone()) {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "journal {} is listed twice",
+                    canonical.display()
+                )));
+            }
+            if canonical.exists() {
+                let meta = std::fs::metadata(&canonical)
+                    .map_err(|err| storage::io_err(&canonical, &err))?;
+                let inode = (meta.dev(), meta.ino());
+                if !seen_inodes.insert(inode) {
+                    return Err(HdfsError::InvalidArgument(format!(
+                        "journal {} is an alias of another member",
+                        canonical.display()
+                    )));
+                }
+            }
         }
-        Ok(Self { journals })
+        let members = edits_dirs.len();
+        let mut journals = Vec::new();
+        let mut failure = None;
+        for dir in edits_dirs {
+            match Journal::open(dir.as_ref(), journal_id, format) {
+                Ok(journal) => {
+                    #[cfg(test)]
+                    let stalled = journal.stall_flag();
+                    journals.push(Member {
+                        journal: Arc::new(Mutex::new(journal)),
+                        #[cfg(test)]
+                        stalled,
+                    });
+                }
+                Err(err) => {
+                    if failure.is_none() {
+                        failure = Some(err);
+                    }
+                }
+            }
+        }
+        let need = members / 2 + 1;
+        if journals.len() < need {
+            return Err(failure.unwrap_or_else(|| {
+                HdfsError::Protocol(format!(
+                    "opened {} of {members} journals; need {need}",
+                    journals.len()
+                ))
+            }));
+        }
+        Ok(Self {
+            members,
+            journals,
+            #[cfg(test)]
+            wait_for_all: AtomicBool::new(true),
+        })
     }
 
+    /// Majority of the configured membership, including journals that did not open.
     #[must_use]
     pub fn majority(&self) -> usize {
-        self.journals.len() / 2 + 1
+        self.members / 2 + 1
     }
 
-    #[must_use]
-    pub fn journals(&self) -> &[Journal] {
-        &self.journals
+    pub fn new_epoch(&self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
+        let namespace = namespace.to_string();
+        let results = self.drive(move |journal| journal.new_epoch(epoch, &namespace));
+        self.require_majority("new epoch", &results)?;
+        let promised = results
+            .iter()
+            .filter_map(|(index, result)| result.is_ok().then_some(*index))
+            .collect::<Vec<_>>();
+        self.reconcile(&promised)?;
+        Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn journals_mut(&mut self) -> &mut [Journal] {
-        &mut self.journals
-    }
-
-    pub fn new_epoch(&mut self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
-        let what = format!("new epoch {}", epoch.get());
-        self.at_majority(&what, |journal| journal.new_epoch(epoch, namespace))
-    }
-
-    pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
-        let what = format!("start segment {txid} at epoch {}", epoch.get());
-        self.at_majority(&what, |journal| journal.start_segment(epoch, txid))
+    pub fn start_segment(&self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        let results = self.drive(move |journal| journal.start_segment(epoch, txid));
+        self.require_majority("start segment", &results)
     }
 
     /// Append `records` and acknowledge them only after a majority has them
     /// on disk and has stored that txid as `committed-txid`.
     pub fn journal(
-        &mut self,
+        &self,
         epoch: Epoch,
         segment_txid: u64,
         first_txid: u64,
         records: &[u8],
     ) -> Result<(), HdfsError> {
+        let owned = records.to_vec();
+        let results =
+            self.drive(move |journal| journal.journal(epoch, segment_txid, first_txid, &owned));
         let mut stored = Vec::new();
-        let mut agreed: Option<u64> = None;
-        for (index, journal) in self.journals.iter_mut().enumerate() {
-            if let Ok(last) = journal.journal(epoch, segment_txid, first_txid, records) {
-                if agreed.is_some_and(|previous| previous != last) {
+        let mut agreed = None;
+        for (index, result) in &results {
+            if let Ok(last) = result {
+                if agreed.is_some_and(|previous| previous != *last) {
                     return Err(HdfsError::Protocol(
                         "journals stored different transaction ids for one batch".into(),
                     ));
                 }
-                agreed = Some(last);
-                stored.push(index);
+                agreed = Some(*last);
+                stored.push(*index);
             }
         }
         let need = self.majority();
-        let total = self.journals.len();
         if stored.len() < need {
             return Err(HdfsError::Protocol(format!(
-                "journal txid {first_txid} at epoch {} has {} of {total} journals; need {need}",
+                "journal txid {first_txid} at epoch {} has {} of {} journals; need {need}",
                 epoch.get(),
-                stored.len()
+                stored.len(),
+                self.members
             )));
         }
         let last = agreed.expect("a majority stored the batch");
-        let mut committed_on = 0usize;
-        for index in &stored {
-            if self.journals[*index].note_committed(epoch, last).is_ok() {
-                committed_on += 1;
+        let commits = self.drive(move |journal| {
+            if journal.is_out_of_sync() {
+                return Err(HdfsError::Protocol("journal is out of sync".into()));
             }
-        }
+            journal.note_committed(epoch, last)
+        });
+        let committed_on = stored
+            .iter()
+            .filter(|index| {
+                commits
+                    .iter()
+                    .any(|(commit_index, result)| commit_index == *index && result.is_ok())
+            })
+            .count();
         if committed_on < need {
             return Err(HdfsError::Protocol(format!(
-                "commit txid {last} has {committed_on} of {total} journals; need {need}"
+                "commit txid {last} has {committed_on} of {} journals; need {need}",
+                self.members
             )));
         }
         Ok(())
     }
 
     pub fn finalize_segment(
-        &mut self,
+        &self,
         epoch: Epoch,
         start_txid: u64,
         end_txid: u64,
     ) -> Result<(), HdfsError> {
-        let what = format!("finalize segment {start_txid}-{end_txid}");
-        self.at_majority(&what, |journal| {
-            journal.finalize_segment(epoch, start_txid, end_txid)
-        })
+        let results =
+            self.drive(move |journal| journal.finalize_segment(epoch, start_txid, end_txid));
+        self.require_majority("finalize segment", &results)
     }
 
-    pub fn apply(&mut self, request: &JournalRequest) -> Result<(), HdfsError> {
+    pub fn apply(&self, request: &JournalRequest) -> Result<(), HdfsError> {
         match request {
             JournalRequest::NewEpoch { epoch, namespace } => {
                 self.new_epoch(Epoch::new(*epoch), namespace)
@@ -139,11 +217,16 @@ impl Quorum {
                 end_txid,
             } => self.finalize_segment(Epoch::new(*epoch), *start_txid, *end_txid),
             JournalRequest::GetJournalState { namespace } => {
-                if self
-                    .journals
-                    .iter()
-                    .any(|journal| journal.state().journal_id == *namespace)
-                {
+                let found = self.journals.iter().any(|member| {
+                    member
+                        .journal
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .state()
+                        .journal_id
+                        == *namespace
+                });
+                if found {
                     Ok(())
                 } else {
                     Err(HdfsError::InvalidArgument(format!(
@@ -154,32 +237,159 @@ impl Quorum {
         }
     }
 
-    fn at_majority(
-        &mut self,
+    #[cfg(test)]
+    pub(crate) fn with_journal<T>(&self, index: usize, f: impl FnOnce(&Journal) -> T) -> T {
+        let guard = self.journals[index]
+            .journal
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        f(&guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_journal_mut<T>(&self, index: usize, f: impl FnOnce(&mut Journal) -> T) -> T {
+        let mut guard = self.journals[index]
+            .journal
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        f(&mut guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_member_stalled(&self, index: usize, stalled: bool) {
+        self.journals[index]
+            .stalled
+            .store(stalled, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_wait_for_all(&self, wait: bool) {
+        self.wait_for_all.store(wait, Ordering::SeqCst);
+    }
+
+    fn require_majority<T>(
+        &self,
         what: &str,
-        mut op: impl FnMut(&mut Journal) -> Result<(), HdfsError>,
+        results: &[(usize, Result<T, HdfsError>)],
     ) -> Result<(), HdfsError> {
-        let mut ok = 0usize;
-        for journal in &mut self.journals {
-            if op(journal).is_ok() {
-                ok += 1;
-            }
-        }
-        let need = self.journals.len() / 2 + 1;
+        let ok = results.iter().filter(|(_, result)| result.is_ok()).count();
+        let need = self.majority();
         if ok < need {
             Err(HdfsError::Protocol(format!(
                 "{what} has {ok} of {} journals; need {need}",
-                self.journals.len()
+                self.members
             )))
         } else {
             Ok(())
         }
+    }
+
+    fn drive<T, F>(&self, op: F) -> Vec<(usize, Result<T, HdfsError>)>
+    where
+        T: Send + 'static,
+        F: Fn(&mut Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
+    {
+        let op = Arc::new(op);
+        let (tx, rx) = mpsc::channel();
+        for (index, member) in self.journals.iter().enumerate() {
+            let tx = tx.clone();
+            let journal = Arc::clone(&member.journal);
+            let op = Arc::clone(&op);
+            thread::spawn(move || {
+                let result = match journal.lock() {
+                    Ok(mut guard) => op(&mut guard),
+                    Err(poison) => op(&mut poison.into_inner()),
+                };
+                let _ = tx.send((index, result));
+            });
+        }
+        drop(tx);
+        let need = self.majority();
+        let mut out = Vec::new();
+        let mut successes = 0usize;
+        while let Ok(item) = rx.recv() {
+            if item.1.is_ok() {
+                successes += 1;
+            }
+            let enough = successes >= need;
+            out.push(item);
+            if enough && !self.waits_for_all() {
+                break;
+            }
+        }
+        out
+    }
+
+    fn waits_for_all(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.wait_for_all.load(Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn reconcile(&self, indexes: &[usize]) -> Result<(), HdfsError> {
+        let mut groups: BTreeMap<(u64, u32), Vec<usize>> = BTreeMap::new();
+        for index in indexes {
+            let history = self.journals[*index]
+                .journal
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .history()?;
+            groups.entry(history).or_default().push(*index);
+        }
+        let Some(authority) = groups
+            .iter()
+            .max_by_key(|(_, members)| members.len())
+            .map(|(history, members)| (*history, members.clone()))
+        else {
+            return Ok(());
+        };
+        if authority.1.len() < self.majority() {
+            for index in indexes {
+                self.journals[*index]
+                    .journal
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .mark_out_of_sync()?;
+            }
+            return Ok(());
+        }
+        let authority_index = authority.1[0];
+        for (history, members) in &groups {
+            if members.len() == authority.1.len() && *history == authority.0 {
+                continue;
+            }
+            for index in members {
+                let prefix = {
+                    let guard = self.journals[authority_index]
+                        .journal
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
+                    let (len, _) = guard.history()?;
+                    history.0 <= len
+                        && segment::history_prefix_crc(guard.current_dir(), history.0)? == history.1
+                };
+                if !prefix {
+                    self.journals[*index]
+                        .journal
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .mark_out_of_sync()?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -231,9 +441,10 @@ mod tests {
 
     fn check_epochs(mask: u8, epochs: &[u64]) {
         let scratch = Scratch::new("epochs");
-        let mut quorum = three(&scratch);
-        for (index, journal) in quorum.journals_mut().iter_mut().enumerate() {
-            journal.set_accepting((mask & (1 << index)) != 0);
+        let quorum = three(&scratch);
+        for index in 0..3 {
+            let accepting = (mask & (1 << index)) != 0;
+            quorum.with_journal_mut(index, |journal| journal.set_accepting(accepting));
         }
         let mut promised = [0u64; 3];
         for &epoch in epochs {
@@ -245,14 +456,15 @@ mod tests {
                     successes += 1;
                     *promised_epoch = epoch;
                 }
-                let journal = &quorum.journals()[index];
-                assert_eq!(
-                    journal.last_promised_epoch(),
-                    *promised_epoch,
-                    "mask {mask:#b} epoch {epoch}"
-                );
-                assert!(journal.last_writer_epoch() <= journal.last_promised_epoch());
-                assert!(journal.committed_txid() <= journal.highest_txid());
+                quorum.with_journal(index, |journal| {
+                    assert_eq!(
+                        journal.last_promised_epoch(),
+                        *promised_epoch,
+                        "mask {mask:#b} epoch {epoch}"
+                    );
+                    assert!(journal.last_writer_epoch() <= journal.last_promised_epoch());
+                    assert!(journal.committed_txid() <= journal.highest_txid());
+                });
             }
             assert_eq!(
                 result.is_ok(),
@@ -264,32 +476,37 @@ mod tests {
 
     fn check_ack(mask: u8) {
         let scratch = Scratch::new("ack");
-        let mut quorum = three(&scratch);
-        for (index, journal) in quorum.journals_mut().iter_mut().enumerate() {
-            journal.set_accepting((mask & (1 << index)) != 0);
+        let quorum = three(&scratch);
+        for index in 0..3 {
+            let accepting = (mask & (1 << index)) != 0;
+            quorum.with_journal_mut(index, |journal| journal.set_accepting(accepting));
         }
         let live = mask.count_ones() as usize;
         let _ = quorum.new_epoch(Epoch::new(1), "ns1");
         let _ = quorum.start_segment(Epoch::new(1), 1);
         let result = quorum.journal(Epoch::new(1), 1, 1, &marker_batch());
         assert_eq!(result.is_ok(), live >= 2, "mask {mask:#b}");
-        for (index, journal) in quorum.journals().iter().enumerate() {
+        for index in 0..3 {
             let up = (mask & (1 << index)) != 0;
-            if result.is_ok() && up {
-                assert_eq!(journal.committed_txid(), 2, "mask {mask:#b} node {index}");
-                assert_eq!(journal.highest_txid(), 2);
-            } else {
-                assert_eq!(journal.committed_txid(), 0, "mask {mask:#b} node {index}");
-            }
+            quorum.with_journal(index, |journal| {
+                if result.is_ok() && up {
+                    assert_eq!(journal.committed_txid(), 2, "mask {mask:#b} node {index}");
+                    assert_eq!(journal.highest_txid(), 2);
+                } else {
+                    assert_eq!(journal.committed_txid(), 0, "mask {mask:#b} node {index}");
+                }
+            });
         }
         if live >= 2 {
             quorum.new_epoch(Epoch::new(2), "ns1").unwrap();
             let stale = quorum.journal(Epoch::new(1), 1, 3, &encode_marker(SegmentMarker::End, 3));
             assert!(stale.is_err(), "mask {mask:#b}");
-            for journal in quorum.journals() {
-                if journal.last_promised_epoch() == 2 {
-                    assert_eq!(journal.committed_txid(), 2);
-                }
+            for index in 0..3 {
+                quorum.with_journal(index, |journal| {
+                    if journal.last_promised_epoch() == 2 {
+                        assert_eq!(journal.committed_txid(), 2);
+                    }
+                });
             }
         }
     }
@@ -297,8 +514,8 @@ mod tests {
     #[test]
     fn two_of_three_finalize_a_segment_java_can_parse() {
         let scratch = Scratch::new("final");
-        let mut quorum = three(&scratch);
-        quorum.journals_mut()[0].set_accepting(false);
+        let quorum = three(&scratch);
+        quorum.with_journal_mut(0, |journal| journal.set_accepting(false));
         quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
         quorum.start_segment(Epoch::new(1), 1).unwrap();
         quorum
@@ -306,27 +523,33 @@ mod tests {
             .unwrap();
         quorum.finalize_segment(Epoch::new(1), 1, 2).unwrap();
 
-        assert_eq!(quorum.journals()[0].committed_txid(), 0);
-        assert_eq!(quorum.journals()[0].highest_txid(), 0);
-        for journal in quorum.journals().iter().skip(1) {
-            assert_eq!(journal.committed_txid(), 2);
-            let path = journal
-                .current_dir()
-                .join("edits_0000000000000000001-0000000000000000002");
-            let (layout, ops) = read_segment(&path).unwrap();
-            assert_eq!(layout, -67);
-            assert_eq!(ops[0].code, OP_START_LOG_SEGMENT);
-            assert_eq!(ops[0].txid, 1);
-            assert_eq!(ops[1].code, OP_END_LOG_SEGMENT);
-            assert_eq!(ops[1].txid, 2);
-            let promised =
-                fs::read_to_string(journal.current_dir().join("last-promised-epoch")).unwrap();
-            assert_eq!(promised, "1\n");
-            let committed =
-                fs::read_to_string(journal.current_dir().join("committed-txid")).unwrap();
-            assert_eq!(committed, "2\n");
+        assert_eq!(
+            quorum.with_journal(0, |journal| journal.committed_txid()),
+            0
+        );
+        assert_eq!(quorum.with_journal(0, |journal| journal.highest_txid()), 0);
+        for index in 1..3 {
+            quorum.with_journal(index, |journal| {
+                assert_eq!(journal.committed_txid(), 2);
+                let path = journal
+                    .current_dir()
+                    .join("edits_0000000000000000001-0000000000000000002");
+                let (layout, ops) = read_segment(&path).unwrap();
+                assert_eq!(layout, -67);
+                assert_eq!(ops[0].code, OP_START_LOG_SEGMENT);
+                assert_eq!(ops[0].txid, 1);
+                assert_eq!(ops[1].code, OP_END_LOG_SEGMENT);
+                assert_eq!(ops[1].txid, 2);
+                let promised =
+                    fs::read_to_string(journal.current_dir().join("last-promised-epoch")).unwrap();
+                assert_eq!(promised, "1\n");
+                let committed = fs::read(journal.current_dir().join("committed-txid")).unwrap();
+                assert_eq!(committed, 2i64.to_be_bytes());
+            });
         }
 
+        let current = quorum.with_journal(1, |journal| journal.current_dir().to_path_buf());
+        drop(quorum);
         let again = Journal::open(
             &scratch.0.join("jn1"),
             "ns1",
@@ -337,7 +560,8 @@ mod tests {
         assert_eq!(again.last_writer_epoch(), 1);
         assert_eq!(again.committed_txid(), 2);
         assert_eq!(again.highest_txid(), 2);
-        java_reads_segment(again.current_dir());
+        java_reads_segment(&current);
+        drop(again);
     }
 
     fn java_reads_segment(current: &std::path::Path) {
@@ -386,35 +610,40 @@ mod tests {
     #[test]
     fn an_equal_epoch_does_not_replace_the_promise() {
         let scratch = Scratch::new("equal");
-        let mut quorum = three(&scratch);
+        let quorum = three(&scratch);
         quorum.new_epoch(Epoch::new(4), "ns1").unwrap();
         let err = quorum.new_epoch(Epoch::new(4), "ns1").unwrap_err();
         assert!(matches!(err, HdfsError::Protocol(_)));
-        for journal in quorum.journals() {
-            assert_eq!(journal.last_promised_epoch(), 4);
+        for index in 0..3 {
+            assert_eq!(
+                quorum.with_journal(index, |journal| journal.last_promised_epoch()),
+                4
+            );
         }
     }
 
     #[test]
     fn a_bad_checksum_is_not_committed() {
         let scratch = Scratch::new("bad");
-        let mut quorum = three(&scratch);
+        let quorum = three(&scratch);
         quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
         quorum.start_segment(Epoch::new(1), 1).unwrap();
         let mut records = marker_batch();
         let last = records.len() - 1;
         records[last] ^= 0xff;
         assert!(quorum.journal(Epoch::new(1), 1, 1, &records).is_err());
-        for journal in quorum.journals() {
-            assert_eq!(journal.committed_txid(), 0);
-            assert_eq!(journal.highest_txid(), 0);
+        for index in 0..3 {
+            quorum.with_journal(index, |journal| {
+                assert_eq!(journal.committed_txid(), 0);
+                assert_eq!(journal.highest_txid(), 0);
+            });
         }
     }
 
     #[test]
     fn apply_follows_journal_request() {
         let scratch = Scratch::new("apply");
-        let mut quorum = three(&scratch);
+        let quorum = three(&scratch);
         quorum
             .apply(&JournalRequest::NewEpoch {
                 epoch: 1,
@@ -432,9 +661,283 @@ mod tests {
                 records: marker_batch(),
             })
             .unwrap();
+        for index in 0..3 {
+            assert_eq!(
+                quorum.with_journal(index, |journal| journal.committed_txid()),
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_handle_cannot_promise_the_same_journal() {
+        let scratch = Scratch::new("lock");
+        let edits = scratch.0.join("edits");
+        let first = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        let second = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1"));
+        assert!(second.is_err());
+        drop(first);
+        Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+    }
+
+    #[test]
+    fn opening_refuses_an_unfinished_java_transition() {
+        let scratch = Scratch::new("upgrade");
+        let root = scratch.0.join("edits").join("ns1");
+        fs::create_dir_all(root.join("previous.tmp")).unwrap();
+        let opened = Journal::open(
+            &scratch.0.join("edits"),
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        );
+        assert!(opened.is_err());
+        assert!(!root.join("current").join("VERSION").exists());
+    }
+
+    #[test]
+    fn an_older_layout_is_not_formatted() {
+        let scratch = Scratch::new("layout");
+        let format = JournalFormat {
+            namespace_id: 7,
+            cluster_id: "CID-ns1".into(),
+            ctime: 0,
+            layout_version: -55,
+        };
+        assert!(Journal::open(&scratch.0.join("edits"), "ns1", &format).is_err());
+        assert!(!scratch.0.join("edits").join("ns1").join("current").exists());
+    }
+
+    #[test]
+    fn new_storage_is_private_and_uses_java_names() {
+        let scratch = Scratch::new("mode");
+        let journal = Journal::open(
+            &scratch.0.join("edits"),
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        )
+        .unwrap();
+        let mode = fs::metadata(journal.current_dir())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        let version = fs::read_to_string(journal.current_dir().join("VERSION")).unwrap();
+        assert!(version.contains("storageType=JOURNAL_NODE"));
+        assert!(!journal.current_dir().join("committed-txid").exists());
+    }
+
+    #[test]
+    fn duplicate_members_are_rejected() {
+        let scratch = Scratch::new("dup");
+        let dir = scratch.0.join("edits");
+        let err = Quorum::open(
+            &[dir.clone(), dir],
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn one_unreadable_member_still_forms_a_quorum() {
+        let scratch = Scratch::new("partial");
+        let good_a = scratch.0.join("a");
+        let good_b = scratch.0.join("b");
+        let bad = scratch.0.join("bad");
+        fs::write(&bad, b"not a directory").unwrap();
+        let quorum = Quorum::open(
+            &[good_a, bad, good_b],
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        )
+        .unwrap();
+        assert_eq!(quorum.majority(), 2);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &marker_batch())
+            .unwrap();
+    }
+
+    #[test]
+    fn a_divergent_tail_cannot_vote_again() {
+        let scratch = Scratch::new("diverge");
+        let quorum = three(&scratch);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &encode_marker(SegmentMarker::Start, 1))
+            .unwrap();
+        quorum.with_journal_mut(1, |journal| journal.set_accepting(false));
+        quorum.with_journal_mut(2, |journal| journal.set_accepting(false));
+        let extra = encode_marker(SegmentMarker::End, 2);
+        assert!(quorum.journal(Epoch::new(1), 1, 2, &extra).is_err());
+        quorum.with_journal_mut(0, |journal| journal.set_accepting(false));
+        quorum.with_journal_mut(1, |journal| journal.set_accepting(true));
+        quorum.with_journal_mut(2, |journal| journal.set_accepting(true));
+        let other = encode_marker(SegmentMarker::Start, 2);
+        quorum.journal(Epoch::new(1), 1, 2, &other).unwrap();
+        quorum.with_journal_mut(0, |journal| journal.set_accepting(true));
+        quorum.new_epoch(Epoch::new(2), "ns1").unwrap();
+        assert!(quorum.with_journal(0, |journal| journal.is_out_of_sync()));
+        quorum.start_segment(Epoch::new(2), 1).unwrap();
+        let next = encode_marker(SegmentMarker::End, 3);
+        quorum.journal(Epoch::new(2), 1, 3, &next).unwrap();
+        assert_eq!(
+            quorum.with_journal(0, |journal| journal.committed_txid()),
+            1
+        );
+        assert_eq!(
+            quorum.with_journal(1, |journal| journal.committed_txid()),
+            3
+        );
+    }
+
+    #[test]
+    fn a_stored_batch_can_retry_its_commit() {
+        let scratch = Scratch::new("retry");
+        let quorum = three(&scratch);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        for index in 0..3 {
+            quorum.with_journal_mut(index, |journal| journal.fail_next_commits(1));
+        }
         assert!(quorum
-            .journals()
-            .iter()
-            .all(|journal| journal.committed_txid() == 2));
+            .journal(Epoch::new(1), 1, 1, &marker_batch())
+            .is_err());
+        quorum
+            .journal(Epoch::new(1), 1, 1, &marker_batch())
+            .unwrap();
+        assert_eq!(
+            quorum.with_journal(0, |journal| journal.committed_txid()),
+            2
+        );
+    }
+
+    #[test]
+    fn epoch_zero_and_oversized_values_are_rejected() {
+        let scratch = Scratch::new("bounds");
+        let quorum = three(&scratch);
+        assert!(quorum.start_segment(Epoch::new(0), 1).is_err());
+        assert!(quorum.new_epoch(Epoch::new(u64::MAX), "ns1").is_err());
+        assert!(quorum.start_segment(Epoch::new(1), 1 << 63).is_err());
+    }
+
+    #[test]
+    fn finalized_ranges_cannot_overlap() {
+        let scratch = Scratch::new("overlap");
+        let quorum = three(&scratch);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &marker_batch())
+            .unwrap();
+        quorum.finalize_segment(Epoch::new(1), 1, 2).unwrap();
+        assert!(quorum.start_segment(Epoch::new(1), 2).is_err());
+        quorum.finalize_segment(Epoch::new(1), 1, 2).unwrap();
+        quorum.start_segment(Epoch::new(1), 3).unwrap();
+    }
+
+    #[test]
+    fn a_lagging_java_watermark_still_opens() {
+        let scratch = Scratch::new("watermark");
+        let edits = scratch.0.join("edits");
+        let journal =
+            Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        let current = journal.current_dir().to_path_buf();
+        drop(journal);
+        fs::write(current.join("committed-txid"), 200i64.to_be_bytes()).unwrap();
+        let again = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        assert_eq!(again.committed_txid(), 200);
+        assert_eq!(again.highest_txid(), 0);
+    }
+
+    #[test]
+    fn recovery_suffixes_and_padding_do_not_block_a_segment() {
+        let scratch = Scratch::new("pad");
+        let edits = scratch.0.join("edits");
+        let mut journal =
+            Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal.start_segment(Epoch::new(1), 1).unwrap();
+        journal
+            .journal(Epoch::new(1), 1, 1, &encode_marker(SegmentMarker::Start, 1))
+            .unwrap();
+        let current = journal.current_dir().to_path_buf();
+        drop(journal);
+        let mut bytes = fs::read(current.join("edits_inprogress_0000000000000000001")).unwrap();
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff, 0x00]);
+        fs::write(current.join("edits_inprogress_0000000000000000001"), &bytes).unwrap();
+        fs::write(
+            current.join("edits_inprogress_0000000000000000001.empty"),
+            &bytes,
+        )
+        .unwrap();
+        let mut again =
+            Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        assert_eq!(again.highest_txid(), 1);
+        again.start_segment(Epoch::new(1), 1).unwrap();
+        drop(again);
+    }
+
+    #[test]
+    fn rust_opens_a_journal_java_formatted() {
+        let scratch = Scratch::new("java-layout");
+        let current = scratch.0.join("edits").join("ns1").join("current");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(
+            current.join("VERSION"),
+            "#Mon Dec 08 12:00:00 UTC 2026\n\
+             namespaceID=7\n\
+             clusterID=CID-ns1\n\
+             cTime=0\n\
+             layoutVersion=-67\n\
+             storageType=JOURNAL_NODE\n",
+        )
+        .unwrap();
+        fs::write(current.join("last-promised-epoch"), "4\n").unwrap();
+        fs::write(current.join("last-writer-epoch"), "4\n").unwrap();
+        fs::write(current.join("committed-txid"), 9i64.to_be_bytes()).unwrap();
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&(-67i32).to_be_bytes());
+        segment.extend_from_slice(&0i32.to_be_bytes());
+        segment.extend(encode_marker(SegmentMarker::Start, 1));
+        segment.extend_from_slice(&[0xff, 0xff]);
+        fs::write(
+            current.join("edits_inprogress_0000000000000000001"),
+            &segment,
+        )
+        .unwrap();
+        let journal = Journal::open(
+            &scratch.0.join("edits"),
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        )
+        .unwrap();
+        assert_eq!(journal.last_promised_epoch(), 4);
+        assert_eq!(journal.last_writer_epoch(), 4);
+        assert_eq!(journal.committed_txid(), 9);
+        assert_eq!(journal.highest_txid(), 1);
+    }
+
+    #[test]
+    fn a_stalled_member_does_not_block_the_majority() {
+        let scratch = Scratch::new("stall");
+        let quorum = three(&scratch);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum.set_wait_for_all(false);
+        quorum.set_member_stalled(0, true);
+        let started = std::time::Instant::now();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &marker_batch())
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        quorum.set_member_stalled(0, false);
+        assert_eq!(
+            quorum.with_journal(1, |journal| journal.committed_txid()),
+            2
+        );
     }
 }
