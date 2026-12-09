@@ -21,5 +21,8 @@ hdfs-journalnode = { workspace = true }
 hdfs-namenode = { workspace = true }
 hdfs-proto = { workspace = true }
 
+[dev-dependencies]
+prost = { workspace = true }
+
 [lints]
 workspace = true

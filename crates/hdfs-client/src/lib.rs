@@ -15,7 +15,10 @@ mod rpc;
 
 use hdfs_proto::{FileStatus, INodeKind};
 
-pub use admin::{admin_text, roll_edits_targets, AdminAction, RollTarget, SafeMode};
+pub use admin::{
+    admin_text, roll_edits_report, roll_edits_targets, AdminAction, RollFailure, RollReport,
+    RollTarget, SafeMode,
+};
 pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
     cat, format_entry, get, list_status, mkdir, put, read_locations, remove, Entry, Listing,
@@ -146,20 +149,19 @@ mod tests {
 
     #[test]
     fn roll_edits_calls_the_active_roll_rpc_and_prints_the_txid() {
-        let mut standby = Seq::new(|_, _| {
-            Err(hdfs_proto::HdfsError::Remote {
-                class: "org.apache.hadoop.ipc.StandbyException".into(),
-                message: "standby".into(),
-            })
+        let mut standby = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Ok(service_status(HaServiceStateProto::Standby))
         });
-        let mut active = Seq::new(|method, request| {
-            assert_eq!(method, "rollEdits");
-            let _request =
-                hdfs_proto::vendor::hadoop::hdfs::RollEditsRequestProto::decode(request).unwrap();
-            Ok(hdfs_proto::vendor::hadoop::hdfs::RollEditsResponseProto {
-                new_segment_tx_id: 9001,
+        let mut active = Seq::new(|method, request| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => {
+                let _request =
+                    hdfs_proto::vendor::hadoop::hdfs::RollEditsRequestProto::decode(request)
+                        .unwrap();
+                Ok(roll_response(9001))
             }
-            .encode_to_vec())
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
         let client = "hdfs-rs";
         let mut names = Names {
@@ -181,13 +183,17 @@ mod tests {
                 },
             ],
         };
-        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        let report = roll_edits_report(&mut names).unwrap();
         assert_eq!(
-            text,
+            report.text,
             "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
         );
-        assert_eq!(standby.calls, vec!["rollEdits".to_string()]);
-        assert_eq!(active.calls, vec!["rollEdits".to_string()]);
+        assert!(report.warnings.is_empty());
+        assert_eq!(standby.calls, vec!["getHAServiceState".to_string()]);
+        assert_eq!(
+            active.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
     }
 
     #[test]
@@ -206,15 +212,14 @@ mod tests {
         assert_eq!(targets[0].address, "10.0.0.2:8020");
 
         let mut blue = Seq::new(|_, _| Ok(roll_response(111)));
-        let mut green_standby = Seq::new(|_, _| {
-            Err(hdfs_proto::HdfsError::Remote {
-                class: "org.apache.hadoop.ipc.StandbyException".into(),
-                message: "standby".into(),
-            })
+        let mut green_standby = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Ok(service_status(HaServiceStateProto::Standby))
         });
-        let mut green_active = Seq::new(|method, _| {
-            assert_eq!(method, "rollEdits");
-            Ok(roll_response(9001))
+        let mut green_active = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Ok(roll_response(9001)),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
         });
         let client = "hdfs-rs";
         let mut names = Names {
@@ -241,31 +246,70 @@ mod tests {
                 },
             ],
         };
-        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        let report = roll_edits_report(&mut names).unwrap();
         assert_eq!(
-            text,
+            report.text,
             "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
         );
         assert!(blue.calls.is_empty());
-        assert_eq!(green_standby.calls, vec!["rollEdits".to_string()]);
-        assert_eq!(green_active.calls, vec!["rollEdits".to_string()]);
+        assert_eq!(green_standby.calls, vec!["getHAServiceState".to_string()]);
+        assert_eq!(
+            green_active.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
     }
 
     #[test]
     fn roll_edits_refuses_when_no_nameservice_is_named() {
         let extra = two_nameservices();
-        for fs in ["file:///", "hdfs://other", "hdfs://green:8020"] {
-            let err = roll_edits_targets(fs, "", &extra).unwrap_err();
-            assert!(
-                err.to_string().contains("more than one nameservice"),
-                "{fs} {err}"
-            );
-        }
-        let mut one = extra;
+        let err = roll_edits_targets("file:///", "", &extra).unwrap_err();
+        assert!(err.to_string().contains("does not name"), "{err}");
+        let physical = roll_edits_targets("hdfs://other:8020", "", &extra).unwrap();
+        assert_eq!(physical[0].address, "other:8020");
+        assert!(physical[0].nameservice.is_empty());
+        let mut one = extra.clone();
         one.insert("dfs.nameservices".into(), "green".into());
-        let targets = roll_edits_targets("file:///", "", &one).unwrap();
-        assert_eq!(targets.len(), 2);
-        assert!(targets.iter().all(|target| target.nameservice == "green"));
+        let err = roll_edits_targets("file:///", "", &one).unwrap_err();
+        assert!(err.to_string().contains("does not name"), "{err}");
+        let targets = roll_edits_targets("hdfs://blue-nn:8020", "", &one).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].address, "blue-nn:8020");
+        assert!(targets[0].nameservice.is_empty());
+        assert_ne!(targets[0].address, "10.0.0.2:8020");
+    }
+
+    #[test]
+    fn roll_edits_rolls_a_standalone_namenode_when_ha_is_disabled() {
+        let mut nn = Seq::new(|method, _| match method {
+            "getHAServiceState" => Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                message: "HA for namenode is not enabled".into(),
+            }),
+            "rollEdits" => Ok(roll_response(5)),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn".into(),
+                nameservice: String::new(),
+                rpc: &mut nn,
+            }],
+        };
+        let report = roll_edits_report(&mut names).unwrap();
+        assert_eq!(
+            report.text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 5\n"
+        );
+        assert_eq!(
+            nn.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
     }
 
     #[test]
@@ -279,13 +323,18 @@ mod tests {
 
     #[test]
     fn roll_edits_fails_over_a_restarting_peer_and_rejects_a_missing_txid() {
-        let mut restarting = Seq::new(|_, _| {
+        let mut restarting = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
             Err(hdfs_proto::HdfsError::Remote {
                 class: "org.apache.hadoop.ipc.RetriableException".into(),
                 message: "Namenode is in startup mode".into(),
             })
         });
-        let mut active = Seq::new(|_, _| Ok(roll_response(9001)));
+        let mut active = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Ok(roll_response(9001)),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
         let client = "hdfs-rs";
         let mut names = Names {
             client_name: client,
@@ -306,17 +355,27 @@ mod tests {
                 },
             ],
         };
-        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        let report = roll_edits_report(&mut names).unwrap();
         assert_eq!(
-            text,
+            report.text,
             "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
         );
-        assert_eq!(restarting.calls, vec!["rollEdits".to_string()]);
-        assert_eq!(active.calls, vec!["rollEdits".to_string()]);
+        assert_eq!(restarting.calls, vec!["getHAServiceState".to_string()]);
+        assert_eq!(
+            active.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
 
-        let mut lost =
-            Seq::new(|_, _| Err(hdfs_proto::HdfsError::Protocol("connection reset".into())));
-        let mut other = Seq::new(|_, _| Ok(roll_response(42)));
+        let mut lost = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Err(hdfs_proto::HdfsError::Protocol("connection reset".into())),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let mut other = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Ok(roll_response(42)),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
         let mut names = Names {
             client_name: client,
             user: "hdfs",
@@ -336,11 +395,15 @@ mod tests {
                 },
             ],
         };
-        let err = admin_text(&mut names, AdminAction::RollEdits).unwrap_err();
+        let err = roll_edits_report(&mut names).unwrap_err();
         assert!(err.to_string().contains("connection reset"), "{err}");
-        assert!(other.calls.is_empty());
+        assert!(!other.calls.iter().any(|call| call == "rollEdits"));
 
-        let mut empty = Seq::new(|_, _| Ok(Vec::new()));
+        let mut empty = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Ok(Vec::new()),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
         let mut names = Names {
             client_name: client,
             user: "hdfs",
@@ -353,9 +416,159 @@ mod tests {
                 rpc: &mut empty,
             }],
         };
-        let err = admin_text(&mut names, AdminAction::RollEdits).unwrap_err();
+        let err = roll_edits_report(&mut names).unwrap_err();
         assert!(err.to_string().contains("segment txid"), "{err}");
         assert!(!err.to_string().contains("txid 0"), "{err}");
+    }
+
+    #[test]
+    fn roll_edits_succeeds_when_a_standby_probe_times_out() {
+        let mut silent = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Err(hdfs_proto::HdfsError::from_io(&std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable (os error 11)",
+            )))
+        });
+        let mut active = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Ok(roll_response(77)),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut silent,
+                },
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut active,
+                },
+            ],
+        };
+        let report = roll_edits_report(&mut names).unwrap();
+        assert_eq!(
+            report.text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 77\n"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("standby")),
+            "{:?}",
+            report.warnings
+        );
+        assert_eq!(silent.calls, vec!["getHAServiceState".to_string()]);
+        assert_eq!(
+            active.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
+    }
+
+    #[test]
+    fn roll_edits_keeps_the_standby_warning_when_the_roll_fails() {
+        let mut silent = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Err(hdfs_proto::HdfsError::from_io(&std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable (os error 11)",
+            )))
+        });
+        let mut active = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Err(hdfs_proto::HdfsError::Protocol("roll failed".into())),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut silent,
+                },
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut active,
+                },
+            ],
+        };
+        let err = roll_edits_report(&mut names).unwrap_err();
+        assert!(err.to_string().contains("roll failed"), "{err}");
+        assert!(
+            err.warnings
+                .iter()
+                .any(|warning| warning.contains("standby")),
+            "{:?}",
+            err.warnings
+        );
+        assert!(err.warnings.iter().any(|warning| warning.contains("nn2")));
+        assert_eq!(
+            active.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
+    }
+
+    #[test]
+    fn roll_edits_does_not_roll_when_nobody_is_active() {
+        let mut nn1 = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Ok(service_status(HaServiceStateProto::Standby))
+        });
+        let mut nn2 = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Err(hdfs_proto::HdfsError::from_io(&std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable (os error 11)",
+            )))
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut nn1,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut nn2,
+                },
+            ],
+        };
+        let err = roll_edits_report(&mut names).unwrap_err();
+        assert!(err.to_string().contains("no active namenode"), "{err}");
+        assert!(!nn1.calls.iter().any(|call| call == "rollEdits"));
+        assert!(!nn2.calls.iter().any(|call| call == "rollEdits"));
+    }
+
+    fn service_status(state: HaServiceStateProto) -> Vec<u8> {
+        hdfs_proto::vendor::hadoop::hdfs::HaServiceStateResponseProto {
+            state: state as i32,
+        }
+        .encode_to_vec()
     }
 
     fn roll_response(txid: u64) -> Vec<u8> {

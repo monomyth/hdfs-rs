@@ -16,8 +16,9 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use connect::{connect_peers, TcpBlocks};
 use hdfs_client::{
-    admin_text, fsck_text, ha_text, roll_edits_targets, AdminAction, AuthorityDial, Names, Rpc,
-    CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION,
+    admin_text, fsck_text, ha_text, roll_edits_report, roll_edits_targets, AdminAction,
+    AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL,
+    HA_PROTOCOL_VERSION,
 };
 use hdfs_config::{
     current_user_name, init_tracing, load_from_flags, report_warnings, to_json_pretty, ConfigFlags,
@@ -146,10 +147,10 @@ pub fn run() -> Result<(), CliError> {
         Command::Journalnode(args) => run_journalnode(&args),
         Command::Dfsadmin { args } => {
             let action = dfsadmin::parse_dfsadmin(&args).map_err(CliError::Usage)?;
-            let (nameservice, endpoints) = match action {
-                AdminAction::RollEdits => roll_edits_config()?,
-                AdminAction::Report | AdminAction::Safemode(_) => client_config()?,
-            };
+            if matches!(action, AdminAction::RollEdits) {
+                return roll_edits_command();
+            }
+            let (nameservice, endpoints) = client_config()?;
             let user = current_user_name();
             let mut peers =
                 connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
@@ -205,6 +206,43 @@ pub fn run() -> Result<(), CliError> {
                 .map_err(|err| CliError::Io(format!("cannot write {}: {err}", out.display())))?;
             Ok(())
         }
+    }
+}
+
+fn roll_edits_command() -> Result<(), CliError> {
+    let (nameservice, endpoints) = roll_edits_config()?;
+    let user = current_user_name();
+    let mut peers = Vec::with_capacity(endpoints.len());
+    for endpoint in &endpoints {
+        let id = if endpoint.namenode_id.is_empty() {
+            endpoint.rpc_address.clone()
+        } else {
+            endpoint.namenode_id.clone()
+        };
+        peers.push(Peer {
+            id,
+            nameservice: endpoint.nameservice.clone(),
+            rpc: connect::NamenodeLink::new(endpoint.rpc_address.clone(), user.clone()),
+        });
+    }
+    let client_name = format!("hdfs-rs-{}", std::process::id());
+    let mut dial = authority_dial(user.clone());
+    let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+    match roll_edits_report(&mut names) {
+        Ok(report) => {
+            write_roll_warnings(&report.warnings);
+            print_text(&report.text)
+        }
+        Err(failure) => {
+            write_roll_warnings(&failure.warnings);
+            Err(CliError::Hdfs(failure.error))
+        }
+    }
+}
+
+fn write_roll_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("hdfs: {warning}");
     }
 }
 
@@ -273,13 +311,13 @@ fn authority_dial(user: String) -> impl FnMut(&str) -> Result<Box<dyn Rpc>, Hdfs
     }
 }
 
-fn filesystem<'a>(
+fn filesystem<'a, R>(
     client_name: &'a str,
     user: &'a str,
     nameservice: &'a str,
-    peers: &'a mut [hdfs_client::Peer<connect::Wire<std::net::TcpStream>>],
+    peers: &'a mut [Peer<R>],
     open_authority: &'a mut AuthorityDial,
-) -> Names<'a, connect::Wire<std::net::TcpStream>> {
+) -> Names<'a, R> {
     Names {
         client_name,
         user,
