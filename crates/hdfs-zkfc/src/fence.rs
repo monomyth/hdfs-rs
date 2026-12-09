@@ -379,14 +379,18 @@ pub(crate) fn fuser_command(port: u16) -> String {
 }
 
 pub(crate) fn port_closed_command(port: u16) -> String {
-    // `ss` must list sockets and exit 0. A missing or failed probe exits 11.
-    // Exit 10 means the NameNode port is still listening. Exit 0 means the
-    // listing succeeded and the port is absent.
+    // `ss` must list sockets. `grep` exit 0 means the port is still listening
+    // (exit 10). Exit 1 means the listing succeeded and the port is absent
+    // (exit 0). Any other grep status is a failed probe (exit 11), not a fence.
     format!(
         "if ! command -v ss >/dev/null 2>&1; then exit 11; fi; \
+         if ! command -v grep >/dev/null 2>&1; then exit 11; fi; \
          listing=$(ss -ltn) || exit 11; \
-         if printf '%s\\n' \"$listing\" | grep -E '(^|[^0-9]){port}([^0-9]|$)' >/dev/null; then exit 10; fi; \
-         exit 0"
+         printf '%s\\n' \"$listing\" | grep -E '(^|[^0-9]){port}([^0-9]|$)' >/dev/null; \
+         status=$?; \
+         if [ \"$status\" -eq 0 ]; then exit 10; fi; \
+         if [ \"$status\" -eq 1 ]; then exit 0; fi; \
+         exit 11"
     )
 }
 
@@ -453,6 +457,32 @@ mod tests {
             });
             Ok(self.codes.pop().unwrap_or(1))
         }
+    }
+
+    fn probe_with_grep_status(script: &str, grep_status: i32) -> i32 {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-zkfc-probe-{}-{grep_status}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ss"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(dir.join("grep"), format!("#!/bin/sh\nexit {grep_status}\n")).unwrap();
+        let _ = std::process::Command::new("chmod")
+            .args([
+                "+x",
+                dir.join("ss").to_str().unwrap(),
+                dir.join("grep").to_str().unwrap(),
+            ])
+            .status();
+        let status = std::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", dir.as_os_str())
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        status.code().unwrap_or(111)
     }
 
     fn peer_with(id: &str, host: &str, port: u16, methods: Vec<FenceMethod>) -> PeerNn {
@@ -571,6 +601,13 @@ mod tests {
             .status()
             .unwrap();
         assert_ne!(status.code(), Some(0), "missing ss must not look fenced");
+        assert_eq!(
+            probe_with_grep_status(&script, 2),
+            11,
+            "grep failing must not look like a closed port"
+        );
+        assert_eq!(probe_with_grep_status(&script, 1), 0);
+        assert_eq!(probe_with_grep_status(&script, 0), 10);
         let mut probe_failed = fencer(
             vec![FenceMethod::Ssh {
                 user: None,

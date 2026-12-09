@@ -40,9 +40,48 @@ pub trait Fencer {
 }
 
 pub trait LocalNn {
-    fn transition_to_active(&mut self) -> Result<(), ZkfcError>;
+    /// Commit active only while `still_owner` is true.
+    ///
+    /// `still_owner` is read at the commit point, after any pause, not from
+    /// an earlier check. If the session is already gone, this must not promote.
+    /// If promotion was applied and the lock is then gone, demotion's error
+    /// is returned and the NameNode must not stay active.
+    fn transition_to_active(
+        &mut self,
+        still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+    ) -> Result<(), ZkfcError>;
     fn transition_to_standby(&mut self) -> Result<(), ZkfcError>;
     fn is_active(&self) -> bool;
+}
+
+/// Apply a promotion only when the lock is held at the commit point.
+///
+/// A lost lock before `apply` does not promote. A lost lock after `apply`
+/// demotes, and a failed demotion is returned rather than ignored.
+pub(crate) fn gate_promotion(
+    still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+    apply: impl FnOnce() -> Result<(), ZkfcError>,
+    demote: &mut dyn FnMut() -> Result<(), ZkfcError>,
+    is_active: &mut dyn FnMut() -> bool,
+) -> Result<(), ZkfcError> {
+    match still_owner() {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ZkfcError::msg("lost election lock before promotion"));
+        }
+        Err(err) => return Err(err),
+    }
+    apply()?;
+    match still_owner() {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(_) => {
+            demote()?;
+            if is_active() {
+                return Err(ZkfcError::msg("demotion failed after lost election lock"));
+            }
+            Err(ZkfcError::msg("lost election lock during promotion"))
+        }
+    }
 }
 
 pub struct Elector<C, F, S> {
@@ -223,33 +262,33 @@ where
                 self.zk.create_breadcrumb(&self.data).map_err(map_zk)?;
             }
         }
-        if self.zk.lock_owner().map_err(map_zk)? != Some(self.session) {
-            return Err(ElectorError::LostLock);
-        }
-        if let Err(err) = self.nn.transition_to_active() {
-            let _ = self.nn.transition_to_standby();
-            tracing::warn!(error = %err, "local transition to active failed");
-            return Err(ElectorError::Service);
-        }
-        // Any failure here, including SessionExpired, has to demote. A Java
-        // peer can graceful-fence this process and promote itself while the
-        // transition RPC is still in flight; leaving the promotion in place
-        // would make two actives.
-        self.demote_unless_lock_held()
-    }
-
-    fn demote_unless_lock_held(&mut self) -> Result<(), ElectorError> {
-        let held = match self.zk.lock_owner() {
-            Ok(Some(owner)) => owner == self.session,
-            Ok(None) => false,
-            Err(_) => false,
+        let session = self.session;
+        let promoted = {
+            let zk = &self.zk;
+            self.nn.transition_to_active(&mut || lock_held(zk, session))
         };
-        if held {
-            self.role = Role::Active;
-            return Ok(());
+        match promoted {
+            Ok(()) => {
+                self.role = Role::Active;
+                Ok(())
+            }
+            Err(err) => {
+                if self.nn.is_active() {
+                    self.nn
+                        .transition_to_standby()
+                        .map_err(|_| ElectorError::Service)?;
+                    if self.nn.is_active() {
+                        return Err(ElectorError::Service);
+                    }
+                }
+                if err.to_string().contains("lost election lock") {
+                    Err(ElectorError::LostLock)
+                } else {
+                    tracing::warn!(error = %err, "local transition to active failed");
+                    Err(ElectorError::Service)
+                }
+            }
         }
-        let _ = self.nn.transition_to_standby();
-        Err(ElectorError::LostLock)
     }
 
     fn become_standby(&mut self) {
@@ -302,9 +341,85 @@ pub(crate) struct ElectorSave {
     pub session: i64,
 }
 
+fn lock_held(zk: &impl Coordination, session: i64) -> Result<bool, ZkfcError> {
+    match zk.lock_owner() {
+        Ok(Some(owner)) => Ok(owner == session),
+        Ok(None) => Ok(false),
+        Err(ZkErr::SessionExpired) => Ok(false),
+        Err(err) => Err(ZkfcError::msg(err.to_string())),
+    }
+}
+
 fn map_zk(err: ZkErr) -> ElectorError {
     match err {
         ZkErr::SessionExpired => ElectorError::Session,
         other => ElectorError::Zk(other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_lock_before_commit_does_not_promote() {
+        let active = std::cell::Cell::new(false);
+        let err = gate_promotion(
+            &mut || Ok(false),
+            || {
+                active.set(true);
+                Ok(())
+            },
+            &mut || Ok(()),
+            &mut || active.get(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("before promotion"), "{err}");
+        assert!(!active.get());
+    }
+
+    #[test]
+    fn a_failed_demotion_is_returned() {
+        let checks = std::cell::Cell::new(0);
+        let active = std::cell::Cell::new(false);
+        let err = gate_promotion(
+            &mut || {
+                checks.set(checks.get() + 1);
+                Ok(checks.get() == 1)
+            },
+            || {
+                active.set(true);
+                Ok(())
+            },
+            &mut || Err(ZkfcError::msg("standby rpc failed")),
+            &mut || active.get(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("standby rpc failed"), "{err}");
+        assert!(active.get());
+    }
+
+    #[test]
+    fn demotion_after_a_lost_lock_clears_active() {
+        let checks = std::cell::Cell::new(0);
+        let active = std::cell::Cell::new(false);
+        let err = gate_promotion(
+            &mut || {
+                checks.set(checks.get() + 1);
+                Ok(checks.get() == 1)
+            },
+            || {
+                active.set(true);
+                Ok(())
+            },
+            &mut || {
+                active.set(false);
+                Ok(())
+            },
+            &mut || active.get(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("during promotion"), "{err}");
+        assert!(!active.get());
     }
 }

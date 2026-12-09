@@ -39,8 +39,17 @@ pub(crate) struct Local<N> {
 }
 
 impl<N: NnOps> LocalNn for Local<N> {
-    fn transition_to_active(&mut self) -> Result<(), ZkfcError> {
-        self.nn.borrow_mut().transition(true)
+    fn transition_to_active(
+        &mut self,
+        still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+    ) -> Result<(), ZkfcError> {
+        let nn = Rc::clone(&self.nn);
+        crate::elector::gate_promotion(
+            still_owner,
+            || nn.borrow_mut().transition(true),
+            &mut || nn.borrow_mut().transition(false),
+            &mut || nn.borrow().is_active(),
+        )
     }
 
     fn transition_to_standby(&mut self) -> Result<(), ZkfcError> {

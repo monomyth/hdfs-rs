@@ -100,28 +100,44 @@ struct SharedNn {
 }
 
 impl LocalNn for SharedNn {
-    fn transition_to_active(&mut self) -> Result<(), ZkfcError> {
+    fn transition_to_active(
+        &mut self,
+        still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+    ) -> Result<(), ZkfcError> {
         let generation = self.cluster.borrow().generation[self.index];
+        let index = self.index;
         if let Some(hook) = self.hook.borrow_mut().take() {
             hook();
         }
-        let mut cluster = self.cluster.borrow_mut();
-        if cluster.generation[self.index] != generation {
+        if self.cluster.borrow().generation[index] != generation {
             return Err(ZkfcError::msg("fenced during transition"));
         }
-        let other = cluster
-            .active
-            .iter()
-            .enumerate()
-            .any(|(index, active)| index != self.index && *active);
-        if !cluster.preserve_process {
-            assert!(
-                !other,
-                "transitionToActive while the other namenode is active"
-            );
-        }
-        cluster.active[self.index] = true;
-        Ok(())
+        let apply_cluster = Rc::clone(&self.cluster);
+        let demote_cluster = Rc::clone(&self.cluster);
+        let active_cluster = Rc::clone(&self.cluster);
+        crate::elector::gate_promotion(
+            still_owner,
+            || {
+                let mut cluster = apply_cluster.borrow_mut();
+                let other = cluster
+                    .active
+                    .iter()
+                    .enumerate()
+                    .any(|(i, active)| i != index && *active);
+                if other {
+                    return Err(ZkfcError::msg(
+                        "refusing promotion while the other namenode is active",
+                    ));
+                }
+                cluster.active[index] = true;
+                Ok(())
+            },
+            &mut || {
+                demote_cluster.borrow_mut().active[index] = false;
+                Ok(())
+            },
+            &mut || active_cluster.borrow().active[index],
+        )
     }
 
     fn transition_to_standby(&mut self) -> Result<(), ZkfcError> {
