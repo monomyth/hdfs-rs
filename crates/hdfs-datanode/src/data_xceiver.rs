@@ -25,7 +25,9 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 use hdfs_proto::HdfsError;
 use prost::Message;
 
-use crate::checksum::{checksum_reader, md5, stored_checksums_match, ChecksumKind, RunningCrc};
+use crate::checksum::{
+    checksum_reader, md5, stored_checksums_match, ChecksumKind, ChunkChecksum, RunningCrc,
+};
 use crate::java_layout;
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
@@ -189,7 +191,14 @@ fn write_block(
         }
     };
     let (file, mut on_disk) = opened;
-    if let Err(err) = persist_rbw_meta(replicas, block_id, generation, kind, bpc) {
+    let mut sums = match checksums_on_disk(replicas, block_id, kind, bpc) {
+        Ok(sums) => sums,
+        Err(err) => {
+            write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
+            return Err(err);
+        }
+    };
+    if let Err(err) = write_rbw_meta(replicas, block_id, generation, kind, bpc, on_disk, &sums) {
         write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
         return Err(err);
     }
@@ -218,14 +227,17 @@ fn write_block(
             }
             if !packet.data.is_empty() {
                 file.write_all_at(&packet.data, packet.offset_in_block)?;
+                sums.push(&packet.data);
                 on_disk = on_disk.saturating_add(data_len);
             }
         }
         if packet.sync_block || packet.last_in_block {
             file.sync_data()?;
         }
-        if packet.sync_block && !packet.last_in_block && !heartbeat {
-            persist_rbw_meta(replicas, block_id, generation, kind, bpc)?;
+        // hflush acks a packet with syncBlock false. The meta has to cover
+        // those bytes before the ack, or a restart has no checksums for them.
+        if !heartbeat && (!packet.data.is_empty() || packet.sync_block || packet.last_in_block) {
+            write_rbw_meta(replicas, block_id, generation, kind, bpc, on_disk, &sums)?;
         }
         let mut replies = vec![Status::Success as i32];
         if let Some(next) = downstream.as_mut() {
@@ -234,14 +246,6 @@ fn write_block(
             replies.extend(ack.reply);
         }
         if packet.last_in_block && !heartbeat {
-            let meta = Sidecar {
-                generation,
-                kind,
-                bpc,
-                len: on_disk,
-                crcs: Vec::new(),
-            };
-            replica::write_sidecar(&io_path(replicas.storage().rbw_sidecar(block_id))?, &meta)?;
             finalize_replica(replicas, block_id)?;
             replicas.publish(BlockEvent {
                 block_id,
@@ -374,28 +378,46 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn persist_rbw_meta(
+fn checksums_on_disk(
+    replicas: &ReplicaSet,
+    block_id: u64,
+    kind: ChecksumKind,
+    bpc: u32,
+) -> io::Result<ChunkChecksum> {
+    let mut sums = ChunkChecksum::new(kind, bpc);
+    let data = io_path(replicas.storage().rbw_file(block_id))?;
+    let mut file = File::open(data)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        sums.push(&buf[..n]);
+    }
+    Ok(sums)
+}
+
+fn write_rbw_meta(
     replicas: &ReplicaSet,
     block_id: u64,
     generation: u64,
     kind: ChecksumKind,
     bpc: u32,
+    len: u64,
+    sums: &ChunkChecksum,
 ) -> io::Result<()> {
-    let data = io_path(replicas.storage().rbw_file(block_id))?;
     let meta = io_path(replicas.storage().rbw_sidecar(block_id))?;
-    if !meta.is_file() {
-        replica::write_sidecar(
-            &meta,
-            &Sidecar {
-                generation,
-                kind,
-                bpc,
-                len: 0,
-                crcs: Vec::new(),
-            },
-        )?;
-    }
-    refresh_replica_checksums(&data, &meta)
+    replica::write_sidecar(
+        &meta,
+        &Sidecar {
+            generation,
+            kind,
+            bpc,
+            len,
+            crcs: sums.snapshot(),
+        },
+    )
 }
 
 fn refresh_replica_checksums(data: &Path, meta: &Path) -> io::Result<()> {
@@ -1533,6 +1555,98 @@ mod tests {
         assert_eq!(fs::read(&replica.data).unwrap(), payload);
         crate::java_layout::verify_block(&replica.data, &replica.meta).unwrap();
         assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    #[test]
+    fn hflush_keeps_acked_bytes_without_sync() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-xceiver-hflush-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let before = fs::read(&sample.existing_data).unwrap();
+        let before_meta = fs::read(&sample.existing_meta).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let metrics_bg = metrics.clone();
+        let ident = identity();
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+        });
+        let block_id = 76_297u64;
+        let payload = b"hflush-only-no-hsync-0123456789";
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let op = OpWriteBlockProto {
+            header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
+                base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                    block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                        pool_id: "BP".into(),
+                        block_id,
+                        generation_stamp: 1001,
+                        num_bytes: Some(payload.len() as u64),
+                    },
+                    token: None,
+                    trace_info: None,
+                },
+                client_name: "test".into(),
+            },
+            targets: Vec::new(),
+            source: None,
+            stage: STAGE_CREATE,
+            pipeline_size: 1,
+            min_bytes_rcvd: 0,
+            max_bytes_rcvd: payload.len() as u64,
+            latest_generation_stamp: 1001,
+            requested_checksum: ChecksumProto {
+                r#type: ChecksumTypeProto::ChecksumCrc32c as i32,
+                bytes_per_checksum: 512,
+            },
+            caching_strategy: None,
+            storage_type: None,
+            target_storage_types: Vec::new(),
+            allow_lazy_persist: None,
+            pinning: None,
+            target_pinnings: Vec::new(),
+            storage_id: None,
+            target_storage_ids: Vec::new(),
+        };
+        write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+        assert_eq!(
+            read_response_status(&mut client).unwrap(),
+            Status::Success as i32
+        );
+        let mut writer = PacketWriter::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
+        writer
+            .write_from(&mut std::io::Cursor::new(payload.to_vec()))
+            .unwrap();
+        let _ = read_ack(&mut client).unwrap();
+        drop(client);
+        server.join().unwrap();
+        drop(replicas);
+        let reopened = crate::java_layout::JavaVolume::open(&sample.root).unwrap();
+        let replica = reopened
+            .replicas()
+            .into_iter()
+            .find(|replica| replica.block_id == block_id)
+            .unwrap();
+        assert_eq!(replica.state, crate::java_layout::ReplicaState::Rbw);
+        assert_eq!(replica.generation, 1001);
+        assert_eq!(replica.length, payload.len() as u64);
+        assert_eq!(fs::read(&replica.data).unwrap(), payload);
+        crate::java_layout::verify_block(&replica.data, &replica.meta).unwrap();
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
         let _ = fs::remove_dir_all(&sample.root);
     }
 
