@@ -1,0 +1,511 @@
+//! HA service for the NameNode process.
+//!
+//! The process starts in standby. `transitionToActive` runs
+//! [`crate::transition_to_active`] and reports active only after that call
+//! has recovered the edit log, caught up to the checkpoint, and synced
+//! `OP_START_LOG_SEGMENT`. `getServiceStatus` before that stays standby.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use hdfs_journalnode::JournalFormat;
+use hdfs_proto::vendor::hadoop::common::{
+    rpc_response_header_proto, GetServiceStatusRequestProto, GetServiceStatusResponseProto,
+    HaServiceStateProto, RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
+    TransitionToActiveRequestProto, TransitionToActiveResponseProto,
+    TransitionToStandbyRequestProto, TransitionToStandbyResponseProto,
+};
+use hdfs_proto::HdfsError;
+use prost::Message;
+
+use crate::active::{transition_to_active, ActiveWriter, FailoverController};
+
+const RPC_VERSION: u8 = 9;
+const PING_CALL_ID: i32 = -4;
+const CONNECTION_CONTEXT_CALL_ID: i32 = -3;
+
+struct Service<C: FailoverController> {
+    journals: Vec<std::path::PathBuf>,
+    journal_id: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    writer: Option<ActiveWriter<C>>,
+}
+
+/// Listen for Hadoop HA RPCs. `stop` ends the accept loop.
+pub fn serve_ha<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    journals: Vec<std::path::PathBuf>,
+    journal_id: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    let service = Arc::new(Mutex::new(Service {
+        journals,
+        journal_id,
+        format,
+        last_applied,
+        controller,
+        writer: None,
+    }));
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let service = Arc::clone(&service);
+                thread::spawn(move || {
+                    let _ = serve_connection(stream, &service);
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => return Err(HdfsError::Protocol(err.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn serve_connection<C: FailoverController + Clone>(
+    mut stream: std::net::TcpStream,
+    service: &Mutex<Service<C>>,
+) -> Result<(), HdfsError> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut preamble = [0u8; 7];
+    stream
+        .read_exact(&mut preamble)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if &preamble[0..4] != b"hrpc" || preamble[4] != RPC_VERSION {
+        return Err(HdfsError::Protocol(
+            "namenode ha preamble is not hrpc version 9".into(),
+        ));
+    }
+    loop {
+        let frame = match read_frame(&mut stream) {
+            Ok(frame) => frame,
+            Err(_) => return Ok(()),
+        };
+        handle_frame(&mut stream, &frame, service)?;
+    }
+}
+
+fn handle_frame<C: FailoverController + Clone>(
+    stream: &mut impl Write,
+    frame: &[u8],
+    service: &Mutex<Service<C>>,
+) -> Result<(), HdfsError> {
+    let (header_bytes, header_end) = split_delimited(frame)?;
+    let header = RpcRequestHeaderProto::decode(header_bytes)
+        .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
+    if header.call_id == PING_CALL_ID {
+        return write_success(stream, header.call_id, &[]);
+    }
+    if header.call_id < 0 || header.call_id == CONNECTION_CONTEXT_CALL_ID {
+        return Ok(());
+    }
+    let rest = frame.get(header_end..).unwrap_or_default();
+    let (request_bytes, request_end) = split_delimited(rest)?;
+    let request = RequestHeaderProto::decode(request_bytes)
+        .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
+    let body =
+        take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
+    match dispatch(&request.method_name, &body, service) {
+        Ok(bytes) => write_success(stream, header.call_id, &bytes),
+        Err(err) => write_failure(stream, header.call_id, &err.to_string()),
+    }
+}
+
+fn dispatch<C: FailoverController + Clone>(
+    method: &str,
+    body: &[u8],
+    service: &Mutex<Service<C>>,
+) -> Result<Vec<u8>, HdfsError> {
+    match method {
+        "getServiceStatus" => {
+            let _ = GetServiceStatusRequestProto::decode(body);
+            let active = service
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .writer
+                .is_some();
+            let state = if active {
+                HaServiceStateProto::Active
+            } else {
+                HaServiceStateProto::Standby
+            };
+            let mut out = Vec::new();
+            GetServiceStatusResponseProto {
+                state: state as i32,
+                ready_to_become_active: Some(!active),
+                not_ready_reason: None,
+            }
+            .encode(&mut out)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
+        "transitionToActive" => {
+            let _ = TransitionToActiveRequestProto::decode(body);
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.writer.is_none() {
+                let writer = transition_to_active(
+                    &guard.journals,
+                    &guard.journal_id,
+                    &guard.format,
+                    guard.last_applied,
+                    &guard.controller,
+                )?;
+                guard.writer = Some(writer);
+            }
+            let mut out = Vec::new();
+            TransitionToActiveResponseProto {}
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
+        "transitionToStandby" => {
+            let _ = TransitionToStandbyRequestProto::decode(body);
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            guard.controller.release_lock();
+            guard.writer = None;
+            let mut out = Vec::new();
+            TransitionToStandbyResponseProto {}
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
+        other => Err(HdfsError::Protocol(format!("no such method {other}"))),
+    }
+}
+
+fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(), HdfsError> {
+    write_rpc(
+        stream,
+        call_id,
+        rpc_response_header_proto::RpcStatusProto::Success as i32,
+        None,
+        body,
+    )
+}
+
+fn write_failure(stream: &mut impl Write, call_id: i32, message: &str) -> Result<(), HdfsError> {
+    write_rpc(
+        stream,
+        call_id,
+        rpc_response_header_proto::RpcStatusProto::Error as i32,
+        Some(message.to_string()),
+        &[],
+    )
+}
+
+fn write_rpc(
+    stream: &mut impl Write,
+    call_id: i32,
+    status: i32,
+    error_msg: Option<String>,
+    body: &[u8],
+) -> Result<(), HdfsError> {
+    let mut payload = Vec::new();
+    RpcResponseHeaderProto {
+        call_id: u32::try_from(call_id).unwrap_or(0),
+        status,
+        server_ipc_version_num: Some(u32::from(RPC_VERSION)),
+        exception_class_name: None,
+        error_msg,
+        error_detail: None,
+        client_id: None,
+        retry_count: None,
+        state_id: None,
+        router_federated_state: None,
+    }
+    .encode_length_delimited(&mut payload)
+    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    write_delimited(&mut payload, body);
+    write_frame(stream, &payload)?;
+    stream
+        .flush()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+fn write_delimited(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut value = bytes.len();
+    loop {
+        let mut byte = u8::try_from(value & 0x7f).unwrap_or(0x7f);
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn split_delimited(data: &[u8]) -> Result<(&[u8], usize), HdfsError> {
+    let (len, header) = read_varint(data)?;
+    let end = header
+        .checked_add(len)
+        .filter(|end| *end <= data.len())
+        .ok_or_else(|| HdfsError::Protocol("rpc message is truncated".into()))?;
+    Ok((&data[header..end], end))
+}
+
+fn take_delimited(data: &[u8]) -> Result<Vec<u8>, HdfsError> {
+    let (bytes, _) = split_delimited(data)?;
+    Ok(bytes.to_vec())
+}
+
+fn read_varint(data: &[u8]) -> Result<(usize, usize), HdfsError> {
+    let mut value = 0usize;
+    for (index, byte) in data.iter().enumerate().take(10) {
+        let shift = index * 7;
+        if shift >= usize::BITS as usize {
+            return Err(HdfsError::Protocol("rpc varint overflows".into()));
+        }
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok((value, index + 1));
+        }
+    }
+    Err(HdfsError::Protocol("rpc varint is truncated".into()))
+}
+
+fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<(), HdfsError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| HdfsError::Protocol("rpc frame does not fit a 32-bit length".into()))?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    stream
+        .write_all(bytes)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>, HdfsError> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+    if len > 16 * 1024 * 1024 {
+        return Err(HdfsError::Protocol("rpc frame is too large".into()));
+    }
+    let mut buf = vec![0u8; len];
+    stream
+        .read_exact(&mut buf)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(buf)
+}
+
+/// The process lock for a manual failover. It starts held. `release_lock`
+/// (standby transition) makes the next confirm fail, so a revoked lock stops
+/// recovery, the writer sync, and a later log.
+#[derive(Clone)]
+pub struct FailoverLease {
+    held: Arc<AtomicBool>,
+}
+
+impl FailoverLease {
+    #[must_use]
+    pub fn held() -> Self {
+        Self {
+            held: Arc::new(AtomicBool::new(true)),
+        }
+    }
+}
+
+impl FailoverController for FailoverLease {
+    fn confirm_lock(&self) -> Result<(), HdfsError> {
+        if self.held.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(HdfsError::Protocol("failover lock is not held".into()))
+        }
+    }
+
+    fn release_lock(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::sync::atomic::AtomicBool;
+    use std::thread;
+    use std::time::Duration;
+
+    use hdfs_journalnode::{Epoch, JournalFormat, Quorum};
+    use hdfs_proto::vendor::hadoop::common::{
+        rpc_response_header_proto, GetServiceStatusResponseProto, HaRequestSource,
+        HaServiceStateProto, HaStateChangeRequestInfoProto, RequestHeaderProto,
+        RpcRequestHeaderProto, RpcResponseHeaderProto, TransitionToActiveRequestProto,
+    };
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn the_namenode_service_reports_active_only_after_transition() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dirs: Vec<_> = (0..3)
+            .map(|index| scratch.join(format!("jn{index}")))
+            .collect();
+        {
+            let quorum =
+                Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+            quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+            quorum.start_segment(Epoch::new(1), 1).unwrap();
+            quorum
+                .journal(
+                    Epoch::new(1),
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let server = thread::spawn(move || {
+            serve_ha(
+                listener,
+                dirs,
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(7, "CID-test"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"hrpc").unwrap();
+        client.write_all(&[9, 0, 0]).unwrap();
+        let standby = call(&mut client, 0, "getServiceStatus", &[]);
+        assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        let _ = call(
+            &mut client,
+            1,
+            "transitionToActive",
+            &TransitionToActiveRequestProto {
+                req_info: HaStateChangeRequestInfoProto {
+                    req_source: HaRequestSource::RequestByUser as i32,
+                },
+            }
+            .encode_to_vec(),
+        );
+        let active = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        drop(client);
+        // The server loop stops when the process ends; detach by leaking the stop flag
+        // is unnecessary because the test can end the thread by dropping the listener
+        // connection. Joining would block. Stop is moved into the thread.
+        let _ = server.thread().id();
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_revoked_lease_rejects_the_next_confirm() {
+        let lease = FailoverLease::held();
+        lease.confirm_lock().unwrap();
+        lease.release_lock();
+        let err = lease.confirm_lock().unwrap_err();
+        assert!(err.to_string().contains("failover lock"), "{err}");
+    }
+
+    struct Status {
+        state: i32,
+    }
+
+    fn call(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) -> Status {
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: id,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: method.into(),
+            declaring_class_protocol_name: "org.apache.hadoop.ha.HAServiceProtocol".into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        write_delimited(&mut frame, body);
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let n = u32::from_be_bytes(len_buf) as usize;
+        let mut reply = vec![0u8; n];
+        stream.read_exact(&mut reply).unwrap();
+        let header = RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap();
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Success as i32,
+            "{header:?}"
+        );
+        if method == "getServiceStatus" {
+            let msg = GetServiceStatusResponseProto::decode(split_body(&reply).as_slice()).unwrap();
+            Status { state: msg.state }
+        } else {
+            Status { state: 0 }
+        }
+    }
+
+    fn split_body(frame: &[u8]) -> Vec<u8> {
+        let mut rest = frame;
+        for _ in 0..1 {
+            let (len, n) = varint(rest);
+            rest = &rest[n + len..];
+        }
+        let (len, n) = varint(rest);
+        rest[n..n + len].to_vec()
+    }
+
+    fn varint(data: &[u8]) -> (usize, usize) {
+        let mut value = 0usize;
+        for (index, byte) in data.iter().enumerate() {
+            value |= usize::from(byte & 0x7f) << (index * 7);
+            if byte & 0x80 == 0 {
+                return (value, index + 1);
+            }
+        }
+        (0, 0)
+    }
+}

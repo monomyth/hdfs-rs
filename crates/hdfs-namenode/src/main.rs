@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use clap::Parser;
 use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
@@ -9,7 +11,7 @@ use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
 #[derive(Parser)]
 #[command(
     name = "hdfs-namenode",
-    about = "hdfs-rs NameNode. --standby tails a journal quorum and writes a checkpoint. It does not fail over."
+    about = "hdfs-rs NameNode. --standby tails a journal and writes a checkpoint. Without --standby, --journal serves HA and becomes active on transitionToActive."
 )]
 struct Args {
     #[arg(long, value_name = "FILE")]
@@ -68,6 +70,49 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if !args.journal.is_empty() {
+        let tail = hdfs_journalnode::inspect_journal(&args.journal[0])?;
+        let format = hdfs_journalnode::JournalFormat {
+            namespace_id: tail.namespace_id,
+            cluster_id: tail.cluster_id,
+            ctime: tail.ctime,
+            layout_version: tail.layout_version,
+        };
+        let journal_id = journal_id_of(&args.journal[0]);
+        let last_applied =
+            hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
+        let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
+            "0.0.0.0:8020"
+        } else {
+            loaded.settings.dfs_namenode_rpc_address.as_str()
+        };
+        let listener = TcpListener::bind(addr)?;
+        tracing::info!(%addr, %journal_id, last_applied, "namenode ha service");
+        let stop = AtomicBool::new(false);
+        hdfs_namenode::serve_ha(
+            listener,
+            args.journal.clone(),
+            journal_id,
+            format,
+            last_applied,
+            hdfs_namenode::FailoverLease::held(),
+            &stop,
+        )?;
+        return Ok(());
+    }
     hdfs_namenode::run(&loaded.settings)?;
     Ok(())
+}
+
+fn journal_id_of(path: &Path) -> String {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if name == Some("current") {
+        path.parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+            .unwrap_or("ns1")
+            .to_string()
+    } else {
+        name.unwrap_or("ns1").to_string()
+    }
 }

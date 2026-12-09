@@ -2,13 +2,18 @@
 
 //! NameNode process. Loading config does not serve client RPC.
 //! `standby::checkpoint` writes one fsimage and does not become active.
+//! [`transition_to_active`] recovers the edit log and becomes the writer when
+//! the failover controller still holds the lock. The process does not install,
+//! restart, or fail a cluster over.
 //! ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits
 //! fail that checkpoint. Java applies them. They are open work here.
 
+mod active;
 mod blockmap;
 mod editlog;
 mod edits;
 mod fsimage;
+mod ha;
 mod lease;
 mod md5;
 mod namespace;
@@ -20,8 +25,13 @@ use hdfs_config::HdfsSettings;
 use hdfs_proto::HdfsError;
 use tracing::info;
 
+pub use active::{
+    abort_quorum_write, applied_txid, reachable_applied_txid, recover_unclosed_streams,
+    transition_to_active, ActiveWriter, FailoverController, Recovery,
+};
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
+pub use ha::{serve_ha, FailoverLease};
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
 pub use registry::DatanodeRegistry;

@@ -56,15 +56,15 @@ impl StoragePaths {
 
 impl LockGuard {
     pub(crate) fn current_file(&self) -> &File {
-        &self._current
+        self._current.as_ref().expect("current directory fd")
     }
 }
 
 /// One `in_use.lock` description and the `current` directory fd. Both stay
 /// open until the journal is retired under the registry mutex.
 pub(crate) struct LockGuard {
-    _journal: File,
-    _current: File,
+    _journal: Option<File>,
+    _current: Option<File>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -322,8 +322,8 @@ pub(crate) fn lock_journal(
         .map_err(|err| io_err(&path, &err))?;
     journal.sync_all().map_err(|err| io_err(&path, &err))?;
     Ok(LockGuard {
-        _journal: journal,
-        _current: current,
+        _journal: Some(journal),
+        _current: Some(current),
     })
 }
 
@@ -463,6 +463,57 @@ pub(crate) fn version_from_text(text: &str) -> Result<JournalFormat, HdfsError> 
         ctime,
         layout_version,
     })
+}
+
+/// Keep the already-open `current` directory fd and do not take `in_use.lock`.
+/// NameNode reads use this so a live JournalNode flock is not disturbed.
+pub(crate) fn hold_current(
+    edits_dir: &Path,
+    journal_id: &str,
+    format: &JournalFormat,
+    current: File,
+) -> Result<(StoragePaths, JournalFormat), HdfsError> {
+    let dir = crate::dirfd::borrow_dir(&current, "current");
+    if !dir.is_file("VERSION") {
+        return Err(HdfsError::NotFound(format!(
+            "journal {journal_id} has no journal VERSION"
+        )));
+    }
+    let on_disk = read_format_in(&dir, format)?;
+    let root = edits_dir.join(journal_id);
+    Ok((
+        StoragePaths {
+            root: root.clone(),
+            log_path: root.join("current"),
+            lock: Some(LockGuard {
+                _journal: None,
+                _current: Some(current),
+            }),
+        },
+        on_disk,
+    ))
+}
+
+/// Storage root for a path that is the journal directory or its `current` dir.
+pub(crate) fn resolve_journal_root(path: &Path) -> Result<PathBuf, HdfsError> {
+    if path.join("current").join("VERSION").is_file() {
+        return Ok(path.to_path_buf());
+    }
+    if path.join("VERSION").is_file()
+        && path.file_name().and_then(|name| name.to_str()) == Some("current")
+    {
+        let Some(parent) = path.parent() else {
+            return Err(HdfsError::NotFound(format!(
+                "{} has no journal storage root",
+                path.display()
+            )));
+        };
+        return Ok(parent.to_path_buf());
+    }
+    Err(HdfsError::NotFound(format!(
+        "{} is not an existing journal",
+        path.display()
+    )))
 }
 
 fn require<'a>(
