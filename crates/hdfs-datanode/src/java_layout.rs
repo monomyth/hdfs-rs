@@ -211,6 +211,19 @@ impl JavaVolume {
         self.lock().replicas.clone()
     }
 
+    /// Record a block file that is already on disk. Does not rewrite its bytes.
+    pub fn index_linked(&self, replica: StoredReplica) {
+        let mut inner = self.lock();
+        inner.protected_ids.insert(replica.block_id);
+        if let Some(slot) = inner.replicas.iter_mut().find(|existing| {
+            existing.block_id == replica.block_id && existing.state == replica.state
+        }) {
+            *slot = replica;
+        } else {
+            inner.replicas.push(replica);
+        }
+    }
+
     pub fn is_protected(&self, block_id: u64) -> bool {
         self.lock().protected_ids.contains(&block_id)
     }

@@ -570,6 +570,22 @@ impl ReplicaSet {
     fn note_adopted(&self, pair: &NativePair, pool: &str, generation: u64, len: u64) {
         self.storage.bump_epoch();
         self.clear_native_cache();
+        if let Some((data, meta)) = java_replica_paths(&self.storage.root(), pool, pair, generation)
+        {
+            self.storage.index_java_replica(StoredReplica {
+                block_id: pair.block_id,
+                generation,
+                length: len,
+                state: if pair.rbw {
+                    ReplicaState::Rbw
+                } else {
+                    ReplicaState::Finalized
+                },
+                block_pool_id: pool.to_string(),
+                data,
+                meta,
+            });
+        }
         self.remember_fresh(pair.block_id);
         self.publish(BlockEvent {
             block_id: pair.block_id,
@@ -1262,13 +1278,13 @@ fn native_pairs(root: &Path) -> Vec<NativePair> {
     pairs
 }
 
-fn import_java_visible(root: &Path, pool: &str, pair: &NativePair) -> bool {
-    let Some(side) = read_sidecar(&pair.meta) else {
-        return false;
-    };
-    let Some((outer, inner)) = java_layout::subdir_indexes(pair.block_id, -57).ok() else {
-        return false;
-    };
+fn java_replica_paths(
+    root: &Path,
+    pool: &str,
+    pair: &NativePair,
+    generation: u64,
+) -> Option<(PathBuf, PathBuf)> {
+    let (outer, inner) = java_layout::subdir_indexes(pair.block_id, -57).ok()?;
     let dir = if pair.rbw {
         root.join("current").join(pool).join("current").join("rbw")
     } else {
@@ -1279,17 +1295,27 @@ fn import_java_visible(root: &Path, pool: &str, pair: &NativePair) -> bool {
             .join(format!("subdir{outer}"))
             .join(format!("subdir{inner}"))
     };
-    if ensure_real_directory(&dir).is_err() {
+    let blk = dir.join(format!("blk_{}", pair.block_id as i64));
+    let meta = dir.join(format!("blk_{}_{generation}.meta", pair.block_id as i64));
+    Some((blk, meta))
+}
+
+fn import_java_visible(root: &Path, pool: &str, pair: &NativePair) -> bool {
+    let Some(side) = read_sidecar(&pair.meta) else {
+        return false;
+    };
+    let Some((blk, meta)) = java_replica_paths(root, pool, pair, side.generation) else {
+        return false;
+    };
+    let Some(dir) = blk.parent() else {
+        return false;
+    };
+    if ensure_real_directory(dir).is_err() {
         return false;
     }
-    let blk = dir.join(format!("blk_{}", pair.block_id as i64));
     if !same_or_link(&pair.data, &blk) {
         return false;
     }
-    let meta = dir.join(format!(
-        "blk_{}_{}.meta",
-        pair.block_id as i64, side.generation
-    ));
     if is_regular(&meta) {
         return true;
     }
@@ -2778,6 +2804,15 @@ mod tests {
                 .block_pool_id
                 == pool
         );
+        let located = restarted
+            .storage()
+            .locate(4)
+            .expect("restarted datanode serves block 4");
+        assert_eq!(std::fs::read(&located.data).unwrap(), b"two");
+        assert!(restarted
+            .block_report()
+            .iter()
+            .any(|block| block.block_id == 4 && block.len == 3));
         assert_eq!(std::fs::read(dir.join("blocks").join("4")).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
     }
