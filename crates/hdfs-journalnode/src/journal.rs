@@ -1181,6 +1181,57 @@ mod tests {
     }
 
     #[test]
+    fn two_listings_return_the_same_segments() {
+        let dir = scratch("list-twice");
+        let journal = open_ns(&dir);
+        let current = journal.current_dir();
+        for index in 0..50u64 {
+            let start = index * 10 + 1;
+            let end = start + 9;
+            fs::write(
+                current.join(segment::finalized_name(start, end)),
+                b"segment",
+            )
+            .unwrap();
+        }
+        fs::write(current.join("notes"), b"ignore").unwrap();
+        fs::write(
+            current.join(format!("{}.stale", segment::in_progress_name(501))),
+            b"old",
+        )
+        .unwrap();
+        fs::write(
+            current.join(format!("{}.trash", segment::finalized_name(601, 610))),
+            b"trash",
+        )
+        .unwrap();
+        let finalized = |journal: &Journal| {
+            journal
+                .with_current(|dir| {
+                    let mut segments = Vec::new();
+                    for name in dir.file_names()? {
+                        if let Some(segment::SegmentFile::Finalized { start, end }) =
+                            segment::classify_segment_name(&name)
+                        {
+                            segments.push((start, end));
+                        }
+                    }
+                    segments.sort_unstable();
+                    Ok::<_, hdfs_proto::HdfsError>(segments)
+                })
+                .unwrap()
+        };
+        let first = finalized(&journal);
+        let second = finalized(&journal);
+        assert_eq!(first.len(), 50, "{first:?}");
+        assert_eq!(first, second);
+        assert_eq!(first[0], (1, 10));
+        assert_eq!(*first.last().unwrap(), (491, 500));
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn journal_is_constructed_in_one_function() {
         let src =
             fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/journal.rs")).unwrap();

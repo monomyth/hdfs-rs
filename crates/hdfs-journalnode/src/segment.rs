@@ -655,6 +655,49 @@ pub(crate) fn parse_finalized_name(name: &str) -> Option<(u64, u64)> {
     Some((parse_fixed_txid(start)?, parse_fixed_txid(end)?))
 }
 
+/// A name `FileJournalManager` recognizes. Moved-aside copies are known and
+/// are not manifest entries. Anything else is ignored and does not stop a scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SegmentFile {
+    Finalized { start: u64, end: u64 },
+    InProgress { start: u64 },
+    Moved { start: u64 },
+}
+
+pub(crate) fn classify_segment_name(name: &str) -> Option<SegmentFile> {
+    let (base, moved) = strip_moved_aside(name);
+    if let Some((start, end)) = parse_finalized_name(base) {
+        return Some(if moved {
+            SegmentFile::Moved { start }
+        } else {
+            SegmentFile::Finalized { start, end }
+        });
+    }
+    if let Some(start) = parse_in_progress_name(base) {
+        return Some(if moved {
+            SegmentFile::Moved { start }
+        } else {
+            SegmentFile::InProgress { start }
+        });
+    }
+    None
+}
+
+fn strip_moved_aside(name: &str) -> (&str, bool) {
+    for suffix in [".empty", ".corrupt", ".stale", ".trash"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            return (base, true);
+        }
+    }
+    if let Some(index) = name.rfind(".empty.") {
+        let rest = &name[index + ".empty.".len()..];
+        if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            return (&name[..index], true);
+        }
+    }
+    (name, false)
+}
+
 fn parse_fixed_txid(text: &str) -> Option<u64> {
     if text.len() != 19 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -1362,6 +1405,40 @@ impl SegmentReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segment_names_accept_moved_aside_copies_and_ignore_unknown() {
+        assert_eq!(
+            classify_segment_name("edits_0000000000000000001-0000000000000000100"),
+            Some(SegmentFile::Finalized { start: 1, end: 100 })
+        );
+        assert_eq!(
+            classify_segment_name("edits_inprogress_0000000000000000201"),
+            Some(SegmentFile::InProgress { start: 201 })
+        );
+        assert_eq!(
+            classify_segment_name("edits_inprogress_0000000000000000201.empty"),
+            Some(SegmentFile::Moved { start: 201 })
+        );
+        assert_eq!(
+            classify_segment_name("edits_inprogress_0000000000000000201.empty.2"),
+            Some(SegmentFile::Moved { start: 201 })
+        );
+        assert_eq!(
+            classify_segment_name("edits_inprogress_0000000000000000201.corrupt"),
+            Some(SegmentFile::Moved { start: 201 })
+        );
+        assert_eq!(
+            classify_segment_name("edits_inprogress_0000000000000000201.stale"),
+            Some(SegmentFile::Moved { start: 201 })
+        );
+        assert_eq!(
+            classify_segment_name("edits_0000000000000000001-0000000000000000100.trash"),
+            Some(SegmentFile::Moved { start: 1 })
+        );
+        assert!(classify_segment_name("VERSION").is_none());
+        assert!(classify_segment_name("edits_short").is_none());
+    }
 
     #[test]
     fn crc32_matches_java_util_zip() {

@@ -138,9 +138,19 @@ impl<'a> JournalDir<'a> {
         }
     }
 
+    /// A new directory stream. `dup` would share this fd's offset, so the next
+    /// listing could start in the middle. `openat` of `.` is a new description.
     pub(crate) fn file_names(&self) -> Result<Vec<String>, HdfsError> {
-        let dup = self.file.try_clone().map_err(|err| self.err(&err))?;
-        let mut dir = Dir::read_from(dup).map_err(|err| self.err(&std::io::Error::from(err)))?;
+        let listing = openat(
+            self.file,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|err| self.err(&std::io::Error::from(err)))?;
+        let mut dir =
+            Dir::read_from(listing).map_err(|err| self.err(&std::io::Error::from(err)))?;
         let mut names = Vec::new();
         loop {
             match dir.read() {
@@ -151,13 +161,30 @@ impl<'a> JournalDir<'a> {
                     if name == "." || name == ".." {
                         continue;
                     }
-                    if entry.file_type().is_file() {
+                    if self.include_file(&name, entry.file_type())? {
                         names.push(name.into_owned());
                     }
                 }
             }
         }
         Ok(names)
+    }
+
+    fn include_file(&self, name: &str, kind: FileType) -> Result<bool, HdfsError> {
+        match kind {
+            FileType::RegularFile => Ok(true),
+            FileType::Unknown => match self.stat(name) {
+                Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode).is_file()),
+                Err(rustix::io::Errno::NOENT) => Ok(false),
+                Err(err) => Err(self.err(&std::io::Error::from(err))),
+            },
+            FileType::Directory
+            | FileType::Symlink
+            | FileType::Fifo
+            | FileType::Socket
+            | FileType::CharacterDevice
+            | FileType::BlockDevice => Ok(false),
+        }
     }
 
     fn stat(&self, name: &str) -> Result<rustix::fs::Stat, rustix::io::Errno> {

@@ -167,34 +167,42 @@ impl Node {
         in_progress_ok: bool,
         storage_info: Option<&str>,
     ) -> Result<File, SegmentLookup> {
-        storage::check_name("journal id", id).map_err(SegmentLookup::Failed)?;
-        let map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-        for live in map.values() {
-            let live = live.lock().unwrap_or_else(|err| err.into_inner());
-            if live.journal.state().journal_id != id {
-                continue;
-            }
-            return live
-                .journal
-                .with_current(|dir| open_segment_file(dir, start, in_progress_ok, storage_info));
-        }
-        Err(SegmentLookup::NotFound)
+        let live = self.get_or_open(id, None).map_err(|err| match err {
+            RpcError::NotFormatted(_) => SegmentLookup::NotFound,
+            other => SegmentLookup::Failed(HdfsError::Protocol(other.message())),
+        })?;
+        let live = live.lock().unwrap_or_else(|err| err.into_inner());
+        live.journal
+            .with_current(|dir| open_segment_file(dir, start, in_progress_ok, storage_info))
     }
 
     pub(crate) fn dispatch(&self, method: &str, body: &[u8]) -> Result<Vec<u8>, RpcError> {
         match method {
             "isFormatted" => self.is_formatted(&decode(body)?),
             "getJournalCTime" => self.journal_ctime(&decode(body)?),
-            "doPreUpgrade" => self.refuse_upgrade::<qj::DoPreUpgradeRequestProto>(body),
-            "doUpgrade" => self.refuse_upgrade::<qj::DoUpgradeRequestProto>(body),
-            "doFinalize" => self.refuse_upgrade::<qj::DoFinalizeRequestProto>(body),
+            "doPreUpgrade" => {
+                let request: qj::DoPreUpgradeRequestProto = decode(body)?;
+                self.refuse_open(jid(&request.jid), None)
+            }
+            "doUpgrade" => {
+                let request: qj::DoUpgradeRequestProto = decode(body)?;
+                self.refuse_open(jid(&request.jid), None)
+            }
+            "doFinalize" => {
+                let request: qj::DoFinalizeRequestProto = decode(body)?;
+                self.refuse_open(jid(&request.jid), ns(&request.name_service_id))
+            }
             "canRollBack" => {
-                let _request: qj::CanRollBackRequestProto = decode(body)?;
+                let request: qj::CanRollBackRequestProto = decode(body)?;
+                let _live = self.get_or_open(jid(&request.jid), ns(&request.name_service_id))?;
                 Ok(encoded(&qj::CanRollBackResponseProto {
                     can_roll_back: false,
                 }))
             }
-            "doRollback" => self.refuse_upgrade::<qj::DoRollbackRequestProto>(body),
+            "doRollback" => {
+                let request: qj::DoRollbackRequestProto = decode(body)?;
+                self.refuse_open(jid(&request.jid), ns(&request.nameservice_id))
+            }
             "discardSegments" => self.discard(&decode(body)?),
             "getJournalState" => self.journal_state(&decode(body)?),
             "newEpoch" => self.new_epoch(&decode(body)?),
@@ -213,11 +221,13 @@ impl Node {
     }
 
     fn is_formatted(&self, request: &qj::IsFormattedRequestProto) -> Result<Vec<u8>, RpcError> {
-        let id = jid(&request.jid);
-        storage::check_name("journal id", id).map_err(map_err)?;
-        let root = self.edits_root(ns(&request.name_service_id));
+        let formatted = match self.get_or_open(jid(&request.jid), ns(&request.name_service_id)) {
+            Ok(_) => true,
+            Err(RpcError::NotFormatted(_)) => false,
+            Err(err) => return Err(err),
+        };
         Ok(encoded(&qj::IsFormattedResponseProto {
-            is_formatted: self.version_file(&root, id).is_file(),
+            is_formatted: formatted,
         }))
     }
 
@@ -257,13 +267,17 @@ impl Node {
         let force = request.force.unwrap_or(false);
         let root = self.edits_root(ns(&request.name_service_id));
         let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-        if self.version_file(&root, id).is_file() && !force {
+        if cached_live(&map, id, &root).is_some() {
+            if !force {
+                return Err(RpcError::Io(format!("journal {id} is already formatted")));
+            }
+            if !release_idle_live(&mut map, id)? {
+                return Err(RpcError::Io(format!("journal {id} is in use")));
+            }
+        } else if self.version_file(&root, id).is_file() && !force {
             return Err(RpcError::Io(format!("journal {id} is already formatted")));
         }
         if force {
-            if !release_idle_live(&mut map, &root, id)? {
-                return Err(RpcError::Io(format!("journal {id} is in use")));
-            }
             storage::reformat_in_place(&root.join(id)).map_err(map_err)?;
         }
         let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
@@ -597,8 +611,8 @@ impl Node {
         })
     }
 
-    fn refuse_upgrade<T: Message + Default>(&self, body: &[u8]) -> Result<Vec<u8>, RpcError> {
-        let _request = decode::<T>(body)?;
+    fn refuse_open(&self, id: &str, name_service: Option<&str>) -> Result<Vec<u8>, RpcError> {
+        let _live = self.get_or_open(id, name_service)?;
         Err(RpcError::Io("journal storage is not being upgraded".into()))
     }
 
@@ -608,26 +622,31 @@ impl Node {
         name_service: Option<&str>,
         f: impl FnOnce(&mut Live) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
-        let live = self.open_formatted(id, name_service)?;
+        let live = self.get_or_open(id, name_service)?;
         let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
         f(&mut guard)
     }
 
-    fn open_formatted(
+    /// The only RPC lookup. A journal this process already holds is returned
+    /// before any path is opened, which is Hadoop's journal-id map.
+    fn get_or_open(
         &self,
         id: &str,
         name_service: Option<&str>,
     ) -> Result<Arc<Mutex<Live>>, RpcError> {
         storage::check_name("journal id", id).map_err(map_err)?;
         let root = self.edits_root(name_service);
-        if !self.version_file(&root, id).is_file() {
-            return Err(RpcError::NotFormatted(format!(
-                "Journal {} not formatted",
-                root.join(id).display()
-            )));
+        {
+            let map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(live) = cached_live(&map, id, &root) {
+                return Ok(live);
+            }
         }
         let journal = Journal::open_existing(&root, id).map_err(map_err)?;
         let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(live) = cached_live(&map, id, &root) {
+            return Ok(live);
+        }
         Ok(remember_journal(&mut map, journal))
     }
 
@@ -782,15 +801,40 @@ fn remember_journal(
 
 /// Remove a `Live` only when this map is its only owner. `Ok(false)` means a
 /// caller still holds it, so the serial fence stays where it is.
+fn cached_live(
+    map: &HashMap<JournalId, Arc<Mutex<Live>>>,
+    id: &str,
+    root: &Path,
+) -> Option<Arc<Mutex<Live>>> {
+    let mut fallback = None;
+    let mut seen = Vec::new();
+    for live in map.values() {
+        if seen.iter().any(|prior| Arc::ptr_eq(prior, live)) {
+            continue;
+        }
+        seen.push(Arc::clone(live));
+        let guard = live.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.journal.state().journal_id != id {
+            continue;
+        }
+        let current = guard.journal.current_dir();
+        drop(guard);
+        if current.starts_with(root) {
+            return Some(Arc::clone(live));
+        }
+        fallback = Some(Arc::clone(live));
+    }
+    fallback
+}
+
 fn release_idle_live(
     map: &mut HashMap<JournalId, Arc<Mutex<Live>>>,
-    root: &Path,
     id: &str,
 ) -> Result<bool, RpcError> {
-    let Ok(journal) = Journal::open_existing(root, id) else {
-        return Ok(true);
-    };
-    let Some(live) = map.get(&journal.directory_id()).cloned() else {
+    let Some(live) = map.values().find_map(|live| {
+        let guard = live.lock().unwrap_or_else(|err| err.into_inner());
+        (guard.journal.state().journal_id == id).then(|| Arc::clone(live))
+    }) else {
         return Ok(true);
     };
     let holders = map
@@ -800,10 +844,13 @@ fn release_idle_live(
     if Arc::strong_count(&live) > holders {
         return Ok(false);
     }
-    map.remove(&journal.directory_id());
-    map.remove(&journal.current_id());
+    let guard = live.lock().unwrap_or_else(|err| err.into_inner());
+    let directory_id = guard.journal.directory_id();
+    let current_id = guard.journal.current_id();
+    drop(guard);
+    map.remove(&directory_id);
+    map.remove(&current_id);
     drop(live);
-    drop(journal);
     Ok(true)
 }
 
@@ -972,31 +1019,66 @@ fn list_logs(
 ) -> Result<Vec<RemoteEditLogProto>, HdfsError> {
     let mut logs = Vec::new();
     for name in dir.file_names()? {
-        if let Some((start, end)) = segment::parse_finalized_name(&name) {
-            if end >= since {
+        match segment::classify_segment_name(&name) {
+            Some(segment::SegmentFile::Finalized { start, end }) if end >= since => {
                 logs.push(RemoteEditLogProto {
                     start_tx_id: start,
                     end_tx_id: end,
-                    is_in_progress: None,
+                    is_in_progress: Some(false),
                 });
             }
-        } else if in_progress_ok {
-            if let Some(start) = segment::parse_in_progress_name(&name) {
-                let mut file = dir.open_rw(&name)?;
+            Some(segment::SegmentFile::InProgress { start }) if in_progress_ok => {
+                let mut file = dir.open_ro(&name)?;
                 let scan = segment::scan_file(&mut file, true)?;
-                if let Some(end) = scan.last_txid {
-                    if end >= since {
-                        logs.push(RemoteEditLogProto {
-                            start_tx_id: start,
-                            end_tx_id: end,
-                            is_in_progress: Some(true),
-                        });
-                    }
+                if let Some(end) = scan.last_txid.filter(|end| *end >= since) {
+                    logs.push(RemoteEditLogProto {
+                        start_tx_id: start,
+                        end_tx_id: end,
+                        is_in_progress: Some(true),
+                    });
                 }
             }
+            Some(
+                segment::SegmentFile::Finalized { .. }
+                | segment::SegmentFile::InProgress { .. }
+                | segment::SegmentFile::Moved { .. },
+            )
+            | None => {}
         }
     }
+    logs.sort_by_key(|log| log.start_tx_id);
+    check_manifest(&logs)?;
     Ok(logs)
+}
+
+/// `RemoteEditLogManifest.checkState` from Hadoop 3.5.0. Logs are already
+/// ordered by start txid. Overlap and a gap are both rejected.
+fn check_manifest(logs: &[RemoteEditLogProto]) -> Result<(), HdfsError> {
+    let mut previous: Option<&RemoteEditLogProto> = None;
+    for log in logs {
+        if log.start_tx_id > log.end_tx_id {
+            return Err(HdfsError::Protocol(format!(
+                "Invalid log manifest (log {}-{} starts after it ends)",
+                log.start_tx_id, log.end_tx_id
+            )));
+        }
+        if let Some(previous) = previous {
+            if log.start_tx_id <= previous.end_tx_id {
+                return Err(HdfsError::Protocol(format!(
+                    "Invalid log manifest (log {}-{} overlaps {}-{})",
+                    log.start_tx_id, log.end_tx_id, previous.start_tx_id, previous.end_tx_id
+                )));
+            }
+            if log.start_tx_id != previous.end_tx_id.saturating_add(1) {
+                return Err(HdfsError::Protocol(format!(
+                    "Invalid log manifest (log {}-{} follows {}-{} with a gap)",
+                    log.start_tx_id, log.end_tx_id, previous.start_tx_id, previous.end_tx_id
+                )));
+            }
+        }
+        previous = Some(log);
+    }
+    Ok(())
 }
 
 fn purge_files(dir: &JournalDir<'_>, min_tx_id: u64) -> Result<(), HdfsError> {
@@ -1411,6 +1493,180 @@ mod tests {
             .is_file());
         assert!(!global.join("ns1").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_rpc_after_rename_uses_the_locked_journal() {
+        let edits = scratch("rpc-rename");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        node.new_epoch(&qj::NewEpochRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            epoch: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let info = qj::RequestInfoProto {
+            journal_id: jid,
+            epoch: 1,
+            ipc_serial_number: 1,
+            committed_tx_id: Some(1),
+            name_service_id: None,
+        };
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: info.clone(),
+            txid: 1,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        let root = edits.join("ns1");
+        let aside = edits.join("ns1.aside");
+        fs::rename(&root, &aside).unwrap();
+        fs::create_dir_all(root.join("current")).unwrap();
+        fs::write(
+            root.join("current").join("VERSION"),
+            b"storageType=JOURNAL_NODE\nnamespaceID=9\nclusterID=CID-other\ncTime=0\nlayoutVersion=-67\n",
+        )
+        .unwrap();
+        let mut append = info.clone();
+        append.ipc_serial_number = 2;
+        node.journal(&qj::JournalRequestProto {
+            req_info: append,
+            first_txn_id: 1,
+            num_txns: 1,
+            records: encode_marker(SegmentMarker::Start, 1),
+            segment_txn_id: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let segment = aside.join("current").join(segment::in_progress_name(1));
+        assert!(segment.is_file(), "the append missed the locked directory");
+        assert!(fs::read(&segment).unwrap().len() > 8);
+        let replacement = root.join("current");
+        assert!(!replacement.join(segment::in_progress_name(1)).exists());
+        assert!(!replacement.join("last-promised-epoch").exists());
+        let response = node
+            .manifest(&qj::GetEditLogManifestRequestProto {
+                jid: info.journal_id.clone(),
+                since_tx_id: 1,
+                in_progress_ok: Some(true),
+                name_service_id: None,
+            })
+            .unwrap();
+        let manifest = qj::GetEditLogManifestResponseProto::decode(response.as_slice())
+            .unwrap()
+            .manifest;
+        assert_eq!(manifest.committed_txn_id, Some(1));
+        assert_eq!(manifest.logs.len(), 1);
+        assert_eq!(manifest.logs[0].start_tx_id, 1);
+        let _ = fs::remove_dir_all(&edits);
+    }
+
+    #[test]
+    fn manifest_matches_hadoop_check_state() {
+        let edits = scratch("manifest");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        let current = edits.join("ns1").join("current");
+        fs::write(current.join(segment::finalized_name(101, 200)), b"later").unwrap();
+        fs::write(current.join(segment::finalized_name(1, 100)), b"early").unwrap();
+        fs::write(
+            current.join(format!("{}.empty", segment::in_progress_name(901))),
+            b"aside",
+        )
+        .unwrap();
+        fs::write(current.join("random-file"), b"ignore").unwrap();
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.extend(encode_marker(SegmentMarker::Start, 201));
+        fs::write(current.join(segment::in_progress_name(201)), &bytes).unwrap();
+
+        let manifest = |since, in_progress_ok| {
+            let response = node
+                .manifest(&qj::GetEditLogManifestRequestProto {
+                    jid: jid.clone(),
+                    since_tx_id: since,
+                    in_progress_ok: Some(in_progress_ok),
+                    name_service_id: None,
+                })
+                .unwrap();
+            qj::GetEditLogManifestResponseProto::decode(response.as_slice())
+                .unwrap()
+                .manifest
+        };
+        let logs = manifest(1, false);
+        assert_eq!(
+            logs.logs
+                .iter()
+                .map(|log| (log.start_tx_id, log.end_tx_id, log.is_in_progress))
+                .collect::<Vec<_>>(),
+            vec![(1, 100, Some(false)), (101, 200, Some(false))]
+        );
+        assert!(logs.committed_txn_id.is_none());
+        let from_middle = manifest(150, false);
+        assert_eq!(from_middle.logs.len(), 1);
+        assert_eq!(from_middle.logs[0].start_tx_id, 101);
+        let with_open = manifest(1, true);
+        assert_eq!(with_open.logs.len(), 3);
+        assert_eq!(with_open.logs[2].start_tx_id, 201);
+        assert_eq!(with_open.logs[2].is_in_progress, Some(true));
+
+        fs::remove_file(current.join(segment::finalized_name(101, 200))).unwrap();
+        fs::write(current.join(segment::finalized_name(301, 400)), b"gap").unwrap();
+        let err = node
+            .manifest(&qj::GetEditLogManifestRequestProto {
+                jid: jid.clone(),
+                since_tx_id: 1,
+                in_progress_ok: Some(false),
+                name_service_id: None,
+            })
+            .unwrap_err();
+        let RpcError::Io(message) = err else {
+            panic!("expected a gap, got {err:?}");
+        };
+        assert!(message.contains("gap"), "{message}");
+
+        fs::remove_file(current.join(segment::finalized_name(301, 400))).unwrap();
+        fs::write(current.join(segment::finalized_name(50, 120)), b"overlap").unwrap();
+        let err = node
+            .manifest(&qj::GetEditLogManifestRequestProto {
+                jid,
+                since_tx_id: 1,
+                in_progress_ok: Some(false),
+                name_service_id: None,
+            })
+            .unwrap_err();
+        let RpcError::Io(message) = err else {
+            panic!("expected an overlap, got {err:?}");
+        };
+        assert!(message.contains("overlaps"), "{message}");
+        let _ = fs::remove_dir_all(&edits);
     }
 
     #[test]
