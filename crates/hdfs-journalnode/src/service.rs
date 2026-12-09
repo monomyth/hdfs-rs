@@ -1033,7 +1033,11 @@ fn complete_half_done(dir: &Path, paxos: &qj::PersistedRecoveryPaxosData) -> Res
 fn persist_paxos(dir: &Path, state: &qj::SegmentStateProto, epoch: u64) -> Result<(), RpcError> {
     let paxos = dir.join("paxos");
     fs::create_dir_all(&paxos).map_err(|err| map_err(storage::io_err(&paxos, &err)))?;
-    let path = paxos.join(state.start_tx_id.to_string());
+    // prepareRecovery reads only `paxos/<txid>`. The temporary name is not
+    // that file. It stays invisible until the file and the directory are
+    // both synced, and only then is it renamed into the name prepare reads.
+    let published = paxos.join(state.start_tx_id.to_string());
+    let temporary = paxos.join(format!("{}.tmp", state.start_tx_id));
     let data = qj::PersistedRecoveryPaxosData {
         segment_state: *state,
         accepted_in_epoch: epoch,
@@ -1043,20 +1047,18 @@ fn persist_paxos(dir: &Path, state: &qj::SegmentStateProto, epoch: u64) -> Resul
         .map_err(|err| RpcError::Io(err.to_string()))?;
     body.push(b'\n');
     body.extend(format!("segment {} epoch {epoch}\n", state.start_tx_id).into_bytes());
-    write_atomic(&path, &body)?;
-    if let Err(err) = sync_paxos_dir(&paxos) {
-        // write_atomic already published the final name. prepareRecovery
-        // treats that name as a durable decision and renames the staged
-        // segment, without syncing this directory again. Hide the record
-        // unless the sync that makes it durable actually succeeded.
-        if let Err(remove_err) = fs::remove_file(&path) {
-            return Err(RpcError::Io(format!(
-                "paxos directory sync failed and {} is still visible: {remove_err}",
-                path.display()
-            )));
-        }
-        return Err(err);
+    {
+        let mut file =
+            File::create(&temporary).map_err(|err| map_err(storage::io_err(&temporary, &err)))?;
+        file.write_all(&body)
+            .map_err(|err| map_err(storage::io_err(&temporary, &err)))?;
+        file.sync_all()
+            .map_err(|err| map_err(storage::io_err(&temporary, &err)))?;
     }
+    sync_paxos_dir(&paxos)?;
+    #[cfg(test)]
+    note_recovery_step("publish-paxos");
+    fs::rename(&temporary, &published).map_err(|err| map_err(storage::io_err(&published, &err)))?;
     Ok(())
 }
 
@@ -1093,24 +1095,6 @@ fn load_paxos(dir: &Path, start: u64) -> Result<Option<qj::PersistedRecoveryPaxo
     qj::PersistedRecoveryPaxosData::decode_length_delimited(bytes.as_slice())
         .map_err(|err| RpcError::Io(format!("paxos data: {err}")))
         .map(Some)
-}
-
-fn write_atomic(path: &Path, body: &[u8]) -> Result<(), RpcError> {
-    let tmp = path.with_file_name(format!(
-        "{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("paxos")
-    ));
-    {
-        let mut file = File::create(&tmp).map_err(|err| map_err(storage::io_err(&tmp, &err)))?;
-        file.write_all(body)
-            .map_err(|err| map_err(storage::io_err(&tmp, &err)))?;
-        file.sync_all()
-            .map_err(|err| map_err(storage::io_err(&tmp, &err)))?;
-    }
-    fs::rename(&tmp, path).map_err(|err| map_err(storage::io_err(path, &err)))?;
-    Ok(())
 }
 
 fn file_name(path: &Path) -> &str {
@@ -1329,10 +1313,21 @@ mod tests {
         assert!(message.contains("paxos directory sync failed"), "{message}");
         let steps = RECOVERY_STEPS.with(|steps| steps.borrow().clone());
         assert_eq!(steps, ["sync-paxos-dir"]);
+        let published = current.join("paxos").join("1");
+        let ignored = current.join("paxos").join("1.tmp");
         assert!(
-            !current.join("paxos").join("1").exists(),
-            "failed sync left a decision prepareRecovery can see"
+            ignored.is_file(),
+            "the decision was not left under a name prepareRecovery ignores"
         );
+        assert!(
+            !published.exists(),
+            "the decision was published before the directory sync"
+        );
+        assert!(load_paxos(&current, 1).unwrap().is_none());
+        // Cleanup of the published name would fail: nothing was published,
+        // so a failed remove cannot be what keeps the old segment.
+        let cleanup = fs::remove_file(&published).unwrap_err();
+        assert_eq!(cleanup.kind(), std::io::ErrorKind::NotFound, "{cleanup}");
         assert_eq!(fs::read(&live).unwrap(), kept);
         assert_eq!(fs::read(&staged).unwrap(), replacement);
 
