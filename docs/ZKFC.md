@@ -17,11 +17,13 @@ Parent znode: `ha.zookeeper.parent-znode` (default `/hadoop-ha`) plus the namese
 
 1. `nameserviceId`
 2. `namenodeId`
-3. `hostname` — the host string from `dfs.namenode.rpc-address.<ns>.<id>`
-4. `port` — the NameNode RPC port
+3. `hostname` — the host string from the service address
+4. `port` — `dfs.namenode.servicerpc-address` when set, otherwise `dfs.namenode.rpc-address`
 5. `zkfcPort` — `dfs.ha.zkfc.port`, default 8019
 
-The hostname is the configured string, not a reverse-DNS name. Java compares that address with the NameNode it has configured for the same ids and refuses the record when they differ. A breadcrumb this process writes is one Java 3.5.0 can parse. This process does not create or delete the parent znode, and it does not run `-formatZK`.
+The hostname is the configured service-address string, not a reverse-DNS name. Java compares that address with the NameNode it has configured for the same ids and refuses the record when they differ. A breadcrumb this process writes is one Java 3.5.0 can parse. This process does not create or delete the parent znode, and it does not run `-formatZK`.
+
+An absent `ha.zookeeper.acl` is `world:anyone:rwcda`. An explicit empty ACL is creator-all, which is what Java uses, because a new znode does not inherit its parent's ACL. `ha.zookeeper.acl` and `ha.zookeeper.auth` follow the nameservice and NameNode overrides. If `hadoop.zk.ssl.enabled` or `dfs.ha.zkfc.client.ssl.enabled` is true, the process exits instead of opening a plaintext ZooKeeper session.
 
 The lock is the election. One session holds it. The breadcrumb names the last NameNode that was allowed to become active, so the next winner knows whom to fence if this process dies.
 
@@ -36,7 +38,9 @@ A contender may call `transitionToActive` on the local NameNode only when all of
 
 `transitionToActive` uses `REQUEST_BY_ZKFC`. If the lock is lost during that call, the local NameNode is asked to stand down. If the fence fails, the lock is released and this process does not become active. A health failure quits the election but leaves the breadcrumb, so the next winner still fences this host.
 
-`dfs.ha.fencing.methods` is required. A graceful `transitionToStandby` is attempted and is not treated as success by itself: the old process can still apply a later transition. `sshfence` runs `fuser -v -k -n tcp <rpc-port>` over SSH, with `BatchMode=yes` and `StrictHostKeyChecking=no`, matching Hadoop 3.5.0's JSch settings. Exit 0 means a process was killed. Exit 1 is success only when `ss` or `nc` on the target then shows the port is closed. `shell` runs `bash -e -c` and succeeds only when that command exits 0. The target host and port have to match the configured NameNode for the breadcrumb's ids. This process will not SSH an address that is not in the local configuration.
+`dfs.ha.fencing.methods` is read for the NameNode named by the breadcrumb, not for the local one. A graceful `transitionToStandby` is attempted and is not treated as success by itself: the old process can still apply a later transition. `sshfence` runs `fuser -v -k -n tcp <rpc-port>` over SSH, with `BatchMode=yes` and `StrictHostKeyChecking=no`, matching Hadoop 3.5.0's JSch settings. Exit 0 means a process was killed. Exit 1 is success only when `ss -ltn` lists sockets and the NameNode port is absent. A missing or failed listing is not a fence. `shell` runs `bash -e -c` and succeeds only when that command exits 0. `shell` accepts one command, or two comma-separated commands; more than two is rejected. The target host and port have to match the configured service address for the breadcrumb's ids. This process will not SSH an address that is not in the local configuration.
+
+An observer does not join the election and is not asked to become active or standby. After a promotion, a lost lock or an expired session stands the local NameNode down before this process reports success.
 
 The ZKFC RPC port is written into the breadcrumb so Java can read it. This process does not serve that RPC. Automatic failover fences through `HAServiceProtocol` and the configured fence method. `hdfs haadmin -failover` stays refused in this client.
 

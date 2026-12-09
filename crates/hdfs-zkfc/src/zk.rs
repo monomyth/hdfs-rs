@@ -7,7 +7,7 @@ use std::time::Duration;
 use zookeeper_client as zk;
 
 use crate::active_info::{breadcrumb_path, lock_path};
-use crate::config::{ZkAuth, ZkfcConfig};
+use crate::config::{ZkAclSetting, ZkAuth, ZkfcConfig};
 use crate::coordination::{Coordination, ZkErr};
 use crate::ZkfcError;
 
@@ -25,6 +25,7 @@ pub struct ZkSession {
 
 enum AclMode {
     World,
+    Creator,
     Custom(Vec<zk::Acl>),
 }
 
@@ -101,6 +102,14 @@ impl ZkSession {
             Err(err) => Err(ZkErr::Other(err.to_string())),
         }
     }
+
+    fn acl_parts(&self) -> (AclKind, Vec<zk::Acl>) {
+        match &self.acl {
+            AclMode::World => (AclKind::World, Vec::new()),
+            AclMode::Creator => (AclKind::Creator, Vec::new()),
+            AclMode::Custom(acls) => (AclKind::Custom, acls.clone()),
+        }
+    }
 }
 
 impl Coordination for ZkSession {
@@ -132,17 +141,9 @@ impl Coordination for ZkSession {
         let client = self.client()?;
         let path = self.lock_path.clone();
         let data = data.to_vec();
-        let custom = matches!(self.acl, AclMode::Custom(_));
-        let owned = match &self.acl {
-            AclMode::Custom(acls) => acls.clone(),
-            AclMode::World => Vec::new(),
-        };
+        let (kind, owned) = self.acl_parts();
         self.run(async move {
-            let options = if custom {
-                zk::CreateMode::Ephemeral.with_acls(zk::Acls::new(&owned))
-            } else {
-                zk::CreateMode::Ephemeral.with_acls(zk::Acls::anyone_all())
-            };
+            let options = create_options(zk::CreateMode::Ephemeral, kind, &owned);
             client.create(&path, &data, &options).await.map(|_| ())
         })
     }
@@ -177,17 +178,9 @@ impl Coordination for ZkSession {
         let client = self.client()?;
         let path = self.crumb_path.clone();
         let data = data.to_vec();
-        let custom = matches!(self.acl, AclMode::Custom(_));
-        let owned = match &self.acl {
-            AclMode::Custom(acls) => acls.clone(),
-            AclMode::World => Vec::new(),
-        };
+        let (kind, owned) = self.acl_parts();
         self.run(async move {
-            let options = if custom {
-                zk::CreateMode::Persistent.with_acls(zk::Acls::new(&owned))
-            } else {
-                zk::CreateMode::Persistent.with_acls(zk::Acls::anyone_all())
-            };
+            let options = create_options(zk::CreateMode::Persistent, kind, &owned);
             client.create(&path, &data, &options).await.map(|_| ())
         })
     }
@@ -216,11 +209,30 @@ impl Coordination for ZkSession {
     }
 }
 
-fn parse_acl(spec: &str) -> Result<AclMode, ZkfcError> {
-    let spec = spec.trim();
-    if spec.is_empty() || spec == "world:anyone:rwcda" || spec == "world:anyone:cdrwa" {
-        return Ok(AclMode::World);
+enum AclKind {
+    World,
+    Creator,
+    Custom,
+}
+
+fn create_options<'a>(
+    mode: zk::CreateMode,
+    kind: AclKind,
+    owned: &'a [zk::Acl],
+) -> zk::CreateOptions<'a> {
+    match kind {
+        AclKind::World => mode.with_acls(zk::Acls::anyone_all()),
+        AclKind::Creator => mode.with_acls(zk::Acls::creator_all()),
+        AclKind::Custom => mode.with_acls(zk::Acls::new(owned)),
     }
+}
+
+fn parse_acl(setting: &ZkAclSetting) -> Result<AclMode, ZkfcError> {
+    let spec = match setting {
+        ZkAclSetting::World => return Ok(AclMode::World),
+        ZkAclSetting::Creator => return Ok(AclMode::Creator),
+        ZkAclSetting::Literal(value) => value.as_str(),
+    };
     let mut acls = Vec::new();
     for entry in spec.split(',') {
         let entry = entry.trim();
@@ -255,7 +267,7 @@ fn parse_acl(spec: &str) -> Result<AclMode, ZkfcError> {
         acls.push(zk::Acl::new(permission, zk::AuthId::new(scheme, id)));
     }
     if acls.is_empty() {
-        return Ok(AclMode::World);
+        return Ok(AclMode::Creator);
     }
     Ok(AclMode::Custom(acls))
 }

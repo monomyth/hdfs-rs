@@ -88,6 +88,9 @@ struct Cluster {
     active: [bool; 2],
     generation: [u64; 2],
     fail_fence: [bool; 2],
+    /// Java's graceful fence leaves the process alive, so an in-flight
+    /// transitionToActive still commits. Demotion has to clear it.
+    preserve_process: bool,
 }
 
 struct SharedNn {
@@ -111,10 +114,12 @@ impl LocalNn for SharedNn {
             .iter()
             .enumerate()
             .any(|(index, active)| index != self.index && *active);
-        assert!(
-            !other,
-            "transitionToActive while the other namenode is active"
-        );
+        if !cluster.preserve_process {
+            assert!(
+                !other,
+                "transitionToActive while the other namenode is active"
+            );
+        }
         cluster.active[self.index] = true;
         Ok(())
     }
@@ -153,7 +158,9 @@ impl Fencer for SharedFence {
             return Err(ZkfcError::msg("refusing to fence self"));
         }
         cluster.active[target_index] = false;
-        cluster.generation[target_index] = cluster.generation[target_index].wrapping_add(1);
+        if !cluster.preserve_process {
+            cluster.generation[target_index] = cluster.generation[target_index].wrapping_add(1);
+        }
         Ok(())
     }
 }
@@ -174,6 +181,7 @@ struct Snap {
     active: [bool; 2],
     generation: [u64; 2],
     fail_fence: [bool; 2],
+    preserve_process: bool,
     saves: [ElectorSave; 2],
 }
 
@@ -188,6 +196,7 @@ impl Live {
             active: [false, false],
             generation: [0, 0],
             fail_fence: [false, false],
+            preserve_process: false,
         }));
         let hook = Rc::new(RefCell::new(None));
         let electors = [0, 1].map(|index| {
@@ -224,6 +233,7 @@ impl Live {
             active: snap.active,
             generation: snap.generation,
             fail_fence: snap.fail_fence,
+            preserve_process: snap.preserve_process,
         }));
         let hook = Rc::new(RefCell::new(None));
         let electors = [0, 1].map(|index| {
@@ -260,6 +270,7 @@ impl Live {
             active: self.cluster.borrow().active,
             generation: self.cluster.borrow().generation,
             fail_fence: self.cluster.borrow().fail_fence,
+            preserve_process: self.cluster.borrow().preserve_process,
             saves: [0, 1].map(|index| self.electors[index].as_ref().unwrap().save()),
         }
     }
@@ -506,5 +517,47 @@ fn an_in_flight_transition_cannot_land_after_the_other_wins() {
         "nn1's in-flight transition must not commit"
     );
     assert!(live.cluster.borrow().active[1]);
+    assert_ne!(live.electors[0].as_ref().unwrap().role(), Role::Active);
+}
+
+#[test]
+fn a_graceful_fence_that_leaves_the_process_alive_still_demotes() {
+    let mut live = Live::new();
+    live.cluster.borrow_mut().preserve_process = true;
+    let mem = Rc::clone(&live.mem);
+    let cluster = Rc::clone(&live.cluster);
+    let info = live.info.clone();
+    let slot = Rc::clone(&live.hook);
+    *slot.borrow_mut() = Some(Box::new(move || {
+        let owner = mem.borrow().lock_owner_raw();
+        if let Some(owner) = owner {
+            mem.borrow_mut().expire(owner);
+        }
+        let mut other = Elector::new(
+            SharedMem {
+                mem: Rc::clone(&mem),
+                session: Cell::new(0),
+            },
+            SharedFence {
+                cluster: Rc::clone(&cluster),
+                index: 1,
+                info: info.clone(),
+            },
+            SharedNn {
+                cluster: Rc::clone(&cluster),
+                index: 1,
+                hook: Rc::new(RefCell::new(None)),
+            },
+            info[1].encode(),
+        );
+        let _ = other.join();
+        assert_eq!(other.role(), Role::Active);
+    }));
+    live.act(Act::Join(0));
+    let active = live.cluster.borrow().active;
+    assert!(
+        !active[0] && active[1],
+        "nn1 stayed active after losing the lock: {active:?}"
+    );
     assert_ne!(live.electors[0].as_ref().unwrap().role(), Role::Active);
 }

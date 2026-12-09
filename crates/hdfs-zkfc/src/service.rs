@@ -21,6 +21,7 @@ pub const HA_PROTOCOL_VERSION: u64 = 1;
 pub enum Reported {
     Active,
     Standby,
+    Observer,
     Other,
 }
 
@@ -41,6 +42,7 @@ pub fn reported_state(bytes: &[u8]) -> Result<Reported, ZkfcError> {
     match HaServiceStateProto::try_from(response.state) {
         Ok(HaServiceStateProto::Active) => Ok(Reported::Active),
         Ok(HaServiceStateProto::Standby) => Ok(Reported::Standby),
+        Ok(HaServiceStateProto::Observer) => Ok(Reported::Observer),
         _ => Ok(Reported::Other),
     }
 }

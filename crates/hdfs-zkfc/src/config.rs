@@ -50,11 +50,19 @@ pub struct ZkfcConfig {
     pub namenode_id: String,
     pub data: Vec<u8>,
     pub peers: Vec<PeerNn>,
-    pub methods: Vec<FenceMethod>,
     pub user: String,
     pub rpc_address: String,
-    pub zk_acl: String,
+    pub zk_acl: ZkAclSetting,
     pub zk_auth: Option<ZkAuth>,
+}
+
+/// Absent `ha.zookeeper.acl` is Java's world default. An explicit empty list
+/// is `CREATOR_ALL_ACL`. Children do not inherit the parent ACL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZkAclSetting {
+    World,
+    Creator,
+    Literal(String),
 }
 
 /// Credentials for `ha.zookeeper.auth`. Display redacts the secret.
@@ -96,13 +104,16 @@ impl ZkfcConfig {
             })
             .ok_or_else(|| ZkfcError::msg("dfs.ha.namenode.id is not set; pass --namenode-id"))?;
         let quorum = required(map, ZK_QUORUM, &nameservice, &namenode_id)?;
-        if !parse_bool(required(map, AUTO_FAILOVER, &nameservice, &namenode_id)?) {
+        if zk_tls_required(map, &nameservice, &namenode_id) {
+            return Err(ZkfcError::msg(
+                "ZooKeeper TLS is required (hadoop.zk.ssl.enabled or dfs.ha.zkfc.client.ssl.enabled) and this controller does not connect without it",
+            ));
+        }
+        if !auto_failover_enabled(map, &nameservice) {
             return Err(ZkfcError::msg(
                 "dfs.ha.automatic-failover.enabled is not true",
             ));
         }
-        let methods =
-            parse_fencing_methods(required(map, FENCING_METHODS, &nameservice, &namenode_id)?)?;
         let peers = peers(map, &nameservice)?;
         let local = peers
             .iter()
@@ -181,21 +192,18 @@ impl ZkfcConfig {
                 user.to_string()
             },
             ssh_keys: ssh_keys(map, &nameservice, &namenode_id),
-            nameservice,
-            namenode_id,
+            nameservice: nameservice.clone(),
+            namenode_id: namenode_id.clone(),
             data: info.encode(),
             peers,
-            methods,
             user: if user.is_empty() {
                 "hdfs".to_string()
             } else {
                 user.to_string()
             },
             rpc_address: format!("{local_host}:{local_port}"),
-            zk_acl: extra(map, ZK_ACL, "", "")
-                .unwrap_or(ACL_DEFAULT)
-                .to_string(),
-            zk_auth: zk_auth(map)?,
+            zk_acl: zk_acl_setting(map, &nameservice, &namenode_id),
+            zk_auth: zk_auth(map, &nameservice, &namenode_id)?,
         })
     }
 }
@@ -226,20 +234,106 @@ fn peers(map: &BTreeMap<String, String>, nameservice: &str) -> Result<Vec<PeerNn
         .ok_or_else(|| ZkfcError::msg(format!("{key} is not set")))?;
     let mut peers = Vec::new();
     for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
-        let addr_key = format!("dfs.namenode.rpc-address.{nameservice}.{id}");
-        let addr = map.get(&addr_key).map(String::as_str).unwrap_or("").trim();
-        let (host, port) = split_host_port(addr)
-            .map_err(|_| ZkfcError::msg(format!("{addr_key} must be host:port")))?;
+        let (host, port) = service_address(map, nameservice, id)?;
         peers.push(PeerNn {
             id: id.to_string(),
             host,
             port,
+            methods: peer_methods(map, nameservice, id)?,
+            ssh_timeout: Duration::from_millis(millis_opt(
+                map,
+                SSH_TIMEOUT,
+                nameservice,
+                id,
+                SSH_TIMEOUT_DEFAULT_MS,
+            )),
+            ssh_keys: ssh_keys(map, nameservice, id),
         });
     }
     if peers.is_empty() {
         return Err(ZkfcError::msg(format!("{key} is empty")));
     }
     Ok(peers)
+}
+
+fn service_address(
+    map: &BTreeMap<String, String>,
+    nameservice: &str,
+    id: &str,
+) -> Result<(String, u16), ZkfcError> {
+    let service_key = format!("dfs.namenode.servicerpc-address.{nameservice}.{id}");
+    let rpc_key = format!("dfs.namenode.rpc-address.{nameservice}.{id}");
+    let addr = map
+        .get(&service_key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            map.get(&rpc_key)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| ZkfcError::msg(format!("{rpc_key} must be host:port")))?;
+    split_host_port(addr).map_err(|_| ZkfcError::msg(format!("{service_key} must be host:port")))
+}
+
+/// Java resolves this key for the nameservice, not for one NameNode.
+fn auto_failover_enabled(map: &BTreeMap<String, String>, nameservice: &str) -> bool {
+    let nameservice_key = format!("{AUTO_FAILOVER}.{nameservice}");
+    if let Some(value) = map.get(&nameservice_key) {
+        return parse_bool(value);
+    }
+    map.get(AUTO_FAILOVER)
+        .is_some_and(|value| parse_bool(value))
+}
+
+fn peer_methods(
+    map: &BTreeMap<String, String>,
+    nameservice: &str,
+    id: &str,
+) -> Result<Vec<FenceMethod>, ZkfcError> {
+    let spec = extra(map, FENCING_METHODS, nameservice, id)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| ZkfcError::msg(format!("dfs.ha.fencing.methods is not set for {id}")))?;
+    parse_fencing_methods(spec)
+}
+
+fn zk_tls_required(map: &BTreeMap<String, String>, nameservice: &str, namenode_id: &str) -> bool {
+    scoped_true(map, "hadoop.zk.ssl.enabled", nameservice, namenode_id)
+        || scoped_true(
+            map,
+            "dfs.ha.zkfc.client.ssl.enabled",
+            nameservice,
+            namenode_id,
+        )
+}
+
+fn scoped_true(
+    map: &BTreeMap<String, String>,
+    key: &str,
+    nameservice: &str,
+    namenode_id: &str,
+) -> bool {
+    extra(map, key, nameservice, namenode_id).is_some_and(parse_bool)
+}
+
+fn zk_acl_setting(
+    map: &BTreeMap<String, String>,
+    nameservice: &str,
+    namenode_id: &str,
+) -> ZkAclSetting {
+    match extra(map, ZK_ACL, nameservice, namenode_id) {
+        None => ZkAclSetting::World,
+        Some(value) if value.trim().is_empty() => ZkAclSetting::Creator,
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed == ACL_DEFAULT || trimmed == "world:anyone:cdrwa" {
+                ZkAclSetting::World
+            } else {
+                ZkAclSetting::Literal(trimmed.to_string())
+            }
+        }
+    }
 }
 
 fn required<'a>(
@@ -280,11 +374,14 @@ fn ssh_keys(map: &BTreeMap<String, String>, nameservice: &str, namenode_id: &str
         .collect()
 }
 
-fn zk_auth(map: &BTreeMap<String, String>) -> Result<Option<ZkAuth>, ZkfcError> {
-    let Some(raw) = map
-        .get(ZK_AUTH)
-        .map(|value| value.trim())
-        .filter(|v| !v.is_empty())
+fn zk_auth(
+    map: &BTreeMap<String, String>,
+    nameservice: &str,
+    namenode_id: &str,
+) -> Result<Option<ZkAuth>, ZkfcError> {
+    let Some(raw) = extra(map, ZK_AUTH, nameservice, namenode_id)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     else {
         return Ok(None);
     };
@@ -374,5 +471,102 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("ha.zookeeper.quorum"));
+    }
+
+    #[test]
+    fn fencing_methods_follow_the_breadcrumb_namenode() {
+        let mut map = chip_site();
+        map.insert(
+            "dfs.ha.fencing.methods.chip-hdfs.nn1".into(),
+            "shell(echo-nn1)".into(),
+        );
+        map.insert(
+            "dfs.ha.fencing.methods.chip-hdfs.nn2".into(),
+            "shell(echo-nn2)".into(),
+        );
+        let config = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap();
+        assert_eq!(shell_active(&config.peers[0]), "echo-nn1");
+        assert_eq!(shell_active(&config.peers[1]), "echo-nn2");
+    }
+
+    #[test]
+    fn breadcrumb_uses_the_service_rpc_address() {
+        let mut map = chip_site();
+        map.insert(
+            "dfs.namenode.servicerpc-address.chip-hdfs.nn1".into(),
+            "chip001:8022".into(),
+        );
+        map.insert(
+            "dfs.namenode.servicerpc-address.chip-hdfs.nn2".into(),
+            "chip002:8022".into(),
+        );
+        let config = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap();
+        assert_eq!(config.rpc_address, "chip001:8022");
+        let info = ActiveNodeInfo::decode(&config.data).unwrap();
+        assert_eq!(info.port, 8022);
+        assert_eq!(config.peers[1].port, 8022);
+    }
+
+    #[test]
+    fn a_per_namenode_failover_flag_does_not_enable_the_nameservice() {
+        let mut map = chip_site();
+        map.insert(
+            "dfs.ha.automatic-failover.enabled.chip-hdfs".into(),
+            "false".into(),
+        );
+        map.insert(
+            "dfs.ha.automatic-failover.enabled.chip-hdfs.nn1".into(),
+            "true".into(),
+        );
+        let err = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap_err();
+        assert!(err.to_string().contains("automatic-failover"), "{err}");
+    }
+
+    #[test]
+    fn zk_acl_and_auth_use_nameservice_scope() {
+        let mut map = chip_site();
+        map.insert(ZK_ACL.into(), "world:anyone:rwcda".into());
+        map.insert(
+            "ha.zookeeper.acl.chip-hdfs".into(),
+            "sasl:hdfs:rwcda".into(),
+        );
+        map.insert(
+            "ha.zookeeper.auth.chip-hdfs.nn1".into(),
+            "digest:secret".into(),
+        );
+        let config = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap();
+        assert_eq!(
+            config.zk_acl,
+            ZkAclSetting::Literal("sasl:hdfs:rwcda".into())
+        );
+        let auth = config.zk_auth.unwrap();
+        assert_eq!(auth.scheme, "digest");
+        assert_eq!(auth.auth, b"secret");
+
+        map.insert("ha.zookeeper.acl.chip-hdfs".into(), "".into());
+        let empty = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap();
+        assert_eq!(empty.zk_acl, ZkAclSetting::Creator);
+    }
+
+    #[test]
+    fn tls_required_zk_is_refused_before_connect() {
+        let mut map = chip_site();
+        map.insert("hadoop.zk.ssl.enabled".into(), "true".into());
+        let err = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap_err();
+        assert!(err.to_string().contains("TLS"), "{err}");
+        map.insert("hadoop.zk.ssl.enabled".into(), "false".into());
+        map.insert(
+            "dfs.ha.zkfc.client.ssl.enabled.chip-hdfs".into(),
+            "true".into(),
+        );
+        let err = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap_err();
+        assert!(err.to_string().contains("TLS"), "{err}");
+    }
+
+    fn shell_active(peer: &PeerNn) -> &str {
+        match &peer.methods[0] {
+            FenceMethod::Shell { active, .. } => active,
+            other => panic!("expected shell, got {other:?}"),
+        }
     }
 }

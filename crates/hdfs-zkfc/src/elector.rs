@@ -231,12 +231,25 @@ where
             tracing::warn!(error = %err, "local transition to active failed");
             return Err(ElectorError::Service);
         }
-        if self.zk.lock_owner().map_err(map_zk)? != Some(self.session) {
-            let _ = self.nn.transition_to_standby();
-            return Err(ElectorError::LostLock);
+        // Any failure here, including SessionExpired, has to demote. A Java
+        // peer can graceful-fence this process and promote itself while the
+        // transition RPC is still in flight; leaving the promotion in place
+        // would make two actives.
+        self.demote_unless_lock_held()
+    }
+
+    fn demote_unless_lock_held(&mut self) -> Result<(), ElectorError> {
+        let held = match self.zk.lock_owner() {
+            Ok(Some(owner)) => owner == self.session,
+            Ok(None) => false,
+            Err(_) => false,
+        };
+        if held {
+            self.role = Role::Active;
+            return Ok(());
         }
-        self.role = Role::Active;
-        Ok(())
+        let _ = self.nn.transition_to_standby();
+        Err(ElectorError::LostLock)
     }
 
     fn become_standby(&mut self) {
