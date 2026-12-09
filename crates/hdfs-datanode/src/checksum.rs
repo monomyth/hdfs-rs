@@ -318,6 +318,61 @@ pub fn checksum_reader(
     Ok(out)
 }
 
+/// Running chunk checksums for one replica.
+///
+/// Completed chunks are stored as big-endian words. A short tail is included
+/// when the checksums are snapshotted, and it stays open for more bytes.
+#[derive(Clone, Debug)]
+pub struct ChunkChecksum {
+    kind: ChecksumKind,
+    bytes_per_checksum: u32,
+    partial: Vec<u8>,
+    crcs: Vec<u8>,
+}
+
+impl ChunkChecksum {
+    #[must_use]
+    pub fn new(kind: ChecksumKind, bytes_per_checksum: u32) -> Self {
+        Self {
+            kind,
+            bytes_per_checksum: bytes_per_checksum.max(1),
+            partial: Vec::new(),
+            crcs: Vec::new(),
+        }
+    }
+
+    pub fn push(&mut self, mut data: &[u8]) {
+        if self.kind == ChecksumKind::Null || data.is_empty() {
+            return;
+        }
+        let chunk = self.bytes_per_checksum as usize;
+        while !data.is_empty() {
+            let room = chunk - self.partial.len();
+            let take = room.min(data.len());
+            self.partial.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.partial.len() == chunk {
+                self.crcs
+                    .extend_from_slice(&self.kind.of_chunk(&self.partial).to_be_bytes());
+                self.partial.clear();
+            }
+        }
+    }
+
+    /// Checksums of every byte pushed so far, including a short final chunk.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<u8> {
+        if self.kind == ChecksumKind::Null {
+            return Vec::new();
+        }
+        let mut out = self.crcs.clone();
+        if !self.partial.is_empty() {
+            out.extend_from_slice(&self.kind.of_chunk(&self.partial).to_be_bytes());
+        }
+        out
+    }
+}
+
 fn read_chunk(data: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -402,6 +457,18 @@ mod tests {
             checksum_reader(std::io::Cursor::new(b"123456789"), ChecksumKind::Null, 512)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn chunk_checksum_matches_a_file_read_across_packet_boundaries() {
+        let mut running = ChunkChecksum::new(ChecksumKind::Crc32c, 4);
+        running.push(b"123");
+        running.push(b"45");
+        running.push(b"6789");
+        assert_eq!(
+            running.snapshot(),
+            checksum_bytes(ChecksumKind::Crc32c, 4, b"123456789")
         );
     }
 }

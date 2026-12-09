@@ -1,0 +1,737 @@
+//! Hadoop RPC v9 server on `dfs.datanode.ipc.address`.
+//!
+//! A reader of an open file calls `getReplicaVisibleLength`. Lease recovery
+//! calls `initReplicaRecovery` and `updateReplicaUnderRecovery`. Both use
+//! `ClientDatanodeProtocol` and `InterDatanodeProtocol` on this one port.
+//! The connection header is `hrpc` version 9. Auth byte 0 is SIMPLE with no
+//! SASL. Auth byte -33 is the SASL header a stock client sends when its
+//! ticket holds a token. A simple-only server answers that negotiate with
+//! SASL `SUCCESS`, and the client continues with ordinary RPC.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
+
+use hdfs_proto::vendor::hadoop::common::{
+    rpc_response_header_proto, rpc_sasl_proto, RequestHeaderProto, RpcRequestHeaderProto,
+    RpcResponseHeaderProto, RpcSaslProto,
+};
+use hdfs_proto::vendor::hadoop::hdfs::{
+    BlockProto, ExtendedBlockProto, RecoveringBlockProto, ReplicaStateProto,
+};
+use hdfs_proto::HdfsError;
+use prost::Message;
+use tracing::debug;
+
+use crate::java_layout::ReplicaState;
+use crate::messages::Registration;
+use crate::replica::ReplicaSet;
+use crate::rpc::{
+    read_frame, split_delimited, write_delimited_bytes, write_frame, CONNECTION_CONTEXT_CALL_ID,
+    PING_CALL_ID, RPC_VERSION,
+};
+
+const REPLICA_NOT_FOUND: &str = "org.apache.hadoop.hdfs.server.datanode.ReplicaNotFoundException";
+/// `AuthProtocol.NONE`.
+const AUTH_NONE: u8 = 0;
+/// `AuthProtocol.SASL`, Java byte -33.
+const AUTH_SASL: u8 = -33i8 as u8;
+/// `AuthProtocol.SASL.callId`. The SASL round trip uses this call id.
+const SASL_CALL_ID: i32 = -33;
+
+pub fn ipc_loop(listener: TcpListener, replicas: ReplicaSet, identity: Registration) {
+    for conn in listener.incoming() {
+        let Ok(stream) = conn else {
+            continue;
+        };
+        let replicas = replicas.clone();
+        let identity = identity.clone();
+        let _ = thread::Builder::new()
+            .name("ipc-call".into())
+            .spawn(move || {
+                if let Err(err) = serve_connection(stream, &replicas, &identity) {
+                    debug!(%err, "ipc connection closed");
+                }
+            });
+    }
+}
+
+pub fn serve_connection(
+    mut stream: std::net::TcpStream,
+    replicas: &ReplicaSet,
+    identity: &Registration,
+) -> Result<(), HdfsError> {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let mut preamble = [0u8; 7];
+    stream
+        .read_exact(&mut preamble)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if &preamble[0..4] != b"hrpc" || preamble[4] != RPC_VERSION {
+        return Err(HdfsError::Protocol(
+            "datanode ipc preamble is not hrpc version 9".into(),
+        ));
+    }
+    if preamble[6] != AUTH_NONE && preamble[6] != AUTH_SASL {
+        return Err(HdfsError::Protocol(format!(
+            "datanode ipc auth protocol {} is not simple",
+            preamble[6] as i8
+        )));
+    }
+    loop {
+        let frame = match read_frame(&mut stream) {
+            Ok(frame) => frame,
+            Err(_) => return Ok(()),
+        };
+        handle_frame(&mut stream, &frame, replicas, identity)?;
+    }
+}
+
+fn handle_frame(
+    stream: &mut impl Write,
+    frame: &[u8],
+    replicas: &ReplicaSet,
+    identity: &Registration,
+) -> Result<(), HdfsError> {
+    let (header_bytes, header_end) = split_delimited(frame)?;
+    let header = RpcRequestHeaderProto::decode(header_bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
+    if header.call_id == SASL_CALL_ID {
+        let sasl_buf = frame.get(header_end..).unwrap_or_default();
+        return handle_sasl(stream, sasl_buf);
+    }
+    if header.call_id == PING_CALL_ID {
+        write_success(stream, header.call_id, &[])?;
+        return Ok(());
+    }
+    if header.call_id < 0 || header.call_id == CONNECTION_CONTEXT_CALL_ID {
+        return Ok(());
+    }
+    let rest = frame.get(header_end..).unwrap_or_default();
+    let (request_bytes, request_end) = split_delimited(rest)?;
+    let request = RequestHeaderProto::decode(request_bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
+    let body_buf = rest.get(request_end..).unwrap_or_default();
+    let (body, _) = split_delimited(body_buf)?;
+    match dispatch(&request.method_name, &body, replicas, identity) {
+        Ok(bytes) => write_success(stream, header.call_id, &bytes),
+        Err(failure) => write_failure(stream, header.call_id, failure),
+    }
+}
+
+/// Simple-only SASL. `NEGOTIATE` is answered with `SUCCESS`, which is how a
+/// Hadoop server with only SIMPLE auth tells the client to stop negotiating.
+fn handle_sasl(stream: &mut impl Write, buf: &[u8]) -> Result<(), HdfsError> {
+    let (bytes, _) = split_delimited(buf)?;
+    let message = match RpcSaslProto::decode(bytes.as_slice()) {
+        Ok(message) => message,
+        Err(err) => {
+            return write_failure(
+                stream,
+                SASL_CALL_ID,
+                IpcFailure::application("java.io.IOException", err.to_string()),
+            );
+        }
+    };
+    let state = rpc_sasl_proto::SaslState::try_from(message.state);
+    match state {
+        Ok(rpc_sasl_proto::SaslState::Negotiate) => {
+            write_sasl(stream, rpc_sasl_proto::SaslState::Success)
+        }
+        Ok(rpc_sasl_proto::SaslState::Initiate) => {
+            let method = message
+                .auths
+                .first()
+                .map(|auth| auth.method.as_str())
+                .unwrap_or("");
+            if method == "SIMPLE" {
+                Ok(())
+            } else {
+                write_failure(
+                    stream,
+                    SASL_CALL_ID,
+                    IpcFailure::application(
+                        "java.io.IOException",
+                        format!("{method} authentication is not enabled"),
+                    ),
+                )
+            }
+        }
+        Ok(rpc_sasl_proto::SaslState::Success)
+        | Ok(rpc_sasl_proto::SaslState::Challenge)
+        | Ok(rpc_sasl_proto::SaslState::Response)
+        | Ok(rpc_sasl_proto::SaslState::Wrap)
+        | Err(_) => write_failure(
+            stream,
+            SASL_CALL_ID,
+            IpcFailure::application("java.io.IOException", "unsupported SASL state"),
+        ),
+    }
+}
+
+fn write_sasl(stream: &mut impl Write, state: rpc_sasl_proto::SaslState) -> Result<(), HdfsError> {
+    let message = RpcSaslProto {
+        version: None,
+        state: state as i32,
+        token: None,
+        auths: Vec::new(),
+    };
+    write_rpc(
+        stream,
+        SASL_CALL_ID,
+        rpc_response_header_proto::RpcStatusProto::Success as i32,
+        None,
+        None,
+        None,
+        &message.encode_to_vec(),
+    )
+}
+
+fn dispatch(
+    method: &str,
+    body: &[u8],
+    replicas: &ReplicaSet,
+    identity: &Registration,
+) -> Result<Vec<u8>, IpcFailure> {
+    match method {
+        "getReplicaVisibleLength" => visible_length(body, replicas),
+        "initReplicaRecovery" => init_recovery(body, replicas),
+        "updateReplicaUnderRecovery" => update_recovery(body, replicas, identity),
+        _ => Err(IpcFailure::NoSuchMethod),
+    }
+}
+
+fn visible_length(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailure> {
+    let request = GetReplicaVisibleLengthRequest::decode(body)
+        .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+    let block = request.block.as_ref().ok_or_else(|| {
+        IpcFailure::application(REPLICA_NOT_FOUND, "replica is not on this datanode")
+    })?;
+    let length = replica_length(replicas, block)?;
+    Ok(GetReplicaVisibleLengthResponse {
+        length: Some(length),
+    }
+    .encode_to_vec())
+}
+
+fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailure> {
+    let request = InitReplicaRecoveryRequest::decode(body)
+        .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+    let Some(recovering) = request.block else {
+        return Ok(InitReplicaRecoveryResponse {
+            replica_found: Some(false),
+            state: None,
+            block: None,
+        }
+        .encode_to_vec());
+    };
+    let Some(replica) = replicas.storage().locate(recovering.block.b.block_id) else {
+        return Ok(InitReplicaRecoveryResponse {
+            replica_found: Some(false),
+            state: None,
+            block: None,
+        }
+        .encode_to_vec());
+    };
+    Ok(InitReplicaRecoveryResponse {
+        replica_found: Some(true),
+        state: Some(match replica.state {
+            ReplicaState::Finalized => ReplicaStateProto::Finalized as i32,
+            ReplicaState::Rbw => ReplicaStateProto::Rbw as i32,
+        }),
+        block: Some(BlockProto {
+            block_id: replica.block_id,
+            gen_stamp: replica.generation,
+            num_bytes: Some(replica.length),
+        }),
+    }
+    .encode_to_vec())
+}
+
+fn update_recovery(
+    body: &[u8],
+    replicas: &ReplicaSet,
+    identity: &Registration,
+) -> Result<Vec<u8>, IpcFailure> {
+    let request = UpdateReplicaUnderRecoveryRequest::decode(body)
+        .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+    let block = request.block.as_ref().ok_or_else(|| {
+        IpcFailure::application(REPLICA_NOT_FOUND, "replica is not on this datanode")
+    })?;
+    if let Some(new_id) = request.new_block_id {
+        if new_id != 0 && new_id != block.block_id {
+            return Err(IpcFailure::application(
+                "java.io.IOException",
+                "a new block id is not supported",
+            ));
+        }
+    }
+    let recovery_id = request.recovery_id.unwrap_or(0);
+    let new_length = request.new_length.unwrap_or(0);
+    replicas
+        .storage()
+        .recover_open_replica(block.block_id, recovery_id, new_length)
+        .map_err(|err| {
+            if err.to_string().contains("not on this datanode") {
+                IpcFailure::application(REPLICA_NOT_FOUND, err.to_string())
+            } else {
+                IpcFailure::application("java.io.IOException", err.to_string())
+            }
+        })?;
+    Ok(UpdateReplicaUnderRecoveryResponse {
+        storage_uuid: Some(identity.storage_uuid.clone()),
+    }
+    .encode_to_vec())
+}
+
+fn replica_length(replicas: &ReplicaSet, block: &ExtendedBlockProto) -> Result<u64, IpcFailure> {
+    let Some(replica) = replicas.storage().locate(block.block_id) else {
+        return Err(IpcFailure::application(
+            REPLICA_NOT_FOUND,
+            format!("replica {} is not on this datanode", block.block_id),
+        ));
+    };
+    if replica.generation < block.generation_stamp {
+        return Err(IpcFailure::application(
+            "java.io.IOException",
+            "replica generation stamp is older than the request",
+        ));
+    }
+    Ok(replica.length)
+}
+
+fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(), HdfsError> {
+    write_rpc(
+        stream,
+        call_id,
+        rpc_response_header_proto::RpcStatusProto::Success as i32,
+        None,
+        None,
+        None,
+        body,
+    )
+}
+
+fn write_failure(
+    stream: &mut impl Write,
+    call_id: i32,
+    failure: IpcFailure,
+) -> Result<(), HdfsError> {
+    let (class, message, detail) = match failure {
+        IpcFailure::NoSuchMethod => (
+            None,
+            Some("no such method".to_string()),
+            Some(rpc_response_header_proto::RpcErrorCodeProto::ErrorNoSuchMethod as i32),
+        ),
+        IpcFailure::Application { class, message } => (
+            Some(class),
+            Some(message),
+            Some(rpc_response_header_proto::RpcErrorCodeProto::ErrorApplication as i32),
+        ),
+    };
+    write_rpc(
+        stream,
+        call_id,
+        rpc_response_header_proto::RpcStatusProto::Error as i32,
+        class,
+        message,
+        detail,
+        &[],
+    )
+}
+
+fn write_rpc(
+    stream: &mut impl Write,
+    call_id: i32,
+    status: i32,
+    class: Option<String>,
+    message: Option<String>,
+    detail: Option<i32>,
+    body: &[u8],
+) -> Result<(), HdfsError> {
+    let mut payload = Vec::new();
+    RpcResponseHeaderProto {
+        call_id: call_id as u32,
+        status,
+        server_ipc_version_num: Some(u32::from(RPC_VERSION)),
+        exception_class_name: class,
+        error_msg: message,
+        error_detail: detail,
+        client_id: None,
+        retry_count: None,
+        state_id: None,
+        router_federated_state: None,
+    }
+    .encode_length_delimited(&mut payload)
+    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    write_delimited_bytes(&mut payload, body);
+    write_frame(stream, &payload)?;
+    stream
+        .flush()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(())
+}
+
+enum IpcFailure {
+    NoSuchMethod,
+    Application { class: String, message: String },
+}
+
+impl IpcFailure {
+    fn application(class: &str, message: impl Into<String>) -> Self {
+        Self::Application {
+            class: class.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetReplicaVisibleLengthRequest {
+    #[prost(message, optional, tag = "1")]
+    block: Option<ExtendedBlockProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct GetReplicaVisibleLengthResponse {
+    #[prost(uint64, optional, tag = "1")]
+    length: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct InitReplicaRecoveryRequest {
+    #[prost(message, optional, tag = "1")]
+    block: Option<RecoveringBlockProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct InitReplicaRecoveryResponse {
+    #[prost(bool, optional, tag = "1")]
+    replica_found: Option<bool>,
+    #[prost(int32, optional, tag = "2")]
+    state: Option<i32>,
+    #[prost(message, optional, tag = "3")]
+    block: Option<BlockProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct UpdateReplicaUnderRecoveryRequest {
+    #[prost(message, optional, tag = "1")]
+    block: Option<ExtendedBlockProto>,
+    #[prost(uint64, optional, tag = "2")]
+    recovery_id: Option<u64>,
+    #[prost(uint64, optional, tag = "3")]
+    new_length: Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    new_block_id: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct UpdateReplicaUnderRecoveryResponse {
+    #[prost(string, optional, tag = "1")]
+    storage_uuid: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::Write;
+    use std::net::TcpStream;
+
+    use hdfs_proto::vendor::hadoop::common::{rpc_request_header_proto, RpcKindProto, TokenProto};
+    use hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto;
+
+    use crate::java_layout::ReplicaState;
+    use crate::messages::Registration;
+    use crate::replica::ReplicaSet;
+    use crate::rpc::RpcClient;
+    use crate::storage::BlockStorage;
+
+    fn registration(storage_uuid: &str, pool: &str) -> Registration {
+        Registration {
+            ip_addr: "127.0.0.1".into(),
+            hostname: "localhost".into(),
+            uuid: "dn".into(),
+            xfer_port: 0,
+            info_port: 0,
+            ipc_port: 0,
+            layout_version: 0,
+            namespace_id: 0,
+            cluster_id: String::new(),
+            ctime: 0,
+            block_pool_id: pool.into(),
+            storage_uuid: storage_uuid.into(),
+        }
+    }
+
+    #[test]
+    fn ipc_returns_the_visible_length_and_recovers_one_rbw_meta() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let before = fs::read(&sample.existing_data).unwrap();
+        let before_meta = fs::read(&sample.existing_meta).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_connection(sock, &replicas_bg, &ident).unwrap();
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut rpc = RpcClient::handshake(
+            &mut client,
+            "hdfs",
+            [0; 16],
+            "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+            1,
+        )
+        .unwrap();
+        let length = GetReplicaVisibleLengthResponse::decode(
+            rpc.call(
+                "getReplicaVisibleLength",
+                &GetReplicaVisibleLengthRequest {
+                    block: Some(ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: 42,
+                        generation_stamp: 1001,
+                        num_bytes: None,
+                    }),
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(length.length, Some(b"rbw-replica".len() as u64));
+
+        let init = InitReplicaRecoveryResponse::decode(
+            rpc.call(
+                "initReplicaRecovery",
+                &InitReplicaRecoveryRequest {
+                    block: Some(RecoveringBlockProto {
+                        new_gen_stamp: 1005,
+                        block: LocatedBlockProto {
+                            b: ExtendedBlockProto {
+                                pool_id: sample.pool_id.clone(),
+                                block_id: 42,
+                                generation_stamp: 1001,
+                                num_bytes: Some(0),
+                            },
+                            offset: 0,
+                            locs: Vec::new(),
+                            corrupt: false,
+                            block_token: TokenProto {
+                                identifier: Vec::new(),
+                                password: Vec::new(),
+                                kind: String::new(),
+                                service: String::new(),
+                            },
+                            is_cached: Vec::new(),
+                            storage_types: Vec::new(),
+                            storage_i_ds: Vec::new(),
+                            block_indices: None,
+                            block_tokens: Vec::new(),
+                        },
+                        truncate_block: None,
+                        ec_policy: None,
+                        block_indices: None,
+                    }),
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(init.replica_found, Some(true));
+        assert_eq!(init.state, Some(ReplicaStateProto::Rbw as i32));
+        let found = init.block.unwrap();
+        assert_eq!(found.gen_stamp, 1001);
+        assert_eq!(found.num_bytes, Some(b"rbw-replica".len() as u64));
+
+        let updated = UpdateReplicaUnderRecoveryResponse::decode(
+            rpc.call(
+                "updateReplicaUnderRecovery",
+                &UpdateReplicaUnderRecoveryRequest {
+                    block: Some(ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: 42,
+                        generation_stamp: 1001,
+                        num_bytes: None,
+                    }),
+                    recovery_id: Some(1005),
+                    new_length: Some(b"rbw-replica".len() as u64),
+                    new_block_id: None,
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            updated.storage_uuid.as_deref(),
+            Some(sample.storage_id.as_str())
+        );
+        drop(rpc);
+        drop(client);
+        server.join().unwrap();
+
+        let replica = replicas.storage().locate(42).unwrap();
+        assert_eq!(replica.state, ReplicaState::Finalized);
+        assert_eq!(replica.generation, 1005);
+        assert_eq!(fs::read(&replica.data).unwrap(), b"rbw-replica");
+        assert!(replica.meta.ends_with("blk_42_1005.meta"));
+        assert_eq!(meta_count(&sample.root, 42), 1);
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    #[test]
+    fn sasl_negotiate_switches_to_simple_and_returns_the_length() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-sasl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let before = fs::read(&sample.existing_data).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_connection(sock, &replicas_bg, &ident).unwrap();
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"hrpc").unwrap();
+        client.write_all(&[RPC_VERSION, 0, AUTH_SASL]).unwrap();
+        let mut negotiate = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: Some(RpcKindProto::RpcProtocolBuffer as i32),
+            rpc_op: Some(rpc_request_header_proto::OperationProto::RpcFinalPacket as i32),
+            call_id: SASL_CALL_ID,
+            client_id: vec![0; 16],
+            retry_count: Some(-1),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut negotiate)
+        .unwrap();
+        RpcSaslProto {
+            version: None,
+            state: rpc_sasl_proto::SaslState::Negotiate as i32,
+            token: None,
+            auths: Vec::new(),
+        }
+        .encode_length_delimited(&mut negotiate)
+        .unwrap();
+        crate::rpc::write_frame(&mut client, &negotiate).unwrap();
+        client.flush().unwrap();
+        let reply = crate::rpc::read_frame(&mut client).unwrap();
+        let (header_bytes, header_end) = crate::rpc::split_delimited(&reply).unwrap();
+        let header = RpcResponseHeaderProto::decode(header_bytes.as_slice()).unwrap();
+        assert_eq!(header.call_id as i32, SASL_CALL_ID);
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Success as i32
+        );
+        let (sasl_bytes, sasl_end) = crate::rpc::split_delimited(&reply[header_end..]).unwrap();
+        assert_eq!(header_end + sasl_end, reply.len());
+        let sasl = RpcSaslProto::decode(sasl_bytes.as_slice()).unwrap();
+        assert_eq!(sasl.state, rpc_sasl_proto::SaslState::Success as i32);
+
+        let mut call = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: Some(RpcKindProto::RpcProtocolBuffer as i32),
+            rpc_op: Some(rpc_request_header_proto::OperationProto::RpcFinalPacket as i32),
+            call_id: 0,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut call)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: "getReplicaVisibleLength".into(),
+            declaring_class_protocol_name: "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol"
+                .into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut call)
+        .unwrap();
+        let body = GetReplicaVisibleLengthRequest {
+            block: Some(ExtendedBlockProto {
+                pool_id: sample.pool_id.clone(),
+                block_id: 42,
+                generation_stamp: 1001,
+                num_bytes: None,
+            }),
+        }
+        .encode_to_vec();
+        crate::rpc::write_delimited_bytes(&mut call, &body);
+        crate::rpc::write_frame(&mut client, &call).unwrap();
+        client.flush().unwrap();
+        let response = crate::rpc::read_frame(&mut client).unwrap();
+        let (response_header, response_header_end) =
+            crate::rpc::split_delimited(&response).unwrap();
+        let response_header = RpcResponseHeaderProto::decode(response_header.as_slice()).unwrap();
+        assert_eq!(
+            response_header.status,
+            rpc_response_header_proto::RpcStatusProto::Success as i32
+        );
+        let (response_body, _) =
+            crate::rpc::split_delimited(&response[response_header_end..]).unwrap();
+        let length = GetReplicaVisibleLengthResponse::decode(response_body.as_slice()).unwrap();
+        assert_eq!(length.length, Some(b"rbw-replica".len() as u64));
+        drop(client);
+        server.join().unwrap();
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    fn meta_count(root: &std::path::Path, block_id: u64) -> usize {
+        let prefix = format!("blk_{block_id}_");
+        let mut count = 0;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name.starts_with(&prefix) && name.ends_with(".meta") {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+}

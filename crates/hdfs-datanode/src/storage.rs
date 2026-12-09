@@ -117,6 +117,28 @@ impl BlockStorage {
         }
     }
 
+    pub fn retarget_rbw(&self, block_id: u64, meta: PathBuf, generation: u64, length: u64) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.retarget_rbw(block_id, meta, generation, length);
+        }
+    }
+
+    /// Finalize an RBW replica at `new_generation` without rewriting a finalized
+    /// block that was already on disk.
+    pub fn recover_open_replica(
+        &self,
+        block_id: u64,
+        new_generation: u64,
+        new_length: u64,
+    ) -> Result<StoredReplica, HdfsError> {
+        match &self.layout {
+            Layout::Java(volume) => volume.recover_rbw(block_id, new_generation, new_length),
+            Layout::Native => Err(HdfsError::Protocol(
+                "lease recovery of the phase-1 layout is not implemented".into(),
+            )),
+        }
+    }
+
     pub fn note_finalized(&self, block_id: u64) -> Result<(), HdfsError> {
         match &self.layout {
             Layout::Java(volume) => volume.note_finalized(block_id),

@@ -1,4 +1,4 @@
-//! Process loop: one actor thread per NameNode, the data port, and `/prom`.
+//! Process loop: one actor thread per NameNode, the data port, the IPC port, and `/prom`.
 //!
 //! With no NameNode addresses the process returns. That is the default config
 //! used by tests. A real `hdfs-site.xml` has the HA pair and this loop stays up.
@@ -17,10 +17,11 @@ use crate::commands::CommandEffect;
 use crate::data_xceiver::handle_connection;
 use crate::endpoints::{namenode_endpoints, registration_from_settings};
 use crate::heartbeat::BpServiceActor;
-use crate::messages::{HaRole, Registration, DATANODE_PROTOCOL};
+use crate::ipc::ipc_loop;
+use crate::messages::{BlockChange, BlockEvent, HaRole, Registration, DATANODE_PROTOCOL};
 use crate::metrics::{process_sample, DnMetrics};
 use crate::replica::ReplicaSet;
-use crate::rpc::{RpcClient, CLIENT_ID_LEN};
+use crate::rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN};
 use crate::storage::BlockStorage;
 
 pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
@@ -75,6 +76,12 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
             settings.dfs_datanode_http_address
         ))
     })?;
+    let ipc_listener = TcpListener::bind(&settings.dfs_datanode_ipc_address).map_err(|err| {
+        HdfsError::Protocol(format!(
+            "cannot bind {}: {err}",
+            settings.dfs_datanode_ipc_address
+        ))
+    })?;
     for endpoint in endpoints {
         let reg = registration.clone();
         let metrics = metrics.clone();
@@ -86,6 +93,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     }
     let data_addr = settings.dfs_datanode_address.clone();
     let http_addr = settings.dfs_datanode_http_address.clone();
+    let ipc_addr = settings.dfs_datanode_ipc_address.clone();
     let metrics_http = metrics.clone();
     let host = registration.hostname.clone();
     let xfer = registration.xfer_port;
@@ -94,7 +102,13 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         .name("http".into())
         .spawn(move || http_loop(http_listener, &host, xfer, &uuid, metrics_http))
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    info!(%data_addr, %http_addr, "datanode listening");
+    let ipc_replicas = replicas.clone();
+    let ipc_identity = registration.clone();
+    thread::Builder::new()
+        .name("ipc".into())
+        .spawn(move || ipc_loop(ipc_listener, ipc_replicas, ipc_identity))
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    info!(%data_addr, %http_addr, %ipc_addr, "datanode listening");
     data_loop(data_listener, replicas, metrics, registration, block_size)
 }
 
@@ -140,6 +154,7 @@ fn actor_loop(
                         Ok(beat) => {
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
+                                apply_recovery(&mut actor, &replicas, &beat.effects);
                             }
                         }
                         Err(err) => {
@@ -298,6 +313,88 @@ fn jmx_query(path: &str) -> Option<String> {
         );
     }
     None
+}
+
+fn apply_recovery<C: NamenodeRpc>(
+    actor: &mut BpServiceActor<C>,
+    replicas: &ReplicaSet,
+    effects: &[CommandEffect],
+) {
+    for effect in effects {
+        let CommandEffect::Recover { blocks } = effect else {
+            continue;
+        };
+        for block in blocks {
+            let Some(current) = replicas.storage().locate(block.block_id) else {
+                warn!(
+                    block_id = block.block_id,
+                    "lease recovery: replica is not on this datanode"
+                );
+                continue;
+            };
+            if block.new_generation < current.generation {
+                warn!(
+                    block_id = block.block_id,
+                    have = current.generation,
+                    want = block.new_generation,
+                    "lease recovery stamp is older than the replica"
+                );
+                continue;
+            }
+            match replicas.storage().recover_open_replica(
+                block.block_id,
+                block.new_generation,
+                current.length,
+            ) {
+                Ok(updated) => {
+                    let pool = if block.pool_id.is_empty() {
+                        updated.block_pool_id.clone()
+                    } else {
+                        block.pool_id.clone()
+                    };
+                    replicas.publish(BlockEvent {
+                        block_id: block.block_id,
+                        generation: updated.generation,
+                        num_bytes: updated.length,
+                        change: BlockChange::Received,
+                    });
+                    if let Err(err) = actor.commit_block_synchronization(
+                        &pool,
+                        block.block_id,
+                        block.generation,
+                        updated.generation,
+                        updated.length,
+                    ) {
+                        warn!(
+                            block_id = block.block_id,
+                            %err,
+                            "commitBlockSynchronization failed"
+                        );
+                    } else {
+                        info!(
+                            block_id = block.block_id,
+                            length = updated.length,
+                            generation = updated.generation,
+                            "lease recovery committed"
+                        );
+                    }
+                    let addr = actor.endpoint().rpc_address.clone();
+                    let events = replicas.take(&addr);
+                    if let Err(err) = actor.send_incremental(&events) {
+                        replicas.requeue(&addr, events);
+                        warn!(%err, "lease recovery incremental report failed");
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        block_id = block.block_id,
+                        %err,
+                        "lease recovery left the replica unchanged"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn apply_invalidate(replicas: &ReplicaSet, effects: &[CommandEffect]) {

@@ -7,14 +7,15 @@
 use hdfs_proto::vendor::hadoop::hdfs::datanode::{
     received_deleted_block_info_proto, BlockReceivedAndDeletedRequestProto,
     BlockReceivedAndDeletedResponseProto, BlockReportContextProto, BlockReportRequestProto,
-    BlockReportResponseProto, HeartbeatRequestProto, HeartbeatResponseProto,
+    BlockReportResponseProto, CommitBlockSynchronizationRequestProto,
+    CommitBlockSynchronizationResponseProto, HeartbeatRequestProto, HeartbeatResponseProto,
     RegisterDatanodeRequestProto, RegisterDatanodeResponseProto, StorageBlockReportProto,
     StorageReceivedDeletedBlocksProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
     nnha_status_heartbeat_proto, BlockKeyProto, BlockProto, DatanodeIdProto, DatanodeStorageProto,
-    ExportedBlockKeysProto, NamespaceInfoProto, NnhaStatusHeartbeatProto, StorageInfoProto,
-    StorageReportProto, VersionRequestProto,
+    ExportedBlockKeysProto, ExtendedBlockProto, NamespaceInfoProto, NnhaStatusHeartbeatProto,
+    StorageInfoProto, StorageReportProto, VersionRequestProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -250,6 +251,45 @@ pub fn decode_heartbeat(bytes: &[u8]) -> Result<HeartbeatResponseProto, HdfsErro
 pub fn decode_block_report(bytes: &[u8]) -> Result<BlockReportResponseProto, HdfsError> {
     BlockReportResponseProto::decode(bytes)
         .map_err(|err| HdfsError::Protocol(format!("blockReport response: {err}")))
+}
+
+pub fn encode_commit_block_synchronization(
+    reg: &Registration,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    new_generation: u64,
+    new_length: u64,
+) -> Vec<u8> {
+    CommitBlockSynchronizationRequestProto {
+        block: ExtendedBlockProto {
+            pool_id: pool_id.to_string(),
+            block_id,
+            generation_stamp: generation,
+            num_bytes: Some(new_length),
+        },
+        new_gen_stamp: new_generation,
+        new_length,
+        close_file: true,
+        delete_block: false,
+        new_taragets: vec![DatanodeIdProto {
+            ip_addr: reg.ip_addr.clone(),
+            host_name: reg.hostname.clone(),
+            datanode_uuid: reg.uuid.clone(),
+            xfer_port: reg.xfer_port,
+            info_port: reg.info_port,
+            ipc_port: reg.ipc_port,
+            info_secure_port: None,
+        }],
+        new_target_storages: vec![reg.storage_uuid.clone()],
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_commit_ack(bytes: &[u8]) -> Result<(), HdfsError> {
+    CommitBlockSynchronizationResponseProto::decode(bytes)
+        .map(|_| ())
+        .map_err(|err| HdfsError::Protocol(format!("commitBlockSynchronization response: {err}")))
 }
 
 pub fn decode_incremental_ack(bytes: &[u8]) -> Result<(), HdfsError> {
