@@ -4,17 +4,18 @@
 //! `last-promised-epoch` and `last-writer-epoch` are the decimal files
 //! `PersistentLongFile` writes. `committed-txid` is `BestEffortLongFile`:
 //! eight big-endian bytes, or missing/empty for Java's `INVALID_TXID`.
-//! `in_use.lock` is held with the same exclusive `fcntl` lock Java uses.
+//! `in_use.lock` is held with `flock` `LOCK_EX|LOCK_NB` for the journal's life.
+//! The file contains `pid@hostname`, the same text Java's `Storage.tryLock` writes.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use hdfs_proto::HdfsError;
-use rustix::fs::{fcntl_lock, FlockOperation};
+use rustix::fs::{flock, FlockOperation};
 
 use crate::segment::{layout_is_supported, LAYOUT_VERSION};
 
@@ -259,20 +260,7 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
 fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
     let path = root.join("in_use.lock");
     let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
-    match fs::metadata(&path) {
-        Ok(meta) => {
-            let key = (meta.dev(), meta.ino());
-            if open.contains(&key) {
-                return Err(HdfsError::Protocol(format!(
-                    "{} is already open in this process",
-                    path.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(io_err(&path, &err)),
-    }
-    let file = OpenOptions::new()
+    let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
@@ -281,27 +269,24 @@ fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
         .open(&path)
         .map_err(|err| io_err(&path, &err))?;
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
-    let meta = match file.metadata() {
-        Ok(meta) => meta,
-        Err(err) => {
-            // A failed stat must not close this descriptor. If the inode is
-            // already locked, closing any descriptor for it drops F_SETLK.
-            std::mem::forget(file);
-            return Err(io_err(&path, &err));
-        }
-    };
+    let meta = file.metadata().map_err(|err| io_err(&path, &err))?;
     let key = (meta.dev(), meta.ino());
     if open.contains(&key) {
-        // Opening this descriptor and then closing it would release the
-        // process-owned lock held by the live handle. Keep the descriptor.
-        std::mem::forget(file);
         return Err(HdfsError::Protocol(format!(
             "{} is already open in this process",
             path.display()
         )));
     }
-    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
         Ok(()) => {
+            let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            let body = format!("{}@{}\n", std::process::id(), host.trim());
+            file.set_len(0).map_err(|err| io_err(&path, &err))?;
+            file.seek(std::io::SeekFrom::Start(0))
+                .map_err(|err| io_err(&path, &err))?;
+            file.write_all(body.as_bytes())
+                .map_err(|err| io_err(&path, &err))?;
+            file.sync_all().map_err(|err| io_err(&path, &err))?;
             open.insert(key);
             Ok(LockGuard {
                 file: Some(file),
@@ -831,7 +816,7 @@ mod tests {
         let mut child = std::process::Command::new("python3")
             .arg("-c")
             .arg(
-                "import fcntl,os,sys,time\nfd=os.open(sys.argv[1], os.O_RDWR)\nfcntl.lockf(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)\nsys.stdout.write('locked\\n')\nsys.stdout.flush()\ntime.sleep(30)\n",
+                "import fcntl,os,sys,time\nfd=os.open(sys.argv[1], os.O_RDWR)\nfcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)\nsys.stdout.write('locked\\n')\nsys.stdout.flush()\ntime.sleep(30)\n",
             )
             .arg(&lock_path)
             .stdout(std::process::Stdio::piped())

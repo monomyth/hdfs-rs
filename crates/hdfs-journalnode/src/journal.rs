@@ -6,10 +6,12 @@
 //! `fsync`s them. It does not move `committed-txid`; the quorum does that
 //! after a majority has the bytes.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use hdfs_proto::HdfsError;
 
@@ -29,7 +31,7 @@ pub struct JournalState {
     pub highest_txid: u64,
 }
 
-pub struct Journal {
+struct JournalCore {
     journal_id: String,
     paths: StoragePaths,
     format: JournalFormat,
@@ -45,7 +47,260 @@ pub struct Journal {
     fail_commits: u32,
 }
 
+/// One journal directory in this process, keyed by `(st_dev, st_ino)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct JournalId {
+    dev: u64,
+    ino: u64,
+}
+
+fn registry() -> &'static Mutex<HashMap<JournalId, Weak<Journal>>> {
+    static JOURNALS: OnceLock<Mutex<HashMap<JournalId, Weak<Journal>>>> = OnceLock::new();
+    JOURNALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn install_registry() {
+    let _ = registry();
+}
+
+fn journal_id_of(root: &Path) -> Result<JournalId, HdfsError> {
+    let meta = fs::metadata(root).map_err(|err| storage::io_err(root, &err))?;
+    Ok(JournalId {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+/// Shared journal. The mutex is the critical section for epoch and segment writes.
+pub struct Journal {
+    core: Mutex<JournalCore>,
+    yield_before_fsync: AtomicBool,
+    yield_entered: AtomicUsize,
+}
+
 impl Journal {
+    pub fn open(
+        edits_dir: &Path,
+        journal_id: &str,
+        format: &JournalFormat,
+    ) -> Result<Arc<Self>, HdfsError> {
+        let root = edits_dir.join(journal_id);
+        Self::shared(&root, || JournalCore::open(edits_dir, journal_id, format))
+    }
+
+    pub fn open_existing(edits_dir: &Path, journal_id: &str) -> Result<Arc<Self>, HdfsError> {
+        let root = edits_dir.join(journal_id);
+        Self::shared(&root, || JournalCore::open_existing(edits_dir, journal_id))
+    }
+
+    fn shared(
+        root: &Path,
+        create: impl FnOnce() -> Result<JournalCore, HdfsError>,
+    ) -> Result<Arc<Self>, HdfsError> {
+        let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
+        if root.exists() {
+            let id = journal_id_of(root)?;
+            if let Some(existing) = map.get(&id).and_then(Weak::upgrade) {
+                return Ok(existing);
+            }
+        }
+        let data = create()?;
+        let id = journal_id_of(&data.paths.root)?;
+        if let Some(existing) = map.get(&id).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let journal = Arc::new(Self {
+            core: Mutex::new(data),
+            yield_before_fsync: AtomicBool::new(false),
+            yield_entered: AtomicUsize::new(0),
+        });
+        map.insert(id, Arc::downgrade(&journal));
+        Ok(journal)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, JournalCore> {
+        self.core.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    #[cfg(test)]
+    pub fn set_yield_before_fsync(&self, pause: bool) {
+        self.yield_before_fsync.store(pause, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn yields_before_fsync(&self) -> usize {
+        self.yield_entered.load(Ordering::SeqCst)
+    }
+
+    pub fn state(&self) -> JournalState {
+        self.lock().state()
+    }
+
+    pub fn last_promised_epoch(&self) -> u64 {
+        self.lock().last_promised_epoch()
+    }
+
+    pub fn last_writer_epoch(&self) -> u64 {
+        self.lock().last_writer_epoch()
+    }
+
+    pub fn committed_txid(&self) -> u64 {
+        self.lock().committed_txid()
+    }
+
+    pub fn is_out_of_sync(&self) -> bool {
+        self.lock().is_out_of_sync()
+    }
+
+    pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
+        self.lock().history()
+    }
+
+    pub(crate) fn mark_out_of_sync(&self) -> Result<(), HdfsError> {
+        self.lock().mark_out_of_sync()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_flag(&self) -> Arc<AtomicBool> {
+        self.lock().stall_flag()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_commits(&self, count: u32) {
+        self.lock().fail_next_commits(count);
+    }
+
+    pub fn highest_txid(&self) -> u64 {
+        self.lock().highest_txid()
+    }
+
+    pub fn current_dir(&self) -> PathBuf {
+        self.lock().current_dir().to_path_buf()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_accepting(&self, accepting: bool) {
+        self.lock().set_accepting(accepting);
+    }
+
+    pub fn new_epoch(&self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
+        self.lock().new_epoch(epoch, namespace)
+    }
+
+    pub(crate) fn is_admitted(&self, epoch: u64) -> bool {
+        self.lock().is_admitted(epoch)
+    }
+
+    pub(crate) fn admit(&self, epoch: u64) {
+        self.lock().admit(epoch);
+    }
+
+    pub(crate) fn reopen_in_progress(&self, segment_txid: u64) -> Result<(), HdfsError> {
+        self.lock().reopen_in_progress(segment_txid)
+    }
+
+    pub(crate) fn extends_segment(&self, segment_txid: u64, first_txid: u64) -> bool {
+        self.lock().extends_segment(segment_txid, first_txid)
+    }
+
+    pub fn start_segment(&self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.lock().start_segment(epoch, txid)
+    }
+
+    pub(crate) fn start_segment_for_rpc(
+        &self,
+        epoch: Epoch,
+        txid: u64,
+        layout: i32,
+    ) -> Result<(), HdfsError> {
+        self.lock().start_segment_for_rpc(epoch, txid, layout)
+    }
+
+    pub fn journal(
+        &self,
+        epoch: Epoch,
+        segment_txid: u64,
+        first_txid: u64,
+        records: &[u8],
+    ) -> Result<u64, HdfsError> {
+        if !self.yield_before_fsync.load(Ordering::SeqCst) {
+            return self
+                .lock()
+                .journal(epoch, segment_txid, first_txid, records);
+        }
+        {
+            let core = self.lock();
+            core.wait_stall();
+            core.promise_matches_disk()?;
+            core.ensure_accepting()?;
+            core.ensure_in_sync()?;
+            core.ensure_current_writer(epoch)?;
+            self.yield_entered.fetch_add(1, Ordering::SeqCst);
+        }
+        while self.yield_before_fsync.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.lock()
+            .journal(epoch, segment_txid, first_txid, records)
+    }
+
+    pub fn note_committed(&self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.lock().note_committed(epoch, txid)
+    }
+
+    pub fn finalize_segment(
+        &self,
+        epoch: Epoch,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
+        self.lock().finalize_segment(epoch, start_txid, end_txid)
+    }
+
+    pub(crate) fn finalize_at_promise(
+        &self,
+        epoch: Epoch,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
+        self.lock().finalize_at_promise(epoch, start_txid, end_txid)
+    }
+
+    pub(crate) fn note_highest(&self, txid: u64) {
+        self.lock().note_highest(txid);
+    }
+
+    pub(crate) fn refresh_highest(&self) -> Result<(), HdfsError> {
+        self.lock().refresh_highest()
+    }
+
+    pub(crate) fn abort_segment(&self) {
+        self.lock().abort_segment();
+    }
+
+    pub(crate) fn resume_sync(&self) -> Result<(), HdfsError> {
+        self.lock().resume_sync()
+    }
+
+    pub(crate) fn record_committed_watermark(&self, txid: u64) -> Result<(), HdfsError> {
+        self.lock().record_committed_watermark(txid)
+    }
+
+    pub(crate) fn reset_committed(&self, txid: u64) -> Result<(), HdfsError> {
+        self.lock().reset_committed(txid)
+    }
+
+    pub(crate) fn already_finalized(
+        &self,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<bool, HdfsError> {
+        self.lock().already_finalized(start_txid, end_txid)
+    }
+}
+
+impl JournalCore {
     pub fn open(
         edits_dir: &Path,
         journal_id: &str,
@@ -176,6 +431,7 @@ impl Journal {
 
     pub fn new_epoch(&mut self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
         self.wait_stall();
+        self.promise_matches_disk()?;
         self.ensure_accepting()?;
         self.ensure_namespace(namespace)?;
         storage::positive_java_long(epoch.get(), "epoch")?;
@@ -265,6 +521,7 @@ impl Journal {
         allow_gap: bool,
     ) -> Result<(), HdfsError> {
         self.wait_stall();
+        self.promise_matches_disk()?;
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_writer(epoch)?;
@@ -310,6 +567,7 @@ impl Journal {
         records: &[u8],
     ) -> Result<u64, HdfsError> {
         self.wait_stall();
+        self.promise_matches_disk()?;
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
@@ -342,6 +600,7 @@ impl Journal {
     /// journal has not stored, and never moves `committed-txid` backward.
     pub fn note_committed(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
         self.wait_stall();
+        self.promise_matches_disk()?;
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
@@ -374,6 +633,7 @@ impl Journal {
         end_txid: u64,
     ) -> Result<(), HdfsError> {
         self.wait_stall();
+        self.promise_matches_disk()?;
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
@@ -390,6 +650,7 @@ impl Journal {
         end_txid: u64,
     ) -> Result<(), HdfsError> {
         self.wait_stall();
+        self.promise_matches_disk()?;
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_writer(epoch)?;
@@ -541,6 +802,18 @@ impl Journal {
         }
     }
 
+    fn promise_matches_disk(&self) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("last-promised-epoch");
+        let disk = storage::load_long(&path)?;
+        if disk != self.last_promised {
+            return Err(HdfsError::Protocol(format!(
+                "promised epoch in memory is {} and on disk is {disk}",
+                self.last_promised
+            )));
+        }
+        Ok(())
+    }
+
     fn ensure_writer(&self, epoch: Epoch) -> Result<(), HdfsError> {
         storage::positive_java_long(epoch.get(), "epoch")?;
         if epoch.get() != self.last_promised {
@@ -657,7 +930,7 @@ mod tests {
         path
     }
 
-    fn open_ns(dir: &std::path::Path) -> Journal {
+    fn open_ns(dir: &std::path::Path) -> Arc<Journal> {
         Journal::open(dir, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap()
     }
 
@@ -672,7 +945,7 @@ mod tests {
     #[test]
     fn a_failed_finalize_does_not_record_the_new_writer_epoch() {
         let dir = scratch("writer-epoch");
-        let mut journal = open_ns(&dir);
+        let journal = open_ns(&dir);
         journal.new_epoch(Epoch::new(1), "ns1").unwrap();
         journal.start_segment(Epoch::new(1), 1).unwrap();
         let mut records = encode_marker(SegmentMarker::Start, 1);
@@ -696,7 +969,7 @@ mod tests {
     #[test]
     fn rpc_start_allows_a_later_segment_and_keeps_history() {
         let dir = scratch("gap");
-        let mut journal = open_ns(&dir);
+        let journal = open_ns(&dir);
         journal.new_epoch(Epoch::new(1), "ns1").unwrap();
         journal.start_segment(Epoch::new(1), 1).unwrap();
         let mut records = encode_marker(SegmentMarker::Start, 1);
@@ -731,7 +1004,7 @@ mod tests {
             ctime: 0,
             layout_version: -66,
         };
-        let mut journal = Journal::open(&dir, "ns1", &format).unwrap();
+        let journal = Journal::open(&dir, "ns1", &format).unwrap();
         journal.new_epoch(Epoch::new(1), "ns1").unwrap();
         journal
             .start_segment_for_rpc(Epoch::new(1), 1, -67)

@@ -57,7 +57,7 @@ impl RpcError {
 }
 
 struct Live {
-    journal: Journal,
+    journal: Arc<Journal>,
     /// `None` is Java's `-1`: no IPC has been accepted in this epoch yet.
     ipc_serial: Option<u64>,
 }
@@ -1480,7 +1480,7 @@ mod tests {
     #[test]
     fn journaled_edits_see_a_segment_recovered_past_the_cached_highest() {
         let root = scratch("highest");
-        let mut journal = Journal::open(
+        let journal = Journal::open(
             &root,
             "ns1",
             &crate::JournalFormat::hadoop_3_5(7, "CID-test"),

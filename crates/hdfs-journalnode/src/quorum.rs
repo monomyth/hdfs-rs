@@ -22,7 +22,7 @@ use crate::segment;
 use crate::storage::{self, JournalFormat};
 
 struct Member {
-    journal: Arc<Mutex<Journal>>,
+    journal: Arc<Journal>,
     #[cfg(test)]
     stalled: Arc<AtomicBool>,
 }
@@ -97,7 +97,7 @@ impl Quorum {
                     #[cfg(test)]
                     let stalled = journal.stall_flag();
                     journals.push(Member {
-                        journal: Arc::new(Mutex::new(journal)),
+                        journal,
                         #[cfg(test)]
                         stalled,
                     });
@@ -197,16 +197,11 @@ impl Quorum {
         let last = agreed.expect("a majority stored the batch");
         let mut committed_on = 0usize;
         for index in &stored {
-            let result = {
-                let mut guard = self.journals[*index]
-                    .journal
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
-                if guard.is_out_of_sync() {
-                    Err(HdfsError::Protocol("journal is out of sync".into()))
-                } else {
-                    guard.note_committed(epoch, last)
-                }
+            let journal = &self.journals[*index].journal;
+            let result = if journal.is_out_of_sync() {
+                Err(HdfsError::Protocol("journal is out of sync".into()))
+            } else {
+                journal.note_committed(epoch, last)
             };
             if result.is_ok() {
                 committed_on += 1;
@@ -257,15 +252,10 @@ impl Quorum {
                 end_txid,
             } => self.finalize_segment(Epoch::new(*epoch), *start_txid, *end_txid),
             JournalRequest::GetJournalState { namespace } => {
-                let found = self.journals.iter().any(|member| {
-                    member
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .state()
-                        .journal_id
-                        == *namespace
-                });
+                let found = self
+                    .journals
+                    .iter()
+                    .any(|member| member.journal.state().journal_id == *namespace);
                 if found {
                     Ok(())
                 } else {
@@ -279,20 +269,12 @@ impl Quorum {
 
     #[cfg(test)]
     pub(crate) fn with_journal<T>(&self, index: usize, f: impl FnOnce(&Journal) -> T) -> T {
-        let guard = self.journals[index]
-            .journal
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        f(&guard)
+        f(&self.journals[index].journal)
     }
 
     #[cfg(test)]
-    pub(crate) fn with_journal_mut<T>(&self, index: usize, f: impl FnOnce(&mut Journal) -> T) -> T {
-        let mut guard = self.journals[index]
-            .journal
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        f(&mut guard)
+    pub(crate) fn with_journal_mut<T>(&self, index: usize, f: impl FnOnce(&Journal) -> T) -> T {
+        f(&self.journals[index].journal)
     }
 
     #[cfg(test)]
@@ -327,7 +309,7 @@ impl Quorum {
     fn drive<T, F>(&self, op: F) -> Vec<(usize, Result<T, HdfsError>)>
     where
         T: Send + 'static,
-        F: Fn(&mut Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
+        F: Fn(&Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
     {
         let op = Arc::new(op);
         let (tx, rx) = mpsc::channel();
@@ -336,10 +318,7 @@ impl Quorum {
             let journal = Arc::clone(&member.journal);
             let op = Arc::clone(&op);
             thread::spawn(move || {
-                let result = match journal.lock() {
-                    Ok(mut guard) => op(&mut guard),
-                    Err(poison) => op(&mut poison.into_inner()),
-                };
+                let result = op(&journal);
                 let _ = tx.send((index, result));
             });
         }
@@ -381,11 +360,7 @@ impl Quorum {
     fn reconcile(&self, indexes: &[usize], epoch: u64) -> Result<(), HdfsError> {
         let mut groups: BTreeMap<(u64, u32), Vec<usize>> = BTreeMap::new();
         for index in indexes {
-            let history = self.journals[*index]
-                .journal
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .history()?;
+            let history = self.journals[*index].journal.history()?;
             groups.entry(history).or_default().push(*index);
         }
         let Some(authority) = groups
@@ -397,28 +372,15 @@ impl Quorum {
         };
         if authority.1.len() < self.majority() {
             for index in indexes {
-                self.journals[*index]
-                    .journal
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .mark_out_of_sync()?;
+                self.journals[*index].journal.mark_out_of_sync()?;
             }
             return Ok(());
         }
         let authority_index = authority.1[0];
-        let authority_dir = self.journals[authority_index]
-            .journal
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .current_dir()
-            .to_path_buf();
+        let authority_dir = self.journals[authority_index].journal.current_dir();
         *self.authority.lock().unwrap_or_else(|err| err.into_inner()) = Some(authority_dir.clone());
         for index in &authority.1 {
-            self.journals[*index]
-                .journal
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .admit(epoch);
+            self.journals[*index].journal.admit(epoch);
         }
         for (history, members) in &groups {
             if members.len() == authority.1.len() && *history == authority.0 {
@@ -430,22 +392,34 @@ impl Quorum {
                     history.0 <= len
                         && segment::history_prefix_crc(&authority_dir, history.0)? == history.1
                 };
-                let mut guard = self.journals[*index]
-                    .journal
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
+                let journal = &self.journals[*index].journal;
                 if prefix {
-                    guard.admit(epoch);
+                    journal.admit(epoch);
                 } else {
-                    guard.mark_out_of_sync()?;
+                    journal.mark_out_of_sync()?;
                 }
             }
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    fn set_yield_before_fsync(&self, pause: bool) {
+        for member in &self.journals {
+            member.journal.set_yield_before_fsync(pause);
+        }
+    }
+
+    #[cfg(test)]
+    fn yields_before_fsync(&self) -> usize {
+        self.journals
+            .iter()
+            .map(|member| member.journal.yields_before_fsync())
+            .sum()
+    }
 }
 
-fn gate(journal: &mut Journal, authority: Option<&Path>) -> Result<(), HdfsError> {
+fn gate(journal: &Journal, authority: Option<&Path>) -> Result<(), HdfsError> {
     let epoch = journal.last_promised_epoch();
     if journal.is_admitted(epoch) {
         return Ok(());
@@ -480,10 +454,12 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::segment::{
-        encode_marker, read_segment, SegmentMarker, OP_END_LOG_SEGMENT, OP_START_LOG_SEGMENT,
+        encode_marker, in_progress_name, read_segment, SegmentMarker, OP_END_LOG_SEGMENT,
+        OP_START_LOG_SEGMENT,
     };
 
     struct Scratch(PathBuf);
@@ -758,14 +734,16 @@ mod tests {
     }
 
     #[test]
-    fn a_second_handle_cannot_promise_the_same_journal() {
-        let scratch = Scratch::new("lock");
+    fn two_opens_return_the_same_journal() {
+        let scratch = Scratch::new("same-arc");
         let edits = scratch.0.join("edits");
-        let first = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
-        let second = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1"));
-        assert!(second.is_err());
-        drop(first);
-        Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let first = Journal::open(&edits, "ns1", &format).unwrap();
+        let second = Journal::open(&edits, "ns1", &format).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        first.new_epoch(Epoch::new(1), "ns1").unwrap();
+        assert!(second.new_epoch(Epoch::new(1), "ns1").is_err());
+        assert_eq!(second.last_promised_epoch(), 1);
     }
 
     #[test]
@@ -945,7 +923,7 @@ mod tests {
     fn recovery_suffixes_and_padding_do_not_block_a_segment() {
         let scratch = Scratch::new("pad");
         let edits = scratch.0.join("edits");
-        let mut journal =
+        let journal =
             Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
         journal.new_epoch(Epoch::new(1), "ns1").unwrap();
         journal.start_segment(Epoch::new(1), 1).unwrap();
@@ -962,8 +940,7 @@ mod tests {
             &bytes,
         )
         .unwrap();
-        let mut again =
-            Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        let again = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
         assert_eq!(again.highest_txid(), 1);
         again.start_segment(Epoch::new(1), 1).unwrap();
         drop(again);
@@ -1050,9 +1027,16 @@ mod tests {
         let scratch = Scratch::new("proclock");
         let edits = scratch.0.join("edits");
         let held = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
-        assert!(Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).is_err());
+        let again = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
+        assert!(Arc::ptr_eq(&held, &again));
+        let owner = fs::read_to_string(edits.join("ns1").join("in_use.lock")).unwrap();
+        assert!(
+            owner.starts_with(&format!("{}@", std::process::id())),
+            "lock file is {owner:?}"
+        );
         let locked = probe_journal_lock(&edits, "locked");
         assert!(locked.success(), "a second process took the live lock");
+        drop(again);
         drop(held);
         let free = probe_journal_lock(&edits, "free");
         assert!(
@@ -1112,14 +1096,14 @@ mod tests {
         let scratch = Scratch::new("recommit");
         let edits = scratch.0.join("edits");
         let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
-        let mut journal = Journal::open(&edits, "ns1", &format).unwrap();
+        let journal = Journal::open(&edits, "ns1", &format).unwrap();
         journal.new_epoch(Epoch::new(1), "ns1").unwrap();
         journal.start_segment(Epoch::new(1), 1).unwrap();
         journal
             .journal(Epoch::new(1), 1, 1, &marker_batch())
             .unwrap();
         drop(journal);
-        let mut again = Journal::open(&edits, "ns1", &format).unwrap();
+        let again = Journal::open(&edits, "ns1", &format).unwrap();
         again.journal(Epoch::new(1), 1, 1, &marker_batch()).unwrap();
         again.note_committed(Epoch::new(1), 2).unwrap();
         assert_eq!(again.committed_txid(), 2);
@@ -1139,5 +1123,166 @@ mod tests {
         );
         fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
         opened.unwrap().new_epoch(Epoch::new(1), "ns1").unwrap();
+    }
+
+    fn current_of(dir: &Path) -> PathBuf {
+        dir.join("ns1").join("current")
+    }
+
+    #[test]
+    fn an_inflight_append_fails_after_another_handle_promises() {
+        let scratch = Scratch::new("yield-fence");
+        let dirs: Vec<PathBuf> = (0..3).map(|i| scratch.0.join(format!("jn{i}"))).collect();
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let writer = Quorum::open(&dirs, "ns1", &format).unwrap();
+        let other = Quorum::open(&dirs, "ns1", &format).unwrap();
+        for index in 0..3 {
+            assert!(Arc::ptr_eq(
+                &writer.journals[index].journal,
+                &other.journals[index].journal
+            ));
+        }
+        writer.new_epoch(Epoch::new(1), "ns1").unwrap();
+        writer.start_segment(Epoch::new(1), 1).unwrap();
+        let start = encode_marker(SegmentMarker::Start, 1);
+        writer.journal(Epoch::new(1), 1, 1, &start).unwrap();
+        let before: Vec<_> = (0..3)
+            .map(|index| fs::read(current_of(&dirs[index]).join(in_progress_name(1))).unwrap())
+            .collect();
+        writer.set_yield_before_fsync(true);
+        let running = Arc::new(writer);
+        let background = Arc::clone(&running);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                background.journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2));
+            let _ = tx.send(result);
+        });
+        let started = Instant::now();
+        while running.yields_before_fsync() < 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the append did not pass the epoch check"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        other.new_epoch(Epoch::new(2), "ns1").unwrap();
+        running.set_yield_before_fsync(false);
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the append did not finish");
+        assert!(result.is_err(), "epoch 1 fsynced after newEpoch(2)");
+        let mut promised = 0usize;
+        for dir in &dirs {
+            let text =
+                fs::read_to_string(current_of(dir).join("last-promised-epoch")).unwrap_or_default();
+            if text.trim() == "2" {
+                promised += 1;
+            }
+        }
+        assert!(promised >= 2, "epoch 2 is not on a majority");
+        for (index, dir) in dirs.iter().enumerate() {
+            assert_eq!(
+                fs::read(current_of(dir).join(in_progress_name(1))).unwrap(),
+                before[index]
+            );
+        }
+    }
+
+    #[test]
+    fn two_bind_mounts_share_one_journal_and_fence_the_old_writer() {
+        if std::env::var_os("HDFS_RS_BIND_INNER").is_some() {
+            bind_mount_inner();
+            return;
+        }
+        let scratch = Scratch::new("bind");
+        let status = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("quorum::tests::two_bind_mounts_share_one_journal_and_fence_the_old_writer")
+            .arg("--exact")
+            .env("HDFS_RS_BIND_INNER", "1")
+            .env("HDFS_RS_BIND_DIR", &scratch.0)
+            .status()
+            .unwrap();
+        assert!(status.success(), "bind-mount journal test failed: {status}");
+    }
+
+    fn bind_mount_inner() {
+        let scratch = PathBuf::from(std::env::var("HDFS_RS_BIND_DIR").unwrap());
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let mut real = Vec::new();
+        let mut alias = Vec::new();
+        for index in 0..3 {
+            let src = scratch.join(format!("jn{index}"));
+            let dst = scratch.join(format!("alias{index}"));
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            let mounted = std::process::Command::new("mount")
+                .args(["--bind"])
+                .arg(&src)
+                .arg(&dst)
+                .status()
+                .unwrap();
+            assert!(mounted.success(), "bind mount failed: {mounted}");
+            real.push(src);
+            alias.push(dst);
+        }
+        let writer = Quorum::open(&real, "ns1", &format).unwrap();
+        let other = Quorum::open(&alias, "ns1", &format).unwrap();
+        for index in 0..3 {
+            assert!(
+                Arc::ptr_eq(
+                    &writer.journals[index].journal,
+                    &other.journals[index].journal
+                ),
+                "bind-mount path opened a second Journal"
+            );
+        }
+        writer.new_epoch(Epoch::new(1), "ns1").unwrap();
+        writer.start_segment(Epoch::new(1), 1).unwrap();
+        let start = encode_marker(SegmentMarker::Start, 1);
+        writer.journal(Epoch::new(1), 1, 1, &start).unwrap();
+        let before: Vec<_> = (0..3)
+            .map(|index| fs::read(current_of(&real[index]).join(in_progress_name(1))).unwrap())
+            .collect();
+        writer.set_yield_before_fsync(true);
+        let running = Arc::new(writer);
+        let background = Arc::clone(&running);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result =
+                background.journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2));
+            let _ = tx.send(result);
+        });
+        let started = Instant::now();
+        while running.yields_before_fsync() < 2 {
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the append did not pass the epoch check"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        other.new_epoch(Epoch::new(2), "ns1").unwrap();
+        running.set_yield_before_fsync(false);
+        let result = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the append did not finish");
+        assert!(result.is_err(), "epoch 1 fsynced after newEpoch(2)");
+        let mut promised = 0usize;
+        for dir in &real {
+            let text =
+                fs::read_to_string(current_of(dir).join("last-promised-epoch")).unwrap_or_default();
+            if text.trim() == "2" {
+                promised += 1;
+            }
+        }
+        assert!(promised >= 2, "epoch 2 is not on a majority");
+        for (index, dir) in real.iter().enumerate() {
+            assert_eq!(
+                fs::read(current_of(dir).join(in_progress_name(1))).unwrap(),
+                before[index]
+            );
+        }
     }
 }

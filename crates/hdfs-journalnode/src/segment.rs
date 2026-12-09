@@ -1477,7 +1477,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("hdfs-jn-copy-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        let mut journal = crate::Journal::open(
+        let journal = crate::Journal::open(
             &root,
             "ns1",
             &crate::JournalFormat::hadoop_3_5(7, "CID-test"),
