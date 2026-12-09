@@ -88,6 +88,49 @@ impl ReplicaSet {
         self.report(true)
     }
 
+    /// Block report sent to a NameNode. A native replica is included only
+    /// when Java can open the same bytes through a `blk_` hard link.
+    pub fn namenode_block_report(&self) -> Vec<ReportedBlock> {
+        let root = self.storage.root();
+        self.block_report()
+            .into_iter()
+            .filter(|block| self.storage.is_java() || java_replica_visible(&root, block))
+            .collect()
+    }
+
+    /// Block count for a heartbeat. Does not read block bytes, even when the
+    /// checksum cache is stale.
+    pub fn heartbeat_block_count(&self) -> u64 {
+        if self.storage.is_java() {
+            return u64::try_from(self.finalized().len()).unwrap_or(u64::MAX);
+        }
+        if let Some((_, cached)) = &self.lock().native_cache {
+            return cached
+                .iter()
+                .filter(|replica| replica.state == ReplicaState::Finalized)
+                .count() as u64;
+        }
+        let mut count = 0u64;
+        let blocks = self.storage.root().join("blocks");
+        if let Ok(entries) = fs::read_dir(blocks) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.ends_with(".chk") {
+                    continue;
+                }
+                if name.parse::<u64>().ok().filter(|id| *id != 0).is_some()
+                    && is_regular(&entry.path())
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
     fn report(&self, include_rbw: bool) -> Vec<ReportedBlock> {
         if let Some(replicas) = self.storage.java_replicas() {
             let finalized_ids: BTreeSet<u64> = replicas
@@ -744,7 +787,10 @@ fn established_pool(root: &Path, handshake_pool: &str) -> Option<String> {
             return None;
         }
     };
-    if !handshake_pool.is_empty() && handshake_pool != pool {
+    // chip010 has no VERSION and one sidecar already set to its pool.
+    // Untagged sidecars are adopted only when the handshake is that pool.
+    // Any other handshake leaves them unchanged.
+    if handshake_pool.is_empty() || handshake_pool != pool {
         tracing::warn!(
             handshake = %handshake_pool,
             volume = %pool,
@@ -913,6 +959,51 @@ fn import_java_visible(root: &Path, pool: &str, pair: &NativePair) -> bool {
         return false;
     };
     replace_exclusive(&meta, &bytes).is_ok()
+}
+
+fn java_replica_visible(root: &Path, block: &ReportedBlock) -> bool {
+    if block.block_pool_id.is_empty() {
+        return false;
+    }
+    let numeric = [root.join("blocks"), root.join("rbw")]
+        .into_iter()
+        .map(|dir| dir.join(block.block_id.to_string()))
+        .find(|path| is_regular(path));
+    let Some(numeric) = numeric else {
+        return false;
+    };
+    let Ok((outer, inner)) = java_layout::subdir_indexes(block.block_id, -57) else {
+        return false;
+    };
+    let name = format!("blk_{}", block.block_id as i64);
+    let meta_name = format!("{name}_{}.meta", block.generation);
+    let dirs = [
+        root.join("current")
+            .join(&block.block_pool_id)
+            .join("current")
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner}")),
+        root.join("current")
+            .join(&block.block_pool_id)
+            .join("current")
+            .join("rbw"),
+    ];
+    dirs.iter().any(|dir| {
+        let linked = dir.join(&name);
+        let meta = dir.join(&meta_name);
+        same_inode(&numeric, &linked) && is_regular(&meta)
+    })
+}
+
+fn same_inode(left: &Path, right: &Path) -> bool {
+    let Ok(left) = fs::symlink_metadata(left) else {
+        return false;
+    };
+    let Ok(right) = fs::symlink_metadata(right) else {
+        return false;
+    };
+    left.file_type().is_file() && right.file_type().is_file() && left.ino() == right.ino()
 }
 
 fn same_or_link(source: &Path, dest: &Path) -> bool {
@@ -1675,7 +1766,14 @@ mod tests {
             namespace_id: 1,
             ctime: 9,
         };
+        let untagged_before = std::fs::read(&meta).unwrap();
+        let known_before = std::fs::read(dir.join("blocks").join("99.chk")).unwrap();
         assert_eq!(started.adopt_native_pool(&wrong), 0);
+        assert_eq!(std::fs::read(&meta).unwrap(), untagged_before);
+        assert_eq!(
+            std::fs::read(dir.join("blocks").join("99.chk")).unwrap(),
+            known_before
+        );
         assert!(!std::fs::read_to_string(&meta).unwrap().contains("pool="));
         assert_eq!(started.adopt_native_pool(&adoption), 1);
         let adopted = super::read_sidecar(&meta).unwrap();
@@ -1712,9 +1810,47 @@ mod tests {
         assert_eq!(found.block_pool_id, pool);
         assert_eq!(found.generation, 1_796_284_080);
         assert_eq!(found.len, bytes.len() as u64);
+        assert!(started
+            .namenode_block_report()
+            .iter()
+            .any(|block| block.block_id == 1_073_742_032));
         assert_eq!(std::fs::read(&orphan).unwrap(), b"no-sidecar");
         assert!(!dir.join("rbw").join("1073742510.chk").exists());
         assert_eq!(started.adopt_native_pool(&adoption), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_java_link_is_not_reported_and_the_numeric_file_stays() {
+        let dir = scratch("link-fails");
+        let bytes = b"keep-numeric";
+        write_native(&dir, "blocks", 42, 8, bytes, "BP-native");
+        let data = dir.join("blocks").join("42");
+        let (outer, inner) = crate::java_layout::subdir_indexes(42, -57).unwrap();
+        let blk = dir
+            .join("current")
+            .join("BP-native")
+            .join("current")
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner}"))
+            .join("blk_42");
+        std::fs::create_dir_all(blk.parent().unwrap()).unwrap();
+        std::fs::write(&blk, b"not-the-replica").unwrap();
+        let started = start_datanode(&dir);
+        let adoption = super::NativeAdoption {
+            handshake_pool: "BP-native".into(),
+            cluster_id: "CID".into(),
+            namespace_id: 1,
+            ctime: 1,
+        };
+        assert_eq!(started.adopt_native_pool(&adoption), 0);
+        assert_eq!(std::fs::read(&data).unwrap(), bytes);
+        assert_eq!(data, started.storage().block_file(42).unwrap());
+        assert!(started
+            .namenode_block_report()
+            .iter()
+            .all(|block| block.block_id != 42));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -418,7 +418,7 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
     };
     let dfs_used = replicas.allocated_bytes();
     let remaining = avail.saturating_sub(reserved);
-    let blocks = u64::try_from(replicas.finalized().len()).unwrap_or(u64::MAX);
+    let blocks = replicas.heartbeat_block_count();
     metrics.set_dataset(capacity, dfs_used, remaining, blocks);
 }
 

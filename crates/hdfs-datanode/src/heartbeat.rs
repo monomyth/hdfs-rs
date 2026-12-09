@@ -118,7 +118,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
                     "adopted native replicas whose sidecars had no block pool"
                 );
             }
-            replicas.block_report()
+            replicas.namenode_block_report()
         } else {
             Vec::new()
         };
