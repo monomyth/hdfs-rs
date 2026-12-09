@@ -245,6 +245,52 @@ impl ReplicaSet {
         adopted
     }
 
+    /// Block ids whose sidecars have no pool. This is the only adoption set.
+    pub fn untagged_ids(&self) -> BTreeSet<u64> {
+        native_pairs(&self.storage.root())
+            .into_iter()
+            .filter(|pair| {
+                read_sidecar(&pair.meta).is_some_and(|side| side.block_pool_id.is_empty())
+            })
+            .map(|pair| pair.block_id)
+            .collect()
+    }
+
+    /// Adopt one untagged block. Does not read another replica.
+    pub fn adopt_one<L: NameNodeBlocks>(
+        &self,
+        adoption: &NativeAdoption,
+        block_id: u64,
+        lookup: &mut L,
+    ) -> bool {
+        if self.storage.is_java() {
+            return false;
+        }
+        let root = self.storage.root();
+        let Some(pool) = established_pool(&root, &adoption.handshake_pool) else {
+            return false;
+        };
+        let Some(pair) = native_pairs(&root)
+            .into_iter()
+            .find(|pair| pair.block_id == block_id)
+        else {
+            return false;
+        };
+        let mut volume_ready = false;
+        self.adopt_pair(&root, &pool, adoption, &pair, lookup, &mut volume_ready)
+    }
+
+    /// Path of an untagged native data file, when it is still untagged.
+    pub fn untagged_data(&self, block_id: u64) -> Option<PathBuf> {
+        native_pairs(&self.storage.root())
+            .into_iter()
+            .find(|pair| pair.block_id == block_id)
+            .filter(|pair| {
+                read_sidecar(&pair.meta).is_some_and(|side| side.block_pool_id.is_empty())
+            })
+            .map(|pair| pair.data)
+    }
+
     /// A full block report has been sent. Invalidates of replicas adopted
     /// into the previous report stay deferred until this one.
     pub fn note_block_report_sent(&self) {
@@ -412,6 +458,11 @@ impl ReplicaSet {
             return false;
         }
         match &nn.peer {
+            PeerReplica::Matches => {}
+            PeerReplica::Differs => {
+                leave_hidden(pair.block_id, "bytes do not match the other live replica");
+                return false;
+            }
             PeerReplica::Bytes(remote) => {
                 let Some(local) = read_prefix(&pair.data, side.len) else {
                     leave_hidden(pair.block_id, "data could not be read");
@@ -476,6 +527,13 @@ impl ReplicaSet {
             }
             drop(_guard);
             self.remember_fresh(pair.block_id);
+            self.publish(BlockEvent {
+                block_id: pair.block_id,
+                generation: side.generation,
+                num_bytes: side.len,
+                change: BlockChange::Received,
+                block_pool_id: pool.to_string(),
+            });
             return true;
         }
         if !visible_before {
@@ -509,12 +567,16 @@ pub struct NnBlock {
     pub peer: PeerReplica,
 }
 
-/// Bytes of another replica of the same block, if one could be read.
+/// How an untagged replica compares with another copy, without keeping that copy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerReplica {
     /// The NameNode listed no other DataNode for this block.
     None,
-    /// `client_read_block` returned these bytes.
+    /// A streamed compare matched. The bytes were not kept.
+    Matches,
+    /// A streamed compare found different bytes.
+    Differs,
+    /// A test double that already holds the other replica's bytes.
     Bytes(Vec<u8>),
     /// Another DataNode was listed and every read failed.
     Unreadable,
@@ -1608,11 +1670,12 @@ mod tests {
 
     use super::{write_sidecar, ReplicaSet, Sidecar};
     use crate::checksum::{checksum_bytes, ChecksumKind};
+    use crate::data_xceiver::remote_matches_reader;
     use crate::data_xceiver::{client_write_block, handle_connection, TransferNode};
     use crate::java_layout::ReplicaState;
     use crate::messages::Registration;
     use crate::metrics::DnMetrics;
-    use crate::nn_blocks::{peer_bytes, peer_listed_elsewhere, SelfDataNode};
+    use crate::nn_blocks::{adopt_known, peers_elsewhere, BlockSight, SelfDataNode};
     use crate::storage::BlockStorage;
 
     /// Same startup `runtime::serve` uses: prepare the data directory, then
@@ -2356,8 +2419,8 @@ mod tests {
             xfer_port: 9866,
             uuid: "copied-from-43".into(),
         };
-        let peer = peer_listed_elsewhere(&me, pool, 1_073_742_825, 1001, 4, &[remote]);
-        assert_eq!(peer, super::PeerReplica::Bytes(b"BBBB".to_vec()));
+        let peers = peers_elsewhere(&me, &[remote]);
+        assert_eq!(peers.len(), 1);
 
         let dir = scratch("copied-dnid");
         write_native(&dir, "blocks", 1_073_742_826, 1, b"tagged", pool);
@@ -2388,6 +2451,10 @@ mod tests {
         )
         .unwrap();
         let sidecar_before = std::fs::read(&meta).unwrap();
+        let mut local = std::fs::File::open(&data).unwrap();
+        assert!(
+            !remote_matches_reader(&mut local, pool, 1_073_742_825, 1001, 4, &peers[0]).unwrap()
+        );
         let started = start_datanode(&dir);
         let mut known = BTreeMap::new();
         known.insert(
@@ -2395,7 +2462,7 @@ mod tests {
             super::NnBlock {
                 generation: 1001,
                 length: 4,
-                peer,
+                peer: super::PeerReplica::Differs,
             },
         );
         assert_eq!(
@@ -2412,11 +2479,54 @@ mod tests {
     }
 
     #[test]
+    fn low_memory_stops_the_pass_without_stopping_the_datanode() {
+        let dir = scratch("low-mem");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_untagged(&dir, "blocks", 3, 5, b"one");
+        write_untagged(&dir, "blocks", 4, 5, b"two");
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let started = start_datanode(&dir);
+        let mut sights = BTreeMap::new();
+        for id in [3u64, 4] {
+            sights.insert(
+                id,
+                BlockSight {
+                    pool: pool.into(),
+                    generation: 5,
+                    length: 3,
+                    peers: Vec::new(),
+                },
+            );
+        }
+        let mut checks = 0u32;
+        let adopted = adopt_known(&started, &volume_adoption(pool), &sights, || {
+            checks += 1;
+            if checks > 1 {
+                Some(50 * 1024 * 1024)
+            } else {
+                Some(200 * 1024 * 1024)
+            }
+        });
+        assert_eq!(adopted, 1);
+        assert!(std::fs::read_to_string(dir.join("blocks").join("3.chk"))
+            .unwrap()
+            .contains(&format!("pool={pool}")));
+        assert!(!std::fs::read_to_string(dir.join("blocks").join("4.chk"))
+            .unwrap()
+            .contains("pool="));
+        assert_eq!(std::fs::read(dir.join("blocks").join("4")).unwrap(), b"two");
+        assert!(started
+            .block_report()
+            .iter()
+            .any(|block| block.block_id == 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn aaaa_is_not_adopted_when_the_other_replica_is_bbbb() {
         let pool = "BP-149889848-192.168.1.41-1795321045047";
         let remote = serve_block(1_073_742_825, 1001, pool, b"BBBB");
-        let peer = peer_bytes(pool, 1_073_742_825, 1001, 4, &[remote]);
-        assert_eq!(peer, super::PeerReplica::Bytes(b"BBBB".to_vec()));
 
         let dir = scratch("aaaa-bbbb");
         write_native(&dir, "blocks", 1_073_742_826, 1, b"tagged", pool);
@@ -2448,6 +2558,8 @@ mod tests {
         )
         .unwrap();
         let sidecar_before = std::fs::read(&meta).unwrap();
+        let mut local = std::fs::File::open(&data).unwrap();
+        assert!(!remote_matches_reader(&mut local, pool, 1_073_742_825, 1001, 4, &remote).unwrap());
         let started = start_datanode(&dir);
         let mut known = BTreeMap::new();
         known.insert(
@@ -2455,7 +2567,7 @@ mod tests {
             super::NnBlock {
                 generation: 1001,
                 length: 4,
-                peer,
+                peer: super::PeerReplica::Differs,
             },
         );
         assert_eq!(

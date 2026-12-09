@@ -147,6 +147,7 @@ fn actor_loop(
                         continue;
                     }
                 }
+                let mut adopt_after_heartbeat = true;
                 loop {
                     let events = replicas.take(&addr);
                     if !events.is_empty() {
@@ -162,6 +163,18 @@ fn actor_loop(
                     stats.block_pool_used = stats.dfs_used;
                     match actor.heartbeat(&stats, &[]) {
                         Ok(beat) => {
+                            if adopt_after_heartbeat {
+                                adopt_after_heartbeat = false;
+                                let (adoption, me) = actor.adoption_context();
+                                let replicas = replicas.clone();
+                                let namenode = addr.clone();
+                                let _ =
+                                    thread::Builder::new().name("adopt".into()).spawn(move || {
+                                        crate::nn_blocks::adopt_after_heartbeat(
+                                            &replicas, &namenode, &adoption, &me,
+                                        );
+                                    });
+                            }
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
                                 apply_recovery(&mut actor, &replicas, &beat.effects);

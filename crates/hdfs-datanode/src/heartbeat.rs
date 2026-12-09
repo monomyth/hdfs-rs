@@ -82,6 +82,28 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         self.role
     }
 
+    /// Pool and address captured after `versionRequest`, for the later adoption pass.
+    pub fn adoption_context(
+        &self,
+    ) -> (
+        crate::replica::NativeAdoption,
+        crate::nn_blocks::SelfDataNode,
+    ) {
+        (
+            crate::replica::NativeAdoption {
+                handshake_pool: self.registration.block_pool_id.clone(),
+                cluster_id: self.registration.cluster_id.clone(),
+                namespace_id: self.registration.namespace_id,
+                ctime: self.registration.ctime,
+            },
+            crate::nn_blocks::SelfDataNode {
+                ip: self.registration.ip_addr.clone(),
+                xfer_port: self.registration.xfer_port,
+                uuid: self.registration.uuid.clone(),
+            },
+        )
+    }
+
     #[must_use]
     pub fn txid(&self) -> u64 {
         self.txid
@@ -92,8 +114,10 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         self.startup_reporting(None)
     }
 
-    /// Register, then report `replicas` after adopting native sidecars that
-    /// have no pool into the NameNode's block pool. `None` reports nothing.
+    /// `versionRequest`, then `registerDatanode`, then the block report.
+    ///
+    /// Untagged replicas are not read or adopted here. That pass starts
+    /// after the first heartbeat.
     pub fn startup_reporting(
         &mut self,
         replicas: Option<&crate::replica::ReplicaSet>,
@@ -102,31 +126,10 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
         self.ensure_adopted_volume()?;
-        // Checksum the volume before register. The NameNode's expiry clock
-        // starts at registration, and the first heartbeat reuses this scan.
+        // Register before any peer read. The NameNode's expiry clock starts
+        // at registration, and untagged adoption waits until after the first
+        // heartbeat so this call cannot walk the cluster.
         let blocks = if let Some(replicas) = replicas {
-            let me = crate::nn_blocks::SelfDataNode {
-                ip: self.registration.ip_addr.clone(),
-                xfer_port: self.registration.xfer_port,
-                uuid: self.registration.uuid.clone(),
-            };
-            let mut known = crate::nn_blocks::namenode_block_index(&self.endpoint.rpc_address, &me);
-            let adopted = replicas.adopt_native_pool(
-                &crate::replica::NativeAdoption {
-                    handshake_pool: self.registration.block_pool_id.clone(),
-                    cluster_id: self.registration.cluster_id.clone(),
-                    namespace_id: self.registration.namespace_id,
-                    ctime: self.registration.ctime,
-                },
-                &mut known,
-            );
-            if adopted > 0 {
-                info!(
-                    pool = %self.registration.block_pool_id,
-                    adopted,
-                    "adopted native replicas whose sidecars had no block pool"
-                );
-            }
             replicas.namenode_block_report()
         } else {
             Vec::new()
@@ -632,5 +635,55 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.block_pool_id, "BP-chip");
         assert_eq!(decoded.blocks[0].blocks[0].block.block_id, 9);
+    }
+
+    #[test]
+    fn startup_with_many_peer_replicas_does_not_read_them_before_register() {
+        use std::sync::atomic::Ordering;
+
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-startup-peers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("blocks")).unwrap();
+        for id in 1..=40 {
+            let name = format!("107374{id:04}");
+            std::fs::write(dir.join("blocks").join(&name), b"AAAA").unwrap();
+            std::fs::write(
+                dir.join("blocks").join(format!("{name}.chk")),
+                "gen=1001\nchecksum=CRC32\nbpc=512\nlen=4\ncrcs=9b0d08f1\n",
+            )
+            .unwrap();
+        }
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare()
+                .unwrap();
+        let replicas = crate::replica::ReplicaSet::new(storage);
+        assert_eq!(replicas.untagged_ids().len(), 40);
+        crate::data_xceiver::PEER_CONTENT_READS.store(0, Ordering::Relaxed);
+        crate::nn_blocks::LISTING_WALKS.store(0, Ordering::Relaxed);
+        let mut actor = actor(
+            "nn1",
+            "192.168.1.41:8020",
+            nnha_status_heartbeat_proto::State::Active as i32,
+            Vec::new(),
+        );
+        actor.startup_reporting(Some(&replicas)).unwrap();
+        assert_eq!(
+            crate::data_xceiver::PEER_CONTENT_READS.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(crate::nn_blocks::LISTING_WALKS.load(Ordering::Relaxed), 0);
+        let methods: Vec<_> = actor
+            .rpc
+            .calls
+            .iter()
+            .map(|(method, _)| method.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            ["versionRequest", "registerDatanode", "blockReport"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
