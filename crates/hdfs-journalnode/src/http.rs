@@ -13,7 +13,7 @@ use std::time::Duration;
 use hdfs_proto::HdfsError;
 use tracing::debug;
 
-use crate::segment::{self, finalized_name, in_progress_name};
+use crate::segment;
 use crate::service::Node;
 use crate::storage::io_err;
 
@@ -78,12 +78,22 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
         return write_status(&mut stream, 400, b"missing segmentTxId");
     };
     let in_progress_ok = query_param(query, "inProgressOk").as_deref() != Some("false");
-    let file = match node.journal_segment(&jid, txid, in_progress_ok) {
+    let storage_info = query_param(query, "storageInfo");
+    let file = match node.journal_segment(&jid, txid, in_progress_ok, storage_info.as_deref()) {
         Ok(path) => path,
-        Err(HdfsError::NotFound(_)) => {
+        Err(crate::service::SegmentLookup::NotFound) => {
             return write_status(&mut stream, 404, b"no such segment");
         }
-        Err(err) => return write_status(&mut stream, 400, err.to_string().as_bytes()),
+        Err(crate::service::SegmentLookup::Forbidden) => {
+            return write_status(
+                &mut stream,
+                403,
+                b"storage info does not match this journal",
+            );
+        }
+        Err(crate::service::SegmentLookup::Failed(err)) => {
+            return write_status(&mut stream, 400, err.to_string().as_bytes());
+        }
     };
     let meta = fs::metadata(&file).map_err(|err| io_err(&file, &err))?;
     let len = meta.len();
@@ -318,13 +328,4 @@ pub(crate) fn segment_path(
     Err(HdfsError::NotFound(format!(
         "no edit log starting at txid {start}"
     )))
-}
-
-/// Where a recovered segment is stored.
-pub(crate) fn recovery_dest(dir: &Path, start: u64, end: u64, in_progress: bool) -> PathBuf {
-    if in_progress {
-        dir.join(in_progress_name(start))
-    } else {
-        dir.join(finalized_name(start, end))
-    }
 }

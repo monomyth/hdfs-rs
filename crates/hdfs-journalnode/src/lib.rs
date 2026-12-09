@@ -23,6 +23,8 @@ mod service;
 mod storage;
 mod tail;
 
+use std::collections::BTreeMap;
+
 use hdfs_config::HdfsSettings;
 use hdfs_proto::HdfsError;
 
@@ -41,5 +43,16 @@ pub use tail::{inspect_journal, EditCursor, EditFrame, FrameMeta, JournalTail};
 /// Returns only when a listener cannot be created. The accept loop does not
 /// return, so a successful start is not a process exit.
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
-    service::run(settings)
+    run_with(settings, &BTreeMap::new())
+}
+
+/// [`run`], plus Hadoop keys this process does not model on [`HdfsSettings`].
+///
+/// `dfs.journalnode.edits.dir.<nameservice>` and `dfs.journalnode.rpc-bind-host`
+/// live in that map.
+pub fn run_with(
+    settings: &HdfsSettings,
+    extra: &BTreeMap<String, String>,
+) -> Result<(), HdfsError> {
+    service::run(settings, extra)
 }

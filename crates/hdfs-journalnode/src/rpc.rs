@@ -93,7 +93,6 @@ fn handle_frame(stream: &mut impl Write, frame: &[u8], node: &Node) -> Result<()
         return handle_sasl(stream, sasl_buf);
     }
     if header.call_id == PING_CALL_ID {
-        write_success(stream, header.call_id, &[])?;
         return Ok(());
     }
     if header.call_id < 0 || header.call_id == CONNECTION_CONTEXT_CALL_ID {
@@ -182,7 +181,7 @@ fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(
         None,
         None,
         None,
-        body,
+        Some(body),
     )
 }
 
@@ -214,7 +213,7 @@ fn write_failure(
         class,
         message,
         detail,
-        &[],
+        None,
     )
 }
 
@@ -225,11 +224,11 @@ fn write_rpc(
     class: Option<String>,
     message: Option<String>,
     detail: Option<i32>,
-    body: &[u8],
+    body: Option<&[u8]>,
 ) -> Result<(), HdfsError> {
     let mut payload = Vec::new();
     RpcResponseHeaderProto {
-        call_id: u32::try_from(call_id).unwrap_or(0),
+        call_id: call_id as u32,
         status,
         server_ipc_version_num: Some(u32::from(RPC_VERSION)),
         exception_class_name: class,
@@ -242,7 +241,9 @@ fn write_rpc(
     }
     .encode_length_delimited(&mut payload)
     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    write_delimited_bytes(&mut payload, body);
+    if let Some(body) = body {
+        write_delimited_bytes(&mut payload, body);
+    }
     write_frame(stream, &payload)?;
     stream
         .flush()
@@ -329,4 +330,91 @@ fn write_delimited_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
         }
     }
     out.extend_from_slice(bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::SocketAddr;
+
+    use hdfs_proto::vendor::hadoop::common::{
+        rpc_request_header_proto, rpc_response_header_proto, rpc_sasl_proto, RpcKindProto,
+        RpcRequestHeaderProto, RpcResponseHeaderProto, RpcSaslProto,
+    };
+    use prost::Message;
+
+    use super::*;
+    use crate::service::Node;
+
+    fn header(call_id: i32) -> Vec<u8> {
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: Some(RpcKindProto::RpcProtocolBuffer as i32),
+            rpc_op: Some(rpc_request_header_proto::OperationProto::RpcFinalPacket as i32),
+            call_id,
+            client_id: vec![0; 16],
+            retry_count: Some(-1),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        frame
+    }
+
+    fn node() -> Node {
+        Node::new(
+            std::env::temp_dir(),
+            BTreeMap::new(),
+            "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_ping_is_not_answered() {
+        let mut frame = header(-4);
+        let mut out = Vec::new();
+        handle_frame(&mut out, &frame, &node()).unwrap();
+        assert!(out.is_empty(), "ping wrote {} bytes", out.len());
+        frame.clear();
+    }
+
+    #[test]
+    fn sasl_success_keeps_call_id_minus_33() {
+        let mut frame = header(-33);
+        RpcSaslProto {
+            version: None,
+            state: rpc_sasl_proto::SaslState::Negotiate as i32,
+            token: None,
+            auths: Vec::new(),
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        let mut out = Vec::new();
+        handle_frame(&mut out, &frame, &node()).unwrap();
+        let payload = &out[4..];
+        let header = RpcResponseHeaderProto::decode_length_delimited(payload).unwrap();
+        assert_eq!(header.call_id, (-33i32) as u32);
+    }
+
+    #[test]
+    fn an_error_response_has_no_trailing_delimiter() {
+        let mut out = Vec::new();
+        write_failure(
+            &mut out,
+            7,
+            &crate::service::RpcError::Io("stale epoch".into()),
+        )
+        .unwrap();
+        let payload = &out[4..];
+        let header = RpcResponseHeaderProto::decode_length_delimited(payload).unwrap();
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32
+        );
+        assert_eq!(payload, header.encode_length_delimited_to_vec().as_slice());
+    }
 }

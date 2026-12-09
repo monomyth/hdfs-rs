@@ -112,7 +112,7 @@ fn process_binds_and_does_not_exit() {
         },
     );
     let mut records = encode_marker(SegmentMarker::Start, 1);
-    records.extend(encode_edit(7, 2, b"hello").unwrap());
+    records.extend(encode_edit(7, 2, &set_permissions_body("/a", 0o755)).unwrap());
     records.extend(encode_marker(SegmentMarker::End, 3));
     let _: qj::StartLogSegmentResponseProto = rpc_call(
         &mut rpc,
@@ -167,6 +167,16 @@ fn process_binds_and_does_not_exit() {
     );
     drop(guard);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// `FSImageSerialization.writeString` plus `FsPermission.write`: a UTF length
+/// and the permission short. Opcode 7 is `OP_SET_PERMISSIONS`.
+fn set_permissions_body(src: &str, mode: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend(u16::try_from(src.len()).unwrap().to_be_bytes());
+    body.extend(src.as_bytes());
+    body.extend(mode.to_be_bytes());
+    body
 }
 
 fn journal_id() -> qj::JournalIdProto {
@@ -273,6 +283,8 @@ fn java_reads(current: &Path, log_path: &Path) {
     );
     assert!(text.contains("op 24 1\n"), "{text}");
     assert!(text.contains("op 7 2\n"), "{text}");
+    assert!(text.contains("src /a\n"), "{text}");
+    assert!(text.contains("mode 493\n"), "{text}");
     assert!(text.contains("op 23 3\n"), "{text}");
     assert!(text.contains("promised 1\n"), "{text}");
     assert!(text.contains("writer 1\n"), "{text}");

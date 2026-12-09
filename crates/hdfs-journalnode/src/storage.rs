@@ -441,6 +441,127 @@ fn sync_dir(path: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
+/// Replace journal files without unlinking `in_use.lock` or anything that is
+/// not a JournalNode file. The lock is taken first, so a Java process that
+/// still holds it keeps the inode.
+pub(crate) fn reformat_in_place(root: &Path) -> Result<(), HdfsError> {
+    if !root.exists() {
+        return Ok(());
+    }
+    if !root.is_dir() {
+        return Err(HdfsError::Protocol(format!(
+            "{} is not a journal directory",
+            root.display()
+        )));
+    }
+    let _lock = lock_storage(root)?;
+    validate_journal_tree(root)?;
+    let current = root.join("current");
+    if current.is_dir() {
+        remove_tree_files(&current)?;
+        fs::remove_dir(&current).map_err(|err| io_err(&current, &err))?;
+    }
+    Ok(())
+}
+
+fn validate_journal_tree(root: &Path) -> Result<(), HdfsError> {
+    for entry in fs::read_dir(root).map_err(|err| io_err(root, &err))? {
+        let entry = entry.map_err(|err| io_err(root, &err))?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
+        if name != "in_use.lock" && name != "current" {
+            return Err(HdfsError::Protocol(format!(
+                "{} contains non-journal entry {name}",
+                root.display()
+            )));
+        }
+    }
+    let current = root.join("current");
+    if !current.exists() {
+        return Ok(());
+    }
+    if !current.is_dir() {
+        return Err(HdfsError::Protocol(format!(
+            "{} is not a directory",
+            current.display()
+        )));
+    }
+    for entry in fs::read_dir(&current).map_err(|err| io_err(&current, &err))? {
+        let entry = entry.map_err(|err| io_err(&current, &err))?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
+        if name == "paxos" {
+            if !entry.path().is_dir() {
+                return Err(HdfsError::Protocol(format!(
+                    "{} paxos is not a directory",
+                    current.display()
+                )));
+            }
+            validate_paxos(&entry.path())?;
+            continue;
+        }
+        if !is_journal_current_file(name) {
+            return Err(HdfsError::Protocol(format!(
+                "{} contains non-journal entry {name}",
+                current.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_paxos(dir: &Path) -> Result<(), HdfsError> {
+    for entry in fs::read_dir(dir).map_err(|err| io_err(dir, &err))? {
+        let entry = entry.map_err(|err| io_err(dir, &err))?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
+        if name.parse::<u64>().is_err() {
+            return Err(HdfsError::Protocol(format!(
+                "{} contains non-journal entry {name}",
+                dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn is_journal_current_file(name: &str) -> bool {
+    matches!(
+        name,
+        "VERSION"
+            | "last-promised-epoch"
+            | "last-writer-epoch"
+            | "committed-txid"
+            | "seen_txid"
+            | "out-of-sync"
+    ) || is_edit_filename(name)
+}
+
+fn is_edit_filename(name: &str) -> bool {
+    let base = name
+        .strip_suffix(".trash")
+        .or_else(|| name.strip_suffix(".empty"))
+        .or_else(|| name.strip_suffix(".stale"))
+        .unwrap_or(name);
+    let base = base.split(".epoch=").next().unwrap_or(base);
+    crate::segment::parse_in_progress_name(base).is_some()
+        || crate::segment::parse_finalized_name(base).is_some()
+}
+
+fn remove_tree_files(dir: &Path) -> Result<(), HdfsError> {
+    for entry in fs::read_dir(dir).map_err(|err| io_err(dir, &err))? {
+        let entry = entry.map_err(|err| io_err(dir, &err))?;
+        let path = entry.path();
+        if path.is_dir() {
+            remove_tree_files(&path)?;
+            fs::remove_dir(&path).map_err(|err| io_err(&path, &err))?;
+        } else {
+            fs::remove_file(&path).map_err(|err| io_err(&path, &err))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn io_err(path: &Path, err: &std::io::Error) -> HdfsError {
     HdfsError::Protocol(format!("{}: {err}", path.display()))
 }
@@ -567,6 +688,8 @@ fn unescape(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
 
     #[test]
@@ -579,5 +702,82 @@ mod tests {
         );
         assert_eq!(map.get("namespaceID").map(String::as_str), Some("7"));
         assert_eq!(map.get("clusterID").map(String::as_str), Some("CID-ab"));
+    }
+
+    #[test]
+    fn reformat_keeps_block_files_and_the_lock_inode() {
+        let root = std::env::temp_dir().join(format!("hdfs-jn-reformat-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("current")).unwrap();
+        fs::write(root.join("in_use.lock"), b"").unwrap();
+        fs::write(root.join("current").join("blk_1"), b"block-bytes").unwrap();
+        let inode = fs::metadata(root.join("in_use.lock")).unwrap().ino();
+        let err = reformat_in_place(&root).unwrap_err();
+        assert!(err.to_string().contains("non-journal"), "{err}");
+        assert_eq!(
+            fs::read(root.join("current").join("blk_1")).unwrap(),
+            b"block-bytes"
+        );
+        assert_eq!(fs::metadata(root.join("in_use.lock")).unwrap().ino(), inode);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reformat_of_a_journal_does_not_unlink_the_lock() {
+        let root = std::env::temp_dir().join(format!("hdfs-jn-reformat-ok-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _journal = crate::Journal::open(
+            root.parent().unwrap(),
+            root.file_name().unwrap().to_str().unwrap(),
+            &JournalFormat::hadoop_3_5(7, "CID-test"),
+        )
+        .unwrap();
+        drop(_journal);
+        let inode = fs::metadata(root.join("in_use.lock")).unwrap().ino();
+        let segment = root.join("current").join("last-promised-epoch");
+        assert!(segment.is_file());
+        reformat_in_place(&root).unwrap();
+        assert!(!root.join("current").exists());
+        assert_eq!(fs::metadata(root.join("in_use.lock")).unwrap().ino(), inode);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reformat_refuses_a_lock_held_by_another_process() {
+        let root =
+            std::env::temp_dir().join(format!("hdfs-jn-reformat-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("current")).unwrap();
+        let lock_path = root.join("in_use.lock");
+        fs::write(&lock_path, b"").unwrap();
+        fs::write(
+            root.join("current").join("VERSION"),
+            b"storageType=JOURNAL_NODE\n",
+        )
+        .unwrap();
+        let inode = fs::metadata(&lock_path).unwrap().ino();
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import fcntl,os,sys,time\nfd=os.open(sys.argv[1], os.O_RDWR)\nfcntl.lockf(fd, fcntl.LOCK_EX|fcntl.LOCK_NB)\nsys.stdout.write('locked\\n')\nsys.stdout.flush()\ntime.sleep(30)\n",
+            )
+            .arg(&lock_path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3");
+        let stdout = child.stdout.as_mut().unwrap();
+        let mut buf = [0u8; 7];
+        std::io::Read::read_exact(stdout, &mut buf).unwrap();
+        assert_eq!(&buf, b"locked\n");
+        let err = reformat_in_place(&root).unwrap_err();
+        assert!(
+            err.to_string().contains("locked") || err.to_string().contains("cannot lock"),
+            "{err}"
+        );
+        assert!(root.join("current").join("VERSION").is_file());
+        assert_eq!(fs::metadata(&lock_path).unwrap().ino(), inode);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&root);
     }
 }

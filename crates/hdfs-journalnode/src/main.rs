@@ -46,6 +46,6 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         allow_xml: args.allow_xml,
     })?;
     report_warnings(&loaded.warnings);
-    hdfs_journalnode::run(&loaded.settings)?;
+    hdfs_journalnode::run_with(&loaded.settings, &loaded.extra)?;
     Ok(())
 }
