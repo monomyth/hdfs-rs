@@ -10,7 +10,7 @@ The drop-in sets:
 - `Restart=on-failure`
 - `RestartSec=10`
 
-`systemctl enable hdfs-rs-datanode` uses `WantedBy=multi-user.target`. A converted node boots into the Rust unit when `hdfs-rs-datanode` is enabled and `hdfs@datanode` is disabled.
+`systemctl enable hdfs-rs-datanode` uses `WantedBy=multi-user.target`. A converted node boots into the Rust unit when `hdfs-rs-datanode` is enabled and `hdfs@datanode` is disabled. Leave `hdfs@journalnode` alone.
 
 ## Data directory
 
@@ -19,15 +19,24 @@ The drop-in sets:
 | chip009 | `/var/lib/hadoop-hdfs/data` | in-place Java directory |
 | chip010 | `/data/hdfs-rs` | empty directory |
 
-chip009's drop-in is `deploy/chip009/hdfs-rs-datanode.service.d/boot.conf`. chip010's drop-in is `deploy/chip010/hdfs-rs-datanode.service.d/boot.conf`.
+chip009's drop-in is `deploy/chip009/hdfs-rs-datanode.service.d/boot.conf`. chip010's drop-in is `deploy/chip010/hdfs-rs-datanode.service.d/boot.conf`. On chip009, `/var/lib/hadoop-hdfs/data` is a bind mount of `/data/hdfs` on `/dev/sda1`, not a symlink.
 
-Copy the matching drop-in to `/etc/systemd/system/hdfs-rs-datanode.service.d/boot.conf`, then:
+## Install
+
+Copy `deploy/hdfs-rs-datanode.service` into `/etc/systemd/system/` before the drop-in. The unit in git has no `[Install]` until this PR, so `systemctl enable hdfs-rs-datanode` on the old unit exits 0 and enables nothing, and a reboot starts neither DataNode.
+
+Enable `hdfs-rs-datanode` before disabling `hdfs@datanode`. On chip009:
 
 ```sh
+install -m 0644 deploy/hdfs-rs-datanode.service /etc/systemd/system/hdfs-rs-datanode.service
+install -D -m 0644 deploy/chip009/hdfs-rs-datanode.service.d/boot.conf /etc/systemd/system/hdfs-rs-datanode.service.d/boot.conf
 systemctl daemon-reload
-systemctl disable hdfs@datanode
 systemctl enable hdfs-rs-datanode
+systemctl disable hdfs@datanode
+systemctl is-enabled hdfs-rs-datanode hdfs@datanode
 ```
+
+On chip010, the second `install` uses `deploy/chip010/hdfs-rs-datanode.service.d/boot.conf`. After `daemon-reload`, `systemctl is-enabled hdfs-rs-datanode hdfs@datanode` must print `enabled` and then `disabled`. Leave `hdfs@journalnode` alone.
 
 ## Rollback
 
@@ -38,4 +47,4 @@ systemctl disable hdfs-rs-datanode
 systemctl enable hdfs@datanode
 ```
 
-Those two commands change which unit is enabled for the next boot.
+Those two commands change which DataNode unit is enabled for the next boot. Leave `hdfs@journalnode` alone.
