@@ -11,6 +11,9 @@ pub(crate) struct MemInner {
     lock: Option<(i64, Vec<u8>)>,
     breadcrumb: Option<(i32, Vec<u8>)>,
     dead: BTreeSet<i64>,
+    /// Incremented when a session is lost. The promotion path samples this
+    /// around `transitionToActive`.
+    generation: u32,
 }
 
 impl MemInner {
@@ -20,7 +23,12 @@ impl MemInner {
             lock: None,
             breadcrumb: None,
             dead: BTreeSet::new(),
+            generation: 0,
         }
+    }
+
+    pub(crate) fn generation(&self) -> u32 {
+        self.generation
     }
 
     pub(crate) fn open_session(&mut self) -> i64 {
@@ -33,6 +41,7 @@ impl MemInner {
         if session == 0 {
             return;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.dead.insert(session);
         if self
             .lock

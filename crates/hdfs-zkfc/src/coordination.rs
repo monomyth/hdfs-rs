@@ -27,6 +27,8 @@ impl fmt::Display for ZkErr {
 pub trait Coordination {
     fn session_id(&self) -> i64;
     fn session_alive(&self) -> bool;
+    /// Bumped by the session-loss watcher. Readable with no await.
+    fn session_generation(&self) -> u32;
     fn ensure_session(&mut self) -> Result<i64, ZkErr>;
     fn create_ephemeral_lock(&mut self, data: &[u8]) -> Result<(), ZkErr>;
     fn lock_owner(&self) -> Result<Option<i64>, ZkErr>;

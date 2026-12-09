@@ -3,9 +3,12 @@
 //!
 //! Hadoop 3.5.0 reads the breadcrumb, fences when those bytes are not ours,
 //! writes our bytes, then calls `becomeActive`. This controller also checks
-//! that this session still owns `ActiveStandbyElectorLock` after the fence
-//! and again after the transition. A failed fence releases the lock and does
-//! not transition.
+//! that this session still owns `ActiveStandbyElectorLock` after the fence.
+//! The session generation is sampled immediately after that read and the
+//! transition call is next, with no await between them. A session-loss
+//! watcher bumps the generation. If it changed when the call returns, the
+//! NameNode is demoted and the call is not success. A failed fence releases
+//! the lock and does not transition.
 
 use crate::active_info::ActiveNodeInfo;
 use crate::coordination::{Coordination, ZkErr};
@@ -40,48 +43,53 @@ pub trait Fencer {
 }
 
 pub trait LocalNn {
-    /// Commit active only while `still_owner` is true.
+    /// Call `transitionToActive` only after `still_owner` returns held.
     ///
-    /// `still_owner` is read at the commit point, after any pause, not from
-    /// an earlier check. If the session is already gone, this must not promote.
-    /// If promotion was applied and the lock is then gone, demotion's error
-    /// is returned and the NameNode must not stay active.
+    /// `session_generation` is sampled immediately after that read, with no
+    /// await before the call. The session-loss watcher bumps the generation.
+    /// If it changed when the call returns, demote and do not report active.
     fn transition_to_active(
         &mut self,
         still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+        session_generation: &dyn Fn() -> u32,
+        session_alive: &dyn Fn() -> bool,
     ) -> Result<(), ZkfcError>;
     fn transition_to_standby(&mut self) -> Result<(), ZkfcError>;
     fn is_active(&self) -> bool;
 }
 
-/// Apply a promotion only when the lock is held at the commit point.
+/// Send `transitionToActive` only when `still_owner` returns held.
 ///
-/// A lost lock before `apply` does not promote. A lost lock after `apply`
-/// demotes, and a failed demotion is returned rather than ignored.
-pub(crate) fn gate_promotion(
+/// The generation sample is the next step after that read, then the call.
+/// There is no await between the read and the call. If the session-loss
+/// watcher bumps the generation while the call is in flight, demotion runs
+/// before this returns and the result is not active.
+pub(crate) fn send_transition_to_active(
     still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
-    apply: impl FnOnce() -> Result<(), ZkfcError>,
+    session_generation: &dyn Fn() -> u32,
+    session_alive: &dyn Fn() -> bool,
+    send: impl FnOnce() -> Result<(), ZkfcError>,
     demote: &mut dyn FnMut() -> Result<(), ZkfcError>,
     is_active: &mut dyn FnMut() -> bool,
 ) -> Result<(), ZkfcError> {
-    match still_owner() {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(ZkfcError::msg("lost election lock before promotion"));
-        }
-        Err(err) => return Err(err),
+    if !still_owner()? {
+        return Err(ZkfcError::msg("lost election lock before promotion"));
     }
-    apply()?;
-    match still_owner() {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(_) => {
-            demote()?;
-            if is_active() {
-                return Err(ZkfcError::msg("demotion failed after lost election lock"));
-            }
-            Err(ZkfcError::msg("lost election lock during promotion"))
-        }
+    if !session_alive() {
+        return Err(ZkfcError::msg("lost election lock before promotion"));
     }
+    // No await between the ownership read and the call. The sample is the
+    // last step before the call; the session-loss watcher bumps it.
+    let generation_at_call = session_generation();
+    send()?;
+    if session_generation() == generation_at_call && session_alive() {
+        return Ok(());
+    }
+    demote()?;
+    if is_active() {
+        return Err(ZkfcError::msg("demotion failed after lost election lock"));
+    }
+    Err(ZkfcError::msg("lost election lock during promotion"))
 }
 
 pub struct Elector<C, F, S> {
@@ -265,7 +273,11 @@ where
         let session = self.session;
         let promoted = {
             let zk = &self.zk;
-            self.nn.transition_to_active(&mut || lock_held(zk, session))
+            self.nn.transition_to_active(
+                &mut || lock_held(zk, session),
+                &|| zk.session_generation(),
+                &|| zk.session_alive(),
+            )
         };
         match promoted {
             Ok(()) => {
@@ -342,12 +354,15 @@ pub(crate) struct ElectorSave {
 }
 
 fn lock_held(zk: &impl Coordination, session: i64) -> Result<bool, ZkfcError> {
-    match zk.lock_owner() {
-        Ok(Some(owner)) => Ok(owner == session),
-        Ok(None) => Ok(false),
-        Err(ZkErr::SessionExpired) => Ok(false),
-        Err(err) => Err(ZkfcError::msg(err.to_string())),
-    }
+    let held = match zk.lock_owner() {
+        Ok(Some(owner)) => owner == session,
+        Ok(None) => false,
+        Err(ZkErr::SessionExpired) => false,
+        Err(err) => return Err(ZkfcError::msg(err.to_string())),
+    };
+    // The read returned. If the session died before this function returns,
+    // do not tell the caller the lock is held, and do not send transitionToActive.
+    Ok(held && zk.session_alive())
 }
 
 fn map_zk(err: ZkErr) -> ElectorError {
@@ -364,8 +379,10 @@ mod promotion_tests {
     #[test]
     fn a_lost_lock_before_commit_does_not_promote() {
         let active = std::cell::Cell::new(false);
-        let err = gate_promotion(
+        let err = send_transition_to_active(
             &mut || Ok(false),
+            &|| 0,
+            &|| true,
             || {
                 active.set(true);
                 Ok(())
@@ -380,15 +397,15 @@ mod promotion_tests {
 
     #[test]
     fn a_failed_demotion_is_returned() {
-        let checks = std::cell::Cell::new(0);
+        let generation = std::cell::Cell::new(0_u32);
         let active = std::cell::Cell::new(false);
-        let err = gate_promotion(
-            &mut || {
-                checks.set(checks.get() + 1);
-                Ok(checks.get() == 1)
-            },
+        let err = send_transition_to_active(
+            &mut || Ok(true),
+            &|| generation.get(),
+            &|| true,
             || {
                 active.set(true);
+                generation.set(1);
                 Ok(())
             },
             &mut || Err(ZkfcError::msg("standby rpc failed")),
@@ -401,15 +418,15 @@ mod promotion_tests {
 
     #[test]
     fn demotion_after_a_lost_lock_clears_active() {
-        let checks = std::cell::Cell::new(0);
+        let generation = std::cell::Cell::new(0_u32);
         let active = std::cell::Cell::new(false);
-        let err = gate_promotion(
-            &mut || {
-                checks.set(checks.get() + 1);
-                Ok(checks.get() == 1)
-            },
+        let err = send_transition_to_active(
+            &mut || Ok(true),
+            &|| generation.get(),
+            &|| generation.get() == 0,
             || {
                 active.set(true);
+                generation.set(1);
                 Ok(())
             },
             &mut || {

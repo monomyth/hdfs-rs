@@ -42,10 +42,14 @@ impl<N: NnOps> LocalNn for Local<N> {
     fn transition_to_active(
         &mut self,
         still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+        session_generation: &dyn Fn() -> u32,
+        session_alive: &dyn Fn() -> bool,
     ) -> Result<(), ZkfcError> {
         let nn = Rc::clone(&self.nn);
-        crate::elector::gate_promotion(
+        crate::elector::send_transition_to_active(
             still_owner,
+            session_generation,
+            session_alive,
             || nn.borrow_mut().transition(true),
             &mut || nn.borrow_mut().transition(false),
             &mut || nn.borrow().is_active(),
@@ -177,6 +181,8 @@ mod tests {
         reported: Reported,
         active: bool,
         transitions: Vec<bool>,
+        /// When set, `transition(true)` expires the lock owner before it returns.
+        drop_mid_call: Option<Rc<RefCell<MemInner>>>,
     }
 
     impl NnOps for FakeNn {
@@ -187,6 +193,14 @@ mod tests {
         fn transition(&mut self, active: bool) -> Result<(), ZkfcError> {
             self.transitions.push(active);
             self.active = active;
+            if active {
+                if let Some(mem) = &self.drop_mid_call {
+                    let owner = mem.borrow().lock_owner_raw();
+                    if let Some(owner) = owner {
+                        mem.borrow_mut().expire(owner);
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -207,6 +221,10 @@ mod tests {
 
         fn session_alive(&self) -> bool {
             !self.mem.borrow().is_dead(self.session.get())
+        }
+
+        fn session_generation(&self) -> u32 {
+            self.mem.borrow().generation()
         }
 
         fn ensure_session(&mut self) -> Result<i64, ZkErr> {
@@ -274,6 +292,7 @@ mod tests {
             reported,
             active: false,
             transitions: Vec::new(),
+            drop_mid_call: None,
         }));
         let fences = Rc::new(Cell::new(0));
         let info = ActiveNodeInfo::try_new("chip-hdfs", "nn1", "chip001", 8020, 8019).unwrap();
@@ -321,5 +340,41 @@ mod tests {
         assert!(nn.borrow().transitions.is_empty());
         assert_eq!(fences.get(), 0);
         assert!(!elector.in_election());
+    }
+
+    #[test]
+    fn a_session_dropped_mid_call_does_not_stay_active() {
+        use crate::elector::Role;
+
+        let mem = Rc::new(RefCell::new(MemInner::new()));
+        let nn = Rc::new(RefCell::new(FakeNn {
+            reported: Reported::Standby,
+            active: false,
+            transitions: Vec::new(),
+            drop_mid_call: Some(Rc::clone(&mem)),
+        }));
+        let info = ActiveNodeInfo::try_new("chip-hdfs", "nn1", "chip001", 8020, 8019).unwrap();
+        let mut elector = Elector::new(
+            MemZk {
+                mem: Rc::clone(&mem),
+                session: Cell::new(0),
+            },
+            NoFence {
+                calls: Rc::new(Cell::new(0)),
+            },
+            Local { nn: Rc::clone(&nn) },
+            info.encode(),
+        );
+        drive(&nn, &mut elector);
+        assert_eq!(
+            nn.borrow().transitions,
+            vec![true, false],
+            "the call ran and demotion ran before it was reported"
+        );
+        assert!(
+            !nn.borrow().active,
+            "this namenode stayed active after the session dropped mid-call"
+        );
+        assert_ne!(elector.role(), Role::Active);
     }
 }

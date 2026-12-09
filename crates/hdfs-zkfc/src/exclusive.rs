@@ -38,6 +38,10 @@ impl Coordination for SharedMem {
         !self.mem.borrow().is_dead(self.session.get())
     }
 
+    fn session_generation(&self) -> u32 {
+        self.mem.borrow().generation()
+    }
+
     fn ensure_session(&mut self) -> Result<i64, ZkErr> {
         if !self.mem.borrow().is_dead(self.session.get()) {
             return Ok(self.session.get());
@@ -103,6 +107,8 @@ impl LocalNn for SharedNn {
     fn transition_to_active(
         &mut self,
         still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
+        session_generation: &dyn Fn() -> u32,
+        session_alive: &dyn Fn() -> bool,
     ) -> Result<(), ZkfcError> {
         let generation = self.cluster.borrow().generation[self.index];
         let index = self.index;
@@ -115,8 +121,10 @@ impl LocalNn for SharedNn {
         let apply_cluster = Rc::clone(&self.cluster);
         let demote_cluster = Rc::clone(&self.cluster);
         let active_cluster = Rc::clone(&self.cluster);
-        crate::elector::gate_promotion(
+        crate::elector::send_transition_to_active(
             still_owner,
+            session_generation,
+            session_alive,
             || {
                 let mut cluster = apply_cluster.borrow_mut();
                 let other = cluster

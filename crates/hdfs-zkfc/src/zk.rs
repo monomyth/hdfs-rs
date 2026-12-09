@@ -2,6 +2,8 @@
 //! `hdfs zkfc -formatZK` already created it, and formatting would erase the
 //! breadcrumb Java uses to fence.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use zookeeper_client as zk;
@@ -15,6 +17,9 @@ pub struct ZkSession {
     rt: tokio::runtime::Runtime,
     client: Option<zk::Client>,
     session: i64,
+    /// Bumped once when this session is lost. Sampled around transitionToActive.
+    generation: Arc<AtomicU32>,
+    loss_noted: Arc<AtomicBool>,
     lock_path: String,
     crumb_path: String,
     quorum: String,
@@ -39,6 +44,8 @@ impl ZkSession {
             rt,
             client: None,
             session: 0,
+            generation: Arc::new(AtomicU32::new(0)),
+            loss_noted: Arc::new(AtomicBool::new(false)),
             lock_path: lock_path(&config.working_dir),
             crumb_path: breadcrumb_path(&config.working_dir),
             quorum: config.quorum.clone(),
@@ -60,6 +67,9 @@ impl ZkSession {
     }
 
     fn reconnect(&mut self) -> Result<(), ZkfcError> {
+        if self.client.is_some() {
+            note_session_loss(&self.generation, &self.loss_noted);
+        }
         self.client = None;
         let quorum = self.quorum.clone();
         let timeout = self.session_timeout;
@@ -79,8 +89,26 @@ impl ZkSession {
             })
             .map_err(|err| ZkfcError::msg(format!("ZooKeeper connect failed: {err}")))?;
         self.session = client.session_id().0;
+        self.loss_noted = Arc::new(AtomicBool::new(false));
+        self.watch_session_loss(&client);
         self.client = Some(client);
         Ok(())
+    }
+
+    /// The watcher bumps the generation when ZooKeeper reports the session lost.
+    fn watch_session_loss(&self, client: &zk::Client) {
+        let mut watcher = client.state_watcher();
+        let generation = Arc::clone(&self.generation);
+        let noted = Arc::clone(&self.loss_noted);
+        self.rt.spawn(async move {
+            loop {
+                let state = watcher.changed().await;
+                if state.is_terminated() {
+                    note_session_loss(&generation, &noted);
+                    break;
+                }
+            }
+        });
     }
 
     fn client(&self) -> Result<zk::Client, ZkErr> {
@@ -121,6 +149,10 @@ impl Coordination for ZkSession {
         self.client
             .as_ref()
             .is_some_and(|client| !client.state().is_terminated())
+    }
+
+    fn session_generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
     }
 
     fn ensure_session(&mut self) -> Result<i64, ZkErr> {
@@ -204,9 +236,17 @@ impl Coordination for ZkSession {
     }
 
     fn close_session(&mut self) {
+        note_session_loss(&self.generation, &self.loss_noted);
         self.client = None;
         self.session = 0;
     }
+}
+
+fn note_session_loss(generation: &AtomicU32, noted: &AtomicBool) {
+    if noted.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    generation.fetch_add(1, Ordering::AcqRel);
 }
 
 enum AclKind {
