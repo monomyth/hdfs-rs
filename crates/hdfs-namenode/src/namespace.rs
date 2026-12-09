@@ -538,11 +538,13 @@ impl Namespace {
     /// Replay `OP_TRUNCATE` the way `FSDirTruncateOp` does.
     ///
     /// A cut on a block boundary drops whole blocks and leaves the file
-    /// closed. A cut through a block keeps that block's id and generation
-    /// stamp, shortens it, and opens a lease. The logged recovery descriptor
-    /// is not installed as the inode block: its stamp is only the recovery
-    /// target, which replicas may not have yet. A new block id is copy-on-truncate
-    /// and is refused so the checkpoint is not published.
+    /// closed. A cut through a block keeps that block's id, generation stamp,
+    /// and length, and opens a lease. Java leaves the old length on the inode
+    /// and puts the new length only on the recovery block, which is not the
+    /// block stored in the fsimage. Installing the shorter length here would
+    /// restore a smaller file than Java does before recovery finishes. A new
+    /// block id is copy-on-truncate and is refused so the checkpoint is not
+    /// published.
     pub(crate) fn truncate(
         &mut self,
         path: &str,
@@ -595,14 +597,14 @@ impl Namespace {
                 "{path} truncate needs recovery and has no descriptor"
             )));
         };
-        let mut old = partial.expect("partial block");
+        let old = partial.expect("partial block");
         if recovery.id != old.id {
             return Err(HdfsError::Protocol(format!(
                 "{path} copy-on-truncate is not checkpointed"
             )));
         }
-        let remain = new_length - seen;
-        old.num_bytes = remain;
+        // `recovery.num_bytes` is the length Java stores on the recovery
+        // block, not on this inode block.
         self.genstamp_v2 = self.genstamp_v2.max(recovery.gen_stamp);
         kept.push(old);
         let node = self.node_mut(id)?;
@@ -984,7 +986,7 @@ mod tests {
         let open = again.nodes.values().find(|node| node.name == "f").unwrap();
         assert_eq!(open.client_name.as_deref(), Some("client"));
         assert_eq!(open.blocks[1].id, 11);
-        assert_eq!(open.blocks[1].num_bytes, 50);
+        assert_eq!(open.blocks[1].num_bytes, 100);
         assert_eq!(open.blocks[1].gen_stamp, 1002);
         assert_eq!(again.genstamp_v2, 1003);
     }

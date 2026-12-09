@@ -264,7 +264,8 @@ fn save_directories(
             continue;
         }
         let mut children = node.child_ids.clone();
-        // Java binary-searches this list by local name bytes, unsigned.
+        // `INode.compareTo` uses Guava's signed-byte lexicographic order.
+        // UTF-8 bytes at or above 0x80 sort before ASCII.
         children.sort_by(|left, right| {
             let left_name = namespace
                 .nodes
@@ -276,7 +277,7 @@ fn save_directories(
                 .get(right)
                 .map(|child| child.name.as_bytes())
                 .unwrap_or(b"");
-            left_name.cmp(right_name)
+            cmp_signed_bytes(left_name, right_name)
         });
         write_message(
             file,
@@ -535,6 +536,18 @@ impl StringIds {
 
 fn table_id(table: u32, serial: u32) -> u32 {
     (table << (32 - STRING_MASK_BITS)) | serial
+}
+
+/// Signed lexicographic order, matching `DFSUtilClient.compareBytes`.
+fn cmp_signed_bytes(left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+    let shared = left.len().min(right.len());
+    for index in 0..shared {
+        match (left[index] as i8).cmp(&(right[index] as i8)) {
+            std::cmp::Ordering::Equal => {}
+            order => return order,
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 fn commit(
@@ -1106,6 +1119,9 @@ mod tests {
         namespace
             .mkdir(16_387, "/a", 1, "hadoop", "hadoop", 0o755)
             .unwrap();
+        namespace
+            .mkdir(16_388, "/é", 1, "hadoop", "hadoop", 0o755)
+            .unwrap();
         namespace.erasure_policies.push(ErasureCodingPolicyProto {
             name: Some("RS-6-3-1024k".to_string()),
             schema: None,
@@ -1127,7 +1143,7 @@ mod tests {
             .iter()
             .map(|id| loaded.nodes.get(id).unwrap().name.as_str())
             .collect();
-        assert_eq!(names, ["a", "z"]);
+        assert_eq!(names, ["é", "a", "z"]);
         assert_eq!(loaded.erasure_policies.len(), 1);
         assert_eq!(loaded.erasure_policies[0].id, 1);
         let _ = std::fs::remove_dir_all(&dir);
