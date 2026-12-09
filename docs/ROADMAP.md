@@ -28,7 +28,9 @@ Done when all of the following are true:
 
 ## Phase 2 — DataNode on-disk layout
 
-Done when a data directory written by this process matches the Java DataNode layout for the same Hadoop version (`blk_<id>`, `blk_<id>_<generationStamp>.meta`, block-pool subdirs, `VERSION`), so a disk can be reused without re-replication.
+An existing Java data directory is adopted in place: `current/VERSION` and `current/BP-*/current/finalized` / `rbw` are read, and new blocks are written as `blk_<id>` plus `blk_<id>_<generationStamp>.meta` so Java can start again on that directory. A directory without `current/VERSION` still uses the phase-1 `blocks/` layout.
+
+Done when a data directory this process created from scratch also matches the Java DataNode layout for the same Hadoop version (`VERSION` included), so a disk can be reused without re-replication.
 
 ## Phase 3 — NameNode and a single-node put/get
 

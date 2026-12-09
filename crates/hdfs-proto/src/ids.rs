@@ -24,16 +24,16 @@ impl BlockId {
         self.0
     }
 
-    /// DataNode block file name: `blk_<id>`.
+    /// DataNode block file name: `blk_<id>`, with Java's signed decimal id.
     #[must_use]
     pub fn block_file_name(self) -> String {
-        format!("blk_{}", self.0)
+        format!("blk_{}", self.0 as i64)
     }
 
     /// DataNode metadata file name: `blk_<id>_<generationStamp>.meta`.
     #[must_use]
     pub fn meta_file_name(self, generation: GenerationStamp) -> String {
-        format!("blk_{}_{}.meta", self.0, generation.get())
+        format!("blk_{}_{}.meta", self.0 as i64, generation.get())
     }
 }
 
@@ -169,6 +169,12 @@ mod tests {
 
         let stamp = GenerationStamp::new(1001);
         assert_eq!(id.meta_file_name(stamp), "blk_42_1001.meta");
+        let striped = BlockId::new((-9_223_372_036_854_775_792i64) as u64).unwrap();
+        assert_eq!(striped.block_file_name(), "blk_-9223372036854775792");
+        assert_eq!(
+            striped.meta_file_name(stamp),
+            "blk_-9223372036854775792_1001.meta"
+        );
     }
 
     #[test]

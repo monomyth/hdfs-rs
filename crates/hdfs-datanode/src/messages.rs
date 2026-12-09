@@ -127,11 +127,15 @@ pub fn encode_heartbeat(reg: &Registration, stats: &StorageStats) -> Vec<u8> {
 }
 
 /// One finalized replica in a full block report: id, length, generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReportedBlock {
     pub block_id: u64,
     pub len: u64,
     pub generation: u64,
+    /// `ReplicaState` on the wire. `FINALIZED` is 0 and `RBW` is 1.
+    pub state: u64,
+    /// Empty for the phase-1 layout. An adopted volume sets the block pool.
+    pub block_pool_id: String,
 }
 
 pub fn encode_block_report(
@@ -152,7 +156,13 @@ pub fn encode_block_report(
     // report is a zero count and no buffers, which skips the longs decoder.
     let mut buffer = Vec::new();
     for block in blocks {
-        append_block_report_replica(&mut buffer, block.block_id, block.len, block.generation, 0);
+        append_block_report_replica(
+            &mut buffer,
+            block.block_id,
+            block.len,
+            block.generation,
+            block.state,
+        );
     }
     let count = u64::try_from(blocks.len()).unwrap_or(u64::MAX);
     Ok(BlockReportRequestProto {
@@ -392,6 +402,8 @@ mod tests {
             block_id: 7,
             len: 4096,
             generation: 1001,
+            state: 0,
+            block_pool_id: String::new(),
         }];
         let report = decode_report(&encode_block_report(&reg, 1, &blocks).unwrap());
         assert!(report.blocks.is_empty());

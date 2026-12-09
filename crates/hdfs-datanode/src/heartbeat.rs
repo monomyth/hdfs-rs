@@ -13,11 +13,12 @@ use tracing::info;
 
 use crate::commands::{CommandEffect, CommandHandler};
 use crate::endpoints::NamenodeEndpoint;
+use crate::java_layout::JavaIdentity;
 use crate::messages::{
     apply_namespace, apply_register_response, decode_block_report, decode_heartbeat,
     decode_incremental_ack, decode_register, decode_version, encode_block_report, encode_heartbeat,
     encode_incremental, encode_register, ha_role, version_request, BlockEvent, HaRole,
-    Registration, StorageStats,
+    Registration, ReportedBlock, StorageStats,
 };
 use crate::metrics::DnMetrics;
 use crate::rpc::NamenodeRpc;
@@ -33,6 +34,8 @@ pub struct BpServiceActor<C> {
     started: bool,
     announced_heartbeat: bool,
     metrics: DnMetrics,
+    adopted_cluster_id: String,
+    adopted_pools: Vec<String>,
 }
 
 impl<C: NamenodeRpc> BpServiceActor<C> {
@@ -48,7 +51,20 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             started: false,
             announced_heartbeat: false,
             metrics: DnMetrics::new(),
+            adopted_cluster_id: String::new(),
+            adopted_pools: Vec::new(),
         }
+    }
+
+    /// Identity read from an adopted `current/VERSION`. Registration must use
+    /// it; `HDFS_RS_NEW_DATANODE` does not apply.
+    pub fn expect_java_volume(&mut self, identity: &JavaIdentity) {
+        self.adopted_cluster_id.clone_from(&identity.cluster_id);
+        self.adopted_pools = identity
+            .block_pools
+            .iter()
+            .map(|pool| pool.block_pool_id.clone())
+            .collect();
     }
 
     /// Use the process-wide counters the HTTP `/jmx` page renders.
@@ -83,6 +99,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let started = Instant::now();
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
+        self.ensure_adopted_volume()?;
         self.register()?;
         let register_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         info!(
@@ -91,7 +108,8 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             "datanode registered"
         );
         let report_started = Instant::now();
-        let report = encode_block_report(&self.registration, self.report_id, blocks)?;
+        let reported = self.blocks_for_report(blocks);
+        let report = encode_block_report(&self.registration, self.report_id, &reported)?;
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
         let block_report_ms =
@@ -99,7 +117,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         info!(
             namenode = %self.endpoint.rpc_address,
             block_report_ms,
-            blocks = blocks.len(),
+            blocks = reported.len(),
             "block report sent"
         );
         self.metrics.incr_block_report(&rpc_suffix(&self.endpoint));
@@ -112,6 +130,41 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             }
         }
         Ok(self.beat(effects))
+    }
+
+    fn ensure_adopted_volume(&self) -> Result<(), HdfsError> {
+        if self.adopted_cluster_id.is_empty() && self.adopted_pools.is_empty() {
+            return Ok(());
+        }
+        if self.registration.cluster_id != self.adopted_cluster_id {
+            return Err(HdfsError::Protocol(format!(
+                "adopted clusterID {} does not match the NameNode clusterID {}",
+                self.adopted_cluster_id, self.registration.cluster_id
+            )));
+        }
+        if !self
+            .adopted_pools
+            .iter()
+            .any(|id| id == &self.registration.block_pool_id)
+        {
+            return Err(HdfsError::Protocol(format!(
+                "adopted block pools do not include the NameNode block pool {}",
+                self.registration.block_pool_id
+            )));
+        }
+        Ok(())
+    }
+
+    fn blocks_for_report(&self, blocks: &[ReportedBlock]) -> Vec<ReportedBlock> {
+        if self.adopted_pools.is_empty() {
+            return blocks.to_vec();
+        }
+        let pool = &self.registration.block_pool_id;
+        blocks
+            .iter()
+            .filter(|block| block.block_pool_id == *pool)
+            .cloned()
+            .collect()
     }
 
     /// Incremental report, if any, then `sendHeartbeat`.

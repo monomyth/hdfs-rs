@@ -526,6 +526,7 @@ dependencies = [
  "hdfs-config",
  "hdfs-proto",
  "prost",
+ "rustix",
  "tracing",
 ]
 
