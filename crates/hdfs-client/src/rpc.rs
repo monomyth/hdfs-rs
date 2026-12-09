@@ -41,7 +41,7 @@ pub fn call_active<R: Rpc>(
     let mut failover = None;
     let mut saw_peer = false;
     for peer in peers.iter_mut() {
-        if !serves(peer, nameservice) {
+        if !in_nameservice(&peer.nameservice, nameservice) {
             continue;
         }
         saw_peer = true;
@@ -60,8 +60,8 @@ pub fn call_active<R: Rpc>(
     }
 }
 
-fn serves<R>(peer: &Peer<R>, nameservice: &str) -> bool {
-    peer.nameservice.is_empty() || nameservice.is_empty() || peer.nameservice == nameservice
+pub(crate) fn in_nameservice(peer_ns: &str, nameservice: &str) -> bool {
+    peer_ns.is_empty() || nameservice.is_empty() || peer_ns == nameservice
 }
 
 pub(crate) struct Resolved {

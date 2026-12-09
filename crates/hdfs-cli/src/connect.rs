@@ -2,7 +2,10 @@ use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use hdfs_client::{BlockLoc, Blocks, DataNode, Peer, Rpc};
+use hdfs_client::{
+    BlockLoc, Blocks, DataNode, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL,
+    HA_PROTOCOL_VERSION,
+};
 use hdfs_datanode::{
     client_read_block, client_write_block, NamenodeEndpoint, RpcClient, TransferNode,
 };
@@ -96,30 +99,107 @@ fn collect_peers<T>(
     }
 }
 
+/// How long an HA-state probe may wait on one NameNode.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(crate) fn dial(
     address: &str,
     user: &str,
     protocol: &str,
     version: u64,
 ) -> Result<Wire<TcpStream>, CliError> {
+    dial_timeout(
+        address,
+        user,
+        protocol,
+        version,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+    )
+}
+
+pub(crate) fn dial_timeout(
+    address: &str,
+    user: &str,
+    protocol: &str,
+    version: u64,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<Wire<TcpStream>, CliError> {
     let socket = address
         .to_socket_addrs()
         .map_err(|err| CliError::Io(format!("{address}: {err}")))?
         .next()
         .ok_or_else(|| CliError::Io(format!("{address} did not resolve")))?;
-    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10))
+    let stream = TcpStream::connect_timeout(&socket, connect_timeout)
         .map_err(|err| CliError::Io(format!("{address}: {err}")))?;
     stream
         .set_nodelay(true)
         .map_err(|err| CliError::Io(err.to_string()))?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(io_timeout))
         .map_err(|err| CliError::Io(err.to_string()))?;
     stream
-        .set_write_timeout(Some(Duration::from_secs(20)))
+        .set_write_timeout(Some(io_timeout))
         .map_err(|err| CliError::Io(err.to_string()))?;
     let rpc = RpcClient::handshake(stream, user, client_id(), protocol, version)?;
     Ok(Wire { rpc })
+}
+
+/// HA probe and client roll use different protocols, so each opens when it
+/// is first called. A probe that does not answer stays on the HA socket.
+pub(crate) struct NamenodeLink {
+    address: String,
+    user: String,
+    ha: Option<Wire<TcpStream>>,
+    client: Option<Wire<TcpStream>>,
+}
+
+impl NamenodeLink {
+    pub(crate) fn new(address: String, user: String) -> Self {
+        Self {
+            address,
+            user,
+            ha: None,
+            client: None,
+        }
+    }
+}
+
+impl Rpc for NamenodeLink {
+    fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
+        if method == "getServiceStatus" {
+            if self.ha.is_none() {
+                self.ha = Some(
+                    dial_timeout(
+                        &self.address,
+                        &self.user,
+                        HA_PROTOCOL,
+                        HA_PROTOCOL_VERSION,
+                        PROBE_TIMEOUT,
+                        PROBE_TIMEOUT,
+                    )
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?,
+                );
+            }
+            return self.ha.as_mut().expect("ha probe").call(method, request);
+        }
+        if self.client.is_none() {
+            self.client = Some(
+                dial(
+                    &self.address,
+                    &self.user,
+                    CLIENT_PROTOCOL,
+                    CLIENT_PROTOCOL_VERSION,
+                )
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?,
+            );
+        }
+        self.client
+            .as_mut()
+            .expect("client roll")
+            .call(method, request)
+    }
 }
 
 fn client_id() -> [u8; hdfs_datanode::CLIENT_ID_LEN] {
