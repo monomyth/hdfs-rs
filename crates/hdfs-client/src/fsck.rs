@@ -20,7 +20,7 @@ pub fn fsck_text<R: Rpc>(
     names: &mut Names<'_, R>,
     options: &FsckOptions,
 ) -> Result<String, HdfsError> {
-    let path = hdfs_path(&options.path)?;
+    let path = hdfs_path(names.user, &options.path)?;
     let summary: GetContentSummaryResponseProto = request(
         names,
         "getContentSummary",

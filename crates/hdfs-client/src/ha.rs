@@ -11,9 +11,17 @@ use crate::rpc::{Peer, Rpc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HaAction {
-    ServiceState { id: Option<String> },
-    CheckHealth { id: String },
-    Transition { id: String, active: bool },
+    ServiceState {
+        id: Option<String>,
+    },
+    CheckHealth {
+        id: String,
+    },
+    Transition {
+        id: String,
+        active: bool,
+        force: bool,
+    },
 }
 
 pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<String, HdfsError> {
@@ -43,7 +51,24 @@ pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<Strin
             )?;
             Ok(String::new())
         }
-        HaAction::Transition { id, active } => {
+        HaAction::Transition { id, active, force } => {
+            if *active && !force {
+                let mut blocker = None;
+                for peer in peers.iter_mut() {
+                    if &peer.id == id {
+                        continue;
+                    }
+                    if service_state(peer)? == "active" {
+                        blocker = Some(peer.id.clone());
+                        break;
+                    }
+                }
+                if let Some(other) = blocker {
+                    return Err(HdfsError::InvalidArgument(format!(
+                        "{other} is already active; pass -forceactive to activate {id}"
+                    )));
+                }
+            }
             let index = find(peers, id)?;
             let info = HaStateChangeRequestInfoProto {
                 req_source: HaRequestSource::RequestByUser as i32,
@@ -92,4 +117,88 @@ fn call<R: Rpc, M: Message + Default>(
 ) -> Result<M, HdfsError> {
     let body = peer.rpc.call(method, &message.encode_to_vec())?;
     M::decode(body.as_slice()).map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use prost::Message;
+
+    use super::*;
+    use crate::rpc::Seq;
+
+    fn peer(state: HaServiceStateProto, log: Arc<Mutex<Vec<String>>>) -> Seq {
+        Seq::new(move |method, _| {
+            log.lock().unwrap().push(method.to_string());
+            match method {
+                "getServiceStatus" => Ok(GetServiceStatusResponseProto {
+                    state: state as i32,
+                    ready_to_become_active: None,
+                    not_ready_reason: None,
+                }
+                .encode_to_vec()),
+                "transitionToActive" => Ok(TransitionToActiveResponseProto {}.encode_to_vec()),
+                other => Err(HdfsError::Protocol(other.into())),
+            }
+        })
+    }
+
+    #[test]
+    fn transition_to_active_stops_when_another_namenode_is_active() {
+        let nn1_calls = Arc::new(Mutex::new(Vec::new()));
+        let nn2_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut nn1 = peer(HaServiceStateProto::Active, Arc::clone(&nn1_calls));
+        let mut nn2 = peer(HaServiceStateProto::Standby, Arc::clone(&nn2_calls));
+        let err = ha_text(
+            &mut [
+                Peer {
+                    id: "nn1".into(),
+                    rpc: &mut nn1,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    rpc: &mut nn2,
+                },
+            ],
+            &HaAction::Transition {
+                id: "nn2".into(),
+                active: true,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already active"), "{err}");
+        assert_eq!(nn1_calls.lock().unwrap().as_slice(), ["getServiceStatus"]);
+        assert!(nn2_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn forceactive_transitions_while_another_namenode_is_active() {
+        let nn2_calls = Arc::new(Mutex::new(Vec::new()));
+        let mut nn1 = peer(
+            HaServiceStateProto::Active,
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let mut nn2 = peer(HaServiceStateProto::Standby, Arc::clone(&nn2_calls));
+        ha_text(
+            &mut [
+                Peer {
+                    id: "nn1".into(),
+                    rpc: &mut nn1,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    rpc: &mut nn2,
+                },
+            ],
+            &HaAction::Transition {
+                id: "nn2".into(),
+                active: true,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(nn2_calls.lock().unwrap().as_slice(), ["transitionToActive"]);
+    }
 }

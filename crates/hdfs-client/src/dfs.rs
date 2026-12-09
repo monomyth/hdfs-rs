@@ -1,5 +1,7 @@
 use std::fs::File;
 use std::io::{Read, Write};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use hdfs_proto::vendor::hadoop::common::TokenProto;
@@ -17,7 +19,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{DatanodeIdProto, DatanodeInfoProto};
 use hdfs_proto::{HdfsError, INodeKind};
 
 use crate::blocks::{fit, BlockLoc, Blocks, DataNode};
-use crate::rpc::{hdfs_path, request, Names, Rpc};
+use crate::rpc::{bind_authority, request, resolve_path, Names, Rpc};
 
 const CREATE_FLAG: u32 = 0x01;
 const FILE_PERM: u32 = 0o644;
@@ -49,7 +51,7 @@ struct Defaults {
 }
 
 pub fn list_status<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<Listing, HdfsError> {
-    let path = hdfs_path(path)?;
+    let path = prepare(names, path)?;
     let mut start_after = Vec::new();
     let mut entries = Vec::new();
     loop {
@@ -97,7 +99,7 @@ pub fn mkdir<R: Rpc>(
     path: &str,
     create_parent: bool,
 ) -> Result<(), HdfsError> {
-    let path = hdfs_path(path)?;
+    let path = prepare(names, path)?;
     let response: MkdirsResponseProto = request(
         names,
         "mkdirs",
@@ -120,7 +122,7 @@ pub fn remove<R: Rpc>(
     path: &str,
     recursive: bool,
 ) -> Result<(), HdfsError> {
-    let path = hdfs_path(path)?;
+    let path = prepare(names, path)?;
     let response: DeleteResponseProto = request(
         names,
         "delete",
@@ -142,7 +144,7 @@ pub fn put<R: Rpc, B: Blocks>(
     local: &str,
     remote: &str,
 ) -> Result<(), HdfsError> {
-    let remote = hdfs_path(remote)?;
+    let remote = prepare(names, remote)?;
     let mut file = File::open(local)
         .map_err(|err| HdfsError::Protocol(format!("cannot read {local}: {err}")))?;
     let len = file
@@ -174,19 +176,7 @@ pub fn put<R: Rpc, B: Blocks>(
     let mut written = 0u64;
     let mut previous: Option<ExtendedBlockProto> = None;
     while written < len {
-        let added: AddBlockResponseProto = request(
-            names,
-            "addBlock",
-            &AddBlockRequestProto {
-                src: remote.clone(),
-                client_name: names.client_name.to_string(),
-                previous: previous.clone(),
-                exclude_nodes: Vec::new(),
-                file_id,
-                favored_nodes: Vec::new(),
-                flags: Vec::new(),
-            },
-        )?;
+        let added = add_block(names, &remote, previous.clone(), file_id)?;
         let mut loc = block_loc(&added.block, defaults.bytes_per_checksum)?;
         let chunk = defaults.block_size.min(len - written);
         loc.length = chunk;
@@ -260,12 +250,20 @@ pub fn read_locations<R: Rpc>(
     path: &str,
     length: u64,
 ) -> Result<Vec<BlockLoc>, HdfsError> {
-    let path = hdfs_path(path)?;
+    let path = prepare(names, path)?;
+    locations_at(names, &path, length)
+}
+
+fn locations_at<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+    length: u64,
+) -> Result<Vec<BlockLoc>, HdfsError> {
     let located: GetBlockLocationsResponseProto = request(
         names,
         "getBlockLocations",
         &GetBlockLocationsRequestProto {
-            src: path,
+            src: path.to_string(),
             offset: 0,
             length,
         },
@@ -285,14 +283,14 @@ fn read_file<R: Rpc, B: Blocks>(
     blocks: &mut B,
     remote: &str,
 ) -> Result<Vec<u8>, HdfsError> {
-    let remote = hdfs_path(remote)?;
+    let remote = prepare(names, remote)?;
     let status = file_info(names, &remote)?;
     let kind = inode_kind(status.file_type)?;
     if kind != INodeKind::File {
-        return Err(HdfsError::NotAFile(remote));
+        return Err(HdfsError::NotAFile(remote.clone()));
     }
     let mut out = Vec::new();
-    for loc in read_locations(names, &remote, status.length)? {
+    for loc in locations_at(names, &remote, status.length)? {
         out.extend(blocks.read(&loc, 0, loc.length)?);
     }
     Ok(out)
@@ -330,28 +328,78 @@ fn server_defaults<R: Rpc>(names: &mut Names<'_, R>) -> Result<Defaults, HdfsErr
     })
 }
 
+fn prepare<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<String, HdfsError> {
+    let resolved = resolve_path(names.user, raw)?;
+    bind_authority(names, resolved.authority.as_deref())?;
+    Ok(resolved.path)
+}
+
+fn add_block<R: Rpc>(
+    names: &mut Names<'_, R>,
+    src: &str,
+    previous: Option<ExtendedBlockProto>,
+    file_id: Option<u64>,
+) -> Result<AddBlockResponseProto, HdfsError> {
+    let mut retries = 5u32;
+    let mut delay = 400u64;
+    loop {
+        match request::<_, AddBlockResponseProto>(
+            names,
+            "addBlock",
+            &AddBlockRequestProto {
+                src: src.to_string(),
+                client_name: names.client_name.to_string(),
+                previous: previous.clone(),
+                exclude_nodes: Vec::new(),
+                file_id,
+                favored_nodes: Vec::new(),
+                flags: Vec::new(),
+            },
+        ) {
+            Ok(response) => return Ok(response),
+            Err(err) if not_replicated_yet(&err) && retries > 0 => {
+                retries -= 1;
+                thread::sleep(Duration::from_millis(delay));
+                delay = (delay.saturating_mul(2)).min(10_000);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn not_replicated_yet(err: &HdfsError) -> bool {
+    matches!(err, HdfsError::Remote { class, .. } if class.ends_with("NotReplicatedYetException"))
+}
+
 fn complete<R: Rpc>(
     names: &mut Names<'_, R>,
     src: &str,
     file_id: Option<u64>,
     last: Option<ExtendedBlockProto>,
 ) -> Result<(), HdfsError> {
-    let response: CompleteResponseProto = request(
-        names,
-        "complete",
-        &CompleteRequestProto {
-            src: src.to_string(),
-            client_name: names.client_name.to_string(),
-            last,
-            file_id,
-        },
-    )?;
-    if response.result {
-        Ok(())
-    } else {
-        Err(HdfsError::Protocol(format!(
-            "complete {src} returned false"
-        )))
+    let started = Instant::now();
+    let mut delay = 400u64;
+    loop {
+        let response: CompleteResponseProto = request(
+            names,
+            "complete",
+            &CompleteRequestProto {
+                src: src.to_string(),
+                client_name: names.client_name.to_string(),
+                last: last.clone(),
+                file_id,
+            },
+        )?;
+        if response.result {
+            return Ok(());
+        }
+        if started.elapsed() >= Duration::from_secs(60) {
+            return Err(HdfsError::Protocol(format!(
+                "complete {src} returned false"
+            )));
+        }
+        thread::sleep(Duration::from_millis(delay));
+        delay = (delay.saturating_mul(2)).min(4_000);
     }
 }
 
@@ -875,6 +923,10 @@ mod tests {
         {
             let mut names = Names {
                 client_name: client,
+                user: "hdfs",
+                nameservice: "chip-hdfs",
+                open_authority: None,
+                direct: None,
                 peers: &mut [Peer {
                     id: "nn1".into(),
                     rpc: &mut seq,
@@ -891,6 +943,10 @@ mod tests {
         let got = {
             let mut names = Names {
                 client_name: client,
+                user: "hdfs",
+                nameservice: "chip-hdfs",
+                open_authority: None,
+                direct: None,
                 peers: &mut [Peer {
                     id: "nn1".into(),
                     rpc: &mut seq,
@@ -998,6 +1054,10 @@ mod tests {
         let err = cat(
             &mut Names {
                 client_name: "hdfs-rs",
+                user: "hdfs",
+                nameservice: "chip-hdfs",
+                open_authority: None,
+                direct: None,
                 peers: &mut [Peer {
                     id: "nn1".into(),
                     rpc: &mut seq,
@@ -1008,5 +1068,186 @@ mod tests {
         );
         assert!(err.is_err());
         assert_eq!(seen.length, length);
+    }
+
+    fn names<'a>(
+        peers: &'a mut [Peer<&'a mut Seq>],
+        user: &'a str,
+        dial: Option<&'a mut crate::AuthorityDial>,
+    ) -> Names<'a, &'a mut Seq> {
+        Names {
+            client_name: "hdfs-rs",
+            user,
+            nameservice: "chip-hdfs",
+            open_authority: dial,
+            direct: None,
+            peers,
+        }
+    }
+
+    #[test]
+    fn relative_rm_stays_under_the_user_home() {
+        let path = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let path2 = std::sync::Arc::clone(&path);
+        let mut seq = Seq::new(move |method, request| {
+            assert_eq!(method, "delete");
+            let req = DeleteRequestProto::decode(request).unwrap();
+            *path2.lock().unwrap() = req.src;
+            Ok(DeleteResponseProto { result: true }.encode_to_vec())
+        });
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            rpc: &mut seq,
+        }];
+        remove(&mut names(&mut peers, "alice", None), "tmp", true).unwrap();
+        assert_eq!(path.lock().unwrap().as_str(), "/user/alice/tmp");
+    }
+
+    #[test]
+    fn delete_of_an_hdfs_uri_uses_that_host() {
+        let dialed = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let dialed2 = std::sync::Arc::clone(&dialed);
+        let deleted2 = std::sync::Arc::clone(&deleted);
+        let mut dial = move |address: &str| {
+            *dialed2.lock().unwrap() = address.to_string();
+            let deleted3 = std::sync::Arc::clone(&deleted2);
+            let seq = Seq::new(move |method, request| {
+                assert_eq!(method, "delete");
+                let req = DeleteRequestProto::decode(request).unwrap();
+                *deleted3.lock().unwrap() = req.src;
+                Ok(DeleteResponseProto { result: true }.encode_to_vec())
+            });
+            Ok(Box::new(seq) as Box<dyn crate::Rpc>)
+        };
+        let mut configured = Seq::new(|method, _| {
+            Err(HdfsError::Protocol(format!(
+                "configured namenode saw {method}"
+            )))
+        });
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            rpc: &mut configured,
+        }];
+        remove(
+            &mut names(&mut peers, "alice", Some(&mut dial)),
+            "hdfs://other-cluster:8020/data",
+            true,
+        )
+        .unwrap();
+        assert_eq!(dialed.lock().unwrap().as_str(), "other-cluster:8020");
+        assert_eq!(deleted.lock().unwrap().as_str(), "/data");
+
+        let mut home = Seq::new(move |method, request| {
+            assert_eq!(method, "delete");
+            let req = DeleteRequestProto::decode(request).unwrap();
+            assert_eq!(req.src, "/data");
+            Ok(DeleteResponseProto { result: true }.encode_to_vec())
+        });
+        let mut unused = |_address: &str| -> Result<Box<dyn crate::Rpc>, HdfsError> {
+            Err(HdfsError::Protocol("nameservice uri was dialed".into()))
+        };
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            rpc: &mut home,
+        }];
+        remove(
+            &mut names(&mut peers, "alice", Some(&mut unused)),
+            "hdfs://chip-hdfs/data",
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn put_retries_complete_until_the_namenode_accepts_it() {
+        let completes = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let completes2 = std::sync::Arc::clone(&completes);
+        let mut seq = Seq::new(move |method, _| match method {
+            "getServerDefaults" => Ok(GetServerDefaultsResponseProto {
+                server_defaults: FsServerDefaultsProto {
+                    block_size: 8,
+                    bytes_per_checksum: 512,
+                    write_packet_size: 65536,
+                    replication: 2,
+                    file_buffer_size: 4096,
+                    encrypt_data_transfer: Some(false),
+                    trash_interval: None,
+                    checksum_type: Some(ChecksumTypeProto::ChecksumCrc32c as i32),
+                    key_provider_uri: None,
+                    policy_id: None,
+                    snapshot_trash_root_enabled: None,
+                },
+            }
+            .encode_to_vec()),
+            "create" => Ok(CreateResponseProto { fs: None }.encode_to_vec()),
+            "complete" => {
+                let mut count = completes2.lock().unwrap();
+                *count += 1;
+                Ok(CompleteResponseProto {
+                    result: *count >= 2,
+                }
+                .encode_to_vec())
+            }
+            other => Err(HdfsError::Protocol(other.into())),
+        });
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-complete-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let local = dir.join("empty");
+        File::create(&local).unwrap();
+        let mut blocks = MemoryBlocks::default();
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            rpc: &mut seq,
+        }];
+        put(
+            &mut names(&mut peers, "alice", None),
+            &mut blocks,
+            local.to_str().unwrap(),
+            "/f",
+        )
+        .unwrap();
+        assert_eq!(*completes.lock().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn put_retries_add_block_when_the_block_is_not_replicated_yet() {
+        let mem = std::sync::Arc::new(std::sync::Mutex::new(Mem::new()));
+        let mem2 = std::sync::Arc::clone(&mem);
+        let adds = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let adds2 = std::sync::Arc::clone(&adds);
+        let mut seq = Seq::new(move |method, request| {
+            if method == "addBlock" {
+                let mut count = adds2.lock().unwrap();
+                *count += 1;
+                if *count == 2 {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.hdfs.server.namenode.NotReplicatedYetException"
+                            .into(),
+                        message: "Not replicated yet: /multi".into(),
+                    });
+                }
+            }
+            mem2.lock().unwrap().handle(method, request)
+        });
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-addblock-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let local = dir.join("in");
+        std::fs::write(&local, b"0123456789abcdefghij").unwrap();
+        let mut blocks = MemoryBlocks::default();
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            rpc: &mut seq,
+        }];
+        put(
+            &mut names(&mut peers, "alice", None),
+            &mut blocks,
+            local.to_str().unwrap(),
+            "/multi",
+        )
+        .unwrap();
+        assert_eq!(*adds.lock().unwrap(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

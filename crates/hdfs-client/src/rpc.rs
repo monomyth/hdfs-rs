@@ -10,9 +10,15 @@ pub trait Rpc {
     fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError>;
 }
 
+pub type AuthorityDial = dyn FnMut(&str) -> Result<Box<dyn Rpc>, HdfsError>;
+
 pub struct Names<'a, R> {
     pub client_name: &'a str,
+    pub user: &'a str,
+    pub nameservice: &'a str,
     pub peers: &'a mut [Peer<R>],
+    pub open_authority: Option<&'a mut AuthorityDial>,
+    pub direct: Option<Box<dyn Rpc>>,
 }
 
 pub const CLIENT_PROTOCOL: &str = "org.apache.hadoop.hdfs.protocol.ClientProtocol";
@@ -42,6 +48,11 @@ pub fn call_active<R: Rpc>(
     }
 }
 
+pub(crate) struct Resolved {
+    pub path: String,
+    pub authority: Option<String>,
+}
+
 pub(crate) fn request<R, M>(
     names: &mut Names<'_, R>,
     method: &str,
@@ -51,24 +62,114 @@ where
     R: Rpc,
     M: Message + Default,
 {
-    let body = call_active(names.peers, method, &message.encode_to_vec())?;
+    let bytes = message.encode_to_vec();
+    let body = if let Some(rpc) = names.direct.as_mut() {
+        rpc.call(method, &bytes).map_err(classify)?
+    } else {
+        call_active(names.peers, method, &bytes)?
+    };
     M::decode(body.as_slice()).map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
-pub(crate) fn hdfs_path(path: &str) -> Result<String, HdfsError> {
-    if let Some(rest) = path.strip_prefix("hdfs://") {
-        return Ok(match rest.find('/') {
-            Some(index) => rest[index..].to_string(),
-            None => "/".to_string(),
+pub(crate) fn resolve_path(user: &str, raw: &str) -> Result<Resolved, HdfsError> {
+    if let Some(rest) = raw.strip_prefix("hdfs://") {
+        let (authority, path) = match rest.find('/') {
+            Some(0) => (None, rest.to_string()),
+            Some(index) => {
+                let authority = rest[..index].to_string();
+                let path = rest[index..].to_string();
+                (Some(authority), path)
+            }
+            None => (
+                if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                },
+                "/".to_string(),
+            ),
+        };
+        return Ok(Resolved {
+            path: if path.is_empty() {
+                "/".to_string()
+            } else {
+                path
+            },
+            authority,
         });
     }
-    if path.is_empty() {
-        return Ok("/".to_string());
+    if raw.is_empty() || raw.starts_with('/') {
+        return Ok(Resolved {
+            path: if raw.is_empty() {
+                "/".to_string()
+            } else {
+                raw.to_string()
+            },
+            authority: None,
+        });
     }
-    if path.starts_with('/') {
-        return Ok(path.to_string());
+    Ok(Resolved {
+        path: home_path(user, raw),
+        authority: None,
+    })
+}
+
+pub(crate) fn hdfs_path(user: &str, path: &str) -> Result<String, HdfsError> {
+    Ok(resolve_path(user, path)?.path)
+}
+
+pub(crate) fn bind_authority<R>(
+    names: &mut Names<'_, R>,
+    authority: Option<&str>,
+) -> Result<(), HdfsError> {
+    names.direct = None;
+    let Some(authority) = authority.filter(|value| !value.is_empty()) else {
+        return Ok(());
+    };
+    if authority_is_nameservice(names.nameservice, authority) {
+        return Ok(());
     }
-    Ok(format!("/{path}"))
+    let address = rpc_address(authority);
+    let rpc = {
+        let open = names
+            .open_authority
+            .as_mut()
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("no route to {address}")))?;
+        open(&address)?
+    };
+    names.direct = Some(rpc);
+    Ok(())
+}
+
+fn authority_is_nameservice(nameservice: &str, authority: &str) -> bool {
+    !nameservice.is_empty() && authority == nameservice
+}
+
+fn rpc_address(authority: &str) -> String {
+    match authority.rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            authority.to_string()
+        }
+        _ => format!("{authority}:8020"),
+    }
+}
+
+fn home_path(user: &str, relative: &str) -> String {
+    let mut parts = vec!["user".to_string(), user.to_string()];
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other.to_string()),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
 }
 
 fn is_standby(err: &HdfsError) -> bool {

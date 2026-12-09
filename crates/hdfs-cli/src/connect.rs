@@ -92,7 +92,7 @@ fn collect_peers<T>(
     }
 }
 
-fn dial(
+pub(crate) fn dial(
     address: &str,
     user: &str,
     protocol: &str,

@@ -23,8 +23,8 @@ pub use dfs::{
 pub use fsck::{fsck_text, FsckOptions};
 pub use ha::{ha_text, HaAction};
 pub use rpc::{
-    call_active, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL,
-    HA_PROTOCOL_VERSION,
+    call_active, AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
+    HA_PROTOCOL, HA_PROTOCOL_VERSION,
 };
 
 #[must_use]
@@ -123,6 +123,10 @@ mod tests {
         let client = "hdfs-rs";
         let mut names = Names {
             client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
             peers: &mut [Peer {
                 id: "nn1".into(),
                 rpc: &mut seq,
@@ -144,6 +148,10 @@ mod tests {
         let mut healthy = stats_peer(0, 3, 0);
         let mut names = Names {
             client_name: "hdfs-rs",
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
             peers: &mut [Peer {
                 id: "nn1".into(),
                 rpc: &mut healthy,
@@ -169,6 +177,10 @@ mod tests {
         let mut corrupt = stats_peer(2, 0, 1);
         let mut names = Names {
             client_name: "hdfs-rs",
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
             peers: &mut [Peer {
                 id: "nn1".into(),
                 rpc: &mut corrupt,
@@ -294,6 +306,10 @@ mod tests {
         let listing = list_status(
             &mut Names {
                 client_name: "hdfs-rs",
+                user: "hdfs",
+                nameservice: "chip-hdfs",
+                open_authority: None,
+                direct: None,
                 peers: &mut [
                     Peer {
                         id: "nn2".into(),
