@@ -1,33 +1,1015 @@
-//! Edit log segments. Not implemented.
+//! Edit-log segments in the Hadoop 3.5.0 binary layout.
 //!
-//! TODO: `edits_inprogress_%019d` and finalized `edits_%019d-%019d`.
+//! `EditLogFileOutputStream.writeHeader` writes a big-endian layout version
+//! and, since layout `-50`, `LayoutFlags` (a big-endian zero). Each op is
+//! `FSEditLogOp.Writer.writeOp`: opcode, a big-endian length, a big-endian
+//! txid, the op body, then a big-endian CRC32 of everything before the
+//! checksum. The CRC is `java.util.zip.CRC32`. Length counts every byte after
+//! the opcode except the checksum. `OP_START_LOG_SEGMENT` (24) and
+//! `OP_END_LOG_SEGMENT` (23) have an empty body.
+//!
+//! File names are `edits_inprogress_%019d` and `edits_%019d-%019d`.
 
-#[derive(Debug)]
-pub struct EditSegment {
-    start_txid: u64,
-    finalized: bool,
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use hdfs_proto::HdfsError;
+
+use crate::storage::io_err;
+
+/// `NameNodeLayoutVersion.Feature.NVDIMM_SUPPORT`, the 3.5.0 current layout.
+pub const LAYOUT_VERSION: i32 = -67;
+
+/// `LayoutVersion.Feature.ADD_LAYOUT_FLAGS`. This and every newer layout
+/// (a smaller negative number) stores a flags int after the version.
+pub const ADD_LAYOUT_FLAGS: i32 = -50;
+
+/// `NameNodeLayoutVersion.Feature.EDITLOG_LENGTH`. Older layouts do not
+/// length-prefix ops, so this writer refuses them.
+pub const EDITLOG_LENGTH: i32 = -56;
+
+/// Layouts this process can write and reopen: Hadoop 3.5.0's `-67` through
+/// the length-prefixed format introduced at `-56`.
+#[must_use]
+pub const fn layout_is_supported(layout: i32) -> bool {
+    layout >= LAYOUT_VERSION && layout <= EDITLOG_LENGTH
 }
 
-impl EditSegment {
+pub const OP_END_LOG_SEGMENT: u8 = 23;
+pub const OP_START_LOG_SEGMENT: u8 = 24;
+
+const MIN_BODY_LEN: i32 = 12;
+const CHECKSUM_LEN: usize = 4;
+
+/// `dfs.namenode.max.op.size` default. A declared length above this is rejected
+/// before any buffer of that size is allocated.
+const MAX_OP_BYTES: usize = 50 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentMarker {
+    Start,
+    End,
+}
+
+impl SegmentMarker {
     #[must_use]
-    pub fn open(start_txid: u64) -> Self {
-        Self {
-            start_txid,
-            finalized: false,
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Start => OP_START_LOG_SEGMENT,
+            Self::End => OP_END_LOG_SEGMENT,
         }
     }
+}
 
-    #[must_use]
-    pub fn start_txid(&self) -> u64 {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedOp {
+    pub code: u8,
+    pub txid: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppendFate {
+    Written(u64),
+    Replay(u64),
+    Conflict,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SegmentScan {
+    pub layout: i32,
+    pub header_len: usize,
+    pub first_txid: Option<u64>,
+    pub last_txid: Option<u64>,
+    pub next_txid: u64,
+    pub valid_len: u64,
+    pub crc: u32,
+}
+
+pub(crate) struct OpenSegment {
+    start_txid: u64,
+    next_txid: u64,
+    path: PathBuf,
+    file: File,
+    broken: bool,
+}
+
+impl OpenSegment {
+    pub(crate) fn create(
+        dir: &Path,
+        start_txid: u64,
+        layout_version: i32,
+    ) -> Result<Self, HdfsError> {
+        if start_txid == 0 {
+            return Err(HdfsError::InvalidArgument(
+                "segment txid must be at least 1".into(),
+            ));
+        }
+        let path = dir.join(in_progress_name(start_txid));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|err| io_err(&path, &err))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        file.write_all(&header_bytes(layout_version))
+            .map_err(|err| io_err(&path, &err))?;
+        file.sync_all().map_err(|err| io_err(&path, &err))?;
+        Ok(Self {
+            start_txid,
+            next_txid: start_txid,
+            path,
+            file,
+            broken: false,
+        })
+    }
+
+    pub(crate) fn resume(
+        dir: &Path,
+        start_txid: u64,
+        layout_version: i32,
+    ) -> Result<Self, HdfsError> {
+        let path = dir.join(in_progress_name(start_txid));
+        let scan = scan_segment(&path, true)?;
+        if scan.layout != layout_version {
+            return Err(HdfsError::Protocol(format!(
+                "{} layout is {}, journal is {layout_version}",
+                path.display(),
+                scan.layout
+            )));
+        }
+        if let Some(first) = scan.first_txid {
+            if first != start_txid {
+                return Err(HdfsError::Protocol(format!(
+                    "{} starts at txid {first}, file name says {start_txid}",
+                    path.display()
+                )));
+            }
+        }
+        let next_txid = match scan.last_txid {
+            Some(txid) => txid.checked_add(1).ok_or_else(|| {
+                HdfsError::InvalidArgument(format!("txid {txid} has no successor"))
+            })?,
+            None => start_txid,
+        };
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| io_err(&path, &err))?;
+        file.set_len(scan.valid_len)
+            .map_err(|err| io_err(&path, &err))?;
+        file.seek(SeekFrom::Start(scan.valid_len))
+            .map_err(|err| io_err(&path, &err))?;
+        Ok(Self {
+            start_txid,
+            next_txid,
+            path,
+            file,
+            broken: false,
+        })
+    }
+
+    pub(crate) fn start_txid(&self) -> u64 {
         self.start_txid
     }
 
-    #[must_use]
-    pub fn is_finalized(&self) -> bool {
-        self.finalized
+    pub(crate) fn next_txid(&self) -> u64 {
+        self.next_txid
     }
 
-    pub fn finalize(&mut self) {
-        self.finalized = true;
+    /// `Replay` means these bytes are already the durable prefix. `Conflict`
+    /// means the same txids are durable with different bytes.
+    pub(crate) fn append(
+        &mut self,
+        records: &[u8],
+        first_txid: u64,
+    ) -> Result<AppendFate, HdfsError> {
+        if self.broken {
+            return Err(HdfsError::Protocol(format!(
+                "{} cannot accept another append after a failed rollback",
+                self.path.display()
+            )));
+        }
+        let ops = validated_batch(records)?;
+        if ops[0].txid != first_txid {
+            return Err(HdfsError::InvalidArgument(format!(
+                "batch starts at {}, writer said {first_txid}",
+                ops[0].txid
+            )));
+        }
+        let last = ops[ops.len() - 1].txid;
+        if first_txid < self.next_txid {
+            return match self.stored_matches(records, first_txid)? {
+                true => Ok(AppendFate::Replay(last)),
+                false => Ok(AppendFate::Conflict),
+            };
+        }
+        if first_txid != self.next_txid {
+            return Err(HdfsError::InvalidArgument(format!(
+                "next txid is {}, batch starts at {first_txid}",
+                self.next_txid
+            )));
+        }
+        let start = self
+            .file
+            .stream_position()
+            .map_err(|err| io_err(&self.path, &err))?;
+        if let Err(err) = self.file.write_all(records) {
+            self.rollback(start)?;
+            return Err(io_err(&self.path, &err));
+        }
+        if let Err(err) = self.file.sync_all() {
+            self.rollback(start)?;
+            return Err(io_err(&self.path, &err));
+        }
+        self.next_txid = last
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {last} has no successor")))?;
+        Ok(AppendFate::Written(last))
+    }
+
+    fn rollback(&mut self, at: u64) -> Result<(), HdfsError> {
+        let truncated = self.file.set_len(at);
+        let sought = self.file.seek(SeekFrom::Start(at));
+        if truncated.is_err() || sought.is_err() {
+            self.broken = true;
+            return Err(HdfsError::Protocol(format!(
+                "{} could not roll back a failed append",
+                self.path.display()
+            )));
+        }
+        let pos = self
+            .file
+            .stream_position()
+            .map_err(|err| io_err(&self.path, &err))?;
+        let len = self
+            .file
+            .metadata()
+            .map_err(|err| io_err(&self.path, &err))?
+            .len();
+        if pos != at || len != at {
+            self.broken = true;
+            return Err(HdfsError::Protocol(format!(
+                "{} rolled back to the wrong offset",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn stored_matches(&mut self, records: &[u8], first_txid: u64) -> Result<bool, HdfsError> {
+        let resume_at = self
+            .file
+            .stream_position()
+            .map_err(|err| io_err(&self.path, &err))?;
+        self.file
+            .seek(SeekFrom::Start(0))
+            .map_err(|err| io_err(&self.path, &err))?;
+        let matched = read_stored_slice(&mut self.file, &self.path, first_txid, records);
+        self.file
+            .seek(SeekFrom::Start(resume_at))
+            .map_err(|err| io_err(&self.path, &err))?;
+        matched
+    }
+
+    pub(crate) fn finalize(self, end_txid: u64) -> Result<(), HdfsError> {
+        if self.next_txid
+            != end_txid.checked_add(1).ok_or_else(|| {
+                HdfsError::InvalidArgument(format!("end txid {end_txid} has no successor"))
+            })?
+        {
+            return Err(HdfsError::InvalidArgument(format!(
+                "segment {} has been written through txid {}, not {end_txid}",
+                self.start_txid,
+                self.next_txid.saturating_sub(1)
+            )));
+        }
+        self.file
+            .sync_all()
+            .map_err(|err| io_err(&self.path, &err))?;
+        drop(self.file);
+        let dest = self
+            .path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(finalized_name(self.start_txid, end_txid));
+        if dest.exists() {
+            return Err(HdfsError::AlreadyExists(dest.display().to_string()));
+        }
+        fs::rename(&self.path, &dest).map_err(|err| io_err(&dest, &err))?;
+        if let Some(parent) = dest.parent() {
+            let dir = File::open(parent).map_err(|err| io_err(parent, &err))?;
+            dir.sync_all().map_err(|err| io_err(parent, &err))?;
+        }
+        Ok(())
+    }
+}
+
+#[must_use]
+pub fn in_progress_name(start_txid: u64) -> String {
+    format!("edits_inprogress_{start_txid:019}")
+}
+
+#[must_use]
+pub fn finalized_name(start_txid: u64, end_txid: u64) -> String {
+    format!("edits_{start_txid:019}-{end_txid:019}")
+}
+
+#[must_use]
+pub fn encode_marker(marker: SegmentMarker, txid: u64) -> Vec<u8> {
+    encode_framed(marker.code(), txid)
+}
+
+#[must_use]
+pub(crate) fn encode_framed(code: u8, txid: u64) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(17);
+    frame.push(code);
+    frame.extend_from_slice(&MIN_BODY_LEN.to_be_bytes());
+    frame.extend_from_slice(&txid.to_be_bytes());
+    let sum = crc32(&frame);
+    frame.extend_from_slice(&sum.to_be_bytes());
+    frame
+}
+
+pub fn parse_ops(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
+    let mut offset = 0;
+    let mut ops = Vec::new();
+    while offset < records.len() {
+        match take_frame(&records[offset..])? {
+            Frame::Op(op, next) => {
+                ops.push(op);
+                offset += next;
+            }
+            Frame::Padding | Frame::Torn => {
+                return Err(HdfsError::Protocol(format!(
+                    "edit batch stopped at byte {offset}"
+                )));
+            }
+        }
+    }
+    Ok(ops)
+}
+
+#[cfg(test)]
+pub(crate) fn read_segment(path: &Path) -> Result<(i32, Vec<ParsedOp>), HdfsError> {
+    let scan = scan_segment(path, false)?;
+    let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
+    let mut header = vec![0u8; scan.header_len];
+    file.read_exact(&mut header)
+        .map_err(|err| io_err(path, &err))?;
+    let mut body = vec![0u8; usize::try_from(scan.valid_len).unwrap_or(0) - scan.header_len];
+    if !body.is_empty() {
+        file.read_exact(&mut body)
+            .map_err(|err| io_err(path, &err))?;
+    }
+    Ok((scan.layout, parse_ops(&body)?))
+}
+
+pub(crate) fn scan_segment(path: &Path, allow_tail: bool) -> Result<SegmentScan, HdfsError> {
+    let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
+    scan_reader(&mut file, path, allow_tail)
+}
+
+pub(crate) fn directory_history(dir: &Path) -> Result<(u64, u32), HdfsError> {
+    let mut crc = Crc32::new();
+    let mut total = 0u64;
+    for path in logical_files(dir)? {
+        let scan = scan_segment(&path, true)?;
+        hash_prefix(&path, scan.valid_len, &mut crc)?;
+        total += scan.valid_len;
+    }
+    Ok((total, crc.finish()))
+}
+
+pub(crate) fn history_prefix_crc(dir: &Path, mut prefix: u64) -> Result<u32, HdfsError> {
+    let mut crc = Crc32::new();
+    for path in logical_files(dir)? {
+        if prefix == 0 {
+            break;
+        }
+        let scan = scan_segment(&path, true)?;
+        let take = prefix.min(scan.valid_len);
+        hash_prefix(&path, take, &mut crc)?;
+        prefix -= take;
+    }
+    if prefix != 0 {
+        return Err(HdfsError::Protocol(format!(
+            "{} is shorter than the requested prefix",
+            dir.display()
+        )));
+    }
+    Ok(crc.finish())
+}
+
+pub(crate) fn logical_files(dir: &Path) -> Result<Vec<PathBuf>, HdfsError> {
+    let mut finalized = Vec::new();
+    let mut in_progress = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|err| io_err(dir, &err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| io_err(dir, &err))?;
+        if !entry
+            .file_type()
+            .map(|kind| kind.is_file())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some((start, _)) = parse_finalized_name(&name) {
+            finalized.push((start, entry.path()));
+        } else if let Some(start) = parse_in_progress_name(&name) {
+            in_progress.push((start, entry.path()));
+        }
+    }
+    finalized.sort_by_key(|(start, _)| *start);
+    in_progress.sort_by_key(|(start, _)| *start);
+    let mut paths = Vec::new();
+    paths.extend(finalized.into_iter().map(|(_, path)| path));
+    paths.extend(in_progress.into_iter().map(|(_, path)| path));
+    Ok(paths)
+}
+
+fn hash_prefix(path: &Path, mut left: u64, crc: &mut Crc32) -> Result<(), HdfsError> {
+    let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let n = usize::try_from(left.min(8192)).unwrap_or(0);
+        let got = read_some(&mut file, &mut buf[..n], path)?;
+        if got == 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{} ended before its validated length",
+                path.display()
+            )));
+        }
+        crc.update(&buf[..got]);
+        left -= u64::try_from(got).unwrap_or(0);
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_in_progress_name(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("edits_inprogress_")?;
+    parse_fixed_txid(rest)
+}
+
+pub(crate) fn parse_finalized_name(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix("edits_")?;
+    let (start, end) = rest.split_once('-')?;
+    Some((parse_fixed_txid(start)?, parse_fixed_txid(end)?))
+}
+
+fn parse_fixed_txid(text: &str) -> Option<u64> {
+    if text.len() != 19 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+pub(crate) fn header_bytes(layout_version: i32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(8);
+    bytes.extend_from_slice(&layout_version.to_be_bytes());
+    if layout_version <= ADD_LAYOUT_FLAGS {
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+    }
+    bytes
+}
+
+enum Frame {
+    Op(ParsedOp, usize),
+    Padding,
+    Torn,
+}
+
+fn take_frame(records: &[u8]) -> Result<Frame, HdfsError> {
+    if records.is_empty() {
+        return Ok(Frame::Torn);
+    }
+    let code = records[0];
+    // `0xff` is `OP_INVALID`, the preallocation terminator. `0x00` is `OP_ADD`.
+    if code == 0xff {
+        if records.iter().all(|byte| *byte == 0x00 || *byte == 0xff) {
+            return Ok(Frame::Padding);
+        }
+        return Ok(Frame::Torn);
+    }
+    if records.len() < 17 {
+        return Ok(Frame::Torn);
+    }
+    let length = i32::from_be_bytes(records[1..5].try_into().expect("4 length bytes"));
+    if length < MIN_BODY_LEN {
+        return Err(HdfsError::Protocol(format!(
+            "edit op length {length} is below {MIN_BODY_LEN}"
+        )));
+    }
+    let length = usize::try_from(length).map_err(|_| {
+        HdfsError::Protocol(format!(
+            "edit op length {length} does not fit this platform"
+        ))
+    })?;
+    let Some(total) = 1usize
+        .checked_add(length)
+        .and_then(|sum| sum.checked_add(CHECKSUM_LEN))
+    else {
+        return Err(HdfsError::Protocol("edit op length overflows".into()));
+    };
+    if records.len() < total {
+        return Ok(Frame::Torn);
+    }
+    let frame = &records[..1 + length];
+    let stored = u32::from_be_bytes(
+        records[1 + length..total]
+            .try_into()
+            .expect("4 checksum bytes"),
+    );
+    let actual = crc32(frame);
+    if stored != actual {
+        return Err(HdfsError::Protocol(format!(
+            "edit op checksum is {stored:08x}, computed {actual:08x}"
+        )));
+    }
+    let txid = u64::from_be_bytes(records[5..13].try_into().expect("8 txid bytes"));
+    if txid == 0 || txid > i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(format!(
+            "edit op txid {txid} is outside Java's positive long range"
+        )));
+    }
+    Ok(Frame::Op(ParsedOp { code, txid }, total))
+}
+
+fn validated_batch(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
+    let ops = parse_ops(records)?;
+    if ops.is_empty() {
+        return Err(HdfsError::InvalidArgument(
+            "journal batch has no transactions".into(),
+        ));
+    }
+    if records.len() != ops.len() * 17 {
+        return Err(HdfsError::InvalidArgument(
+            "journal batches only carry empty start and end segment ops".into(),
+        ));
+    }
+    for op in &ops {
+        if op.code != OP_START_LOG_SEGMENT && op.code != OP_END_LOG_SEGMENT {
+            return Err(HdfsError::InvalidArgument(format!(
+                "opcode {} is not a segment marker this writer can validate",
+                op.code
+            )));
+        }
+    }
+    for pair in ops.windows(2) {
+        if pair[1].txid != pair[0].txid + 1 {
+            return Err(HdfsError::InvalidArgument(format!(
+                "txid {} does not follow {}",
+                pair[1].txid, pair[0].txid
+            )));
+        }
+    }
+    let last = ops[ops.len() - 1].txid;
+    if last == i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(
+            "txid has no successor in Java's long range".into(),
+        ));
+    }
+    Ok(ops)
+}
+
+fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<SegmentScan, HdfsError> {
+    let mut header = [0u8; 4];
+    read_exact_some(file, &mut header, path)?;
+    let layout = i32::from_be_bytes(header);
+    if !layout_is_supported(layout) {
+        return Err(HdfsError::Protocol(format!(
+            "{} layout {layout} is not a length-prefixed edit log",
+            path.display()
+        )));
+    }
+    let mut crc = Crc32::new();
+    crc.update(&header);
+    let mut header_len = 4usize;
+    if layout <= ADD_LAYOUT_FLAGS {
+        let mut flags = [0u8; 4];
+        read_exact_some(file, &mut flags, path)?;
+        let flag_value = i32::from_be_bytes(flags);
+        if flag_value != 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{} has layout flags {flag_value}",
+                path.display()
+            )));
+        }
+        crc.update(&flags);
+        header_len = 8;
+    }
+    let mut valid_len = header_len as u64;
+    let mut first_txid = None;
+    let mut last_txid = None;
+    let mut previous = None;
+    loop {
+        let mut probe = [0u8; 1];
+        let got = read_some(file, &mut probe, path)?;
+        if got == 0 {
+            break;
+        }
+        if probe[0] == 0xff {
+            match padding_tail(file, path)? {
+                true => {
+                    if !allow_tail {
+                        return Err(HdfsError::Protocol(format!(
+                            "{} has preallocation padding",
+                            path.display()
+                        )));
+                    }
+                    break;
+                }
+                false if allow_tail => break,
+                false => {
+                    return Err(HdfsError::Protocol(format!(
+                        "{} has a corrupt tail",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        match read_op(file, path, probe[0], allow_tail, &mut crc)? {
+            None => break,
+            Some((op, frame_len)) => {
+                if let Some(prev) = previous {
+                    if op.txid != prev + 1 {
+                        return Err(HdfsError::Protocol(format!(
+                            "{} txid {} does not follow {prev}",
+                            path.display(),
+                            op.txid
+                        )));
+                    }
+                }
+                previous = Some(op.txid);
+                if first_txid.is_none() {
+                    first_txid = Some(op.txid);
+                }
+                last_txid = Some(op.txid);
+                valid_len += u64::try_from(frame_len).unwrap_or(0);
+            }
+        }
+    }
+    finish_scan(layout, header_len, first_txid, last_txid, valid_len, crc)
+}
+
+fn finish_scan(
+    layout: i32,
+    header_len: usize,
+    first_txid: Option<u64>,
+    last_txid: Option<u64>,
+    valid_len: u64,
+    crc: Crc32,
+) -> Result<SegmentScan, HdfsError> {
+    let next_txid = match last_txid {
+        Some(txid) => txid
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?,
+        None => 0,
+    };
+    Ok(SegmentScan {
+        layout,
+        header_len,
+        first_txid,
+        last_txid,
+        next_txid,
+        valid_len,
+        crc: crc.finish(),
+    })
+}
+
+/// `true` when every byte still in the file is preallocation (`0x00` or `0xff`).
+fn padding_tail(file: &mut File, path: &Path) -> Result<bool, HdfsError> {
+    let mut buf = [0u8; 8192];
+    loop {
+        let got = read_some(file, &mut buf, path)?;
+        if got == 0 {
+            return Ok(true);
+        }
+        if buf[..got].iter().any(|byte| *byte != 0x00 && *byte != 0xff) {
+            return Ok(false);
+        }
+    }
+}
+
+/// Stream one edit. `None` means a torn tail that an in-progress log may keep
+/// as a prefix. The logical CRC covers the opcode through the body, not the
+/// checksum, and never allocates the frame.
+fn read_op(
+    file: &mut File,
+    path: &Path,
+    opcode: u8,
+    allow_tail: bool,
+    logical: &mut Crc32,
+) -> Result<Option<(ParsedOp, usize)>, HdfsError> {
+    let mut len_buf = [0u8; 4];
+    if read_some(file, &mut len_buf, path)? < 4 {
+        return torn(allow_tail, path);
+    }
+    let length = i32::from_be_bytes(len_buf);
+    if length < MIN_BODY_LEN {
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op length {length} is below {MIN_BODY_LEN}",
+            path.display()
+        )));
+    }
+    let length = usize::try_from(length).map_err(|_| {
+        HdfsError::Protocol(format!(
+            "{} edit op length {length} does not fit",
+            path.display()
+        ))
+    })?;
+    let total = 1usize
+        .checked_add(length)
+        .and_then(|sum| sum.checked_add(CHECKSUM_LEN))
+        .ok_or_else(|| {
+            HdfsError::Protocol(format!("{} edit op length overflows", path.display()))
+        })?;
+    if total > MAX_OP_BYTES {
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op is {total} bytes; max is {MAX_OP_BYTES}",
+            path.display()
+        )));
+    }
+    let mut txid_buf = [0u8; 8];
+    if read_some(file, &mut txid_buf, path)? < 8 {
+        return torn(allow_tail, path);
+    }
+    let txid = u64::from_be_bytes(txid_buf);
+    if txid == 0 || txid > i64::MAX as u64 {
+        // A crash can leave the txid bytes as preallocation (0xff, or 0x00).
+        // An in-progress log keeps the validated prefix. A finalized log and
+        // any tail that is not padding stay errors.
+        let unwritten = txid_buf.iter().all(|byte| *byte == 0x00 || *byte == 0xff);
+        if allow_tail && unwritten && padding_tail(file, path)? {
+            return Ok(None);
+        }
+        return Err(HdfsError::InvalidArgument(format!(
+            "{} txid {txid} is outside Java's positive long range",
+            path.display()
+        )));
+    }
+    let mut op_crc = Crc32::new();
+    op_crc.update(&[opcode]);
+    op_crc.update(&len_buf);
+    op_crc.update(&txid_buf);
+    logical.update(&[opcode]);
+    logical.update(&len_buf);
+    logical.update(&txid_buf);
+    let mut left = length - 12;
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let n = left.min(buf.len());
+        let got = read_some(file, &mut buf[..n], path)?;
+        if got < n {
+            return torn(allow_tail, path);
+        }
+        op_crc.update(&buf[..got]);
+        logical.update(&buf[..got]);
+        left -= got;
+    }
+    let mut sum = [0u8; 4];
+    if read_some(file, &mut sum, path)? < 4 {
+        return torn(allow_tail, path);
+    }
+    let stored = u32::from_be_bytes(sum);
+    if stored != op_crc.finish() {
+        if allow_tail && padding_tail(file, path)? {
+            return Ok(None);
+        }
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op checksum is {stored:08x}",
+            path.display()
+        )));
+    }
+    Ok(Some((ParsedOp { code: opcode, txid }, total)))
+}
+
+fn torn(allow_tail: bool, path: &Path) -> Result<Option<(ParsedOp, usize)>, HdfsError> {
+    if allow_tail {
+        Ok(None)
+    } else {
+        Err(HdfsError::Protocol(format!(
+            "{} has a torn tail",
+            path.display()
+        )))
+    }
+}
+
+fn read_stored_slice(
+    file: &mut File,
+    path: &Path,
+    first_txid: u64,
+    records: &[u8],
+) -> Result<bool, HdfsError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| io_err(path, &err))?;
+    let mut header = [0u8; 4];
+    read_exact_some(file, &mut header, path)?;
+    let layout = i32::from_be_bytes(header);
+    if layout <= ADD_LAYOUT_FLAGS {
+        let mut flags = [0u8; 4];
+        read_exact_some(file, &mut flags, path)?;
+    }
+    loop {
+        let start = file.stream_position().map_err(|err| io_err(path, &err))?;
+        let mut probe = [0u8; 1];
+        if read_some(file, &mut probe, path)? == 0 || probe[0] == 0xff {
+            return Ok(false);
+        }
+        let mut len_buf = [0u8; 4];
+        if read_some(file, &mut len_buf, path)? < 4 {
+            return Ok(false);
+        }
+        let length = i32::from_be_bytes(len_buf);
+        if length < MIN_BODY_LEN {
+            return Ok(false);
+        }
+        let length = usize::try_from(length).unwrap_or(0);
+        let total = 1 + length + CHECKSUM_LEN;
+        let mut skip = total - 5;
+        let mut buf = [0u8; 4096];
+        while skip > 0 {
+            let n = skip.min(buf.len());
+            if read_some(file, &mut buf[..n], path)? < n {
+                return Ok(false);
+            }
+            skip -= n;
+        }
+        let txid = {
+            file.seek(SeekFrom::Start(start + 5))
+                .map_err(|err| io_err(path, &err))?;
+            let mut raw = [0u8; 8];
+            read_exact_some(file, &mut raw, path)?;
+            u64::from_be_bytes(raw)
+        };
+        file.seek(SeekFrom::Start(start + u64::try_from(total).unwrap_or(0)))
+            .map_err(|err| io_err(path, &err))?;
+        if txid == first_txid {
+            file.seek(SeekFrom::Start(start))
+                .map_err(|err| io_err(path, &err))?;
+            let mut got = vec![0u8; records.len()];
+            let n = read_some(file, &mut got, path)?;
+            return Ok(n == records.len() && got == records);
+        }
+    }
+}
+
+fn read_exact_some(file: &mut File, buf: &mut [u8], path: &Path) -> Result<(), HdfsError> {
+    if read_some(file, buf, path)? == buf.len() {
+        Ok(())
+    } else {
+        Err(HdfsError::Protocol(format!(
+            "{} is shorter than an edit-log header",
+            path.display()
+        )))
+    }
+}
+
+fn read_some(file: &mut File, buf: &mut [u8], path: &Path) -> Result<usize, HdfsError> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read(&mut buf[got..]) {
+            Ok(0) => return Ok(got),
+            Ok(n) => got += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(io_err(path, &err)),
+        }
+    }
+    Ok(got)
+}
+
+struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    fn new() -> Self {
+        Self { state: 0xffff_ffff }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        for &byte in data {
+            self.state ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (self.state & 1).wrapping_neg();
+                self.state = (self.state >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+    }
+
+    fn finish(self) -> u32 {
+        !self.state
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(data);
+    crc.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crc32_matches_java_util_zip() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn start_marker_matches_the_hadoop_frame() {
+        let frame = encode_marker(SegmentMarker::Start, 1);
+        assert_eq!(frame.len(), 17);
+        assert_eq!(frame[0], OP_START_LOG_SEGMENT);
+        assert_eq!(&frame[1..5], &12i32.to_be_bytes());
+        assert_eq!(&frame[5..13], &1u64.to_be_bytes());
+        assert_eq!(&frame[13..17], &0x7043_f0b7u32.to_be_bytes());
+        let ops = parse_ops(&frame).unwrap();
+        assert_eq!(ops, vec![ParsedOp { code: 24, txid: 1 }]);
+    }
+
+    #[test]
+    fn a_bad_checksum_is_refused() {
+        let mut frame = encode_marker(SegmentMarker::End, 2);
+        frame[16] ^= 0xff;
+        assert!(parse_ops(&frame).is_err());
+    }
+
+    #[test]
+    fn an_add_op_before_padding_is_kept() {
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-add-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(in_progress_name(1));
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.extend(encode_marker(SegmentMarker::Start, 1));
+        bytes.extend(encode_framed(0, 2));
+        bytes.extend_from_slice(&[0xff, 0xff, 0xff]);
+        fs::write(&path, &bytes).unwrap();
+        let scan = scan_segment(&path, true).unwrap();
+        assert_eq!(scan.last_txid, Some(2));
+        assert_eq!(scan.valid_len, (bytes.len() - 3) as u64);
+        let segment = OpenSegment::resume(&dir, 1, LAYOUT_VERSION).unwrap();
+        assert_eq!(segment.next_txid(), 3);
+        assert_eq!(fs::metadata(&path).unwrap().len(), scan.valid_len);
+        drop(segment);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_huge_declared_length_is_rejected_without_allocating_it() {
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-huge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("edits_0000000000000000001-0000000000000000001");
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.push(0);
+        bytes.extend_from_slice(&(MAX_OP_BYTES as i32).to_be_bytes());
+        bytes.extend_from_slice(&1u64.to_be_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let err = scan_segment(&path, false).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("max"), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_preallocated_txid_keeps_the_valid_prefix() {
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-torn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(in_progress_name(1));
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        bytes.extend(encode_marker(SegmentMarker::Start, 1));
+        let prefix = bytes.len() as u64;
+        bytes.push(0);
+        bytes.extend_from_slice(&12i32.to_be_bytes());
+        bytes.extend_from_slice(&[0xff; 8]);
+        bytes.extend_from_slice(&[0xff; 16]);
+        fs::write(&path, &bytes).unwrap();
+        let scan = scan_segment(&path, true).unwrap();
+        assert_eq!(scan.last_txid, Some(1));
+        assert_eq!(scan.valid_len, prefix);
+        assert!(scan_segment(&path, false).is_err());
+        let segment = OpenSegment::resume(&dir, 1, LAYOUT_VERSION).unwrap();
+        assert_eq!(segment.next_txid(), 2);
+        assert_eq!(fs::metadata(&path).unwrap().len(), prefix);
+        drop(segment);
+        let interior = dir.join("edits_0000000000000000001-0000000000000000001");
+        let mut corrupt = bytes[..prefix as usize].to_vec();
+        corrupt.push(0);
+        corrupt.extend_from_slice(&12i32.to_be_bytes());
+        corrupt.extend_from_slice(&[0xff; 8]);
+        corrupt.push(0x01);
+        fs::write(&interior, &corrupt).unwrap();
+        assert!(scan_segment(&interior, true).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -7,7 +7,10 @@ use clap::Parser;
 use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
 
 #[derive(Parser)]
-#[command(name = "hdfs-journalnode", about = "hdfs-rs JournalNode (stub)")]
+#[command(
+    name = "hdfs-journalnode",
+    about = "hdfs-rs JournalNode. Does not listen or write the edits directory."
+)]
 struct Args {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,

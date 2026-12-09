@@ -1,0 +1,576 @@
+//! Journal storage directory Java's JournalNode can open again.
+//!
+//! `current/VERSION` is a Java `Properties` file (`storageType=JOURNAL_NODE`).
+//! `last-promised-epoch` and `last-writer-epoch` are the decimal files
+//! `PersistentLongFile` writes. `committed-txid` is `BestEffortLongFile`:
+//! eight big-endian bytes, or missing/empty for Java's `INVALID_TXID`.
+//! `in_use.lock` is held with the same exclusive `fcntl` lock Java uses.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+
+use hdfs_proto::HdfsError;
+use rustix::fs::{fcntl_lock, FlockOperation};
+
+use crate::segment::{layout_is_supported, LAYOUT_VERSION};
+
+/// `NodeType.JOURNAL_NODE` in Hadoop 3.5.0.
+pub(crate) const STORAGE_TYPE: &str = "JOURNAL_NODE";
+
+const DIR_MODE: u32 = 0o700;
+const FILE_MODE: u32 = 0o600;
+
+/// Directories Hadoop uses while an upgrade or rollback is unfinished.
+const PENDING_TRANSITIONS: &[&str] = &[
+    "previous.tmp",
+    "removed.tmp",
+    "finalized.tmp",
+    "lastcheckpoint.tmp",
+];
+
+static OPEN_JOURNALS: LazyLock<Mutex<HashSet<(u64, u64)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(crate) struct StoragePaths {
+    #[allow(dead_code)]
+    pub root: PathBuf,
+    pub current: PathBuf,
+    _lock: LockGuard,
+}
+
+struct LockGuard {
+    file: Option<File>,
+    key: (u64, u64),
+}
+
+impl Drop for LockGuard {
+    fn drop(&mut self) {
+        let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
+        self.file.take();
+        open.remove(&self.key);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalFormat {
+    pub namespace_id: i32,
+    pub cluster_id: String,
+    pub ctime: i64,
+    pub layout_version: i32,
+}
+
+impl JournalFormat {
+    #[must_use]
+    pub fn hadoop_3_5(namespace_id: i32, cluster_id: impl Into<String>) -> Self {
+        Self {
+            namespace_id,
+            cluster_id: cluster_id.into(),
+            ctime: 0,
+            layout_version: LAYOUT_VERSION,
+        }
+    }
+}
+
+pub(crate) fn open_storage(
+    edits_dir: &Path,
+    journal_id: &str,
+    format: &JournalFormat,
+) -> Result<(StoragePaths, JournalFormat), HdfsError> {
+    check_name("journal id", journal_id)?;
+    check_cluster_id(&format.cluster_id)?;
+    if !layout_is_supported(format.layout_version) {
+        return Err(HdfsError::InvalidArgument(format!(
+            "layout {} is not a length-prefixed edit log this writer implements",
+            format.layout_version
+        )));
+    }
+    let root = edits_dir.join(journal_id);
+    if root.exists() {
+        refuse_pending(&root)?;
+    } else {
+        create_private_dir(&root)?;
+    }
+    // Lock before reading or writing VERSION, epochs, or segments. A second
+    // open in this process must fail before it opens another descriptor:
+    // closing that descriptor would drop the process-owned F_SETLK.
+    let lock = lock_storage(&root)?;
+    let current = root.join("current");
+    let version_path = current.join("VERSION");
+    let on_disk = if version_path.is_file() {
+        read_format(&version_path, format)?
+    } else if current.exists() {
+        return Err(HdfsError::Protocol(format!(
+            "{} exists without VERSION",
+            current.display()
+        )));
+    } else {
+        create_private_dir(&current)?;
+        create_private_dir(&current.join("paxos"))?;
+        write_version(&version_path, format)?;
+        for name in ["last-promised-epoch", "last-writer-epoch"] {
+            let path = current.join(name);
+            if !path.exists() {
+                store_long(&path, 0)?;
+            }
+        }
+        sync_dir(&current)?;
+        format.clone()
+    };
+    Ok((
+        StoragePaths {
+            root,
+            current,
+            _lock: lock,
+        },
+        on_disk,
+    ))
+}
+
+pub(crate) fn canonical_member(edits_dir: &Path, journal_id: &str) -> Result<PathBuf, HdfsError> {
+    let root = edits_dir.join(journal_id);
+    if root.exists() {
+        return root.canonicalize().map_err(|err| io_err(&root, &err));
+    }
+    let parent = edits_dir
+        .parent()
+        .filter(|path| path.exists())
+        .map(|path| path.canonicalize())
+        .transpose()
+        .map_err(|err| io_err(edits_dir, &err))?;
+    match (parent, edits_dir.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.join(name).join(journal_id)),
+        _ => Ok(root),
+    }
+}
+
+pub(crate) fn positive_java_long(value: u64, what: &str) -> Result<(), HdfsError> {
+    if value == 0 || value > i64::MAX as u64 {
+        Err(HdfsError::InvalidArgument(format!(
+            "{what} {value} is outside Java's positive long range"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Missing or empty is Java's `INVALID_TXID`. Any other length is corrupt.
+pub(crate) fn load_committed(path: &Path) -> Result<Option<u64>, HdfsError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|err| io_err(path, &err))?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    if bytes.len() != 8 {
+        return Err(HdfsError::Protocol(format!(
+            "{} is {} bytes; Java's committed-txid is 8",
+            path.display(),
+            bytes.len()
+        )));
+    }
+    let value = i64::from_be_bytes(bytes.try_into().expect("8 committed bytes"));
+    if value < 0 {
+        Ok(None)
+    } else {
+        Ok(Some(value as u64))
+    }
+}
+
+pub(crate) fn store_committed(path: &Path, value: u64) -> Result<(), HdfsError> {
+    positive_java_long(value, "committed txid")?;
+    let bytes = (value as i64).to_be_bytes();
+    write_atomic(path, &bytes)
+}
+
+pub(crate) fn store_long(path: &Path, value: u64) -> Result<(), HdfsError> {
+    if value > i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(format!(
+            "{} value {value} does not fit a Java long",
+            path.display()
+        )));
+    }
+    let mut body = value.to_string();
+    body.push('\n');
+    write_atomic(path, body.as_bytes())
+}
+
+pub(crate) fn load_long(path: &Path) -> Result<u64, HdfsError> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let text = fs::read_to_string(path).map_err(|err| io_err(path, &err))?;
+    let line = text.lines().next().unwrap_or("").trim();
+    line.parse::<u64>()
+        .map_err(|_| HdfsError::Protocol(format!("{} is not a decimal long", path.display())))
+}
+
+fn refuse_pending(root: &Path) -> Result<(), HdfsError> {
+    for name in PENDING_TRANSITIONS {
+        let path = root.join(name);
+        if path.exists() {
+            return Err(HdfsError::Protocol(format!(
+                "{} has unfinished Java storage {}",
+                root.display(),
+                name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<(), HdfsError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(path)
+        .map_err(|err| io_err(path, &err))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
+        .map_err(|err| io_err(path, &err))?;
+    Ok(())
+}
+
+fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
+    let tmp = temp_path(path)?;
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(FILE_MODE)
+            .open(&tmp)
+            .map_err(|err| io_err(&tmp, &err))?;
+        file.write_all(body).map_err(|err| io_err(&tmp, &err))?;
+        file.sync_all().map_err(|err| io_err(&tmp, &err))?;
+    }
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(FILE_MODE));
+    fs::rename(&tmp, path).map_err(|err| io_err(path, &err))?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(FILE_MODE));
+    if let Some(parent) = path.parent() {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
+fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
+    let path = root.join("in_use.lock");
+    let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
+    match fs::metadata(&path) {
+        Ok(meta) => {
+            let key = (meta.dev(), meta.ino());
+            if open.contains(&key) {
+                return Err(HdfsError::Protocol(format!(
+                    "{} is already open in this process",
+                    path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(io_err(&path, &err)),
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(FILE_MODE)
+        .open(&path)
+        .map_err(|err| io_err(&path, &err))?;
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
+    let meta = match file.metadata() {
+        Ok(meta) => meta,
+        Err(err) => {
+            // A failed stat must not close this descriptor. If the inode is
+            // already locked, closing any descriptor for it drops F_SETLK.
+            std::mem::forget(file);
+            return Err(io_err(&path, &err));
+        }
+    };
+    let key = (meta.dev(), meta.ino());
+    if open.contains(&key) {
+        // Opening this descriptor and then closing it would release the
+        // process-owned lock held by the live handle. Keep the descriptor.
+        std::mem::forget(file);
+        return Err(HdfsError::Protocol(format!(
+            "{} is already open in this process",
+            path.display()
+        )));
+    }
+    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {
+            open.insert(key);
+            Ok(LockGuard {
+                file: Some(file),
+                key,
+            })
+        }
+        Err(err) => {
+            let io = std::io::Error::from(err);
+            if io.kind() == std::io::ErrorKind::WouldBlock
+                || io.kind() == std::io::ErrorKind::PermissionDenied
+            {
+                Err(HdfsError::Protocol(format!(
+                    "{} is locked by another JournalNode",
+                    path.display()
+                )))
+            } else {
+                Err(HdfsError::Protocol(format!(
+                    "cannot lock {}: {io}",
+                    path.display()
+                )))
+            }
+        }
+    }
+}
+
+fn write_version(path: &Path, format: &JournalFormat) -> Result<(), HdfsError> {
+    let body = format!(
+        "# hdfs-rs journal storage\n\
+         layoutVersion={}\n\
+         storageType={STORAGE_TYPE}\n\
+         namespaceID={}\n\
+         clusterID={}\n\
+         cTime={}\n",
+        format.layout_version, format.namespace_id, format.cluster_id, format.ctime
+    );
+    write_atomic(path, body.as_bytes())
+}
+
+fn read_format(path: &Path, expected: &JournalFormat) -> Result<JournalFormat, HdfsError> {
+    let text = fs::read_to_string(path).map_err(|err| io_err(path, &err))?;
+    let fields = parse_properties(&text);
+    let storage_type = require(&fields, "storageType", path)?;
+    if storage_type != STORAGE_TYPE {
+        return Err(HdfsError::Protocol(format!(
+            "{} storageType is {storage_type}",
+            path.display()
+        )));
+    }
+    let namespace_id = require(&fields, "namespaceID", path)?
+        .parse::<i32>()
+        .map_err(|_| {
+            HdfsError::Protocol(format!("{} namespaceID is not an int", path.display()))
+        })?;
+    let cluster_id = require(&fields, "clusterID", path)?.to_string();
+    let layout_version = require(&fields, "layoutVersion", path)?
+        .parse::<i32>()
+        .map_err(|_| {
+            HdfsError::Protocol(format!("{} layoutVersion is not an int", path.display()))
+        })?;
+    let ctime = require(&fields, "cTime", path)?
+        .parse::<i64>()
+        .map_err(|_| HdfsError::Protocol(format!("{} cTime is not a long", path.display())))?;
+    if !layout_is_supported(layout_version) {
+        return Err(HdfsError::Protocol(format!(
+            "{} layoutVersion {layout_version} is not a length-prefixed edit log",
+            path.display()
+        )));
+    }
+    if namespace_id != expected.namespace_id || cluster_id != expected.cluster_id {
+        return Err(HdfsError::Protocol(format!(
+            "{} is namespace {namespace_id} cluster {cluster_id}",
+            path.display()
+        )));
+    }
+    Ok(JournalFormat {
+        namespace_id,
+        cluster_id,
+        ctime,
+        layout_version,
+    })
+}
+
+fn require<'a>(
+    fields: &'a BTreeMap<String, String>,
+    key: &str,
+    path: &Path,
+) -> Result<&'a str, HdfsError> {
+    match fields.get(key).map(String::as_str) {
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(HdfsError::Protocol(format!(
+            "{} is missing {key}",
+            path.display()
+        ))),
+    }
+}
+
+fn check_name(what: &str, name: &str) -> Result<(), HdfsError> {
+    let ok = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 128
+        && name.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(HdfsError::InvalidArgument(format!(
+            "{what} {name} is not a single path segment"
+        )))
+    }
+}
+
+fn check_cluster_id(cluster_id: &str) -> Result<(), HdfsError> {
+    check_name("cluster id", cluster_id)
+}
+
+fn temp_path(path: &Path) -> Result<PathBuf, HdfsError> {
+    let name = path.file_name().ok_or_else(|| {
+        HdfsError::InvalidArgument(format!("{} has no file name", path.display()))
+    })?;
+    let mut tmp = name.to_os_string();
+    tmp.push(".tmp");
+    Ok(path.with_file_name(tmp))
+}
+
+fn sync_dir(path: &Path) -> Result<(), HdfsError> {
+    let dir = File::open(path).map_err(|err| io_err(path, &err))?;
+    dir.sync_all().map_err(|err| io_err(path, &err))?;
+    Ok(())
+}
+
+pub(crate) fn io_err(path: &Path, err: &std::io::Error) -> HdfsError {
+    HdfsError::Protocol(format!("{}: {err}", path.display()))
+}
+
+fn parse_properties(text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in logical_lines(text) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            continue;
+        }
+        if let Some((key, value)) = split_property(trimmed) {
+            map.insert(key, value);
+        }
+    }
+    map
+}
+
+fn logical_lines(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+    for raw in text.split('\n') {
+        let raw = raw.trim_end_matches('\r');
+        let piece = if continuing {
+            raw.trim_start_matches([' ', '\t'])
+        } else {
+            raw
+        };
+        let (body, continues) = split_continuation(piece);
+        current.push_str(body);
+        if continues {
+            continuing = true;
+            continue;
+        }
+        out.push(std::mem::take(&mut current));
+        continuing = false;
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn split_continuation(line: &str) -> (&str, bool) {
+    let mut count = 0usize;
+    for byte in line.bytes().rev() {
+        if byte != b'\\' {
+            break;
+        }
+        count += 1;
+    }
+    if count % 2 == 1 {
+        (&line[..line.len() - 1], true)
+    } else {
+        (line, false)
+    }
+}
+
+fn split_property(line: &str) -> Option<(String, String)> {
+    let mut index = 0;
+    let mut escaped = false;
+    for ch in line.chars() {
+        let width = ch.len_utf8();
+        if escaped {
+            escaped = false;
+            index += width;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            index += width;
+            continue;
+        }
+        if ch == '=' || ch == ':' || ch == ' ' || ch == '\t' || ch == '\u{c}' {
+            let key = unescape(&line[..index]);
+            if key.is_empty() {
+                return None;
+            }
+            let mut rest = &line[index + width..];
+            if ch == ' ' || ch == '\t' || ch == '\u{c}' {
+                rest = rest.trim_start_matches([' ', '\t', '\u{c}']);
+                if rest.starts_with(['=', ':']) {
+                    rest = &rest[1..];
+                }
+            }
+            rest = rest.trim_start_matches([' ', '\t', '\u{c}']);
+            return Some((key, unescape(rest)));
+        }
+        index += width;
+    }
+    let key = unescape(line);
+    if key.is_empty() {
+        None
+    } else {
+        Some((key, String::new()))
+    }
+}
+
+fn unescape(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let code = u32::from_str_radix(&hex, 16).unwrap_or(0);
+                out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+            }
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('f') => out.push('\u{c}'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn properties_reader_accepts_a_java_version_file() {
+        let text = "#Mon Dec 08 06:12:00 UTC 2026\nstorageType=JOURNAL_NODE\nclusterID=CID-ab\nnamespaceID=7\nlayoutVersion=-67\ncTime=0\n";
+        let map = parse_properties(text);
+        assert_eq!(
+            map.get("storageType").map(String::as_str),
+            Some("JOURNAL_NODE")
+        );
+        assert_eq!(map.get("namespaceID").map(String::as_str), Some("7"));
+        assert_eq!(map.get("clusterID").map(String::as_str), Some("CID-ab"));
+    }
+}

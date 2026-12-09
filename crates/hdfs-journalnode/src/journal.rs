@@ -1,0 +1,509 @@
+//! One JournalNode directory.
+//!
+//! The disk owns `last-promised-epoch`, `last-writer-epoch`, `committed-txid`,
+//! and the edit segment. A new epoch is stored only when it is strictly
+//! greater than the promise already on disk. `journal` appends bytes and
+//! `fsync`s them. It does not move `committed-txid`; the quorum does that
+//! after a majority has the bytes.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use hdfs_proto::HdfsError;
+
+use crate::epoch::Epoch;
+use crate::segment::{self, AppendFate, OpenSegment};
+use crate::storage::{self, JournalFormat, StoragePaths};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalState {
+    pub journal_id: String,
+    pub layout_version: i32,
+    pub namespace_id: i32,
+    pub cluster_id: String,
+    pub last_promised_epoch: u64,
+    pub last_writer_epoch: u64,
+    pub committed_txid: u64,
+    pub highest_txid: u64,
+}
+
+pub struct Journal {
+    journal_id: String,
+    paths: StoragePaths,
+    format: JournalFormat,
+    last_promised: u64,
+    last_writer: u64,
+    committed: Option<u64>,
+    highest: u64,
+    segment: Option<OpenSegment>,
+    accepting: bool,
+    out_of_sync: bool,
+    admitted_epoch: Option<u64>,
+    stalled: Arc<AtomicBool>,
+    fail_commits: u32,
+}
+
+impl Journal {
+    pub fn open(
+        edits_dir: &Path,
+        journal_id: &str,
+        format: &JournalFormat,
+    ) -> Result<Self, HdfsError> {
+        let (paths, format) = storage::open_storage(edits_dir, journal_id, format)?;
+        let last_promised = storage::load_long(&paths.current.join("last-promised-epoch"))?;
+        let last_writer = storage::load_long(&paths.current.join("last-writer-epoch"))?;
+        let committed = storage::load_committed(&paths.current.join("committed-txid"))?;
+        let highest = highest_txid(&paths.current)?;
+        let out_of_sync = paths.current.join("out-of-sync").is_file();
+        if last_writer > last_promised {
+            return Err(HdfsError::Protocol(format!(
+                "{} last-writer-epoch {last_writer} is above last-promised-epoch {last_promised}",
+                paths.current.display()
+            )));
+        }
+        Ok(Self {
+            journal_id: journal_id.to_string(),
+            paths,
+            format,
+            last_promised,
+            last_writer,
+            committed,
+            highest,
+            segment: None,
+            accepting: true,
+            out_of_sync,
+            admitted_epoch: None,
+            stalled: Arc::new(AtomicBool::new(false)),
+            fail_commits: 0,
+        })
+    }
+
+    #[must_use]
+    pub fn state(&self) -> JournalState {
+        JournalState {
+            journal_id: self.journal_id.clone(),
+            layout_version: self.format.layout_version,
+            namespace_id: self.format.namespace_id,
+            cluster_id: self.format.cluster_id.clone(),
+            last_promised_epoch: self.last_promised,
+            last_writer_epoch: self.last_writer,
+            committed_txid: self.committed_txid(),
+            highest_txid: self.highest,
+        }
+    }
+
+    #[must_use]
+    pub fn last_promised_epoch(&self) -> u64 {
+        self.last_promised
+    }
+
+    #[must_use]
+    pub fn last_writer_epoch(&self) -> u64 {
+        self.last_writer
+    }
+
+    #[must_use]
+    /// `0` means Java's `INVALID_TXID`: no commit has been recorded.
+    /// A non-zero value is the cluster watermark and may be ahead of this
+    /// journal's locally stored tail.
+    pub fn committed_txid(&self) -> u64 {
+        self.committed.unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn is_out_of_sync(&self) -> bool {
+        self.out_of_sync
+    }
+
+    pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
+        segment::directory_history(&self.paths.current)
+    }
+
+    pub(crate) fn mark_out_of_sync(&mut self) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("out-of-sync");
+        if !path.exists() {
+            storage::store_long(&path, 1)?;
+        }
+        self.out_of_sync = true;
+        self.segment = None;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stall_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stalled)
+    }
+
+    /// Test hook. The next `count` commit writes fail after the bytes are stored.
+    #[cfg(test)]
+    pub(crate) fn fail_next_commits(&mut self, count: u32) {
+        self.fail_commits = count;
+    }
+
+    #[must_use]
+    pub fn highest_txid(&self) -> u64 {
+        self.highest
+    }
+
+    #[must_use]
+    pub fn current_dir(&self) -> &Path {
+        &self.paths.current
+    }
+
+    /// Test hook. A journal that is not accepting fails every mutation and
+    /// leaves the disk alone, which is how a quorum test takes one node down.
+    #[cfg(test)]
+    pub(crate) fn set_accepting(&mut self, accepting: bool) {
+        self.accepting = accepting;
+    }
+
+    pub fn new_epoch(&mut self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
+        self.wait_stall();
+        self.ensure_accepting()?;
+        self.ensure_namespace(namespace)?;
+        storage::positive_java_long(epoch.get(), "epoch")?;
+        if !epoch.fences(Epoch::new(self.last_promised)) {
+            return Err(HdfsError::StaleEpoch {
+                offered: epoch.get(),
+                current: self.last_promised,
+            });
+        }
+        let path = self.paths.current.join("last-promised-epoch");
+        storage::store_long(&path, epoch.get())?;
+        self.last_promised = epoch.get();
+        self.admitted_epoch = None;
+        self.segment = None;
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn is_admitted(&self, epoch: u64) -> bool {
+        self.admitted_epoch == Some(epoch)
+    }
+
+    pub(crate) fn admit(&mut self, epoch: u64) {
+        self.admitted_epoch = Some(epoch);
+    }
+
+    /// Reopen the in-progress segment after a restart so a stored batch can be
+    /// compared and its commit retried without `start_segment`.
+    pub(crate) fn reopen_in_progress(&mut self, segment_txid: u64) -> Result<(), HdfsError> {
+        if self.segment.is_some() {
+            return Ok(());
+        }
+        let path = self
+            .paths
+            .current
+            .join(segment::in_progress_name(segment_txid));
+        if !path.is_file() {
+            return Ok(());
+        }
+        let segment = OpenSegment::resume(
+            &self.paths.current,
+            segment_txid,
+            self.format.layout_version,
+        )?;
+        self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
+        self.segment = Some(segment);
+        Ok(())
+    }
+
+    /// True when this batch would append bytes that are not already stored.
+    #[must_use]
+    pub(crate) fn extends_segment(&self, segment_txid: u64, first_txid: u64) -> bool {
+        match &self.segment {
+            Some(segment) if segment.start_txid() == segment_txid => {
+                first_txid >= segment.next_txid()
+            }
+            _ => true,
+        }
+    }
+
+    pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.wait_stall();
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_writer(epoch)?;
+        storage::positive_java_long(txid, "segment txid")?;
+        if let Some(segment) = &self.segment {
+            if segment.start_txid() == txid {
+                return Ok(());
+            }
+            return Err(HdfsError::InvalidArgument(format!(
+                "journal is writing segment {}, not {txid}",
+                segment.start_txid()
+            )));
+        }
+        if in_progress_conflict(&self.paths.current, txid)? {
+            return Err(HdfsError::InvalidArgument(format!(
+                "another in-progress segment is already in {}",
+                self.paths.current.display()
+            )));
+        }
+        ensure_no_overlap(&self.paths.current, txid)?;
+        if self.last_writer != epoch.get() {
+            let path = self.paths.current.join("last-writer-epoch");
+            storage::store_long(&path, epoch.get())?;
+            self.last_writer = epoch.get();
+        }
+        let in_progress = self.paths.current.join(segment::in_progress_name(txid));
+        let segment = if in_progress.is_file() {
+            let segment =
+                OpenSegment::resume(&self.paths.current, txid, self.format.layout_version)?;
+            self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
+            segment
+        } else {
+            OpenSegment::create(&self.paths.current, txid, self.format.layout_version)?
+        };
+        self.segment = Some(segment);
+        Ok(())
+    }
+
+    pub fn journal(
+        &mut self,
+        epoch: Epoch,
+        segment_txid: u64,
+        first_txid: u64,
+        records: &[u8],
+    ) -> Result<u64, HdfsError> {
+        self.wait_stall();
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_current_writer(epoch)?;
+        self.reopen_in_progress(segment_txid)?;
+        let segment = self
+            .segment
+            .as_mut()
+            .ok_or_else(|| HdfsError::InvalidArgument("journal has no open segment".into()))?;
+        if segment.start_txid() != segment_txid {
+            return Err(HdfsError::InvalidArgument(format!(
+                "open segment is {}, writer sent {segment_txid}",
+                segment.start_txid()
+            )));
+        }
+        match segment.append(records, first_txid)? {
+            AppendFate::Written(last) | AppendFate::Replay(last) => {
+                self.highest = self.highest.max(last);
+                Ok(last)
+            }
+            AppendFate::Conflict => {
+                self.mark_out_of_sync()?;
+                Err(HdfsError::Protocol(
+                    "journal already stored different bytes for this txid".into(),
+                ))
+            }
+        }
+    }
+
+    /// Record a commit the quorum has already reached. Refuses a txid this
+    /// journal has not stored, and never moves `committed-txid` backward.
+    pub fn note_committed(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.wait_stall();
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_current_writer(epoch)?;
+        storage::positive_java_long(txid, "committed txid")?;
+        if self.fail_commits > 0 {
+            self.fail_commits -= 1;
+            return Err(HdfsError::Protocol(
+                "committed-txid could not be replaced".into(),
+            ));
+        }
+        if self.committed.is_some_and(|current| txid <= current) {
+            return Ok(());
+        }
+        if txid > self.highest {
+            return Err(HdfsError::InvalidArgument(format!(
+                "cannot commit txid {txid}; this journal has stored through {}",
+                self.highest
+            )));
+        }
+        let path = self.paths.current.join("committed-txid");
+        storage::store_committed(&path, txid)?;
+        self.committed = Some(txid);
+        Ok(())
+    }
+
+    pub fn finalize_segment(
+        &mut self,
+        epoch: Epoch,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
+        self.wait_stall();
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_current_writer(epoch)?;
+        if finalized_matches(&self.paths.current, start_txid, end_txid)? {
+            self.segment = None;
+            return Ok(());
+        }
+        if self.segment.is_none()
+            && self
+                .paths
+                .current
+                .join(segment::in_progress_name(start_txid))
+                .is_file()
+        {
+            self.segment = Some(OpenSegment::resume(
+                &self.paths.current,
+                start_txid,
+                self.format.layout_version,
+            )?);
+        }
+        let Some(segment) = self.segment.as_ref() else {
+            return Err(HdfsError::InvalidArgument(
+                "journal has no open segment to finalize".into(),
+            ));
+        };
+        if segment.start_txid() != start_txid {
+            return Err(HdfsError::InvalidArgument(format!(
+                "open segment is {}, finalize asked for {start_txid}",
+                segment.start_txid()
+            )));
+        }
+        let segment = self.segment.take().expect("segment was just checked");
+        match segment.finalize(end_txid) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                if let Ok(resumed) =
+                    OpenSegment::resume(&self.paths.current, start_txid, self.format.layout_version)
+                {
+                    self.segment = Some(resumed);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn ensure_accepting(&self) -> Result<(), HdfsError> {
+        if self.accepting {
+            Ok(())
+        } else {
+            Err(HdfsError::Protocol("journal is not accepting".into()))
+        }
+    }
+
+    fn ensure_namespace(&self, namespace: &str) -> Result<(), HdfsError> {
+        if namespace == self.journal_id {
+            Ok(())
+        } else {
+            Err(HdfsError::InvalidArgument(format!(
+                "namespace {namespace} does not match journal {}",
+                self.journal_id
+            )))
+        }
+    }
+
+    fn ensure_in_sync(&self) -> Result<(), HdfsError> {
+        if self.out_of_sync {
+            Err(HdfsError::Protocol(format!(
+                "journal {} is out of sync with the quorum",
+                self.journal_id
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait_stall(&self) {
+        while self.stalled.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn ensure_writer(&self, epoch: Epoch) -> Result<(), HdfsError> {
+        storage::positive_java_long(epoch.get(), "epoch")?;
+        if epoch.get() != self.last_promised {
+            return Err(HdfsError::StaleEpoch {
+                offered: epoch.get(),
+                current: self.last_promised,
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_current_writer(&self, epoch: Epoch) -> Result<(), HdfsError> {
+        self.ensure_writer(epoch)?;
+        if epoch.get() != self.last_writer {
+            return Err(HdfsError::StaleEpoch {
+                offered: epoch.get(),
+                current: self.last_writer,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn already_finalized(
+        &self,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<bool, HdfsError> {
+        finalized_matches(&self.paths.current, start_txid, end_txid)
+    }
+}
+
+fn highest_txid(current: &Path) -> Result<u64, HdfsError> {
+    let mut highest = 0u64;
+    for path in segment::logical_files(current)? {
+        let scan = segment::scan_segment(&path, true)?;
+        if let Some(txid) = scan.last_txid {
+            highest = highest.max(txid);
+        }
+    }
+    Ok(highest)
+}
+
+fn in_progress_conflict(current: &Path, txid: u64) -> Result<bool, HdfsError> {
+    for path in segment::logical_files(current)? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if let Some(start) = segment::parse_in_progress_name(name) {
+            if start != txid {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_no_overlap(current: &Path, txid: u64) -> Result<(), HdfsError> {
+    let mut max_end = None;
+    for path in segment::logical_files(current)? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some((start, end)) = segment::parse_finalized_name(name) else {
+            continue;
+        };
+        if start <= txid && txid <= end {
+            return Err(HdfsError::AlreadyExists(format!(
+                "txid {txid} is already in {name}"
+            )));
+        }
+        max_end = Some(max_end.map_or(end, |current: u64| current.max(end)));
+    }
+    let resuming = current.join(segment::in_progress_name(txid)).is_file();
+    if let Some(end) = max_end {
+        let next = end
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {end} has no successor")))?;
+        if txid != next && !resuming {
+            return Err(HdfsError::InvalidArgument(format!(
+                "next segment must start at {next}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn finalized_matches(current: &Path, start_txid: u64, end_txid: u64) -> Result<bool, HdfsError> {
+    let path = current.join(segment::finalized_name(start_txid, end_txid));
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let scan = segment::scan_segment(&path, false)?;
+    Ok(scan.first_txid == Some(start_txid) && scan.last_txid == Some(end_txid))
+}

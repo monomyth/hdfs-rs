@@ -1,6 +1,6 @@
 [package]
 name = "hdfs-journalnode"
-description = "JournalNode stub for a later quorum journal"
+description = "JournalNode that stores a quorum edit log Java can read"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ rust-version.workspace = true
 clap = { workspace = true }
 hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
