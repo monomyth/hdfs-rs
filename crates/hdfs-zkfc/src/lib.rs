@@ -25,10 +25,15 @@ mod zk;
 mod exclusive;
 #[cfg(test)]
 mod memory;
+#[cfg(test)]
+mod sequence;
 
 pub use active_info::{breadcrumb_path, lock_path, working_dir, ActiveNodeInfo};
 pub use config::ZkfcConfig;
-pub use elector::{Elector, ElectorError, Role};
+pub use elector::{
+    promotion_allowed, read_promotion_token, write_promotion_token, Elector, ElectorError,
+    PromotionToken, Role,
+};
 pub use fence::{parse_fencing_methods, FenceError, FenceMethod, HadoopFencer};
 pub use runtime::serve;
 

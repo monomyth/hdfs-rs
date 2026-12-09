@@ -25,6 +25,7 @@ pub const HEALTH_INTERVAL: &str = "ha.health-monitor.check-interval.ms";
 pub const HEALTH_TIMEOUT: &str = "ha.health-monitor.rpc-timeout.ms";
 pub const HEALTH_RETRY: &str = "ha.health-monitor.sleep-after-disconnect.ms";
 pub const GRACEFUL_TIMEOUT: &str = "ha.failover-controller.graceful-fence.rpc-timeout.ms";
+pub const PROMOTION_TOKEN: &str = "dfs.ha.zkfc.promotion-token";
 
 const SESSION_TIMEOUT_DEFAULT_MS: u64 = 10_000;
 const ZKFC_PORT_DEFAULT: i32 = 8019;
@@ -54,6 +55,7 @@ pub struct ZkfcConfig {
     pub rpc_address: String,
     pub zk_acl: ZkAclSetting,
     pub zk_auth: Option<ZkAuth>,
+    pub promotion_token_path: PathBuf,
 }
 
 /// Absent `ha.zookeeper.acl` is Java's world default. An explicit empty list
@@ -115,6 +117,7 @@ impl ZkfcConfig {
             ));
         }
         let peers = peers(map, &nameservice)?;
+        require_hard_fence(&peers, &namenode_id)?;
         let local = peers
             .iter()
             .find(|peer| peer.id == namenode_id)
@@ -204,8 +207,41 @@ impl ZkfcConfig {
             rpc_address: format!("{local_host}:{local_port}"),
             zk_acl: zk_acl_setting(map, &nameservice, &namenode_id),
             zk_auth: zk_auth(map, &nameservice, &namenode_id)?,
+            promotion_token_path: promotion_token_path(map, &nameservice, &namenode_id),
         })
     }
+}
+
+fn require_hard_fence(peers: &[PeerNn], local_id: &str) -> Result<(), ZkfcError> {
+    let mut fenced = 0;
+    for peer in peers {
+        if peer.id == local_id {
+            continue;
+        }
+        fenced += 1;
+        if !peer.methods.iter().any(FenceMethod::is_hard) {
+            return Err(ZkfcError::msg(format!(
+                "no hard fencing method for {} (sshfence or shell); refusing to start",
+                peer.id
+            )));
+        }
+    }
+    if fenced == 0 {
+        return Err(ZkfcError::msg(
+            "no hard fencing method configured (sshfence or shell); refusing to start",
+        ));
+    }
+    Ok(())
+}
+
+fn promotion_token_path(map: &BTreeMap<String, String>, nameservice: &str, id: &str) -> PathBuf {
+    if let Some(value) = extra(map, PROMOTION_TOKEN, nameservice, id) {
+        let value = value.trim();
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    std::env::temp_dir().join(format!("hdfs-zkfc-{nameservice}-{id}.promotion"))
 }
 
 fn one_nameservice(map: &BTreeMap<String, String>) -> Result<String, ZkfcError> {
@@ -465,6 +501,16 @@ mod tests {
         map.insert(AUTO_FAILOVER.into(), "true".into());
         map.remove(FENCING_METHODS);
         assert!(ZkfcConfig::parse(&map, Some("nn1"), "hdfs").is_err());
+        map.insert(FENCING_METHODS.into(), "powershell(Stop-Service)".into());
+        let graceful_only = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap_err();
+        assert!(
+            graceful_only.to_string().contains("refusing to start"),
+            "{graceful_only}"
+        );
+        assert!(
+            graceful_only.to_string().contains("hard"),
+            "{graceful_only}"
+        );
         map.insert(FENCING_METHODS.into(), "sshfence".into());
         map.remove(ZK_QUORUM);
         assert!(ZkfcConfig::parse(&map, Some("nn1"), "hdfs")

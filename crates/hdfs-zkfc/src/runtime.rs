@@ -71,6 +71,22 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
         dir = %config.working_dir,
         "starting failover controller"
     );
+    for peer in &config.peers {
+        if peer.id == config.namenode_id {
+            continue;
+        }
+        let methods = peer
+            .methods
+            .iter()
+            .map(crate::fence::FenceMethod::describe)
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::info!(
+            namenode = %peer.id,
+            fencing_methods = %methods,
+            "configured fencing methods"
+        );
+    }
     let session = ZkSession::connect(config)?;
     let nn = Rc::new(RefCell::new(RpcNn::new(
         config.rpc_address.clone(),
@@ -84,6 +100,7 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
         Local { nn: Rc::clone(&nn) },
         config.data.clone(),
     );
+    elector.set_promotion_token_path(config.promotion_token_path.clone());
     loop {
         let pause = match drive(&nn, &mut elector) {
             Drive::Healthy => config.check_interval,
@@ -159,11 +176,11 @@ fn fencer(config: &ZkfcConfig) -> HadoopFencer<ProcessRunner> {
 }
 
 fn graceful_standby(address: &str, user: &str, timeout: Duration) -> bool {
-    let Ok(mut rpc) = dial(address, user, timeout) else {
-        return false;
-    };
-    rpc.call("transitionToStandby", &encode_transition(false))
-        .is_ok()
+    if let Ok(mut rpc) = dial(address, user, timeout) {
+        let _ = rpc.call("transitionToStandby", &encode_transition(false));
+    }
+    // The RPC returning does not show the process dead or permanently standby.
+    false
 }
 
 #[cfg(test)]

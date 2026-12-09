@@ -9,9 +9,22 @@
 //! NameNode is demoted and the call is not success. A failed fence does not
 //! write the breadcrumb and does not transition.
 
+use std::path::{Path, PathBuf};
+
 use crate::active_info::ActiveNodeInfo;
 use crate::coordination::{Coordination, ZkErr};
 use crate::ZkfcError;
+
+/// Generation and session id sampled before `transitionToActive`.
+///
+/// The Rust NameNode reads this back through the controller and refuses to
+/// call `recoverUnclosedStreams` or take a new journal epoch when the lock
+/// is no longer this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromotionToken {
+    pub generation: u32,
+    pub session_id: i64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -89,6 +102,10 @@ pub struct Elector<C, F, S> {
     role: Role,
     in_election: bool,
     session: i64,
+    token_path: Option<PathBuf>,
+    promotion: Option<PromotionToken>,
+    #[cfg(test)]
+    before_send: Option<Box<dyn FnOnce()>>,
 }
 
 impl<C, F, S> Elector<C, F, S>
@@ -106,7 +123,31 @@ where
             role: Role::Init,
             in_election: false,
             session: 0,
+            token_path: None,
+            promotion: None,
+            #[cfg(test)]
+            before_send: None,
         }
+    }
+
+    pub fn set_promotion_token_path(&mut self, path: PathBuf) {
+        self.token_path = Some(path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_before_transition(&mut self, hook: impl FnOnce() + 'static) {
+        self.before_send = Some(Box::new(hook));
+    }
+
+    /// Re-check the lock for the token written before `transitionToActive`.
+    ///
+    /// The Rust NameNode calls this before `recoverUnclosedStreams` and before
+    /// it takes a new journal epoch.
+    pub fn allow_new_epoch(&self) -> Result<(), ElectorError> {
+        let Some(token) = self.promotion else {
+            return Err(ElectorError::LostLock);
+        };
+        promotion_allowed(&self.zk, &token).map_err(|_| ElectorError::LostLock)
     }
 
     #[must_use]
@@ -259,6 +300,18 @@ where
                 self.zk.create_breadcrumb(&self.data).map_err(map_zk)?;
             }
         }
+        let token = PromotionToken {
+            generation: self.zk.session_generation(),
+            session_id: self.session,
+        };
+        if let Some(path) = &self.token_path {
+            write_promotion_token(path, &token).map_err(|_| ElectorError::Service)?;
+        }
+        self.promotion = Some(token);
+        #[cfg(test)]
+        if let Some(hook) = self.before_send.take() {
+            hook();
+        }
         let promoted = {
             let zk = &self.zk;
             self.nn
@@ -325,7 +378,67 @@ where
             role: save.role,
             in_election: save.in_election,
             session: save.session,
+            token_path: None,
+            promotion: None,
+            #[cfg(test)]
+            before_send: None,
         }
+    }
+}
+
+pub fn write_promotion_token(path: &Path, token: &PromotionToken) -> Result<(), ZkfcError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, format!("{} {}\n", token.generation, token.session_id))?;
+    Ok(())
+}
+
+pub fn read_promotion_token(path: &Path) -> Result<PromotionToken, ZkfcError> {
+    let text = std::fs::read_to_string(path)?;
+    let mut parts = text.split_whitespace();
+    let generation = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            ZkfcError::msg(format!(
+                "promotion token in {} is unreadable",
+                path.display()
+            ))
+        })?;
+    let session_id = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| {
+            ZkfcError::msg(format!(
+                "promotion token in {} is unreadable",
+                path.display()
+            ))
+        })?;
+    Ok(PromotionToken {
+        generation,
+        session_id,
+    })
+}
+
+/// Lock re-check the Rust NameNode must pass before `recoverUnclosedStreams`.
+pub fn promotion_allowed(zk: &impl Coordination, token: &PromotionToken) -> Result<(), ZkfcError> {
+    if !zk.session_alive()
+        || zk.session_id() != token.session_id
+        || zk.session_generation() != token.generation
+    {
+        return Err(ZkfcError::msg(
+            "refusing to promote without the election lock",
+        ));
+    }
+    match zk.lock_owner() {
+        Ok(Some(owner)) if owner == token.session_id => Ok(()),
+        Ok(_) => Err(ZkfcError::msg(
+            "refusing to promote without the election lock",
+        )),
+        Err(err) => Err(ZkfcError::msg(err.to_string())),
     }
 }
 

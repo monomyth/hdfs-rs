@@ -18,5 +18,8 @@ tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sy
 tracing = { workspace = true }
 zookeeper-client = { version = "0.10", features = ["tokio"] }
 
+[dev-dependencies]
+hdfs-journalnode = { workspace = true }
+
 [lints]
 workspace = true

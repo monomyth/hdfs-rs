@@ -1,10 +1,11 @@
 //! Fencing methods from `dfs.ha.fencing.methods`.
 //!
-//! A graceful `transitionToStandby` is attempted first. It is not enough on
-//! its own: the old process can still apply a later `transitionToActive`.
-//! `sshfence` has to observe the NameNode RPC port die (`fuser -k`, then a
-//! check that nothing is listening). `shell` has to exit 0. If every method
-//! fails, the elector must not become active.
+//! A graceful `transitionToStandby` is attempted first. It does not show that
+//! the peer is dead or permanently standby: the process can still apply a
+//! later `transitionToActive`. The fence then escalates to a hard method,
+//! `sshfence` or `shell`. `sshfence` has to observe the NameNode RPC port die
+//! (`fuser -k`, then a check that nothing is listening). `shell` has to exit
+//! 0. If no hard method succeeds, the elector must not become active.
 
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
@@ -30,6 +31,33 @@ pub enum FenceMethod {
     /// Hadoop accepts `powershell`. This process cannot run it, so the method
     /// fails and a later method can still fence.
     Unsupported(String),
+}
+
+impl FenceMethod {
+    /// Process kill over ssh, or a shell command. A graceful standby RPC is not one of these.
+    #[must_use]
+    pub fn is_hard(&self) -> bool {
+        matches!(self, Self::Ssh { .. } | Self::Shell { .. })
+    }
+
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Ssh { user, port } => match user {
+                Some(user) => format!("sshfence({user}:{port})"),
+                None => format!("sshfence(:{port})"),
+            },
+            Self::Shell {
+                active,
+                standby: Some(standby),
+            } => format!("shell({active},{standby})"),
+            Self::Shell {
+                active,
+                standby: None,
+            } => format!("shell({active})"),
+            Self::Unsupported(text) => text.clone(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,34 +133,45 @@ pub struct HadoopFencer<R> {
 impl<R: CommandRunner> HadoopFencer<R> {
     pub fn fence(&mut self, info: &ActiveNodeInfo) -> Result<(), ZkfcError> {
         let peer = self.resolve(info)?;
-        let graceful = (self.graceful)(&peer);
-        if graceful {
+        // `true` means the graceful attempt showed the process dead or
+        // permanently standby. A successful transitionToStandby is not that.
+        if (self.graceful)(&peer) {
             tracing::info!(
                 namenode = %peer.id,
-                "graceful standby returned; still requiring a fencing method"
+                "graceful fence showed the peer dead or permanently standby"
             );
+            return Ok(());
         }
-        if peer.methods.is_empty() {
-            return Err(ZkfcError::msg(format!(
-                "dfs.ha.fencing.methods is empty for {}; refusing to become active",
-                peer.id
-            )));
-        }
+        tracing::info!(
+            namenode = %peer.id,
+            "graceful fence cannot show the peer dead or permanently standby; escalating to a hard fence"
+        );
         let methods = peer.methods.clone();
+        let mut tried_hard = false;
         for method in methods {
+            if !method.is_hard() {
+                continue;
+            }
+            tried_hard = true;
             match self.try_method(&method, &peer) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
-                    tracing::warn!(method = %method_name(&method), "fencing method failed");
+                    tracing::warn!(method = %method.describe(), "hard fence failed");
                 }
                 Err(err) => {
                     tracing::warn!(
-                        method = %method_name(&method),
+                        method = %method.describe(),
                         error = %err,
-                        "fencing method failed"
+                        "hard fence failed"
                     );
                 }
             }
+        }
+        if !tried_hard {
+            return Err(ZkfcError::msg(format!(
+                "no hard fencing method for {}; refusing to become active",
+                peer.id
+            )));
         }
         Err(ZkfcError::msg(format!(
             "unable to fence {} at {}:{}",
@@ -348,14 +387,6 @@ fn parse_shell(arg: Option<&str>) -> Result<FenceMethod, ZkfcError> {
     })
 }
 
-fn method_name(method: &FenceMethod) -> &'static str {
-    match method {
-        FenceMethod::Ssh { .. } => "sshfence",
-        FenceMethod::Shell { .. } => "shell",
-        FenceMethod::Unsupported(_) => "unsupported",
-    }
-}
-
 fn shell_spec(command: &str, peer: &PeerNn, nameservice: &str, timeout: Duration) -> CommandSpec {
     CommandSpec {
         program: "bash".to_string(),
@@ -559,7 +590,7 @@ mod tests {
                 codes: vec![1],
                 specs: Vec::new(),
             },
-            true,
+            false,
         );
         let err = fence.fence(&info()).unwrap_err();
         assert!(err.to_string().contains("unable to fence"), "{err}");
@@ -655,7 +686,7 @@ mod tests {
                 codes: vec![10, 1],
                 specs: Vec::new(),
             },
-            true,
+            false,
         );
         // pop order: first run gets 1 (fuser indeterminate), second gets 10 (still listening).
         still_up.runner.codes = vec![10, 1];
