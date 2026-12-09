@@ -4,7 +4,8 @@
 //! process reads that file and every `current/BP-*/current/VERSION`, then
 //! serves the `blk_<id>` and `blk_<id>_<generation>.meta` files already under
 //! `finalized/subdir*/subdir*` and `rbw/`. Block files found at startup are
-//! not moved, deleted, or rewritten.
+//! not moved, deleted, or rewritten. File names use Java's signed block id,
+//! so a positive id is unchanged and an erasure-coding id keeps its minus sign.
 //!
 //! New blocks are written in that same layout: `BlockMetadataHeader` version
 //! 1 (a big-endian short), the checksum type as one byte (`NULL` 0, `CRC32`
@@ -644,11 +645,11 @@ fn kind_from_id(id: u8) -> Result<ChecksumKind, HdfsError> {
 }
 
 fn block_name(block_id: u64) -> String {
-    format!("blk_{block_id}")
+    format!("blk_{}", block_id as i64)
 }
 
 fn meta_name(block_id: u64, generation: u64) -> String {
-    format!("blk_{block_id}_{generation}.meta")
+    format!("blk_{}_{generation}.meta", block_id as i64)
 }
 
 fn create_new(path: &Path, bytes: &[u8]) -> Result<(), HdfsError> {
@@ -818,28 +819,22 @@ fn push_pairs(
     }
 }
 
+fn parse_block_id(text: &str) -> Option<u64> {
+    let id = text.parse::<i64>().ok()?;
+    (id != 0).then_some(id as u64)
+}
+
 fn parse_block_name(name: &str) -> Option<u64> {
-    let rest = name.strip_prefix("blk_")?;
-    if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let id = rest.parse().ok()?;
-    (id != 0).then_some(id)
+    parse_block_id(name.strip_prefix("blk_")?)
 }
 
 fn parse_meta_name(name: &str) -> Option<(u64, u64)> {
     let rest = name.strip_prefix("blk_")?.strip_suffix(".meta")?;
-    let (id, generation) = rest.split_once('_')?;
-    if id.is_empty()
-        || generation.is_empty()
-        || !id.bytes().all(|byte| byte.is_ascii_digit())
-        || !generation.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    let (id, generation) = rest.rsplit_once('_')?;
+    if generation.is_empty() || !generation.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let id = id.parse().ok()?;
-    let generation = generation.parse().ok()?;
-    (id != 0).then_some((id, generation))
+    Some((parse_block_id(id)?, generation.parse().ok()?))
 }
 
 fn load_properties(path: &Path) -> Result<BTreeMap<String, String>, HdfsError> {
@@ -1353,6 +1348,51 @@ mod tests {
             .env("HDFS_RS_LOCK_DIR", root)
             .status()
             .unwrap()
+    }
+
+    #[test]
+    fn erasure_coding_ids_use_javas_signed_file_name() {
+        let dir = scratch("ec-id");
+        let sample = write_sample_volume(&dir);
+        let before = fs::read(&sample.existing_data).unwrap();
+        let before_meta = fs::read(&sample.existing_meta).unwrap();
+        let id = (-9_223_372_036_854_775_792i64) as u64;
+        assert_eq!(block_name(id), "blk_-9223372036854775792");
+        assert_ne!(block_name(id), "blk_9223372036854775824");
+        assert_eq!(parse_block_name("blk_-9223372036854775792"), Some(id));
+        assert_eq!(
+            parse_meta_name("blk_-9223372036854775792_1004.meta"),
+            Some((id, 1004))
+        );
+        assert_eq!(parse_block_name("blk_76288"), Some(76_288));
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        volume
+            .write_new_block(id, 1004, b"ec-block", ChecksumKind::Crc32c)
+            .unwrap();
+        let (outer, inner) = subdir_indexes(id, -58).unwrap();
+        let data = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner}"))
+            .join("blk_-9223372036854775792");
+        assert!(data.is_file());
+        assert!(!data.with_file_name("blk_9223372036854775824").exists());
+        drop(volume);
+        let again = JavaVolume::open(&sample.root).unwrap();
+        let found = again
+            .replicas()
+            .into_iter()
+            .find(|replica| replica.block_id == id)
+            .unwrap();
+        assert_eq!(found.generation, 1004);
+        assert_eq!(fs::read(&found.data).unwrap(), b"ec-block");
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
