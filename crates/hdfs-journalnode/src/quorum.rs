@@ -771,6 +771,51 @@ mod tests {
     }
 
     #[test]
+    fn a_symlinked_current_directory_is_refused() {
+        let scratch = Scratch::new("current-link");
+        let edits = scratch.0.join("edits");
+        let target = scratch.0.join("elsewhere");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("block"), b"block-bytes").unwrap();
+        let root = edits.join("ns1");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&target, root.join("current")).unwrap();
+        let err = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1"));
+        match err {
+            Ok(_) => panic!("a symlinked current directory was opened"),
+            Err(err) => assert!(err.to_string().contains("symlink"), "{err}"),
+        }
+        assert_eq!(fs::read(target.join("block")).unwrap(), b"block-bytes");
+    }
+
+    #[test]
+    fn a_stale_start_does_not_rename_the_new_writers_segment() {
+        let scratch = Scratch::new("stale-start");
+        let edits = scratch.0.join("edits");
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let journal = Journal::open(&edits, "ns1", &format).unwrap();
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal.start_segment(Epoch::new(1), 1).unwrap();
+        journal
+            .journal(Epoch::new(1), 1, 1, &encode_marker(SegmentMarker::Start, 1))
+            .unwrap();
+        journal.new_epoch(Epoch::new(2), "ns1").unwrap();
+        journal
+            .start_segment_for_rpc(Epoch::new(2), 5, crate::segment::LAYOUT_VERSION)
+            .unwrap();
+        let segment = journal.current_dir().join(in_progress_name(5));
+        assert!(segment.is_file());
+        assert!(journal
+            .start_segment_for_rpc(Epoch::new(1), 1, crate::segment::LAYOUT_VERSION)
+            .is_err());
+        assert!(segment.is_file(), "epoch 1 renamed the epoch 2 segment");
+        assert!(!journal
+            .current_dir()
+            .join(format!("{}.stale", in_progress_name(5)))
+            .exists());
+    }
+
+    #[test]
     fn a_second_open_checks_the_cluster_before_returning_the_handle() {
         let scratch = Scratch::new("cluster");
         let edits = scratch.0.join("edits");
@@ -1179,10 +1224,25 @@ mod tests {
         let held = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
         let again = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-ns1")).unwrap();
         assert!(Arc::ptr_eq(&held, &again));
-        let owner = fs::read_to_string(edits.join("ns1").join("in_use.lock")).unwrap();
+        let lock_path = edits.join("ns1").join("in_use.lock");
+        let owner = String::from_utf8(
+            std::process::Command::new("cat")
+                .arg(&lock_path)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
         assert!(
             owner.starts_with(&format!("{}@", std::process::id())),
             "lock file is {owner:?}"
+        );
+        drop(std::fs::File::open(&lock_path).unwrap());
+        let java = java_try_lock(&lock_path, false);
+        assert_eq!(
+            java.code(),
+            Some(2),
+            "closing another fd released the open-file-description lock"
         );
         let locked = probe_journal_lock(&edits, "locked");
         assert!(locked.success(), "a second process took the live lock");

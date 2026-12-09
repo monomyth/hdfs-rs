@@ -79,6 +79,7 @@ pub(crate) struct Node {
     http_port: u32,
     from_url: Option<String>,
     journals: Mutex<HashMap<JournalId, Arc<Mutex<Live>>>>,
+    edits_locks: Mutex<Vec<File>>,
 }
 
 pub(crate) fn run(
@@ -87,9 +88,9 @@ pub(crate) fn run(
 ) -> Result<(), HdfsError> {
     let edits = local_edits_dir(&settings.dfs_journalnode_edits_dir)?;
     let nameservice_edits = nameservice_dirs(extra)?;
-    fs::create_dir_all(&edits).map_err(|err| storage::io_err(&edits, &err))?;
+    let mut edits_locks = vec![storage::lock_edits_root(&edits)?];
     for dir in nameservice_edits.values() {
-        fs::create_dir_all(dir).map_err(|err| storage::io_err(dir, &err))?;
+        edits_locks.push(storage::lock_edits_root(dir)?);
     }
     let mut claimed = claim_formatted_journals(&edits)?;
     for dir in nameservice_edits.values() {
@@ -124,6 +125,10 @@ pub(crate) fn run(
         "journalnode listening"
     );
     let node = Arc::new(Node::new(edits, nameservice_edits, http_addr));
+    *node
+        .edits_locks
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = edits_locks;
     node.remember(claimed);
     let http_node = Arc::clone(&node);
     thread::Builder::new()
@@ -150,6 +155,7 @@ impl Node {
             http_port: u32::from(http_addr.port()),
             from_url,
             journals: Mutex::new(HashMap::new()),
+            edits_locks: Mutex::new(Vec::new()),
         }
     }
 
@@ -255,7 +261,9 @@ impl Node {
             return Err(RpcError::Io(format!("journal {id} is already formatted")));
         }
         if force {
-            release_live(&mut map, &root, id);
+            if !release_idle_live(&mut map, &root, id)? {
+                return Err(RpcError::Io(format!("journal {id} is in use")));
+            }
             storage::reformat_in_place(&root.join(id)).map_err(map_err)?;
         }
         let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
@@ -351,10 +359,6 @@ impl Node {
                         "layout {layout} is not a length-prefixed edit log"
                     )));
                 }
-                live.journal.abort_segment();
-                live.journal.resume_sync().map_err(map_err)?;
-                let dir = live.journal.current_dir().to_path_buf();
-                move_aside_other_in_progress(&dir, request.txid).map_err(map_err)?;
                 live.journal
                     .start_segment_for_rpc(Epoch::new(request.req_info.epoch), request.txid, layout)
                     .map_err(map_err)?;
@@ -779,12 +783,31 @@ fn remember_journal(
     live
 }
 
-fn release_live(map: &mut HashMap<JournalId, Arc<Mutex<Live>>>, root: &Path, id: &str) {
+/// Remove a `Live` only when this map is its only owner. `Ok(false)` means a
+/// caller still holds it, so the serial fence stays where it is.
+fn release_idle_live(
+    map: &mut HashMap<JournalId, Arc<Mutex<Live>>>,
+    root: &Path,
+    id: &str,
+) -> Result<bool, RpcError> {
     let Ok(journal) = Journal::open_existing(root, id) else {
-        return;
+        return Ok(true);
     };
+    let Some(live) = map.get(&journal.directory_id()).cloned() else {
+        return Ok(true);
+    };
+    let holders = map
+        .values()
+        .filter(|entry| Arc::ptr_eq(entry, &live))
+        .count();
+    if Arc::strong_count(&live) > holders {
+        return Ok(false);
+    }
     map.remove(&journal.directory_id());
     map.remove(&journal.current_id());
+    drop(live);
+    drop(journal);
+    Ok(true)
 }
 
 /// Take the journal lock for every formatted journal before a listener exists.
@@ -943,21 +966,6 @@ fn list_logs(
         }
     }
     Ok(logs)
-}
-
-fn move_aside_other_in_progress(dir: &Path, keep: u64) -> Result<(), HdfsError> {
-    for path in segment::logical_files(dir)? {
-        let name = file_name(&path);
-        let Some(start) = segment::parse_in_progress_name(name) else {
-            continue;
-        };
-        if start == keep {
-            continue;
-        }
-        let stale = path.with_file_name(format!("{name}.stale"));
-        fs::rename(&path, &stale).map_err(|err| storage::io_err(&path, &err))?;
-    }
-    Ok(())
 }
 
 fn purge_files(dir: &Path, min_tx_id: u64) -> Result<(), HdfsError> {

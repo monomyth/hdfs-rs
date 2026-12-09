@@ -4,21 +4,23 @@
 //! `last-promised-epoch` and `last-writer-epoch` are the decimal files
 //! `PersistentLongFile` writes. `committed-txid` is `BestEffortLongFile`:
 //! eight big-endian bytes, or missing/empty for Java's `INVALID_TXID`.
-//! `in_use.lock` is held two ways for the journal's life. `fcntl` `F_SETLK`
-//! `F_WRLCK` on the whole file is the record lock Java's `FileChannel.tryLock`
-//! uses. `flock` `LOCK_EX|LOCK_NB` stops a second open in this process, which
-//! `fcntl` does not. Either failure refuses the open. The file contains
-//! `pid@hostname`, the same text Java's `Storage.tryLock` writes.
+//! `in_use.lock` is held for the journal's life with one open file description.
+//! `fcntl` `F_OFD_SETLK` `F_WRLCK` on the whole file conflicts with Java's
+//! `FileChannel.tryLock` and is released only when that description's last fd
+//! closes. `flock` `LOCK_EX|LOCK_NB` is taken on the same fd. The `current`
+//! directory fd is also held with `flock`. Two storage roots that share one
+//! `current` are not separated by Java either: Java locks only `root/in_use.lock`.
+//! The file contains `pid@hostname`, the same text Java's `Storage.tryLock` writes.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Seek, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsFd;
+use std::io::Write;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hdfs_proto::HdfsError;
-use rustix::fs::{fcntl_lock, flock, openat, FlockOperation, Mode, OFlags};
+use rustix::fs::{flock, fstat, openat, FileType, FlockOperation, Mode, OFlags};
 
 use crate::segment::{layout_is_supported, LAYOUT_VERSION};
 
@@ -40,14 +42,14 @@ pub(crate) struct StoragePaths {
     #[allow(dead_code)]
     pub root: PathBuf,
     pub current: PathBuf,
-    _lock: LockGuard,
+    pub(crate) lock: Option<LockGuard>,
 }
 
-/// Both descriptors stay open until the journal is dropped. Closing either
-/// one would release this process's `fcntl` lock on `in_use.lock`.
+/// One `in_use.lock` description and the `current` directory fd. Both stay
+/// open until the journal is retired under the registry mutex.
 pub(crate) struct LockGuard {
-    _fcntl: File,
-    _flock: File,
+    _journal: File,
+    _current: File,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +96,12 @@ pub(crate) fn open_storage(
     let version_path = current.join("VERSION");
     let on_disk = if version_path.is_file() {
         read_format(&version_path, format)?
-    } else if current.exists() {
+    } else if current.exists()
+        && fs::read_dir(&current)
+            .map_err(|err| io_err(&current, &err))?
+            .next()
+            .is_some()
+    {
         return Err(HdfsError::Protocol(format!(
             "{} exists without VERSION",
             current.display()
@@ -116,7 +123,7 @@ pub(crate) fn open_storage(
         StoragePaths {
             root,
             current,
-            _lock: lock,
+            lock: Some(lock),
         },
         on_disk,
     ))
@@ -248,53 +255,104 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
     Ok(())
 }
 
-pub(crate) fn lock_directory(dir: impl AsFd, root: &Path) -> Result<LockGuard, HdfsError> {
+/// Lock `in_use.lock` once and `flock` the already-open `current` directory.
+/// The caller must not open `in_use.lock` again while this guard is alive.
+pub(crate) fn lock_journal(
+    dir: impl AsFd,
+    current: File,
+    root: &Path,
+) -> Result<LockGuard, HdfsError> {
     let path = root.join("in_use.lock");
-    let create_flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
-    let fcntl_fd = openat(
-        &dir,
-        "in_use.lock",
-        create_flags,
-        Mode::from_raw_mode(FILE_MODE),
-    )
-    .map_err(|err| io_err(&path, &std::io::Error::from(err)))?;
-    let flock_fd = match openat(
-        &dir,
-        "in_use.lock",
-        OFlags::RDWR | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let lock_fd = match openat(&dir, "in_use.lock", flags, Mode::from_raw_mode(FILE_MODE)) {
         Ok(fd) => fd,
-        Err(err) => {
-            drop(fcntl_fd);
-            return Err(io_err(&path, &std::io::Error::from(err)));
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(HdfsError::Protocol(format!(
+                "{} is a symlink",
+                path.display()
+            )));
         }
+        Err(err) => return Err(io_err(&path, &std::io::Error::from(err))),
     };
-    if let Err(err) = fcntl_lock(&fcntl_fd, FlockOperation::NonBlockingLockExclusive) {
+    let stat = fstat(&lock_fd).map_err(|err| io_err(&path, &std::io::Error::from(err)))?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() || stat.st_nlink != 1 {
+        return Err(HdfsError::Protocol(format!(
+            "{} is not a single regular lock file",
+            path.display()
+        )));
+    }
+    let journal = File::from(lock_fd);
+    if let Err(err) = ofd_lock_exclusive(&journal) {
         return Err(lock_failure(&path, err));
     }
-    if let Err(err) = flock(&flock_fd, FlockOperation::NonBlockingLockExclusive) {
+    if let Err(err) = flock(&journal, FlockOperation::NonBlockingLockExclusive) {
         return Err(lock_failure(&path, err));
     }
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
-    let mut fcntl_file = File::from(fcntl_fd);
+    if let Err(_err) = flock(&current, FlockOperation::NonBlockingLockExclusive) {
+        return Err(HdfsError::Protocol(format!(
+            "{} current is locked by another JournalNode",
+            root.display()
+        )));
+    }
+    let _ = rustix::fs::fchmod(&journal, Mode::from_raw_mode(FILE_MODE));
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
     let body = format!("{}@{}\n", std::process::id(), host.trim());
-    fcntl_file.set_len(0).map_err(|err| io_err(&path, &err))?;
-    fcntl_file
-        .seek(std::io::SeekFrom::Start(0))
+    journal.set_len(0).map_err(|err| io_err(&path, &err))?;
+    journal
+        .write_at(body.as_bytes(), 0)
         .map_err(|err| io_err(&path, &err))?;
-    fcntl_file
-        .write_all(body.as_bytes())
-        .map_err(|err| io_err(&path, &err))?;
-    fcntl_file.sync_all().map_err(|err| io_err(&path, &err))?;
+    journal.sync_all().map_err(|err| io_err(&path, &err))?;
     Ok(LockGuard {
-        _fcntl: fcntl_file,
-        _flock: File::from(flock_fd),
+        _journal: journal,
+        _current: current,
     })
 }
 
+/// `F_OFD_SETLK` `F_WRLCK` for the whole file. `EINVAL` means this kernel has
+/// no open file description locks; that is a failed open, not a fallback.
+#[allow(unsafe_code)]
+fn ofd_lock_exclusive(file: &File) -> Result<(), rustix::io::Errno> {
+    let mut lock = libc::flock {
+        l_type: libc::F_WRLCK as libc::c_short,
+        l_whence: libc::SEEK_SET as libc::c_short,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &mut lock) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINVAL) {
+            Err(rustix::io::Errno::INVAL)
+        } else {
+            Err(rustix::io::Errno::from_io_error(&err).unwrap_or(rustix::io::Errno::IO))
+        }
+    }
+}
+
+pub(crate) fn lock_edits_root(edits: &Path) -> Result<File, HdfsError> {
+    fs::create_dir_all(edits).map_err(|err| io_err(edits, &err))?;
+    let fd = rustix::fs::open(edits, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|err| io_err(edits, &std::io::Error::from(err)))?;
+    let file = File::from(fd);
+    flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        HdfsError::Protocol(format!(
+            "{} is locked by another JournalNode",
+            edits.display()
+        ))
+    })?;
+    Ok(file)
+}
+
 fn lock_failure(path: &Path, err: rustix::io::Errno) -> HdfsError {
+    if err == rustix::io::Errno::INVAL {
+        return HdfsError::Protocol(format!(
+            "cannot lock {}: this kernel rejected F_OFD_SETLK",
+            path.display()
+        ));
+    }
     let io = std::io::Error::from(err);
     if io.kind() == std::io::ErrorKind::WouldBlock
         || io.kind() == std::io::ErrorKind::PermissionDenied
@@ -311,7 +369,14 @@ fn lock_failure(path: &Path, err: rustix::io::Errno) -> HdfsError {
 fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
     let dir = rustix::fs::open(root, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
         .map_err(|err| io_err(root, &std::io::Error::from(err)))?;
-    lock_directory(&dir, root)
+    let current = openat(
+        &dir,
+        "current",
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| io_err(&root.join("current"), &std::io::Error::from(err)))?;
+    lock_journal(&dir, File::from(current), root)
 }
 
 fn write_version(path: &Path, format: &JournalFormat) -> Result<(), HdfsError> {
@@ -761,6 +826,25 @@ mod tests {
         );
         assert_eq!(map.get("namespaceID").map(String::as_str), Some("7"));
         assert_eq!(map.get("clusterID").map(String::as_str), Some("CID-ab"));
+    }
+
+    #[test]
+    fn a_symlink_lock_is_not_written() {
+        let root = std::env::temp_dir().join(format!("hdfs-jn-lock-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let parent = root.parent().unwrap();
+        let id = root.file_name().unwrap().to_str().unwrap();
+        let _journal =
+            crate::Journal::open(parent, id, &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+        drop(_journal);
+        let block = root.join("block");
+        fs::write(&block, b"block-bytes").unwrap();
+        fs::remove_file(root.join("in_use.lock")).unwrap();
+        std::os::unix::fs::symlink(&block, root.join("in_use.lock")).unwrap();
+        let err = crate::Journal::open(parent, id, &JournalFormat::hadoop_3_5(7, "CID-test"));
+        assert!(err.is_err());
+        assert_eq!(fs::read(&block).unwrap(), b"block-bytes");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

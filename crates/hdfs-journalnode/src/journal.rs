@@ -7,14 +7,14 @@
 //! after a majority has the bytes.
 
 use std::collections::HashMap;
-use std::fs;
-use std::os::fd::OwnedFd;
+use std::fs::{self, File};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use rustix::fs::{fstat, open, openat, Mode, OFlags};
+use rustix::fs::{fstat, mkdirat, open, openat, Mode, OFlags};
 
 use hdfs_proto::HdfsError;
 
@@ -117,13 +117,29 @@ fn open_journal_dir(root: &Path, create: bool) -> Result<OwnedFd, HdfsError> {
     }
 }
 
-fn current_directory_id(dir: &OwnedFd, root: &Path) -> Result<Option<JournalId>, HdfsError> {
+fn retiring(map: &HashMap<JournalId, Weak<Journal>>, id: JournalId) -> bool {
+    map.get(&id).is_some_and(|weak| weak.upgrade().is_none())
+}
+
+fn open_current(dir: &OwnedFd, root: &Path, create: bool) -> Result<OwnedFd, HdfsError> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(dir, "current", flags, Mode::empty()) {
-        Ok(fd) => Ok(Some(id_of(&fd)?)),
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(rustix::io::Errno::LOOP) => Err(HdfsError::Protocol(format!(
-            "{} current is a symlink",
+        Ok(fd) => Ok(fd),
+        Err(rustix::io::Errno::LOOP) | Err(rustix::io::Errno::NOTDIR) => {
+            Err(HdfsError::Protocol(format!(
+                "{} current is a symlink",
+                root.display()
+            )))
+        }
+        Err(rustix::io::Errno::NOENT) if create => {
+            mkdirat(dir, "current", Mode::from_raw_mode(0o700)).map_err(|err| {
+                storage::io_err(&root.join("current"), &std::io::Error::from(err))
+            })?;
+            openat(dir, "current", flags, Mode::empty())
+                .map_err(|err| storage::io_err(&root.join("current"), &std::io::Error::from(err)))
+        }
+        Err(rustix::io::Errno::NOENT) => Err(HdfsError::Protocol(format!(
+            "journal {} is not formatted",
             root.display()
         ))),
         Err(err) => Err(storage::io_err(
@@ -131,6 +147,28 @@ fn current_directory_id(dir: &OwnedFd, root: &Path) -> Result<Option<JournalId>,
             &std::io::Error::from(err),
         )),
     }
+}
+
+fn fd_path(fd: &OwnedFd) -> Result<PathBuf, HdfsError> {
+    fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .map_err(|err| HdfsError::Protocol(format!("cannot resolve a journal directory fd: {err}")))
+}
+
+fn move_aside_other_in_progress(dir: &Path, keep: u64) -> Result<(), HdfsError> {
+    for path in segment::logical_files(dir)? {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(start) = segment::parse_in_progress_name(name) else {
+            continue;
+        };
+        if start == keep {
+            continue;
+        }
+        let stale = path.with_file_name(format!("{name}.stale"));
+        fs::rename(&path, &stale).map_err(|err| storage::io_err(&path, &err))?;
+    }
+    Ok(())
 }
 
 /// Shared journal. The mutex is the critical section for epoch and segment writes.
@@ -156,46 +194,71 @@ impl Journal {
     }
 
     /// The only constructor. Lookup, both locks, and insert happen under the
-    /// registry mutex. `format` is checked before an existing handle is returned.
+    /// registry mutex. The registry key is the `current` directory inode.
+    /// `format` is checked before an existing handle is returned.
     fn claim(
         edits_dir: &Path,
         journal_id: &str,
         format: Option<&JournalFormat>,
     ) -> Result<Arc<Self>, HdfsError> {
         let root = edits_dir.join(journal_id);
-        let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-        let dir = open_journal_dir(&root, format.is_some())?;
-        let directory_id = id_of(&dir)?;
-        if let Some(existing) = live(&mut map, directory_id) {
-            return accept_existing(&existing, format);
+        if let Some(format) = format.as_ref() {
+            if !segment::layout_is_supported(format.layout_version) {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "layout {} is not a length-prefixed edit log this writer implements",
+                    format.layout_version
+                )));
+            }
         }
-        if let Some(current_id) = current_directory_id(&dir, &root)? {
+        loop {
+            let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
+            let dir = open_journal_dir(&root, format.is_some())?;
+            let directory_id = id_of(&dir)?;
+            if retiring(&map, directory_id) {
+                drop(map);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            if let Some(existing) = live(&mut map, directory_id) {
+                return accept_existing(&existing, format);
+            }
+            let current_fd = open_current(&dir, &root, format.is_some())?;
+            let current_id = id_of(&current_fd)?;
+            if retiring(&map, current_id) {
+                drop(map);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
             if let Some(existing) = live(&mut map, current_id) {
                 return accept_existing(&existing, format);
             }
+            let current_path = fd_path(&current_fd)?;
+            let root_path = fd_path(&dir)?;
+            let lock = storage::lock_journal(&dir, File::from(current_fd), &root_path)?;
+            let parent = root_path.parent().ok_or_else(|| {
+                HdfsError::InvalidArgument(format!("{} has no parent", root_path.display()))
+            })?;
+            let id = root_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(journal_id);
+            let mut data = match format {
+                Some(format) => JournalCore::open(parent, id, format, lock)?,
+                None => JournalCore::open_existing(parent, id, lock)?,
+            };
+            data.paths.current = current_path;
+            let journal = Arc::new(Self {
+                directory_id,
+                current_id,
+                core: Mutex::new(data),
+                yield_before_fsync: AtomicBool::new(false),
+                yield_entered: AtomicUsize::new(0),
+            });
+            let weak = Arc::downgrade(&journal);
+            map.insert(directory_id, weak.clone());
+            map.insert(current_id, weak);
+            return Ok(journal);
         }
-        let lock = storage::lock_directory(&dir, &root)?;
-        let data = match format {
-            Some(format) => JournalCore::open(edits_dir, journal_id, format, lock)?,
-            None => JournalCore::open_existing(edits_dir, journal_id, lock)?,
-        };
-        let current_id = current_directory_id(&dir, &root)?.ok_or_else(|| {
-            HdfsError::Protocol(format!("{} has no current directory", root.display()))
-        })?;
-        if let Some(existing) = live(&mut map, current_id) {
-            return accept_existing(&existing, format);
-        }
-        let journal = Arc::new(Self {
-            directory_id,
-            current_id,
-            core: Mutex::new(data),
-            yield_before_fsync: AtomicBool::new(false),
-            yield_entered: AtomicUsize::new(0),
-        });
-        let weak = Arc::downgrade(&journal);
-        map.insert(directory_id, weak.clone());
-        map.insert(current_id, weak);
-        Ok(journal)
     }
 
     #[must_use]
@@ -316,7 +379,17 @@ impl Journal {
         txid: u64,
         layout: i32,
     ) -> Result<(), HdfsError> {
-        self.lock().start_segment_for_rpc(epoch, txid, layout)
+        let mut core = self.lock();
+        core.wait_stall();
+        core.promise_matches_disk()?;
+        core.ensure_accepting()?;
+        core.ensure_in_sync()?;
+        core.ensure_writer(epoch)?;
+        core.abort_segment();
+        core.resume_sync()?;
+        let dir = core.paths.current.clone();
+        move_aside_other_in_progress(&dir, txid)?;
+        core.start_segment_for_rpc(epoch, txid, layout)
     }
 
     pub fn journal(
@@ -399,6 +472,28 @@ impl Journal {
         end_txid: u64,
     ) -> Result<bool, HdfsError> {
         self.lock().already_finalized(start_txid, end_txid)
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
+        let core = match self.core.get_mut() {
+            Ok(core) => core,
+            Err(poison) => poison.into_inner(),
+        };
+        core.paths.lock.take();
+        forget_slot(&mut map, self.directory_id, self);
+        forget_slot(&mut map, self.current_id, self);
+    }
+}
+
+fn forget_slot(map: &mut HashMap<JournalId, Weak<Journal>>, id: JournalId, journal: &Journal) {
+    if map
+        .get(&id)
+        .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), journal))
+    {
+        map.remove(&id);
     }
 }
 
