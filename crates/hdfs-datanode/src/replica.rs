@@ -1,9 +1,12 @@
 //! Finalized replicas and the per-NameNode incremental-report queue.
 //!
-//! On the phase-1 layout a block is reported after it is renamed from `rbw/`
-//! into `blocks/`. An adopted Java volume reports the `blk_*` files it found,
-//! including `rbw`, and does not delete those files. Each actor keeps its own
-//! queue until `blockReceivedAndDeleted` succeeds.
+//! A block is reported as finalized after it is renamed from `rbw/` into
+//! `blocks/`. Replicas already in `rbw/` stay on disk across a restart and
+//! are loaded into the block report. An adopted Java volume does the same
+//! for the `blk_*` files it found. Startup does not delete or move block
+//! files, meta files, `rbw`, `tmp`, `current/VERSION`, or block-pool
+//! directories. Each actor keeps its own queue until `blockReceivedAndDeleted`
+//! succeeds.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -35,7 +38,7 @@ impl ReplicaSet {
     pub fn new(storage: BlockStorage) -> Self {
         if !storage.is_java() {
             let root = storage.root();
-            let _ = fs::remove_dir_all(root.join("rbw"));
+            // Leave an existing `rbw` directory in place. Hadoop loads it.
             let _ = fs::create_dir_all(root.join("blocks"));
             let _ = fs::create_dir_all(root.join("rbw"));
         }
@@ -65,14 +68,10 @@ impl ReplicaSet {
         self.report(false)
     }
 
-    /// Finalized replicas plus Java `rbw` replicas. Phase-1 storage has no
-    /// `rbw` left at startup, so this matches [`Self::finalized`] there.
+    /// Finalized replicas plus `rbw` replicas still on disk. Startup loads
+    /// both and does not delete `rbw`.
     pub fn block_report(&self) -> Vec<ReportedBlock> {
-        if self.storage.is_java() {
-            self.report(true)
-        } else {
-            self.finalized()
-        }
+        self.report(true)
     }
 
     fn report(&self, include_rbw: bool) -> Vec<ReportedBlock> {
@@ -97,7 +96,20 @@ impl ReplicaSet {
                 })
                 .collect();
         }
-        let dir = self.storage.root().join("blocks");
+        let mut out = self.native_reports("blocks", ReplicaState::Finalized);
+        if include_rbw {
+            let finalized_ids: BTreeSet<u64> = out.iter().map(|block| block.block_id).collect();
+            for block in self.native_reports("rbw", ReplicaState::Rbw) {
+                if !finalized_ids.contains(&block.block_id) {
+                    out.push(block);
+                }
+            }
+        }
+        out
+    }
+
+    fn native_reports(&self, dir_name: &str, state: ReplicaState) -> Vec<ReportedBlock> {
+        let dir = self.storage.root().join(dir_name);
         let Ok(entries) = fs::read_dir(&dir) else {
             return Vec::new();
         };
@@ -114,7 +126,11 @@ impl ReplicaSet {
             if id == 0 {
                 continue;
             }
-            let Ok(sidecar) = self.storage.sidecar_file(id) else {
+            let sidecar = match state {
+                ReplicaState::Finalized => self.storage.sidecar_file(id),
+                ReplicaState::Rbw => self.storage.rbw_sidecar(id),
+            };
+            let Ok(sidecar) = sidecar else {
                 continue;
             };
             if let Some(meta) = read_sidecar(&sidecar) {
@@ -122,7 +138,7 @@ impl ReplicaSet {
                     block_id: id,
                     len: meta.len,
                     generation: meta.generation,
-                    state: ReplicaState::Finalized as u64,
+                    state: state as u64,
                     block_pool_id: String::new(),
                 });
             }
@@ -365,5 +381,119 @@ fn hex_val(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{write_sidecar, ReplicaSet, Sidecar};
+    use crate::checksum::{checksum_bytes, ChecksumKind};
+    use crate::java_layout::ReplicaState;
+    use crate::storage::BlockStorage;
+
+    /// Same startup `runtime::serve` uses: prepare the data directory, then
+    /// build the replica set that the block report is taken from.
+    fn start_datanode(dir: &std::path::Path) -> ReplicaSet {
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        ReplicaSet::new(storage)
+    }
+
+    fn write_native(dir: &std::path::Path, folder: &str, id: u64, generation: u64, bytes: &[u8]) {
+        let data = dir.join(folder).join(id.to_string());
+        fs_create(&data, bytes);
+        write_sidecar(
+            &dir.join(folder).join(format!("{id}.chk")),
+            &Sidecar {
+                generation,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: bytes.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+            },
+        )
+        .unwrap();
+    }
+
+    fn fs_create(path: &std::path::Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn file_bytes(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            out.insert(rel, std::fs::read(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn rbw_replicas_survive_datanode_restart() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-rbw-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let replicas = [
+            (11u64, 1001u64, &b"rbw-alpha"[..]),
+            (12, 1002, &b"rbw-bravo-bytes"[..]),
+            (13, 1003, &b"rbw-charlie"[..]),
+        ];
+        for (id, generation, bytes) in replicas {
+            write_native(&dir, "rbw", id, generation, bytes);
+        }
+        write_native(&dir, "blocks", 21, 2001, b"finalized-keep");
+        fs_create(&dir.join("rbw").join("not-a-block"), b"leave-this");
+        let before = file_bytes(&dir);
+
+        let first = start_datanode(&dir);
+        assert_reported(&first, &replicas);
+        assert_eq!(file_bytes(&dir), before);
+        drop(first);
+
+        let second = start_datanode(&dir);
+        assert_reported(&second, &replicas);
+        assert_eq!(file_bytes(&dir), before);
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_reported(replicas: &ReplicaSet, rbw: &[(u64, u64, &[u8])]) {
+        let report = replicas.block_report();
+        assert_eq!(report.len(), rbw.len() + 1);
+        for (id, generation, bytes) in rbw {
+            let found = report.iter().find(|block| block.block_id == *id).unwrap();
+            assert_eq!(found.len, bytes.len() as u64);
+            assert_eq!(found.generation, *generation);
+            assert_eq!(found.state, ReplicaState::Rbw as u64);
+            let data = replicas.storage().rbw_file(*id).unwrap();
+            assert_eq!(std::fs::read(&data).unwrap(), *bytes);
+            assert!(replicas.storage().rbw_sidecar(*id).unwrap().is_file());
+        }
+        let finalized = report.iter().find(|block| block.block_id == 21).unwrap();
+        assert_eq!(finalized.len, b"finalized-keep".len() as u64);
+        assert_eq!(finalized.generation, 2001);
+        assert_eq!(finalized.state, ReplicaState::Finalized as u64);
+        assert_eq!(
+            std::fs::read(replicas.storage().block_file(21).unwrap()).unwrap(),
+            b"finalized-keep"
+        );
     }
 }

@@ -1,8 +1,8 @@
 //! Full block reports and incremental block reports.
 //!
-//! A phase-1 directory starts empty, so the full report lists no blocks.
-//! An adopted Java volume reports the finalized and `rbw` replicas it found.
-//! Received and deleted blocks wait here until the next actor round.
+//! `ReplicaSet::block_report` lists finalized replicas and any `rbw` replicas
+//! still on disk. An empty directory lists none. Received and deleted blocks
+//! wait here until the next actor round.
 
 use crate::messages::BlockEvent;
 
