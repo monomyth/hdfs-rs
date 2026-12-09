@@ -36,6 +36,9 @@ pub struct BpServiceActor<C> {
     metrics: DnMetrics,
     adopted_cluster_id: String,
     adopted_pools: Vec<String>,
+    /// When set, registration checks this list instead of asking the NameNode.
+    live_stub: Option<Vec<crate::nn_blocks::LiveNode>>,
+    guard_uuid: bool,
 }
 
 impl<C: NamenodeRpc> BpServiceActor<C> {
@@ -53,7 +56,19 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             metrics: DnMetrics::new(),
             adopted_cluster_id: String::new(),
             adopted_pools: Vec::new(),
+            live_stub: None,
+            guard_uuid: false,
         }
+    }
+
+    /// Production startup refuses a UUID that is already live at another address.
+    pub fn guard_copied_uuid(&mut self) {
+        self.guard_uuid = true;
+    }
+
+    /// Skip the NameNode datanode report and use this list instead.
+    pub fn stub_live_nodes(&mut self, nodes: Vec<crate::nn_blocks::LiveNode>) {
+        self.live_stub = Some(nodes);
     }
 
     /// Identity read from an adopted `current/VERSION`. Registration must use
@@ -126,6 +141,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
         self.ensure_adopted_volume()?;
+        self.refuse_copied_uuid()?;
         // Register before any peer read. The NameNode's expiry clock starts
         // at registration, and untagged adoption waits until after the first
         // heartbeat so this call cannot walk the cluster.
@@ -167,6 +183,33 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             }
         }
         Ok(self.beat(effects))
+    }
+
+    fn refuse_copied_uuid(&self) -> Result<(), HdfsError> {
+        if !self.guard_uuid || self.registration.uuid.is_empty() {
+            return Ok(());
+        }
+        let live = if let Some(stub) = &self.live_stub {
+            stub.clone()
+        } else {
+            crate::nn_blocks::fetch_live_nodes(&self.endpoint.rpc_address)?
+        };
+        if let Some(other) = crate::nn_blocks::uuid_conflict(
+            &self.registration.uuid,
+            &self.registration.ip_addr,
+            self.registration.xfer_port,
+            &live,
+        ) {
+            return Err(HdfsError::Protocol(format!(
+                "refusing to register datanode uuid {} from {}:{} because it is live at {}:{}; a copied dnid would replace that node",
+                self.registration.uuid,
+                self.registration.ip_addr,
+                self.registration.xfer_port,
+                other.ip,
+                other.xfer_port
+            )));
+        }
+        Ok(())
     }
 
     fn ensure_adopted_volume(&self) -> Result<(), HdfsError> {
@@ -685,5 +728,29 @@ mod tests {
             ["versionRequest", "registerDatanode", "blockReport"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_copied_uuid_that_is_live_elsewhere_is_not_registered() {
+        let mut actor = actor(
+            "nn1",
+            "192.168.1.42:9866",
+            nnha_status_heartbeat_proto::State::Active as i32,
+            Vec::new(),
+        );
+        actor.guard_copied_uuid();
+        actor.stub_live_nodes(vec![crate::nn_blocks::LiveNode {
+            uuid: "dn-chip010".into(),
+            ip: "192.168.1.43".into(),
+            xfer_port: 9866,
+        }]);
+        let err = actor.startup().unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("copied dnid"), "{message}");
+        assert!(actor
+            .rpc
+            .calls
+            .iter()
+            .all(|(method, _)| method != "registerDatanode"));
     }
 }

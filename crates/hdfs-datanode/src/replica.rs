@@ -48,6 +48,8 @@ struct Queues {
     /// after which a NameNode invalidate may delete them.
     fresh_adopted: BTreeMap<u64, u32>,
     reports_sent: u32,
+    /// One adoption worker for this volume, shared across actor reconnects.
+    adopting: bool,
 }
 
 impl ReplicaSet {
@@ -67,6 +69,7 @@ impl ReplicaSet {
                 native_cache: None,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
+                adopting: false,
             })),
         }
     }
@@ -245,7 +248,7 @@ impl ReplicaSet {
         adopted
     }
 
-    /// Block ids whose sidecars have no pool. This is the only adoption set.
+    /// Block ids whose sidecars have no pool.
     pub fn untagged_ids(&self) -> BTreeSet<u64> {
         native_pairs(&self.storage.root())
             .into_iter()
@@ -256,39 +259,59 @@ impl ReplicaSet {
             .collect()
     }
 
-    /// Adopt one untagged block. Does not read another replica.
+    /// Untagged sidecars, plus tagged native pairs Java cannot see yet.
+    pub fn adoption_ids(&self) -> BTreeSet<u64> {
+        let root = self.storage.root();
+        native_pairs(&root)
+            .into_iter()
+            .filter(|pair| pair_needs_adoption(&root, pair))
+            .map(|pair| pair.block_id)
+            .collect()
+    }
+
+    /// Start one adoption worker. A later heartbeat can start another after this ends.
+    pub fn try_begin_adoption(&self) -> bool {
+        let mut queues = self.lock();
+        if queues.adopting {
+            return false;
+        }
+        queues.adopting = true;
+        true
+    }
+
+    pub fn end_adoption(&self) {
+        self.lock().adopting = false;
+    }
+
+    pub fn needs_adoption(&self) -> bool {
+        !self.adoption_ids().is_empty()
+    }
+
+    /// Adopt the native pair whose generation and length match the NameNode.
+    /// A Java `VERSION` from a partial pass does not hide the remaining pairs.
     pub fn adopt_one<L: NameNodeBlocks>(
         &self,
         adoption: &NativeAdoption,
         block_id: u64,
         lookup: &mut L,
     ) -> bool {
-        if self.storage.is_java() {
-            return false;
-        }
         let root = self.storage.root();
         let Some(pool) = established_pool(&root, &adoption.handshake_pool) else {
             return false;
         };
-        let Some(pair) = native_pairs(&root)
-            .into_iter()
-            .find(|pair| pair.block_id == block_id)
-        else {
+        let Some(nn) = lookup.lookup_block(block_id) else {
+            return false;
+        };
+        let Some(pair) = choose_pair(&root, block_id, nn.generation, nn.length) else {
             return false;
         };
         let mut volume_ready = false;
         self.adopt_pair(&root, &pool, adoption, &pair, lookup, &mut volume_ready)
     }
 
-    /// Path of an untagged native data file, when it is still untagged.
-    pub fn untagged_data(&self, block_id: u64) -> Option<PathBuf> {
-        native_pairs(&self.storage.root())
-            .into_iter()
-            .find(|pair| pair.block_id == block_id)
-            .filter(|pair| {
-                read_sidecar(&pair.meta).is_some_and(|side| side.block_pool_id.is_empty())
-            })
-            .map(|pair| pair.data)
+    /// Data path of the pair that matches the NameNode generation and length.
+    pub fn adoption_data(&self, block_id: u64, generation: u64, len: u64) -> Option<PathBuf> {
+        choose_pair(&self.storage.root(), block_id, generation, len).map(|pair| pair.data)
     }
 
     /// A full block report has been sent. Invalidates of replicas adopted
@@ -458,7 +481,14 @@ impl ReplicaSet {
             return false;
         }
         match &nn.peer {
-            PeerReplica::Matches => {}
+            PeerReplica::Matches { data_ino, meta_ino } => {
+                let data_now = fs::symlink_metadata(&pair.data).ok().map(|meta| meta.ino());
+                let meta_now = fs::symlink_metadata(&pair.meta).ok().map(|meta| meta.ino());
+                if data_now != Some(*data_ino) || meta_now != Some(*meta_ino) {
+                    leave_hidden(pair.block_id, "replica changed during peer compare");
+                    return false;
+                }
+            }
             PeerReplica::Differs => {
                 leave_hidden(pair.block_id, "bytes do not match the other live replica");
                 return false;
@@ -526,21 +556,41 @@ impl ReplicaSet {
                 return false;
             }
             drop(_guard);
-            self.remember_fresh(pair.block_id);
-            self.publish(BlockEvent {
-                block_id: pair.block_id,
-                generation: side.generation,
-                num_bytes: side.len,
-                change: BlockChange::Received,
-                block_pool_id: pool.to_string(),
-            });
+            self.note_adopted(pair, pool, side.generation, side.len);
             return true;
         }
         if !visible_before {
             drop(_guard);
-            self.remember_fresh(pair.block_id);
+            self.note_adopted(pair, pool, side.generation, side.len);
+            return true;
         }
         false
+    }
+
+    fn note_adopted(&self, pair: &NativePair, pool: &str, generation: u64, len: u64) {
+        self.storage.bump_epoch();
+        self.clear_native_cache();
+        self.remember_fresh(pair.block_id);
+        self.publish(BlockEvent {
+            block_id: pair.block_id,
+            generation,
+            num_bytes: len,
+            change: if pair.rbw {
+                BlockChange::Receiving
+            } else {
+                BlockChange::Received
+            },
+            block_pool_id: pool.to_string(),
+        });
+    }
+}
+
+/// Clears the in-flight adoption flag when the worker returns or panics.
+pub struct AdoptionDone<'a>(pub &'a ReplicaSet);
+
+impl Drop for AdoptionDone<'_> {
+    fn drop(&mut self) {
+        self.0.end_adoption();
     }
 }
 
@@ -572,8 +622,8 @@ pub struct NnBlock {
 pub enum PeerReplica {
     /// The NameNode listed no other DataNode for this block.
     None,
-    /// A streamed compare matched. The bytes were not kept.
-    Matches,
+    /// A streamed compare matched these inodes. The bytes were not kept.
+    Matches { data_ino: u64, meta_ino: u64 },
     /// A streamed compare found different bytes.
     Differs,
     /// A test double that already holds the other replica's bytes.
@@ -1131,6 +1181,43 @@ fn property_value(path: &Path, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn pair_needs_adoption(root: &Path, pair: &NativePair) -> bool {
+    let Some(side) = read_sidecar(&pair.meta) else {
+        return false;
+    };
+    if side.block_pool_id.is_empty() {
+        return true;
+    }
+    !java_replica_visible(
+        root,
+        &ReportedBlock {
+            block_id: pair.block_id,
+            len: side.len,
+            generation: side.generation,
+            state: if pair.rbw {
+                ReplicaState::Rbw as u64
+            } else {
+                ReplicaState::Finalized as u64
+            },
+            block_pool_id: side.block_pool_id,
+        },
+    )
+}
+
+fn choose_pair(root: &Path, block_id: u64, generation: u64, len: u64) -> Option<NativePair> {
+    let mut matched = native_pairs(root)
+        .into_iter()
+        .filter(|pair| pair.block_id == block_id)
+        .filter(|pair| {
+            read_sidecar(&pair.meta)
+                .is_some_and(|side| side.generation == generation && side.len == len)
+                && pair_needs_adoption(root, pair)
+        })
+        .collect::<Vec<_>>();
+    matched.sort_by_key(|pair| pair.rbw);
+    matched.pop()
 }
 
 fn native_pairs(root: &Path) -> Vec<NativePair> {
@@ -2084,10 +2171,7 @@ mod tests {
         };
         let untagged_before = std::fs::read(&meta).unwrap();
         let known_before = std::fs::read(dir.join("blocks").join("99.chk")).unwrap();
-        let mut known = nn_lookup(&[
-            (1_073_742_032, 1_796_284_080, bytes.len() as u64),
-            (99, 1, b"known-pool".len() as u64),
-        ]);
+        let mut known = nn_lookup(&[(1_073_742_032, 1_796_284_080, bytes.len() as u64)]);
         assert_eq!(started.adopt_native_pool(&wrong, &mut known), 0);
         assert_eq!(std::fs::read(&meta).unwrap(), untagged_before);
         assert_eq!(
@@ -2267,7 +2351,7 @@ mod tests {
         let untagged = std::fs::read(dir.join("blocks").join("3.chk")).unwrap();
         let data = std::fs::read(dir.join("blocks").join("3")).unwrap();
         let started = start_datanode(&dir);
-        let mut known = nn_lookup(&[(1, 1, b"known".len() as u64)]);
+        let mut known = nn_lookup(&[]);
         assert_eq!(
             started.adopt_native_pool(&volume_adoption(pool), &mut known),
             0
@@ -2293,7 +2377,7 @@ mod tests {
         write_untagged(&dir, "blocks", 3, 5, bytes);
         let untagged = std::fs::read(dir.join("blocks").join("3.chk")).unwrap();
         let started = start_datanode(&dir);
-        let mut known = nn_lookup(&[(1, 1, 5), (3, 9, bytes.len() as u64)]);
+        let mut known = nn_lookup(&[(3, 9, bytes.len() as u64)]);
         assert_eq!(
             started.adopt_native_pool(&volume_adoption(pool), &mut known),
             0
@@ -2319,7 +2403,7 @@ mod tests {
         write_untagged(&dir, "blocks", 3, 5, bytes);
         let untagged = std::fs::read(dir.join("blocks").join("3.chk")).unwrap();
         let started = start_datanode(&dir);
-        let mut known = nn_lookup(&[(1, 1, 5), (3, 5, bytes.len() as u64 + 4)]);
+        let mut known = nn_lookup(&[(3, 5, bytes.len() as u64 + 4)]);
         assert_eq!(
             started.adopt_native_pool(&volume_adoption(pool), &mut known),
             0
@@ -2350,11 +2434,7 @@ mod tests {
         std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
         let bad_meta = std::fs::read(dir.join("blocks").join("3.chk")).unwrap();
         let started = start_datanode(&dir);
-        let mut known = nn_lookup(&[
-            (1, 1, b"known".len() as u64),
-            (3, 5, bad.len() as u64),
-            (4, 8, good.len() as u64),
-        ]);
+        let mut known = nn_lookup(&[(3, 5, bad.len() as u64), (4, 8, good.len() as u64)]);
         assert_eq!(
             started.adopt_native_pool(&volume_adoption(pool), &mut known),
             1
@@ -2393,7 +2473,7 @@ mod tests {
         write_untagged(&dir, "blocks", 3, 5, bytes);
         std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
         let started = start_datanode(&dir);
-        let mut known = nn_lookup(&[(1, 1, b"known".len() as u64), (3, 5, bytes.len() as u64)]);
+        let mut known = nn_lookup(&[(3, 5, bytes.len() as u64)]);
         assert_eq!(
             started.adopt_native_pool(&volume_adoption(pool), &mut known),
             1
@@ -2502,7 +2582,7 @@ mod tests {
         let mut checks = 0u32;
         let adopted = adopt_known(&started, &volume_adoption(pool), &sights, || {
             checks += 1;
-            if checks > 1 {
+            if checks > 2 {
                 Some(50 * 1024 * 1024)
             } else {
                 Some(200 * 1024 * 1024)
@@ -2520,6 +2600,205 @@ mod tests {
             .block_report()
             .iter()
             .any(|block| block.block_id == 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tagged_replica_without_a_java_link_is_adopted() {
+        let dir = scratch("tagged-no-link");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_native(&dir, "blocks", 8, 4, b"linked-later", pool);
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let started = start_datanode(&dir);
+        assert!(started
+            .namenode_block_report()
+            .iter()
+            .all(|block| block.block_id != 8));
+        assert!(started.adoption_ids().contains(&8));
+        let mut sights = BTreeMap::new();
+        sights.insert(
+            8,
+            BlockSight {
+                pool: pool.into(),
+                generation: 4,
+                length: b"linked-later".len() as u64,
+                peers: Vec::new(),
+            },
+        );
+        assert_eq!(
+            adopt_known(&started, &volume_adoption(pool), &sights, || {
+                Some(200 * 1024 * 1024)
+            }),
+            1
+        );
+        assert!(started
+            .namenode_block_report()
+            .iter()
+            .any(|block| block.block_id == 8));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adoption_bumps_the_cache_so_a_reconnect_still_reports_it() {
+        let dir = scratch("epoch-bump");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_untagged(&dir, "blocks", 6, 3, b"fresh");
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let started = start_datanode(&dir);
+        let _ = started.block_report();
+        let mut known = nn_lookup(&[(6, 3, 5)]);
+        assert!(started.adopt_one(&volume_adoption(pool), 6, &mut known));
+        assert!(started
+            .block_report()
+            .iter()
+            .any(|block| block.block_id == 6 && block.block_pool_id == pool));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_adopted_rbw_replica_is_published_as_receiving() {
+        let dir = scratch("rbw-receiving");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_untagged(&dir, "rbw", 12, 9, b"open");
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let started = start_datanode(&dir);
+        let _rx = started.register_actor("nn");
+        let mut known = nn_lookup(&[(12, 9, 4)]);
+        assert!(started.adopt_one(&volume_adoption(pool), 12, &mut known));
+        let events = started.take("nn");
+        assert!(events.iter().any(|event| {
+            event.block_id == 12 && event.change == crate::messages::BlockChange::Receiving
+        }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_untagged_rbw_is_chosen_over_an_older_finalized_pair() {
+        let dir = scratch("newer-rbw");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_native(&dir, "blocks", 15, 2, b"old", pool);
+        write_untagged(&dir, "rbw", 15, 20, b"newer");
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let started = start_datanode(&dir);
+        let mut known = nn_lookup(&[(15, 20, 5)]);
+        assert!(started.adopt_one(&volume_adoption(pool), 15, &mut known));
+        let rbw = super::read_sidecar(&dir.join("rbw").join("15.chk")).unwrap();
+        assert_eq!(rbw.block_pool_id, pool);
+        assert_eq!(rbw.generation, 20);
+        let old = super::read_sidecar(&dir.join("blocks").join("15.chk")).unwrap();
+        assert_eq!(old.generation, 2);
+        assert_eq!(std::fs::read(dir.join("rbw").join("15")).unwrap(), b"newer");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peer_match_is_discarded_when_the_file_changes() {
+        let dir = scratch("inode-changed");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_untagged(&dir, "blocks", 16, 4, b"AAAA");
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let started = start_datanode(&dir);
+        let before = std::fs::read(dir.join("blocks").join("16.chk")).unwrap();
+        let mut known = BTreeMap::new();
+        known.insert(
+            16,
+            super::NnBlock {
+                generation: 4,
+                length: 4,
+                peer: super::PeerReplica::Matches {
+                    data_ino: 1,
+                    meta_ino: 1,
+                },
+            },
+        );
+        assert!(!started.adopt_one(&volume_adoption(pool), 16, &mut known));
+        assert_eq!(
+            std::fs::read(dir.join("blocks").join("16.chk")).unwrap(),
+            before
+        );
+        assert_eq!(
+            std::fs::read(dir.join("blocks").join("16")).unwrap(),
+            b"AAAA"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_partial_version_still_adopts_the_remaining_native_replica() {
+        let dir = scratch("partial-version");
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        write_native(&dir, "blocks", 1, 1, b"known", pool);
+        write_untagged(&dir, "blocks", 3, 5, b"one");
+        write_untagged(&dir, "blocks", 4, 5, b"two");
+        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let first = start_datanode(&dir);
+        let mut first_sights = BTreeMap::new();
+        first_sights.insert(
+            3,
+            BlockSight {
+                pool: pool.into(),
+                generation: 5,
+                length: 3,
+                peers: Vec::new(),
+            },
+        );
+        assert_eq!(
+            adopt_known(&first, &volume_adoption(pool), &first_sights, || {
+                Some(200 * 1024 * 1024)
+            }),
+            1
+        );
+        drop(first);
+        let restarted = start_datanode(&dir);
+        assert!(restarted.storage().is_java());
+        let mut second = BTreeMap::new();
+        second.insert(
+            4,
+            BlockSight {
+                pool: pool.into(),
+                generation: 5,
+                length: 3,
+                peers: Vec::new(),
+            },
+        );
+        assert_eq!(
+            adopt_known(&restarted, &volume_adoption(pool), &second, || {
+                Some(200 * 1024 * 1024)
+            }),
+            1
+        );
+        assert!(
+            super::read_sidecar(&dir.join("blocks").join("4.chk"))
+                .unwrap()
+                .block_pool_id
+                == pool
+        );
+        assert_eq!(std::fs::read(dir.join("blocks").join("4")).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_adoption_worker_waits_until_the_first_finishes() {
+        let dir = scratch("one-worker");
+        write_native(
+            &dir,
+            "blocks",
+            1,
+            1,
+            b"known",
+            "BP-149889848-192.168.1.41-1795321045047",
+        );
+        let started = start_datanode(&dir);
+        assert!(started.try_begin_adoption());
+        assert!(!started.try_begin_adoption());
+        started.end_adoption();
+        assert!(started.try_begin_adoption());
+        started.end_adoption();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

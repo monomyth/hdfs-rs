@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -17,7 +18,8 @@ use std::time::Duration;
 pub static LISTING_WALKS: AtomicUsize = AtomicUsize::new(0);
 
 use hdfs_proto::vendor::hadoop::hdfs::{
-    hdfs_file_status_proto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+    hdfs_file_status_proto, DatanodeReportTypeProto, GetBlockLocationsRequestProto,
+    GetBlockLocationsResponseProto, GetDatanodeReportRequestProto, GetDatanodeReportResponseProto,
     GetListingRequestProto, GetListingResponseProto, HdfsFileStatusProto, LocatedBlockProto,
     LocatedBlocksProto,
 };
@@ -28,6 +30,14 @@ use tracing::warn;
 use crate::data_xceiver::{remote_matches_reader, TransferNode};
 use crate::replica::{open_read_nofollow, NativeAdoption, NnBlock, PeerReplica, ReplicaSet};
 use crate::rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN};
+
+/// One DataNode from `getDatanodeReport`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveNode {
+    pub uuid: String,
+    pub ip: String,
+    pub xfer_port: u32,
+}
 
 /// This DataNode, so its own address is not treated as another replica.
 pub struct SelfDataNode {
@@ -178,7 +188,7 @@ pub fn adopt_pass<F>(
 where
     F: FnMut() -> Option<u64>,
 {
-    let wanted = replicas.untagged_ids();
+    let wanted = replicas.adoption_ids();
     if wanted.is_empty() {
         return 0;
     }
@@ -202,7 +212,7 @@ where
     F: FnMut() -> Option<u64>,
 {
     let mut adopted = 0usize;
-    for block_id in replicas.untagged_ids() {
+    for block_id in replicas.adoption_ids() {
         if memory_low(memory()) {
             warn!(
                 block_id,
@@ -213,7 +223,7 @@ where
         let Some(sight) = sights.get(&block_id) else {
             continue;
         };
-        let Some(data) = replicas.untagged_data(block_id) else {
+        let Some(data) = replicas.adoption_data(block_id, sight.generation, sight.length) else {
             continue;
         };
         let peer = if sight.peers.is_empty() {
@@ -256,9 +266,20 @@ fn confirm_one(
     let Ok(mut file) = open_read_nofollow(data) else {
         return PeerReplica::Unreadable;
     };
+    let Some(data_ino) = file.metadata().ok().map(|meta| meta.ino()) else {
+        return PeerReplica::Unreadable;
+    };
+    let Some(meta_ino) = std::fs::symlink_metadata(data.with_extension("chk"))
+        .ok()
+        .map(|meta| meta.ino())
+    else {
+        return PeerReplica::Unreadable;
+    };
     for peer in peers {
         match remote_matches_reader(&mut file, pool, block_id, generation, length, peer) {
-            Ok(true) => return PeerReplica::Matches,
+            Ok(true) => {
+                return PeerReplica::Matches { data_ino, meta_ino };
+            }
             Ok(false) => return PeerReplica::Differs,
             Err(err) => {
                 warn!(block_id, %err, "could not read another replica");
@@ -269,6 +290,34 @@ fn confirm_one(
         }
     }
     PeerReplica::Unreadable
+}
+
+pub fn uuid_conflict(uuid: &str, ip: &str, port: u32, live: &[LiveNode]) -> Option<LiveNode> {
+    if uuid.is_empty() {
+        return None;
+    }
+    live.iter()
+        .find(|node| node.uuid == uuid && (node.ip != ip || node.xfer_port != port))
+        .cloned()
+}
+
+pub fn fetch_live_nodes(addr: &str) -> Result<Vec<LiveNode>, HdfsError> {
+    let mut rpc = connect(addr)?;
+    let request = GetDatanodeReportRequestProto {
+        r#type: DatanodeReportTypeProto::Live as i32,
+    };
+    let bytes = rpc.call("getDatanodeReport", &request.encode_to_vec())?;
+    let response = GetDatanodeReportResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(response
+        .di
+        .into_iter()
+        .map(|info| LiveNode {
+            uuid: info.id.datanode_uuid,
+            ip: info.id.ip_addr,
+            xfer_port: info.id.xfer_port,
+        })
+        .collect())
 }
 
 fn connect(addr: &str) -> Result<RpcClient<TcpStream>, HdfsError> {
