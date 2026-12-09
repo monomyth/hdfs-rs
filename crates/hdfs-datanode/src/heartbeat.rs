@@ -102,20 +102,18 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
         self.ensure_adopted_volume()?;
-        self.register()?;
-        let register_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        info!(
-            namenode = %self.endpoint.rpc_address,
-            register_ms,
-            "datanode registered"
-        );
-        let report_started = Instant::now();
+        // Checksum the volume before register. The NameNode's expiry clock
+        // starts at registration, and the first heartbeat reuses this scan.
         let blocks = if let Some(replicas) = replicas {
-            let pool = self.registration.block_pool_id.clone();
-            let adopted = replicas.adopt_native_pool(&pool);
+            let adopted = replicas.adopt_native_pool(&crate::replica::NativeAdoption {
+                handshake_pool: self.registration.block_pool_id.clone(),
+                cluster_id: self.registration.cluster_id.clone(),
+                namespace_id: self.registration.namespace_id,
+                ctime: self.registration.ctime,
+            });
             if adopted > 0 {
                 info!(
-                    %pool,
+                    pool = %self.registration.block_pool_id,
                     adopted,
                     "adopted native replicas whose sidecars had no block pool"
                 );
@@ -124,6 +122,14 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         } else {
             Vec::new()
         };
+        self.register()?;
+        let register_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        info!(
+            namenode = %self.endpoint.rpc_address,
+            register_ms,
+            "datanode registered"
+        );
+        let report_started = Instant::now();
         let reported = self.blocks_for_report(&blocks);
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
         self.report_id = self.report_id.saturating_add(1);

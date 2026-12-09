@@ -8,6 +8,8 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hdfs_proto::HdfsError;
 
@@ -28,6 +30,8 @@ pub struct BlockStorage {
     checksum: String,
     root: PathBuf,
     layout: Layout,
+    disk: Arc<Mutex<()>>,
+    epoch: Arc<AtomicU64>,
 }
 
 impl BlockStorage {
@@ -40,6 +44,8 @@ impl BlockStorage {
             checksum: checksum.into(),
             root,
             layout: Layout::Native,
+            disk: Arc::new(Mutex::new(())),
+            epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -58,7 +64,21 @@ impl BlockStorage {
             checksum: self.checksum.clone(),
             root,
             layout,
+            disk: self.disk.clone(),
+            epoch: self.epoch.clone(),
         })
+    }
+
+    pub fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.disk.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -129,7 +149,15 @@ impl BlockStorage {
         match &self.layout {
             Layout::Java(volume) => volume.recover_rbw(block_id, new_generation, new_length),
             Layout::Native => {
-                crate::replica::recover_native(&self.root, block_id, new_generation, new_length)
+                let _guard = self.lock_disk();
+                let updated = crate::replica::recover_native(
+                    &self.root,
+                    block_id,
+                    new_generation,
+                    new_length,
+                );
+                self.bump_epoch();
+                updated
             }
         }
     }
