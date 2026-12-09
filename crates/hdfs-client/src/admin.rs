@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, DatanodeReportTypeProto, GetDatanodeReportRequestProto,
     GetDatanodeReportResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
@@ -115,8 +117,135 @@ fn safemode<R: Rpc>(names: &mut Names<'_, R>, mode: SafeMode) -> Result<String, 
 
 fn roll_edits<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
     let response: RollEditsResponseProto = request(names, "rollEdits", &RollEditsRequestProto {})?;
+    if response.new_segment_tx_id == 0 {
+        return Err(HdfsError::Protocol(
+            "rollEdits did not return a segment txid".into(),
+        ));
+    }
     Ok(format!(
         "Successfully rolled edit logs.\nNew segment starts at txid {}\n",
         response.new_segment_tx_id
     ))
+}
+
+/// NameNodes `dfsadmin -rollEdits` may contact.
+///
+/// The nameservice comes from `dfs.nameservices` and
+/// `dfs.ha.namenodes.<ns>`. `fs.defaultFS` selects one when several are
+/// configured. A peer of a different nameservice is not a target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollTarget {
+    pub nameservice: String,
+    pub namenode_id: String,
+    pub address: String,
+}
+
+pub fn roll_edits_targets(
+    fs_default_fs: &str,
+    namenode_rpc_address: &str,
+    extra: &BTreeMap<String, String>,
+) -> Result<Vec<RollTarget>, HdfsError> {
+    let services = extra
+        .get("dfs.nameservices")
+        .map(|value| csv(value))
+        .unwrap_or_default();
+    let named = named_nameservice(fs_default_fs, &services);
+    if services.len() > 1 && named.is_none() {
+        return Err(HdfsError::InvalidArgument(
+            "more than one nameservice is configured; set fs.defaultFS to hdfs://<nameservice>"
+                .into(),
+        ));
+    }
+    let Some(nameservice) = named.or_else(|| services.first().cloned()) else {
+        return single_namenode(fs_default_fs, namenode_rpc_address);
+    };
+    let targets = nameservice_targets(&nameservice, extra);
+    if targets.is_empty() {
+        return Err(HdfsError::InvalidArgument(format!(
+            "no namenode address for {nameservice}"
+        )));
+    }
+    Ok(targets)
+}
+
+fn single_namenode(
+    fs_default_fs: &str,
+    namenode_rpc_address: &str,
+) -> Result<Vec<RollTarget>, HdfsError> {
+    let address = if !namenode_rpc_address.is_empty() {
+        namenode_rpc_address.to_string()
+    } else if let Some(authority) = hdfs_authority(fs_default_fs) {
+        with_port(&authority)
+    } else {
+        return Err(HdfsError::InvalidArgument("no namenode address".into()));
+    };
+    Ok(vec![RollTarget {
+        nameservice: String::new(),
+        namenode_id: String::new(),
+        address,
+    }])
+}
+
+fn nameservice_targets(nameservice: &str, extra: &BTreeMap<String, String>) -> Vec<RollTarget> {
+    let Some(ids) = extra.get(&format!("dfs.ha.namenodes.{nameservice}")) else {
+        return Vec::new();
+    };
+    let mut targets = Vec::new();
+    for id in csv(ids) {
+        let key = format!("dfs.namenode.rpc-address.{nameservice}.{id}");
+        let Some(address) = extra.get(&key).filter(|address| !address.is_empty()) else {
+            continue;
+        };
+        targets.push(RollTarget {
+            nameservice: nameservice.to_string(),
+            namenode_id: id,
+            address: address.clone(),
+        });
+    }
+    targets
+}
+
+fn named_nameservice(fs_default_fs: &str, services: &[String]) -> Option<String> {
+    let authority = hdfs_authority(fs_default_fs)?;
+    if has_port(&authority) {
+        return None;
+    }
+    services
+        .iter()
+        .find(|service| service.as_str() == authority)
+        .cloned()
+}
+
+fn hdfs_authority(fs_default_fs: &str) -> Option<String> {
+    let rest = fs_default_fs.strip_prefix("hdfs://")?;
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority.to_string())
+    }
+}
+
+fn has_port(authority: &str) -> bool {
+    matches!(
+        authority.rsplit_once(':'),
+        Some((_, port)) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+    )
+}
+
+fn with_port(authority: &str) -> String {
+    if has_port(authority) {
+        authority.to_string()
+    } else {
+        format!("{authority}:8020")
+    }
+}
+
+fn csv(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
 }

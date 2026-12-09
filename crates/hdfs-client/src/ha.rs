@@ -154,10 +154,12 @@ mod tests {
             &mut [
                 Peer {
                     id: "nn1".into(),
+                    nameservice: String::new(),
                     rpc: &mut nn1,
                 },
                 Peer {
                     id: "nn2".into(),
+                    nameservice: String::new(),
                     rpc: &mut nn2,
                 },
             ],
@@ -185,10 +187,12 @@ mod tests {
             &mut [
                 Peer {
                     id: "nn1".into(),
+                    nameservice: String::new(),
                     rpc: &mut nn1,
                 },
                 Peer {
                     id: "nn2".into(),
+                    nameservice: String::new(),
                     rpc: &mut nn2,
                 },
             ],

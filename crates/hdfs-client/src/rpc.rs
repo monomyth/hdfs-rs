@@ -3,6 +3,9 @@ use prost::Message;
 
 pub struct Peer<R> {
     pub id: String,
+    /// Empty when this peer is the only NameNode. Otherwise the
+    /// `dfs.nameservices` id it belongs to.
+    pub nameservice: String,
     pub rpc: R,
 }
 
@@ -28,24 +31,37 @@ pub const HA_PROTOCOL_VERSION: u64 = 1;
 
 pub fn call_active<R: Rpc>(
     peers: &mut [Peer<R>],
+    nameservice: &str,
     method: &str,
     request: &[u8],
 ) -> Result<Vec<u8>, HdfsError> {
     if peers.is_empty() {
         return Err(HdfsError::InvalidArgument("no namenode address".into()));
     }
-    let mut standby = None;
+    let mut failover = None;
+    let mut saw_peer = false;
     for peer in peers.iter_mut() {
+        if !serves(peer, nameservice) {
+            continue;
+        }
+        saw_peer = true;
         match peer.rpc.call(method, request) {
             Ok(body) => return Ok(body),
-            Err(err) if is_standby(&err) => standby = Some(err),
+            Err(err) if is_failover(&err) => failover = Some(err),
             Err(err) => return Err(classify(err)),
         }
     }
-    match standby {
+    if !saw_peer {
+        return Err(HdfsError::InvalidArgument("no namenode address".into()));
+    }
+    match failover {
         Some(err) => Err(err),
         None => Err(HdfsError::Protocol("no active namenode".into())),
     }
+}
+
+fn serves<R>(peer: &Peer<R>, nameservice: &str) -> bool {
+    peer.nameservice.is_empty() || nameservice.is_empty() || peer.nameservice == nameservice
 }
 
 pub(crate) struct Resolved {
@@ -66,7 +82,7 @@ where
     let body = if let Some(rpc) = names.direct.as_mut() {
         rpc.call(method, &bytes).map_err(classify)?
     } else {
-        call_active(names.peers, method, &bytes)?
+        call_active(names.peers, names.nameservice, method, &bytes)?
     };
     M::decode(body.as_slice()).map_err(|err| HdfsError::Protocol(err.to_string()))
 }
@@ -172,8 +188,12 @@ fn home_path(user: &str, relative: &str) -> String {
     }
 }
 
-fn is_standby(err: &HdfsError) -> bool {
-    matches!(err, HdfsError::Remote { class, .. } if class.ends_with("StandbyException"))
+fn is_failover(err: &HdfsError) -> bool {
+    matches!(
+        err,
+        HdfsError::Remote { class, .. }
+            if class.ends_with("StandbyException") || class.ends_with("RetriableException")
+    )
 }
 
 fn classify(err: HdfsError) -> HdfsError {
