@@ -235,6 +235,14 @@ fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailu
         }
         .encode_to_vec());
     };
+    if replica.block_pool_id.is_empty() || replica.block_pool_id != recovering.block.b.pool_id {
+        return Ok(InitReplicaRecoveryResponse {
+            replica_found: Some(false),
+            state: None,
+            block: None,
+        }
+        .encode_to_vec());
+    }
     Ok(InitReplicaRecoveryResponse {
         replica_found: Some(true),
         state: Some(match replica.state {
@@ -270,6 +278,14 @@ fn update_recovery(
     }
     let recovery_id = request.recovery_id.unwrap_or(0);
     let new_length = request.new_length.unwrap_or(0);
+    if let Some(replica) = replicas.storage().locate(block.block_id) {
+        if replica.block_pool_id.is_empty() || replica.block_pool_id != block.pool_id {
+            return Err(IpcFailure::application(
+                REPLICA_NOT_FOUND,
+                format!("replica {} is not on this datanode", block.block_id),
+            ));
+        }
+    }
     replicas
         .storage()
         .recover_open_replica(block.block_id, recovery_id, new_length)
@@ -293,6 +309,12 @@ fn replica_length(replicas: &ReplicaSet, block: &ExtendedBlockProto) -> Result<u
             format!("replica {} is not on this datanode", block.block_id),
         ));
     };
+    if replica.block_pool_id.is_empty() || replica.block_pool_id != block.pool_id {
+        return Err(IpcFailure::application(
+            REPLICA_NOT_FOUND,
+            format!("replica {} is not on this datanode", block.block_id),
+        ));
+    }
     if replica.generation < block.generation_stamp {
         return Err(IpcFailure::application(
             "java.io.IOException",
@@ -596,6 +618,132 @@ mod tests {
         assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
         assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
         let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    #[test]
+    fn native_recovery_keeps_the_positive_stamp_and_the_bytes() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-native-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bytes = b"kept-bytes";
+        let pool = "BP-native";
+        std::fs::create_dir_all(dir.join("rbw")).unwrap();
+        std::fs::write(dir.join("rbw").join("15"), bytes).unwrap();
+        crate::replica::write_sidecar(
+            &dir.join("rbw").join("15.chk"),
+            &crate::replica::Sidecar {
+                generation: 1001,
+                kind: crate::checksum::ChecksumKind::Crc32c,
+                bpc: 512,
+                len: bytes.len() as u64,
+                crcs: crate::checksum::checksum_bytes(
+                    crate::checksum::ChecksumKind::Crc32c,
+                    512,
+                    bytes,
+                ),
+                block_pool_id: pool.into(),
+            },
+        )
+        .unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let reported = replicas
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 15)
+            .unwrap();
+        assert_eq!(reported.generation, 1001);
+        assert_eq!(reported.len, bytes.len() as u64);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration("ds-native", pool);
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_connection(sock, &replicas_bg, &ident).unwrap();
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut rpc = RpcClient::handshake(
+            &mut client,
+            "hdfs",
+            [0; 16],
+            "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+            1,
+        )
+        .unwrap();
+        let init = InitReplicaRecoveryResponse::decode(
+            rpc.call(
+                "initReplicaRecovery",
+                &InitReplicaRecoveryRequest {
+                    block: Some(RecoveringBlockProto {
+                        new_gen_stamp: 1005,
+                        block: LocatedBlockProto {
+                            b: ExtendedBlockProto {
+                                pool_id: pool.into(),
+                                block_id: 15,
+                                generation_stamp: 1001,
+                                num_bytes: Some(0),
+                            },
+                            offset: 0,
+                            locs: Vec::new(),
+                            corrupt: false,
+                            block_token: TokenProto {
+                                identifier: Vec::new(),
+                                password: Vec::new(),
+                                kind: String::new(),
+                                service: String::new(),
+                            },
+                            is_cached: Vec::new(),
+                            storage_types: Vec::new(),
+                            storage_i_ds: Vec::new(),
+                            block_indices: None,
+                            block_tokens: Vec::new(),
+                        },
+                        truncate_block: None,
+                        ec_policy: None,
+                        block_indices: None,
+                    }),
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(init.replica_found, Some(true));
+        let found = init.block.unwrap();
+        assert_eq!(found.gen_stamp, 1001);
+        assert_eq!(found.num_bytes, Some(bytes.len() as u64));
+        let updated = UpdateReplicaUnderRecoveryResponse::decode(
+            rpc.call(
+                "updateReplicaUnderRecovery",
+                &UpdateReplicaUnderRecoveryRequest {
+                    block: Some(ExtendedBlockProto {
+                        pool_id: pool.into(),
+                        block_id: 15,
+                        generation_stamp: 1001,
+                        num_bytes: None,
+                    }),
+                    recovery_id: Some(1005),
+                    new_length: Some(bytes.len() as u64),
+                    new_block_id: None,
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(updated.storage_uuid.as_deref(), Some("ds-native"));
+        drop(rpc);
+        drop(client);
+        server.join().unwrap();
+        let replica = replicas.storage().locate(15).unwrap();
+        assert_eq!(replica.generation, 1005);
+        assert_eq!(replica.length, bytes.len() as u64);
+        assert_eq!(fs::read(&replica.data).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

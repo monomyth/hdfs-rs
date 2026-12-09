@@ -67,6 +67,8 @@ pub struct BlockEvent {
     pub generation: u64,
     pub num_bytes: u64,
     pub change: BlockChange,
+    /// Only the nameservice that owns this pool is told about the block.
+    pub block_pool_id: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

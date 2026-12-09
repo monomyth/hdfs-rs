@@ -8,7 +8,7 @@
 //! `blk_<id>` and `blk_<id>_<generation>.meta` instead, and does not rewrite
 //! a block file that was already there.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -183,7 +183,14 @@ fn write_block(
             return Ok(());
         }
     }
-    let opened = match open_replica(replicas, block_id, generation, op.stage, op.min_bytes_rcvd) {
+    let opened = match open_replica(
+        replicas,
+        block_id,
+        generation,
+        op.stage,
+        op.min_bytes_rcvd,
+        &op.header.base_header.block.pool_id,
+    ) {
         Ok(file) => file,
         Err(err) => {
             write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
@@ -198,7 +205,18 @@ fn write_block(
             return Err(err);
         }
     };
-    if let Err(err) = write_rbw_meta(replicas, block_id, generation, kind, bpc, on_disk, &sums) {
+    if let Err(err) = write_rbw_meta(
+        replicas,
+        block_id,
+        &rbw_sidecar(
+            generation,
+            kind,
+            bpc,
+            on_disk,
+            &sums,
+            &op.header.base_header.block.pool_id,
+        ),
+    ) {
         write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
         return Err(err);
     }
@@ -208,6 +226,7 @@ fn write_block(
         generation,
         num_bytes: on_disk,
         change: BlockChange::Receiving,
+        block_pool_id: op.header.base_header.block.pool_id.clone(),
     });
 
     let mut read_half = upstream.try_clone()?;
@@ -248,7 +267,18 @@ fn write_block(
         // hflush acks a packet with syncBlock false. The meta has to cover
         // those bytes before the ack, or a restart has no checksums for them.
         if !heartbeat && (!packet.data.is_empty() || packet.sync_block || packet.last_in_block) {
-            write_rbw_meta(replicas, block_id, generation, kind, bpc, on_disk, &sums)?;
+            write_rbw_meta(
+                replicas,
+                block_id,
+                &rbw_sidecar(
+                    generation,
+                    kind,
+                    bpc,
+                    on_disk,
+                    &sums,
+                    &op.header.base_header.block.pool_id,
+                ),
+            )?;
         }
         let mut replies = vec![Status::Success as i32];
         if let Some(next) = downstream.as_mut() {
@@ -263,6 +293,7 @@ fn write_block(
                 generation,
                 num_bytes: on_disk,
                 change: BlockChange::Received,
+                block_pool_id: op.header.base_header.block.pool_id.clone(),
             });
             metrics.add_bytes_written(on_disk);
         }
@@ -280,6 +311,7 @@ fn open_replica(
     generation: u64,
     stage: i32,
     min_bytes_rcvd: u64,
+    pool: &str,
 ) -> io::Result<(File, u64)> {
     let storage = replicas.storage();
     storage.note_generation(block_id, generation);
@@ -291,7 +323,7 @@ fn open_replica(
     }
     let rbw = io_path(storage.rbw_file(block_id))?;
     if let Some(parent) = rbw.parent() {
-        fs::create_dir_all(parent)?;
+        replica::ensure_real_directory(parent)?;
     }
     let create = stage == STAGE_CREATE;
     let recovery = matches!(
@@ -299,38 +331,35 @@ fn open_replica(
         STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
     );
     if create {
-        if let Some(existing) = storage
-            .current_meta(block_id)
-            .as_deref()
-            .and_then(replica::read_sidecar)
-        {
-            if existing.generation > generation {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "newer replica generation",
-                ));
+        if let Some(meta_path) = storage.current_meta(block_id) {
+            if let Some(existing) = replica::read_sidecar(&meta_path) {
+                if existing.generation > generation {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "newer replica generation",
+                    ));
+                }
+                if native_pool_conflict(&meta_path, &existing, pool) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "replica belongs to another block pool",
+                    ));
+                }
             }
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&rbw)?;
+        let file = replica::open_write_nofollow(&rbw, true, true)?;
         return Ok((file, 0));
     }
-    let source = if rbw.is_file() {
+    let block_path = io_path(storage.block_file(block_id))?;
+    let source = if replica::open_read_nofollow(&rbw).is_ok() {
+        require_native_pool(&io_path(storage.rbw_sidecar(block_id))?, pool)?;
         rbw.clone()
-    } else if io_path(storage.block_file(block_id))?.is_file() {
-        fs::copy(io_path(storage.block_file(block_id))?, &rbw)?;
+    } else if replica::open_read_nofollow(&block_path).is_ok() {
+        require_native_pool(&io_path(storage.sidecar_file(block_id))?, pool)?;
+        copy_regular(&block_path, &rbw)?;
         rbw.clone()
     } else if stage == STAGE_CLOSE {
-        OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&rbw)?;
+        replica::open_write_nofollow(&rbw, true, true)?;
         rbw.clone()
     } else {
         return Err(io::Error::new(
@@ -338,7 +367,7 @@ fn open_replica(
             "replica is not on this datanode",
         ));
     };
-    let file = OpenOptions::new().read(true).write(true).open(&source)?;
+    let file = replica::open_write_nofollow(&source, false, false)?;
     if recovery {
         let existing = storage
             .current_meta(block_id)
@@ -403,7 +432,7 @@ fn checksums_on_disk(
 ) -> io::Result<ChunkChecksum> {
     let mut sums = ChunkChecksum::new(kind, bpc);
     let data = io_path(replicas.storage().rbw_file(block_id))?;
-    let mut file = File::open(data)?;
+    let mut file = replica::open_read_nofollow(&data)?;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
         let n = file.read(&mut buf)?;
@@ -415,34 +444,69 @@ fn checksums_on_disk(
     Ok(sums)
 }
 
-fn write_rbw_meta(
-    replicas: &ReplicaSet,
-    block_id: u64,
+/// Native replicas are not scoped by a directory. A different pool's bytes
+/// stay where they are; this request does not keep or relabel them.
+fn native_pool_conflict(meta_path: &Path, side: &Sidecar, request_pool: &str) -> bool {
+    if meta_path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
+        return false;
+    }
+    side.block_pool_id.is_empty() || side.block_pool_id != request_pool
+}
+
+fn require_native_pool(meta_path: &Path, request_pool: &str) -> io::Result<()> {
+    if meta_path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
+        return Ok(());
+    }
+    let Some(side) = replica::read_sidecar(meta_path) else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "replica belongs to another block pool",
+        ));
+    };
+    if native_pool_conflict(meta_path, &side, request_pool) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "replica belongs to another block pool",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_regular(from: &Path, to: &Path) -> io::Result<u64> {
+    let mut source = replica::open_read_nofollow(from)?;
+    let mut dest = replica::open_write_nofollow(to, true, true)?;
+    io::copy(&mut source, &mut dest)
+}
+
+fn rbw_sidecar(
     generation: u64,
     kind: ChecksumKind,
     bpc: u32,
     len: u64,
     sums: &ChunkChecksum,
-) -> io::Result<()> {
-    let meta = io_path(replicas.storage().rbw_sidecar(block_id))?;
-    replica::write_sidecar(
-        &meta,
-        &Sidecar {
-            generation,
-            kind,
-            bpc,
-            len,
-            crcs: sums.snapshot(),
-        },
-    )?;
+    pool: &str,
+) -> Sidecar {
+    Sidecar {
+        generation,
+        kind,
+        bpc,
+        len,
+        crcs: sums.snapshot(),
+        block_pool_id: pool.to_string(),
+    }
+}
+
+fn write_rbw_meta(replicas: &ReplicaSet, block_id: u64, meta: &Sidecar) -> io::Result<()> {
+    let path = io_path(replicas.storage().rbw_sidecar(block_id))?;
+    replica::write_sidecar(&path, meta)?;
     // A new generation stamp is a new filename. Java refuses a directory
     // that still has the previous `blk_<id>_<stamp>.meta`.
-    if let Some(dir) = meta.parent() {
-        remove_block_metas_in(dir, block_id, &meta);
+    if let Some(dir) = path.parent() {
+        remove_block_metas_in(dir, block_id, &path);
     }
     replicas
         .storage()
-        .retarget_rbw(block_id, meta, generation, len);
+        .retarget_rbw(block_id, path, meta.generation, meta.len);
     Ok(())
 }
 
@@ -474,7 +538,7 @@ fn refresh_replica_checksums(data: &Path, meta: &Path) -> io::Result<()> {
             "replica meta is missing",
         ));
     };
-    let file = File::open(data)?;
+    let file = replica::open_read_nofollow(data)?;
     sidecar.len = file.metadata()?.len();
     sidecar.crcs = checksum_reader(file, sidecar.kind, sidecar.bpc)?;
     replica::write_sidecar(meta, &sidecar)
@@ -497,6 +561,14 @@ fn read_block(
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
         return Ok(());
     };
+    let native = located.meta.extension().and_then(|ext| ext.to_str()) != Some("meta");
+    if native
+        && (located.block_pool_id.is_empty()
+            || located.block_pool_id != op.header.base_header.block.pool_id)
+    {
+        write_response(stream, Status::Error, None, None, Some("block not found"))?;
+        return Ok(());
+    }
     let path = located.data;
     let Some(meta) = replica::read_sidecar(&located.meta) else {
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
@@ -542,7 +614,7 @@ fn read_block(
         chunk_offset,
     };
     write_response(stream, Status::Success, Some(info), None, None)?;
-    let mut file = File::open(&path)?;
+    let mut file = replica::open_read_nofollow(&path)?;
     file.seek(SeekFrom::Start(chunk_offset))?;
     let mut limited = file.take(end.saturating_sub(chunk_offset));
     let mut writer =
@@ -555,10 +627,10 @@ fn read_block(
 }
 
 fn checksums_match(path: &Path, meta: &Sidecar) -> bool {
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = replica::open_read_nofollow(path) else {
         return false;
     };
-    stored_checksums_match(file, meta.kind, meta.bpc, &meta.crcs)
+    stored_checksums_match(file.take(meta.len), meta.kind, meta.bpc, &meta.crcs)
 }
 
 fn connect_downstream(
@@ -2240,6 +2312,45 @@ mod tests {
             storage_id: None,
             target_storage_ids: Vec::new(),
         }
+    }
+
+    #[test]
+    fn append_does_not_keep_another_pools_prefix() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-pool-append-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("rbw")).unwrap();
+        let bytes = b"pool-a-bytes";
+        fs::write(dir.join("rbw").join("4"), bytes).unwrap();
+        crate::replica::write_sidecar(
+            &dir.join("rbw").join("4.chk"),
+            &crate::replica::Sidecar {
+                generation: 10,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: bytes.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                block_pool_id: "BP-a".into(),
+            },
+        )
+        .unwrap();
+        let before = fs::read(dir.join("rbw").join("4.chk")).unwrap();
+        let port = serve_n(&dir, 1);
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let mut op = write_op(4, STAGE_APPEND, 0);
+        op.header.base_header.block.pool_id = "BP-b".into();
+        op.latest_generation_stamp = 11;
+        write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+        assert_ne!(
+            read_response_status(&mut client).unwrap(),
+            Status::Success as i32
+        );
+        assert_eq!(fs::read(dir.join("rbw").join("4")).unwrap(), bytes);
+        assert_eq!(fs::read(dir.join("rbw").join("4.chk")).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

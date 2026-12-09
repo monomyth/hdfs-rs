@@ -357,6 +357,7 @@ fn apply_recovery<C: NamenodeRpc>(
                         generation: updated.generation,
                         num_bytes: updated.length,
                         change: BlockChange::Received,
+                        block_pool_id: updated.block_pool_id.clone(),
                     });
                     if let Err(err) = actor.commit_block_synchronization(
                         &pool,

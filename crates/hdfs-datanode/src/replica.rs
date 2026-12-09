@@ -1,23 +1,37 @@
 //! Finalized replicas and the per-NameNode incremental-report queue.
 //!
-//! On the phase-1 layout a block is reported after it is renamed from `rbw/`
-//! into `blocks/`. An adopted Java volume reports the `blk_*` files it found,
-//! including `rbw`, and does not delete those files. Each actor keeps its own
-//! queue until `blockReceivedAndDeleted` succeeds.
+//! A block is reported as finalized after it is renamed from `rbw/` into
+//! `blocks/`. Replicas already in `rbw/` stay on disk across a restart.
+//! The report, visible length, and recovery all use the same checked record:
+//! the highest valid generation, then the longest prefix whose checksums
+//! match the bytes still in the data file. A native replica is advertised
+//! only when its sidecar names a block pool. Startup does not delete block
+//! bytes. The only startup rename is an interrupted native finalize, moving
+//! a regular `rbw/<id>.chk` next to `blocks/<id>` when that checksum matches
+//! and `blocks/<id>.chk` is absent. Each actor keeps its own queue until
+//! `blockReceivedAndDeleted` succeeds.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use std::os::unix::fs::MetadataExt;
 
-use crate::checksum::ChecksumKind;
-use crate::java_layout::{self, MetaHeader, ReplicaState, META_VERSION};
+use hdfs_proto::HdfsError;
+use rustix::fs::{open, openat, Mode, OFlags};
+
+use crate::checksum::{self, ChecksumKind};
+use crate::java_layout::{self, MetaHeader, ReplicaState, StoredReplica, META_VERSION};
 use crate::messages::{BlockChange, BlockEvent, ReportedBlock};
 use crate::storage::BlockStorage;
+
+/// A native sidecar larger than this is not read. 8 MiB covers a 512 MiB
+/// block at the default 512-byte chunk, and it stays far under the 483 MiB
+/// boards this process runs on.
+const MAX_NATIVE_SIDECAR: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct ReplicaSet {
@@ -35,9 +49,9 @@ impl ReplicaSet {
     pub fn new(storage: BlockStorage) -> Self {
         if !storage.is_java() {
             let root = storage.root();
-            let _ = fs::remove_dir_all(root.join("rbw"));
-            let _ = fs::create_dir_all(root.join("blocks"));
-            let _ = fs::create_dir_all(root.join("rbw"));
+            // A symlink is left in place and is not followed.
+            let _ = ensure_real_directory(&root.join("blocks"));
+            let _ = ensure_real_directory(&root.join("rbw"));
         }
         Self {
             storage,
@@ -65,14 +79,10 @@ impl ReplicaSet {
         self.report(false)
     }
 
-    /// Finalized replicas plus Java `rbw` replicas. Phase-1 storage has no
-    /// `rbw` left at startup, so this matches [`Self::finalized`] there.
+    /// Finalized replicas plus `rbw` replicas still on disk. Startup loads
+    /// both and does not delete `rbw`.
     pub fn block_report(&self) -> Vec<ReportedBlock> {
-        if self.storage.is_java() {
-            self.report(true)
-        } else {
-            self.finalized()
-        }
+        self.report(true)
     }
 
     fn report(&self, include_rbw: bool) -> Vec<ReportedBlock> {
@@ -97,37 +107,18 @@ impl ReplicaSet {
                 })
                 .collect();
         }
-        let dir = self.storage.root().join("blocks");
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.ends_with(".chk") {
-                continue;
-            }
-            let Ok(id) = name.parse::<u64>() else {
-                continue;
-            };
-            if id == 0 {
-                continue;
-            }
-            let Ok(sidecar) = self.storage.sidecar_file(id) else {
-                continue;
-            };
-            if let Some(meta) = read_sidecar(&sidecar) {
-                out.push(ReportedBlock {
-                    block_id: id,
-                    len: meta.len,
-                    generation: meta.generation,
-                    state: ReplicaState::Finalized as u64,
-                    block_pool_id: String::new(),
-                });
-            }
-        }
-        out
+        list_native(&self.storage.root())
+            .into_iter()
+            .filter(|replica| include_rbw || replica.state == ReplicaState::Finalized)
+            .filter(|replica| !replica.block_pool_id.is_empty())
+            .map(|replica| ReportedBlock {
+                block_id: replica.block_id,
+                len: replica.length,
+                generation: replica.generation,
+                state: replica.state as u64,
+                block_pool_id: replica.block_pool_id,
+            })
+            .collect()
     }
 
     /// Bytes actually allocated, not the sparse logical size.
@@ -207,6 +198,10 @@ impl ReplicaSet {
                 generation: meta.as_ref().map(|item| item.generation).unwrap_or(0),
                 num_bytes: meta.as_ref().map(|item| item.len).unwrap_or(0),
                 change: BlockChange::Deleted,
+                block_pool_id: meta
+                    .as_ref()
+                    .map(|item| item.block_pool_id.clone())
+                    .unwrap_or_default(),
             });
         }
         existed
@@ -224,6 +219,8 @@ pub struct Sidecar {
     pub bpc: u32,
     pub len: u64,
     pub crcs: Vec<u8>,
+    /// Empty when the file was written before a pool was recorded.
+    pub block_pool_id: String,
 }
 
 pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
@@ -234,11 +231,12 @@ pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = format!(
-        "gen={}\nchecksum={}\nbpc={}\nlen={}\ncrcs={}\n",
+        "gen={}\nchecksum={}\nbpc={}\nlen={}\npool={}\ncrcs={}\n",
         meta.generation,
         checksum_name(meta.kind),
         meta.bpc,
         meta.len,
+        meta.block_pool_id,
         hex_encode(&meta.crcs),
     );
     let tmp = path.with_extension("chk.tmp");
@@ -250,35 +248,86 @@ pub fn read_sidecar(path: &Path) -> Option<Sidecar> {
     if path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
         return read_meta_sidecar(path);
     }
-    let text = fs::read_to_string(path).ok()?;
-    let mut generation = 0u64;
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.file_type().is_file() || info.len() > MAX_NATIVE_SIDECAR {
+        return None;
+    }
+    let file = open_read_nofollow(path).ok()?;
+    let mut reader = io::BufReader::new(file);
+    let mut consumed = 0u64;
+    let mut generation = None;
     let mut kind = ChecksumKind::Crc32c;
     let mut bpc = 512u32;
-    let mut len = 0u64;
+    let mut len = None;
+    let mut block_pool_id = String::new();
+    let mut saw_crcs = false;
     let mut crcs = Vec::new();
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("gen=") {
-            generation = rest.trim().parse().ok()?;
-        } else if let Some(rest) = line.strip_prefix("checksum=") {
-            kind = match rest.trim() {
-                "CRC32" => ChecksumKind::Crc32,
-                "NULL" => ChecksumKind::Null,
-                _ => ChecksumKind::Crc32c,
-            };
-        } else if let Some(rest) = line.strip_prefix("bpc=") {
-            bpc = rest.trim().parse().unwrap_or(512).max(1);
-        } else if let Some(rest) = line.strip_prefix("len=") {
-            len = rest.trim().parse().ok()?;
-        } else if let Some(rest) = line.strip_prefix("crcs=") {
-            crcs = hex_decode(rest.trim());
+    loop {
+        let field = read_field(&mut reader, &mut consumed).ok()?;
+        let Some(field) = field else {
+            break;
+        };
+        match field {
+            Field::Crcs => {
+                let data_len = len?;
+                let expected = checksum_octets(kind, bpc, data_len)?;
+                let hex_len = expected.saturating_mul(2);
+                if info.len().saturating_sub(consumed)
+                    > u64::try_from(hex_len).unwrap_or(u64::MAX) + 2
+                {
+                    return None;
+                }
+                let mut hex = vec![0u8; hex_len];
+                if hex_len > 0 {
+                    reader.read_exact(&mut hex).ok()?;
+                }
+                let mut newline = [0u8; 1];
+                let n = reader.read(&mut newline).ok()?;
+                if n == 1 && newline[0] == b'\r' {
+                    let _ = reader.read(&mut newline).ok()?;
+                } else if n == 1 && newline[0] != b'\n' {
+                    return None;
+                }
+                let text = std::str::from_utf8(&hex).ok()?;
+                crcs = hex_decode(text);
+                if crcs.len() != expected {
+                    return None;
+                }
+                saw_crcs = true;
+                break;
+            }
+            Field::Line(line) => {
+                if let Some(rest) = line.strip_prefix("gen=") {
+                    generation = Some(rest.trim().parse().ok()?);
+                } else if let Some(rest) = line.strip_prefix("checksum=") {
+                    kind = match rest.trim() {
+                        "CRC32" => ChecksumKind::Crc32,
+                        "NULL" => ChecksumKind::Null,
+                        _ => ChecksumKind::Crc32c,
+                    };
+                } else if let Some(rest) = line.strip_prefix("bpc=") {
+                    bpc = rest.trim().parse().unwrap_or(512).max(1);
+                } else if let Some(rest) = line.strip_prefix("len=") {
+                    len = Some(rest.trim().parse().ok()?);
+                } else if let Some(rest) = line.strip_prefix("pool=") {
+                    block_pool_id = rest.trim().to_string();
+                }
+            }
+        }
+    }
+    if !saw_crcs {
+        let data_len = len?;
+        if checksum_octets(kind, bpc, data_len)? != 0 {
+            return None;
         }
     }
     Some(Sidecar {
-        generation,
+        generation: generation?,
         kind,
         bpc,
-        len,
+        len: len?,
         crcs,
+        block_pool_id,
     })
 }
 
@@ -303,19 +352,28 @@ fn write_meta_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
 }
 
 fn read_meta_sidecar(path: &Path) -> Option<Sidecar> {
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.file_type().is_file() || info.len() > MAX_NATIVE_SIDECAR {
+        return None;
+    }
     let header = java_layout::read_meta(path).ok()?;
     let generation = path
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(java_layout::generation_from_meta_name)?;
     let data = data_path_for_meta(path, generation)?;
-    let len = fs::metadata(data).map(|meta| meta.len()).unwrap_or(0);
+    let len = fs::symlink_metadata(data)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     Some(Sidecar {
         generation,
         kind: header.kind,
         bpc: header.bytes_per_checksum,
         len,
         crcs: header.crcs,
+        block_pool_id: pool_from_path(path),
     })
 }
 
@@ -365,5 +423,799 @@ fn hex_val(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+fn checksum_octets(kind: ChecksumKind, bpc: u32, data_len: u64) -> Option<usize> {
+    if kind == ChecksumKind::Null || data_len == 0 {
+        return Some(0);
+    }
+    if bpc == 0 {
+        return None;
+    }
+    let chunks = data_len.div_ceil(u64::from(bpc));
+    let bytes = chunks.checked_mul(kind.width() as u64)?;
+    if bytes > MAX_NATIVE_SIDECAR {
+        return None;
+    }
+    usize::try_from(bytes).ok()
+}
+
+enum Field {
+    Line(String),
+    Crcs,
+}
+
+/// Header lines are capped at 256 bytes. A `crcs=` field stops at that
+/// prefix so the caller can read only the checksum octets `len` accounts for.
+fn read_field(reader: &mut impl Read, consumed: &mut u64) -> io::Result<Option<Field>> {
+    let mut out = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        let n = reader.read(&mut byte)?;
+        if n == 0 {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        *consumed = consumed.saturating_add(1);
+        if byte[0] == b'\n' {
+            break;
+        }
+        if byte[0] == b'\r' {
+            continue;
+        }
+        out.push(byte[0]);
+        if out == b"crcs=" {
+            return Ok(Some(Field::Crcs));
+        }
+        if out.len() > 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "sidecar line is too long",
+            ));
+        }
+    }
+    Ok(Some(Field::Line(
+        String::from_utf8_lossy(&out).into_owned(),
+    )))
+}
+
+fn pool_from_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| component.as_os_str().to_str())
+        .find(|name| name.starts_with("BP-"))
+        .unwrap_or("")
+        .to_string()
+}
+
+pub fn open_read_nofollow(path: &Path) -> io::Result<File> {
+    open_nofollow(path, OFlags::RDONLY, false)
+}
+
+pub fn open_write_nofollow(path: &Path, create: bool, truncate: bool) -> io::Result<File> {
+    let mut flags = OFlags::RDWR;
+    if create {
+        flags |= OFlags::CREATE;
+    }
+    if truncate {
+        flags |= OFlags::TRUNC;
+    }
+    open_nofollow(path, flags, create)
+}
+
+fn open_nofollow(path: &Path, flags: OFlags, create: bool) -> io::Result<File> {
+    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    let Some(parent) = parent else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replica path has no directory",
+        ));
+    };
+    let Some(name) = path.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "replica path has no file name",
+        ));
+    };
+    let dir = open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mode = if create {
+        Mode::from_raw_mode(0o644)
+    } else {
+        Mode::empty()
+    };
+    let file = openat(&dir, name, flags | OFlags::NOFOLLOW, mode).map_err(io::Error::from)?;
+    Ok(File::from(file))
+}
+
+pub fn ensure_real_directory(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "refusing to follow a non-directory",
+        )),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => fs::create_dir_all(path),
+        Err(err) => Err(err),
+    }
+}
+
+fn is_regular(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn regular_len(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_file().then_some(meta.len())
+}
+
+/// Checked native replicas. One record per block id: the highest generation
+/// whose checksums match, then the longest such prefix. Files are not deleted.
+pub fn list_native(root: &Path) -> Vec<StoredReplica> {
+    let mut ids = BTreeSet::new();
+    collect_ids(&root.join("blocks"), &mut ids);
+    collect_ids(&root.join("rbw"), &mut ids);
+    ids.into_iter()
+        .filter_map(|id| load_native(root, id))
+        .collect()
+}
+
+pub fn locate_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
+    load_native(root, block_id)
+}
+
+pub fn recover_native(
+    root: &Path,
+    block_id: u64,
+    new_generation: u64,
+    new_length: u64,
+) -> Result<StoredReplica, HdfsError> {
+    let Some(record) = load_native(root, block_id) else {
+        return Err(HdfsError::Protocol(format!(
+            "replica {block_id} is not on this datanode"
+        )));
+    };
+    if record.block_pool_id.is_empty() {
+        return Err(HdfsError::Protocol(format!(
+            "replica {block_id} has no block pool and is not recoverable"
+        )));
+    }
+    if new_generation < record.generation {
+        return Err(HdfsError::Protocol(format!(
+            "recovery stamp {new_generation} is older than {}",
+            record.generation
+        )));
+    }
+    if new_length > record.length {
+        return Err(HdfsError::Protocol(format!(
+            "recovery length {new_length} is past the {} bytes on disk",
+            record.length
+        )));
+    }
+    if record.state == ReplicaState::Finalized && new_length != record.length {
+        return Err(HdfsError::Protocol(format!(
+            "refusing to rewrite finalized block {block_id}"
+        )));
+    }
+    if new_length < record.length {
+        shrink_replica(&record, new_length, new_generation)?;
+    } else if new_generation != record.generation {
+        restamp_replica(&record, new_generation)?;
+    }
+    if record.state == ReplicaState::Rbw {
+        promote_native(root, block_id)?;
+    }
+    load_native(root, block_id)
+        .ok_or_else(|| HdfsError::Protocol(format!("recovered replica {block_id} is missing")))
+}
+
+fn collect_ids(dir: &Path, ids: &mut BTreeSet<u64>) {
+    if !is_real_dir(dir) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let stem = name.strip_suffix(".chk").unwrap_or(&name);
+        if let Ok(id) = stem.parse::<u64>() {
+            if id != 0 {
+                ids.insert(id);
+            }
+        }
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn load_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
+    finish_split_finalize(root, block_id);
+    let mut found = Vec::new();
+    consider_pair(
+        root,
+        block_id,
+        &root.join("blocks").join(block_id.to_string()),
+        &root.join("blocks").join(format!("{block_id}.chk")),
+        ReplicaState::Finalized,
+        &mut found,
+    );
+    consider_pair(
+        root,
+        block_id,
+        &root.join("rbw").join(block_id.to_string()),
+        &root.join("rbw").join(format!("{block_id}.chk")),
+        ReplicaState::Rbw,
+        &mut found,
+    );
+    // Append finalize renames the data first. The new checksum can still be
+    // in rbw while the previous checksum is still in blocks.
+    let rbw_data = root.join("rbw").join(block_id.to_string());
+    let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
+    if !is_regular(&rbw_data) && is_regular(&rbw_meta) {
+        consider_pair(
+            root,
+            block_id,
+            &root.join("blocks").join(block_id.to_string()),
+            &rbw_meta,
+            ReplicaState::Finalized,
+            &mut found,
+        );
+    }
+    found.into_iter().max_by_key(|replica| {
+        (
+            replica.generation,
+            replica.length,
+            matches!(replica.state, ReplicaState::Finalized),
+        )
+    })
+}
+
+fn consider_pair(
+    _root: &Path,
+    block_id: u64,
+    data: &Path,
+    meta: &Path,
+    state: ReplicaState,
+    found: &mut Vec<StoredReplica>,
+) {
+    if !is_regular(data) || !is_regular(meta) {
+        return;
+    }
+    let Some(mut side) = read_sidecar(meta) else {
+        return;
+    };
+    let Some(file_len) = regular_len(data) else {
+        return;
+    };
+    let claimed = file_len.min(side.len);
+    let Some(verified) = matching_prefix(data, &side, claimed) else {
+        return;
+    };
+    if verified < side.len {
+        let Some(octets) = checksum_octets(side.kind, side.bpc, verified) else {
+            return;
+        };
+        side.len = verified;
+        side.crcs.truncate(octets);
+        if write_sidecar(meta, &side).is_err() {
+            return;
+        }
+    }
+    found.push(StoredReplica {
+        block_id,
+        generation: side.generation,
+        length: verified,
+        state,
+        block_pool_id: side.block_pool_id,
+        data: data.to_path_buf(),
+        meta: meta.to_path_buf(),
+    });
+}
+
+fn matching_prefix(path: &Path, side: &Sidecar, limit: u64) -> Option<u64> {
+    if side.kind == ChecksumKind::Null {
+        return side.crcs.is_empty().then_some(limit.min(side.len));
+    }
+    if limit == 0 {
+        return Some(0);
+    }
+    let bpc = usize::try_from(side.bpc.max(1)).unwrap_or(usize::MAX);
+    let file = open_read_nofollow(path).ok()?;
+    let mut limited = file.take(limit);
+    let mut buf = vec![0u8; bpc];
+    let mut matched = 0u64;
+    let mut crc_at = 0usize;
+    loop {
+        let n = read_up_to(&mut limited, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let got = checksum::checksum_bytes(side.kind, side.bpc, &buf[..n]);
+        let end = crc_at.saturating_add(got.len());
+        if side.crcs.get(crc_at..end) != Some(got.as_slice()) {
+            break;
+        }
+        matched = matched.saturating_add(u64::try_from(n).unwrap_or(0));
+        crc_at = end;
+        if n < buf.len() {
+            break;
+        }
+    }
+    (matched > 0).then_some(matched)
+}
+
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(filled)
+}
+
+/// Data already renamed into `blocks/` and the checksum still in `rbw/`.
+///
+/// An append replaces `blocks/<id>` before `blocks/<id>.chk`. The previous
+/// checksum is still there, and the generation that matches the new bytes is
+/// `rbw/<id>.chk`. That checksum is moved only when it fully matches the
+/// data and is newer than the checksum it would replace.
+fn finish_split_finalize(root: &Path, block_id: u64) {
+    let data = root.join("blocks").join(block_id.to_string());
+    let final_meta = root.join("blocks").join(format!("{block_id}.chk"));
+    let rbw_data = root.join("rbw").join(block_id.to_string());
+    let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
+    if !is_regular(&data) || is_regular(&rbw_data) || !is_regular(&rbw_meta) {
+        return;
+    }
+    let Some(side) = read_sidecar(&rbw_meta) else {
+        return;
+    };
+    let Some(file_len) = regular_len(&data) else {
+        return;
+    };
+    if file_len < side.len || matching_prefix(&data, &side, side.len) != Some(side.len) {
+        return;
+    }
+    if is_regular(&final_meta) {
+        if let Some(old) = read_sidecar(&final_meta) {
+            if old.generation >= side.generation {
+                return;
+            }
+        }
+    }
+    let _ = fs::rename(&rbw_meta, &final_meta);
+}
+
+fn shrink_replica(
+    record: &StoredReplica,
+    new_length: u64,
+    new_generation: u64,
+) -> Result<(), HdfsError> {
+    let side = read_sidecar(&record.meta).ok_or_else(|| {
+        HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
+    })?;
+    let file = open_write_nofollow(&record.data, false, false)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    file.set_len(new_length)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    file.sync_all()
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    let reread = open_read_nofollow(&record.data)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    let crcs = checksum::checksum_reader(reread, side.kind, side.bpc)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    write_sidecar(
+        &record.meta,
+        &Sidecar {
+            generation: new_generation,
+            kind: side.kind,
+            bpc: side.bpc,
+            len: new_length,
+            crcs,
+            block_pool_id: side.block_pool_id,
+        },
+    )
+    .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.meta.display())))?;
+    Ok(())
+}
+
+fn restamp_replica(record: &StoredReplica, new_generation: u64) -> Result<(), HdfsError> {
+    let mut side = read_sidecar(&record.meta).ok_or_else(|| {
+        HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
+    })?;
+    side.generation = new_generation;
+    side.len = record.length;
+    let octets = checksum_octets(side.kind, side.bpc, record.length).ok_or_else(|| {
+        HdfsError::Protocol(format!(
+            "replica {} checksums do not match its length",
+            record.block_id
+        ))
+    })?;
+    side.crcs.truncate(octets);
+    write_sidecar(&record.meta, &side)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.meta.display())))?;
+    Ok(())
+}
+
+fn promote_native(root: &Path, block_id: u64) -> Result<(), HdfsError> {
+    ensure_real_directory(&root.join("blocks")).map_err(|err| {
+        HdfsError::Protocol(format!(
+            "cannot create {}: {err}",
+            root.join("blocks").display()
+        ))
+    })?;
+    let data_src = root.join("rbw").join(block_id.to_string());
+    let meta_src = root.join("rbw").join(format!("{block_id}.chk"));
+    let data_dst = root.join("blocks").join(block_id.to_string());
+    let meta_dst = root.join("blocks").join(format!("{block_id}.chk"));
+    if is_regular(&data_src) {
+        fs::rename(&data_src, &data_dst).map_err(|err| {
+            HdfsError::Protocol(format!(
+                "cannot move {} to {}: {err}",
+                data_src.display(),
+                data_dst.display()
+            ))
+        })?;
+    }
+    if is_regular(&meta_src) {
+        if let Err(err) = fs::rename(&meta_src, &meta_dst) {
+            if is_regular(&data_dst) && !is_regular(&data_src) {
+                let _ = fs::rename(&data_dst, &data_src);
+            }
+            return Err(HdfsError::Protocol(format!(
+                "cannot move {} to {}: {err}",
+                meta_src.display(),
+                meta_dst.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{write_sidecar, ReplicaSet, Sidecar};
+    use crate::checksum::{checksum_bytes, ChecksumKind};
+    use crate::java_layout::ReplicaState;
+    use crate::storage::BlockStorage;
+
+    /// Same startup `runtime::serve` uses: prepare the data directory, then
+    /// build the replica set that the block report is taken from.
+    fn start_datanode(dir: &std::path::Path) -> ReplicaSet {
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        ReplicaSet::new(storage)
+    }
+
+    fn write_native(
+        dir: &std::path::Path,
+        folder: &str,
+        id: u64,
+        generation: u64,
+        bytes: &[u8],
+        pool: &str,
+    ) {
+        let data = dir.join(folder).join(id.to_string());
+        fs_create(&data, bytes);
+        write_sidecar(
+            &dir.join(folder).join(format!("{id}.chk")),
+            &Sidecar {
+                generation,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: bytes.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                block_pool_id: pool.to_string(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn fs_create(path: &std::path::Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn file_bytes(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            out.insert(rel, std::fs::read(&path).unwrap());
+        }
+    }
+
+    #[test]
+    fn rbw_replicas_survive_datanode_restart() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-rbw-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let replicas = [
+            (11u64, 1001u64, &b"rbw-alpha"[..]),
+            (12, 1002, &b"rbw-bravo-bytes"[..]),
+            (13, 1003, &b"rbw-charlie"[..]),
+        ];
+        for (id, generation, bytes) in replicas {
+            write_native(&dir, "rbw", id, generation, bytes, "BP-native");
+        }
+        write_native(&dir, "blocks", 21, 2001, b"finalized-keep", "BP-native");
+        write_native(&dir, "rbw", 31, 3001, b"unscoped", "");
+        fs_create(&dir.join("rbw").join("not-a-block"), b"leave-this");
+        let before = file_bytes(&dir);
+
+        let first = start_datanode(&dir);
+        assert_reported(&first, &replicas);
+        assert_eq!(file_bytes(&dir), before);
+        drop(first);
+
+        let second = start_datanode(&dir);
+        assert_reported(&second, &replicas);
+        assert_eq!(file_bytes(&dir), before);
+        drop(second);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_reported(replicas: &ReplicaSet, rbw: &[(u64, u64, &[u8])]) {
+        let report = replicas.block_report();
+        assert_eq!(report.len(), rbw.len() + 1);
+        for (id, generation, bytes) in rbw {
+            let found = report.iter().find(|block| block.block_id == *id).unwrap();
+            assert_eq!(found.len, bytes.len() as u64);
+            assert_eq!(found.generation, *generation);
+            assert_eq!(found.state, ReplicaState::Rbw as u64);
+            let data = replicas.storage().rbw_file(*id).unwrap();
+            assert_eq!(std::fs::read(&data).unwrap(), *bytes);
+            assert!(replicas.storage().rbw_sidecar(*id).unwrap().is_file());
+        }
+        let finalized = report.iter().find(|block| block.block_id == 21).unwrap();
+        assert_eq!(finalized.len, b"finalized-keep".len() as u64);
+        assert_eq!(finalized.generation, 2001);
+        assert_eq!(finalized.state, ReplicaState::Finalized as u64);
+        assert_eq!(
+            std::fs::read(replicas.storage().block_file(21).unwrap()).unwrap(),
+            b"finalized-keep"
+        );
+        assert!(report.iter().all(|block| block.block_id != 31));
+        assert_eq!(
+            std::fs::read(replicas.storage().rbw_file(31).unwrap()).unwrap(),
+            b"unscoped"
+        );
+        let located = replicas.storage().locate(11).unwrap();
+        assert_eq!(located.generation, 1001);
+        assert_eq!(located.block_pool_id, "BP-native");
+    }
+
+    #[test]
+    fn newer_rbw_is_reported_ahead_of_an_older_finalized_copy() {
+        let dir = scratch("newer-rbw");
+        write_native(&dir, "blocks", 7, 100, b"old-final", "BP-native");
+        write_native(&dir, "rbw", 7, 101, b"new-append", "BP-native");
+        let before_final = std::fs::read(dir.join("blocks").join("7")).unwrap();
+        let before_rbw = std::fs::read(dir.join("rbw").join("7")).unwrap();
+        let started = start_datanode(&dir);
+        let report = started.block_report();
+        let found = report.iter().find(|block| block.block_id == 7).unwrap();
+        assert_eq!(found.generation, 101);
+        assert_eq!(found.len, b"new-append".len() as u64);
+        assert_eq!(found.state, ReplicaState::Rbw as u64);
+        assert_eq!(report.iter().filter(|block| block.block_id == 7).count(), 1);
+        let located = started.storage().locate(7).unwrap();
+        assert_eq!(located.generation, 101);
+        assert_eq!(std::fs::read(&located.data).unwrap(), b"new-append");
+        assert_eq!(
+            std::fs::read(dir.join("blocks").join("7")).unwrap(),
+            before_final
+        );
+        assert_eq!(
+            std::fs::read(dir.join("rbw").join("7")).unwrap(),
+            before_rbw
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shortened_data_file_is_not_advertised_past_its_bytes() {
+        let dir = scratch("short-file");
+        let bytes = vec![0x5au8; 8192];
+        write_native(&dir, "rbw", 8, 50, &bytes, "BP-native");
+        let data = dir.join("rbw").join("8");
+        let file = std::fs::OpenOptions::new().write(true).open(&data).unwrap();
+        file.set_len(4096).unwrap();
+        let started = start_datanode(&dir);
+        let found = started
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 8)
+            .unwrap();
+        assert_eq!(found.len, 4096);
+        assert_eq!(found.generation, 50);
+        let located = started.storage().locate(8).unwrap();
+        assert_eq!(located.length, 4096);
+        assert_eq!(std::fs::metadata(&data).unwrap().len(), 4096);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_finalize_is_still_reported() {
+        let dir = scratch("split-finalize");
+        let bytes = b"complete-block";
+        std::fs::create_dir_all(dir.join("blocks")).unwrap();
+        std::fs::create_dir_all(dir.join("rbw")).unwrap();
+        std::fs::write(dir.join("blocks").join("42"), bytes).unwrap();
+        write_sidecar(
+            &dir.join("rbw").join("42.chk"),
+            &Sidecar {
+                generation: 77,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: bytes.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                block_pool_id: "BP-native".into(),
+            },
+        )
+        .unwrap();
+        let started = start_datanode(&dir);
+        let found = started
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 42)
+            .unwrap();
+        assert_eq!(found.generation, 77);
+        assert_eq!(found.len, bytes.len() as u64);
+        assert_eq!(std::fs::read(dir.join("blocks").join("42")).unwrap(), bytes);
+        let located = started.storage().locate(42).unwrap();
+        assert_eq!(located.generation, 77);
+        assert!(located.meta.ends_with("42.chk"));
+        assert_eq!(std::fs::read(&located.data).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_append_finalize_keeps_the_newer_generation() {
+        let dir = scratch("append-split");
+        let old = b"old-finalized";
+        let newer = b"generation-101-appended";
+        write_native(&dir, "blocks", 42, 100, old, "BP-native");
+        std::fs::write(dir.join("blocks").join("42"), newer).unwrap();
+        write_sidecar(
+            &dir.join("rbw").join("42.chk"),
+            &Sidecar {
+                generation: 101,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: newer.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, newer),
+                block_pool_id: "BP-native".into(),
+            },
+        )
+        .unwrap();
+        let started = start_datanode(&dir);
+        let found = started
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 42)
+            .unwrap();
+        assert_eq!(found.generation, 101);
+        assert_eq!(found.len, newer.len() as u64);
+        assert_eq!(std::fs::read(dir.join("blocks").join("42")).unwrap(), newer);
+        let located = started.storage().locate(42).unwrap();
+        assert_eq!(located.generation, 101);
+        assert_eq!(located.length, newer.len() as u64);
+        assert_eq!(super::read_sidecar(&located.meta).unwrap().generation, 101);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_numeric_rbw_symlink_is_not_opened() {
+        let dir = scratch("symlink");
+        let target = dir.join("java-block");
+        std::fs::write(&target, b"java-bytes-must-stay").unwrap();
+        std::fs::create_dir_all(dir.join("rbw")).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("rbw").join("4")).unwrap();
+        let started = start_datanode(&dir);
+        assert!(started
+            .block_report()
+            .iter()
+            .all(|block| block.block_id != 4));
+        let opened = super::open_write_nofollow(&dir.join("rbw").join("4"), true, true);
+        assert!(opened.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"java-bytes-must-stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_sidecar_is_not_loaded() {
+        let dir = scratch("huge-sidecar");
+        std::fs::create_dir_all(dir.join("rbw")).unwrap();
+        std::fs::write(dir.join("rbw").join("9"), b"tiny").unwrap();
+        let meta = dir.join("rbw").join("9.chk");
+        std::fs::write(
+            &meta,
+            b"gen=1\nchecksum=CRC32C\nbpc=512\nlen=4\npool=BP-native\ncrcs=\n",
+        )
+        .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&meta).unwrap();
+        file.set_len(super::MAX_NATIVE_SIDECAR + 1).unwrap();
+        let started = start_datanode(&dir);
+        assert!(started
+            .block_report()
+            .iter()
+            .all(|block| block.block_id != 9));
+        assert!(super::read_sidecar(&meta).is_none());
+        assert_eq!(std::fs::read(dir.join("rbw").join("9")).unwrap(), b"tiny");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_reports_the_same_positive_stamp_it_serves() {
+        let dir = scratch("recover");
+        let bytes = b"kept-bytes";
+        write_native(&dir, "rbw", 15, 1001, bytes, "BP-native");
+        let started = start_datanode(&dir);
+        let reported = started
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 15)
+            .unwrap();
+        assert_eq!(reported.generation, 1001);
+        assert_eq!(reported.len, bytes.len() as u64);
+        let located = started.storage().locate(15).unwrap();
+        assert_eq!(located.generation, reported.generation);
+        assert_eq!(located.length, reported.len);
+        let recovered = started
+            .storage()
+            .recover_open_replica(15, 1005, bytes.len() as u64)
+            .unwrap();
+        assert_eq!(recovered.generation, 1005);
+        assert_eq!(recovered.length, bytes.len() as u64);
+        assert_eq!(recovered.state, ReplicaState::Finalized);
+        assert_eq!(std::fs::read(&recovered.data).unwrap(), bytes);
+        let again = started.storage().locate(15).unwrap();
+        assert_eq!(again.generation, 1005);
+        assert_eq!(again.length, bytes.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-rbw-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }
