@@ -815,6 +815,261 @@ fn proto_type(kind: ChecksumKind) -> i32 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferNode {
+    pub ip: String,
+    pub host: String,
+    pub uuid: String,
+    pub xfer_port: u32,
+    pub info_port: u32,
+    pub ipc_port: u32,
+}
+
+pub fn client_write_block(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    bytes_per_checksum: u32,
+    nodes: &[TransferNode],
+    data: &[u8],
+) -> Result<(), HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    if bytes_per_checksum == 0 {
+        return Err(HdfsError::InvalidArgument(
+            "bytes per checksum must be non-zero".into(),
+        ));
+    }
+    let num_bytes = u64::try_from(data.len())
+        .map_err(|_| HdfsError::Protocol("write length does not fit u64".into()))?;
+    let op = write_request(
+        client_name,
+        pool_id,
+        block_id,
+        generation,
+        num_bytes,
+        bytes_per_checksum,
+        nodes,
+    );
+    let mut stream = connect_transfer(&nodes[0])?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_WRITE_BLOCK]).map_err(transfer_io)?;
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let status = read_response_status(&mut stream).map_err(transfer_io)?;
+    if status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "write block {block_id} status {status}"
+        )));
+    }
+    let mut acks = stream.try_clone().map_err(transfer_io)?;
+    let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
+        .map_err(transfer_io)?;
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
+        writer
+            .write_from(&mut io::Cursor::new(&data[offset..end]))
+            .map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        offset = end;
+    }
+    writer.finish(false).map_err(transfer_io)?;
+    expect_success(&mut acks, block_id)
+}
+
+fn expect_success(stream: &mut impl Read, block_id: u64) -> Result<(), HdfsError> {
+    let ack = read_ack(stream).map_err(transfer_io)?;
+    if ack.reply.is_empty()
+        || ack
+            .reply
+            .iter()
+            .any(|status| *status != Status::Success as i32)
+    {
+        return Err(HdfsError::Protocol(format!(
+            "write block {block_id} ack {:?}",
+            ack.reply
+        )));
+    }
+    Ok(())
+}
+
+pub fn client_read_block(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    nodes: &[TransferNode],
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    let op = OpReadBlockProto {
+        header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
+            base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                    pool_id: pool_id.to_string(),
+                    block_id,
+                    generation_stamp: generation,
+                    num_bytes: Some(length),
+                },
+                token: None,
+                trace_info: None,
+            },
+            client_name: client_name.to_string(),
+        },
+        offset,
+        len: length,
+        send_checksums: Some(true),
+        caching_strategy: None,
+    };
+    let mut stream = connect_transfer(&nodes[0])?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_READ_BLOCK]).map_err(transfer_io)?;
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
+    let resp = BlockOpResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if resp.status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "read block {block_id} status {}",
+            resp.status
+        )));
+    }
+    let info = resp.read_op_checksum_info.ok_or_else(|| {
+        HdfsError::Protocol(format!("read block {block_id} omitted checksum info"))
+    })?;
+    let kind = kind_of(info.checksum.r#type);
+    let bpc = info.checksum.bytes_per_checksum.max(1);
+    let mut reader = PacketReader::new(&mut stream, kind, bpc).map_err(transfer_io)?;
+    let mut raw = Vec::new();
+    while let Some(packet) = reader.read_packet().map_err(transfer_io)? {
+        if packet.seqno != -1 {
+            raw.extend_from_slice(&packet.data);
+        }
+        if packet.last_in_block {
+            break;
+        }
+    }
+    let skip = usize::try_from(offset.saturating_sub(info.chunk_offset))
+        .map_err(|_| HdfsError::Protocol("read offset does not fit this platform".into()))?;
+    let take = usize::try_from(length)
+        .map_err(|_| HdfsError::Protocol("read length does not fit this platform".into()))?;
+    let end = skip
+        .checked_add(take)
+        .ok_or_else(|| HdfsError::Protocol("read length overflow".into()))?;
+    if end > raw.len() {
+        return Err(HdfsError::Protocol(format!(
+            "read {offset}+{length} returned {} bytes",
+            raw.len()
+        )));
+    }
+    Ok(raw[skip..end].to_vec())
+}
+
+pub(crate) fn write_request(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    num_bytes: u64,
+    bytes_per_checksum: u32,
+    nodes: &[TransferNode],
+) -> OpWriteBlockProto {
+    let targets = nodes.iter().skip(1).map(transfer_info).collect::<Vec<_>>();
+    OpWriteBlockProto {
+        header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
+            base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                    pool_id: pool_id.to_string(),
+                    block_id,
+                    generation_stamp: generation,
+                    num_bytes: Some(num_bytes),
+                },
+                token: None,
+                trace_info: None,
+            },
+            client_name: client_name.to_string(),
+        },
+        targets,
+        source: None,
+        stage: STAGE_CREATE,
+        pipeline_size: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
+        min_bytes_rcvd: 0,
+        max_bytes_rcvd: 0,
+        latest_generation_stamp: generation,
+        requested_checksum: ChecksumProto {
+            r#type: ChecksumTypeProto::ChecksumCrc32c as i32,
+            bytes_per_checksum,
+        },
+        caching_strategy: None,
+        storage_type: None,
+        target_storage_types: Vec::new(),
+        allow_lazy_persist: None,
+        pinning: None,
+        target_pinnings: Vec::new(),
+        storage_id: None,
+        target_storage_ids: Vec::new(),
+    }
+}
+
+fn transfer_info(node: &TransferNode) -> DatanodeInfoProto {
+    DatanodeInfoProto {
+        id: DatanodeIdProto {
+            ip_addr: node.ip.clone(),
+            host_name: node.host.clone(),
+            datanode_uuid: node.uuid.clone(),
+            xfer_port: node.xfer_port,
+            info_port: node.info_port,
+            ipc_port: node.ipc_port,
+            info_secure_port: None,
+        },
+        capacity: None,
+        dfs_used: None,
+        remaining: None,
+        block_pool_used: None,
+        last_update: None,
+        xceiver_count: None,
+        location: None,
+        non_dfs_used: None,
+        admin_state: None,
+        cache_capacity: None,
+        cache_used: None,
+        last_update_monotonic: None,
+        upgrade_domain: None,
+        last_block_report_time: None,
+        last_block_report_monotonic: None,
+        num_blocks: None,
+        software_version: None,
+    }
+}
+
+fn connect_transfer(node: &TransferNode) -> Result<TcpStream, HdfsError> {
+    let addr = format!("{}:{}", node.ip, node.xfer_port);
+    let socket = addr
+        .to_socket_addrs()
+        .map_err(|err| HdfsError::Protocol(format!("{addr}: {err}")))?
+        .next()
+        .ok_or_else(|| HdfsError::Protocol(format!("{addr} did not resolve")))?;
+    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10))
+        .map_err(|err| HdfsError::Protocol(format!("{addr}: {err}")))?;
+    stream.set_nodelay(true).ok();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+    Ok(stream)
+}
+
+fn transfer_io(err: io::Error) -> HdfsError {
+    HdfsError::Protocol(err.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -870,6 +1125,54 @@ mod tests {
         assert!(replicas.storage().block_file(9).unwrap().is_file());
         assert_eq!(replicas.finalized().len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_write_read_roundtrip_on_localhost() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-pipe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 2);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = vec![0x5a; 70_000];
+        let nodes = [node];
+        client_write_block("hdfs-rs", "BP", 9, 1001, 512, &nodes, &payload).unwrap();
+        let got = client_read_block("hdfs-rs", "BP", 9, 1001, &nodes, 0, 70_000).unwrap();
+        assert_eq!(got, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_pipeline_includes_every_datanode_after_the_first() {
+        let nodes = [
+            TransferNode {
+                ip: "10.0.0.1".into(),
+                host: "a".into(),
+                uuid: "a".into(),
+                xfer_port: 1,
+                info_port: 2,
+                ipc_port: 3,
+            },
+            TransferNode {
+                ip: "10.0.0.2".into(),
+                host: "b".into(),
+                uuid: "b".into(),
+                xfer_port: 4,
+                info_port: 5,
+                ipc_port: 6,
+            },
+        ];
+        let op = write_request("hdfs-rs", "BP", 1, 7, 4, 512, &nodes);
+        assert_eq!(op.pipeline_size, 2);
+        assert_eq!(op.targets.len(), 1);
+        assert_eq!(op.targets[0].id.ip_addr, "10.0.0.2");
+        assert_eq!(op.header.base_header.block.num_bytes, Some(4));
     }
 
     #[test]

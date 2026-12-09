@@ -1,60 +1,31 @@
 #![forbid(unsafe_code)]
 
-//! Filesystem client. Operations return [`HdfsError::Unimplemented`] until a
-//! NameNode exists. Phase 1 does not need this client: Java clients talk to
-//! the hdfs-rs DataNode directly.
+//! Hadoop 3.5.0 client for `hdfs dfs`, `dfsadmin`, `fsck`, and `haadmin`.
+//!
+//! Filesystem and admin calls use `ClientProtocol`. HA calls use
+//! `HAServiceProtocol`. Block bytes go through [`Blocks`]. This crate does
+//! not open sockets.
 
-use hdfs_config::HdfsSettings;
-use hdfs_proto::{FileStatus, HdfsError, INodeKind};
+mod admin;
+mod blocks;
+mod dfs;
+mod fsck;
+mod ha;
+mod rpc;
 
-#[derive(Debug)]
-pub struct Client {
-    default_fs: String,
-}
+use hdfs_proto::{FileStatus, INodeKind};
 
-impl Client {
-    #[must_use]
-    pub fn new(settings: &HdfsSettings) -> Self {
-        Self {
-            default_fs: settings.fs_default_fs.clone(),
-        }
-    }
-
-    #[must_use]
-    pub fn default_fs(&self) -> &str {
-        &self.default_fs
-    }
-
-    pub fn list_status(&self, path: &str) -> Result<Vec<FileStatus>, HdfsError> {
-        let _ = (self.default_fs.as_str(), path);
-        Err(HdfsError::Unimplemented("list"))
-    }
-
-    pub fn mkdir(&self, path: &str, create_parent: bool) -> Result<(), HdfsError> {
-        let _ = (self.default_fs.as_str(), path, create_parent);
-        Err(HdfsError::Unimplemented("mkdir"))
-    }
-
-    pub fn delete(&self, path: &str, recursive: bool) -> Result<(), HdfsError> {
-        let _ = (self.default_fs.as_str(), path, recursive);
-        Err(HdfsError::Unimplemented("delete"))
-    }
-
-    pub fn put(&self, local: &str, remote: &str) -> Result<(), HdfsError> {
-        let _ = (self.default_fs.as_str(), local, remote);
-        Err(HdfsError::Unimplemented("put"))
-    }
-
-    pub fn get(&self, remote: &str, local: &str) -> Result<(), HdfsError> {
-        let _ = (self.default_fs.as_str(), remote, local);
-        Err(HdfsError::Unimplemented("get"))
-    }
-
-    pub fn cat(&self, path: &str) -> Result<Vec<u8>, HdfsError> {
-        let _ = (self.default_fs.as_str(), path);
-        Err(HdfsError::Unimplemented("cat"))
-    }
-}
+pub use admin::{admin_text, AdminAction, SafeMode};
+pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
+pub use dfs::{
+    cat, format_entry, get, list_status, mkdir, put, read_locations, remove, Entry, Listing,
+};
+pub use fsck::{fsck_text, FsckOptions};
+pub use ha::{ha_text, HaAction};
+pub use rpc::{
+    call_active, AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
+    HA_PROTOCOL, HA_PROTOCOL_VERSION,
+};
 
 #[must_use]
 pub fn format_status_line(status: &FileStatus) -> String {
@@ -71,6 +42,15 @@ pub fn format_status_line(status: &FileStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hdfs_proto::vendor::hadoop::common::{GetServiceStatusResponseProto, HaServiceStateProto};
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        datanode_info_proto, DatanodeReportTypeProto, GetDatanodeReportResponseProto,
+        GetFsStatsResponseProto, SetSafeModeResponseProto,
+    };
+    use prost::Message;
+
+    use crate::dfs::data_node;
+    use crate::rpc::Seq;
 
     #[test]
     fn listing_line_covers_every_inode_kind() {
@@ -101,5 +81,263 @@ mod tests {
             block_size: 0,
         };
         assert_eq!(format_status_line(&link), "LINK\t/a/l");
+    }
+
+    #[test]
+    fn dfsadmin_report_and_safemode_use_client_protocol() {
+        let mut seq = Seq::new(|method, request| match method {
+            "getFsStats" => Ok(GetFsStatsResponseProto {
+                capacity: 100,
+                used: 40,
+                remaining: 60,
+                under_replicated: 0,
+                corrupt_blocks: 0,
+                missing_blocks: 0,
+                missing_repl_one_blocks: None,
+                blocks_in_future: None,
+                pending_deletion_blocks: None,
+            }
+            .encode_to_vec()),
+            "getDatanodeReport" => {
+                let req = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(
+                    request,
+                )
+                .unwrap();
+                let di = if req.r#type == DatanodeReportTypeProto::Live as i32 {
+                    let mut node = data_node("192.168.1.50", 9866);
+                    node.id.host_name = "chip010".into();
+                    node.capacity = Some(100);
+                    node.dfs_used = Some(40);
+                    node.remaining = Some(60);
+                    node.admin_state = Some(datanode_info_proto::AdminState::Normal as i32);
+                    vec![node]
+                } else {
+                    Vec::new()
+                };
+                Ok(GetDatanodeReportResponseProto { di }.encode_to_vec())
+            }
+            "setSafeMode" => Ok(SetSafeModeResponseProto { result: false }.encode_to_vec()),
+            "setReplication" => Err(hdfs_proto::HdfsError::Protocol("setReplication".into())),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn1".into(),
+                rpc: &mut seq,
+            }],
+        };
+        let report = admin_text(&mut names, AdminAction::Report).unwrap();
+        assert!(report.contains("Under replicated blocks: 0"));
+        assert!(report.contains("Missing blocks: 0"));
+        assert!(report.contains("Blocks with corrupt replicas: 0"));
+        assert!(report.contains("Name: 192.168.1.50:9866 (chip010)"));
+        assert!(report.contains("Decommission Status: Normal"));
+        let mode = admin_text(&mut names, AdminAction::Safemode(SafeMode::Get)).unwrap();
+        assert_eq!(mode, "Safe mode is OFF\n");
+        assert!(!seq.calls.iter().any(|call| call == "setReplication"));
+    }
+
+    #[test]
+    fn fsck_status_follows_missing_and_corrupt_counts() {
+        let mut healthy = stats_peer(0, 3, 0);
+        let mut names = Names {
+            client_name: "hdfs-rs",
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn1".into(),
+                rpc: &mut healthy,
+            }],
+        };
+        let text = fsck_text(
+            &mut names,
+            &FsckOptions {
+                path: "/".into(),
+                files: false,
+                blocks: false,
+                locations: false,
+            },
+        )
+        .unwrap();
+        assert!(text.contains("Status: HEALTHY"));
+        assert!(text.contains("Under-replicated blocks:\t3"));
+        assert!(text.contains("Missing blocks:\t0"));
+    }
+
+    #[test]
+    fn fsck_is_corrupt_when_blocks_are_missing() {
+        let mut corrupt = stats_peer(2, 0, 1);
+        let mut names = Names {
+            client_name: "hdfs-rs",
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn1".into(),
+                rpc: &mut corrupt,
+            }],
+        };
+        let text = fsck_text(
+            &mut names,
+            &FsckOptions {
+                path: "/".into(),
+                files: false,
+                blocks: false,
+                locations: false,
+            },
+        )
+        .unwrap();
+        assert!(text.contains("Status: CORRUPT"));
+        assert!(text.contains("Missing blocks:\t2"));
+        assert!(text.contains("Corrupt blocks:\t1"));
+        assert!(text.contains("/bad"));
+    }
+
+    fn stats_peer(missing: u64, under: u64, corrupt: u64) -> Seq {
+        Seq::new(move |method, _| match method {
+            "getContentSummary" => Ok(
+                hdfs_proto::vendor::hadoop::hdfs::GetContentSummaryResponseProto {
+                    summary: hdfs_proto::vendor::hadoop::hdfs::ContentSummaryProto {
+                        length: 0,
+                        file_count: 4,
+                        directory_count: 2,
+                        quota: u64::MAX,
+                        space_consumed: 0,
+                        space_quota: u64::MAX,
+                        type_quota_infos: None,
+                        snapshot_length: None,
+                        snapshot_file_count: None,
+                        snapshot_directory_count: None,
+                        snapshot_space_consumed: None,
+                        erasure_coding_policy: None,
+                    },
+                }
+                .encode_to_vec(),
+            ),
+            "getFsStats" => Ok(GetFsStatsResponseProto {
+                capacity: 1,
+                used: 1,
+                remaining: 0,
+                under_replicated: under,
+                corrupt_blocks: corrupt,
+                missing_blocks: missing,
+                missing_repl_one_blocks: None,
+                blocks_in_future: None,
+                pending_deletion_blocks: None,
+            }
+            .encode_to_vec()),
+            "listCorruptFileBlocks" => {
+                let files = if corrupt > 0 {
+                    vec!["/bad".into()]
+                } else {
+                    Vec::new()
+                };
+                Ok(
+                    hdfs_proto::vendor::hadoop::hdfs::ListCorruptFileBlocksResponseProto {
+                        corrupt: hdfs_proto::vendor::hadoop::hdfs::CorruptFileBlocksProto {
+                            files,
+                            cookie: String::new(),
+                        },
+                    }
+                    .encode_to_vec(),
+                )
+            }
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        })
+    }
+
+    #[test]
+    fn haadmin_prints_each_namenode_and_skips_a_standby_for_client_calls() {
+        let mut nn1 = ha_peer(HaServiceStateProto::Active);
+        let mut nn2 = ha_peer(HaServiceStateProto::Standby);
+        let text = ha_text(
+            &mut [
+                Peer {
+                    id: "nn1".into(),
+                    rpc: &mut nn1,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    rpc: &mut nn2,
+                },
+            ],
+            &HaAction::ServiceState { id: None },
+        )
+        .unwrap();
+        assert_eq!(text, "nn1 : active\nnn2 : standby\n");
+
+        let one = ha_text(
+            &mut [Peer {
+                id: "nn2".into(),
+                rpc: &mut nn2,
+            }],
+            &HaAction::ServiceState {
+                id: Some("nn2".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(one, "standby\n");
+
+        let mut standby = Seq::new(|_, _| {
+            Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.StandbyException".into(),
+                message: "standby".into(),
+            })
+        });
+        let mut active = Seq::new(|method, _| match method {
+            "getListing" => Ok(hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto {
+                dir_list: Some(hdfs_proto::vendor::hadoop::hdfs::DirectoryListingProto {
+                    partial_listing: Vec::new(),
+                    remaining_entries: 0,
+                }),
+            }
+            .encode_to_vec()),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let listing = list_status(
+            &mut Names {
+                client_name: "hdfs-rs",
+                user: "hdfs",
+                nameservice: "chip-hdfs",
+                open_authority: None,
+                direct: None,
+                peers: &mut [
+                    Peer {
+                        id: "nn2".into(),
+                        rpc: &mut standby,
+                    },
+                    Peer {
+                        id: "nn1".into(),
+                        rpc: &mut active,
+                    },
+                ],
+            },
+            "/",
+        )
+        .unwrap();
+        assert!(listing.entries.is_empty());
+        assert_eq!(standby.calls, vec!["getListing".to_string()]);
+        assert_eq!(active.calls, vec!["getListing".to_string()]);
+    }
+
+    fn ha_peer(state: HaServiceStateProto) -> Seq {
+        Seq::new(move |method, _| match method {
+            "getServiceStatus" => Ok(GetServiceStatusResponseProto {
+                state: state as i32,
+                ready_to_become_active: None,
+                not_ready_reason: None,
+            }
+            .encode_to_vec()),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        })
     }
 }

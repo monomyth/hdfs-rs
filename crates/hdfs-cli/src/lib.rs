@@ -1,16 +1,29 @@
 #![forbid(unsafe_code)]
 
 //! `hdfs` command line. The binary name is `hdfs` so it can sit on `PATH` in
-//! place of Hadoop's command. Filesystem operations are not implemented yet.
+//! place of Hadoop's command.
 
+mod connect;
 mod dfs;
+mod dfsadmin;
+mod fsck;
+mod haadmin;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use hdfs_config::{init_tracing, load_from_flags, report_warnings, to_json_pretty, ConfigFlags};
+use connect::{connect_peers, TcpBlocks};
+use hdfs_client::{
+    admin_text, fsck_text, ha_text, AuthorityDial, Names, Rpc, CLIENT_PROTOCOL,
+    CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION,
+};
+use hdfs_config::{
+    current_user_name, init_tracing, load_from_flags, report_warnings, to_json_pretty, ConfigFlags,
+};
+use hdfs_datanode::{namenode_endpoints, NamenodeEndpoint};
+use hdfs_proto::HdfsError;
 
 pub use dfs::{execute_dfs, parse_dfs, DfsOp};
 
@@ -38,8 +51,18 @@ enum Command {
     Datanode(ServerArgs),
     /// Initialize a JournalNode and return. Does not accept journal writes.
     Journalnode(ServerArgs),
-    /// Administrator commands. Not implemented.
+    /// Administrator commands: -report, -safemode.
     Dfsadmin {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Filesystem check. Read-only. -delete and -move are refused.
+    Fsck {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// HA admin: service state, health, and manual transition.
+    Haadmin {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
@@ -102,16 +125,17 @@ pub fn run() -> Result<(), CliError> {
     match Cli::parse().command {
         Command::Dfs { args } => {
             let op = parse_dfs(&args).map_err(CliError::Usage)?;
-            let loaded = load_from_flags(&ConfigFlags {
-                config: None,
-                core_site: None,
-                hdfs_site: None,
-                extra_xml: Vec::new(),
-                drop_in: true,
-                allow_xml: false,
-            })?;
-            report_warnings(&loaded.warnings);
-            let bytes = execute_dfs(&op, &loaded.settings)?;
+            let (nameservice, endpoints) = client_config()?;
+            let user = current_user_name();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut blocks = TcpBlocks {
+                client_name: client_name.clone(),
+            };
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let bytes = execute_dfs(&op, &mut names, &mut blocks)?;
             io::stdout()
                 .write_all(&bytes)
                 .map_err(|err| CliError::Io(err.to_string()))?;
@@ -121,10 +145,36 @@ pub fn run() -> Result<(), CliError> {
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_server(&args, hdfs_journalnode::run),
         Command::Dfsadmin { args } => {
-            let _ = args;
-            Err(CliError::Hdfs(hdfs_proto::HdfsError::Unimplemented(
-                "dfsadmin",
-            )))
+            let action = dfsadmin::parse_dfsadmin(&args).map_err(CliError::Usage)?;
+            let (nameservice, endpoints) = client_config()?;
+            let user = current_user_name();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let text = admin_text(&mut names, action)?;
+            print_text(&text)
+        }
+        Command::Fsck { args } => {
+            let options = fsck::parse_fsck(&args).map_err(CliError::Usage)?;
+            let (nameservice, endpoints) = client_config()?;
+            let user = current_user_name();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let text = fsck_text(&mut names, &options)?;
+            print_text(&text)
+        }
+        Command::Haadmin { args } => {
+            let action = haadmin::parse_haadmin(&args).map_err(CliError::Usage)?;
+            let (_nameservice, endpoints) = client_config()?;
+            let user = current_user_name();
+            let mut peers = connect_peers(&endpoints, &user, HA_PROTOCOL, HA_PROTOCOL_VERSION)?;
+            let text = ha_text(&mut peers, &action)?;
+            print_text(&text)
         }
         Command::Config {
             command:
@@ -153,6 +203,60 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    report_warnings(&loaded.warnings);
+    let endpoints = namenode_endpoints(&loaded.settings, &loaded.extra);
+    if endpoints.is_empty() {
+        return Err(CliError::Usage("no namenode address".into()));
+    }
+    let nameservice = loaded
+        .settings
+        .fs_default_fs
+        .strip_prefix("hdfs://")
+        .map(|rest| rest.split('/').next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    Ok((nameservice, endpoints))
+}
+
+fn authority_dial(user: String) -> impl FnMut(&str) -> Result<Box<dyn Rpc>, HdfsError> {
+    move |address: &str| {
+        let wire = connect::dial(address, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        Ok(Box::new(wire))
+    }
+}
+
+fn filesystem<'a>(
+    client_name: &'a str,
+    user: &'a str,
+    nameservice: &'a str,
+    peers: &'a mut [hdfs_client::Peer<connect::Wire<std::net::TcpStream>>],
+    open_authority: &'a mut AuthorityDial,
+) -> Names<'a, connect::Wire<std::net::TcpStream>> {
+    Names {
+        client_name,
+        user,
+        nameservice,
+        peers,
+        open_authority: Some(open_authority),
+        direct: None,
+    }
+}
+
+fn print_text(text: &str) -> Result<(), CliError> {
+    io::stdout()
+        .write_all(text.as_bytes())
+        .map_err(|err| CliError::Io(err.to_string()))
 }
 
 fn run_datanode(args: &ServerArgs) -> Result<(), CliError> {

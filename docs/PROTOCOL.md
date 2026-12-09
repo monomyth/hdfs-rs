@@ -6,7 +6,7 @@ The DataNode speaks Hadoop's wire protocols from the first deployment. The NameN
 
 A replacement for one Java DataNode has to register, heartbeat, send block reports, and serve block reads and pipeline writes to the Java processes already in the cluster. Those conversations are `DatanodeProtocol` (Hadoop RPC, protobuf) and `DataTransferProtocol` (a length-prefixed packet stream with protobuf headers). Inventing a private protocol and translating later would not let the process join the cluster.
 
-`ClientProtocol` (`ClientNamenodeProtocol`) and `QJournalProtocol` are different. Nothing in phase 1 speaks them. The messages in `hdfs-proto::protocol` are a temporary native encoding (a big-endian `u32` length and a JSON body) for the client and the journal stub. They are not Hadoop IPC.
+`ClientProtocol` (`ClientNamenodeProtocol`) and `QJournalProtocol` are different. `hdfs dfs`, `dfsadmin`, and `fsck` call `ClientProtocol`. `hdfs haadmin` calls `HAServiceProtocol`. `QJournalProtocol` is not spoken. The messages in `hdfs-proto::protocol` are a native JSON framing (a big-endian `u32` length and a JSON body). They are not Hadoop IPC.
 
 Authentication for the DataNode is Hadoop `SIMPLE` first. Kerberos is later.
 

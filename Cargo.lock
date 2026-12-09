@@ -499,8 +499,8 @@ dependencies = [
 name = "hdfs-client"
 version = "0.1.0"
 dependencies = [
- "hdfs-config",
  "hdfs-proto",
+ "prost",
 ]
 
 [[package]]
