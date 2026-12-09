@@ -6,7 +6,7 @@ This is not an Apache project and it does not link Hadoop's Java code.
 
 ## Architecture
 
-Phase 1 is the DataNode. It has to speak the Java NameNode's protocols. The NameNode and JournalNode in this repo are stubs.
+Phase 1 is the DataNode. It has to speak the Java NameNode's protocols. The JournalNode stores a Hadoop 3.5.0 quorum log. The NameNode standby tails that log and writes an fsimage; it does not fail over or serve client RPC.
 
 ```
 Java NameNode
@@ -36,8 +36,8 @@ Drop-in, in three layers:
 crates/hdfs-proto        block ids, errors, native messages, prost bundle
 crates/hdfs-config       Hadoop XML and JSON -> one typed config
 crates/hdfs-datanode     DataNode binary and subsystem stubs
-crates/hdfs-namenode     NameNode stub
-crates/hdfs-journalnode  JournalNode stub (epoch fencing rule included)
+crates/hdfs-namenode     Standby checkpoint (no failover)
+crates/hdfs-journalnode  Quorum journal in the Hadoop 3.5.0 edit layout
 crates/hdfs-client       client library (operations return "not implemented")
 crates/hdfs-cli          `hdfs` binary
 ```
@@ -55,7 +55,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The server commands load config, construct their subsystems, log, and exit. They do not listen yet.
+`hdfs-namenode` and `hdfs-journalnode` load config and exit. They do not listen. `hdfs-namenode --standby --journal DIR` (repeat `--journal` once per quorum member) reads those journals and writes `current/fsimage_<txid>` under `dfs.namenode.name.dir`. It does not take the journal lock, roll a segment, or become active.
 
 ```sh
 cargo run -p hdfs-datanode -- --config examples/hdfs.json

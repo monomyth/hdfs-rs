@@ -45,7 +45,7 @@ const CHECKSUM_LEN: usize = 4;
 
 /// `dfs.namenode.max.op.size` default. A declared length above this is rejected
 /// before any buffer of that size is allocated.
-const MAX_OP_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_OP_BYTES: usize = 50 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegmentMarker {
@@ -908,10 +908,206 @@ impl Crc32 {
     }
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc = Crc32::new();
     crc.update(data);
     crc.finish()
+}
+
+/// One length-prefixed edit, including a non-empty body.
+///
+/// `body` is the bytes after the txid and before the checksum. Length counts
+/// the txid and the body, which is the rule in `FSEditLogOp.Writer.writeOp`.
+pub fn encode_edit(code: u8, txid: u64, body: &[u8]) -> Result<Vec<u8>, HdfsError> {
+    if code == 0xff {
+        return Err(HdfsError::InvalidArgument(
+            "opcode 0xff is the edit-log padding marker".into(),
+        ));
+    }
+    if txid == 0 || txid > i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(format!(
+            "edit op txid {txid} is outside Java's positive long range"
+        )));
+    }
+    let body_len = i32::try_from(body.len()).map_err(|_| {
+        HdfsError::InvalidArgument(format!(
+            "edit body is {} bytes; it does not fit a Java int",
+            body.len()
+        ))
+    })?;
+    let length = body_len
+        .checked_add(MIN_BODY_LEN)
+        .ok_or_else(|| HdfsError::InvalidArgument("edit op length overflows".into()))?;
+    if length < MIN_BODY_LEN {
+        return Err(HdfsError::InvalidArgument(format!(
+            "edit op length {length} is below {MIN_BODY_LEN}"
+        )));
+    }
+    let length_us = usize::try_from(length).map_err(|_| {
+        HdfsError::InvalidArgument(format!(
+            "edit op length {length} does not fit this platform"
+        ))
+    })?;
+    let total = 1usize
+        .checked_add(length_us)
+        .and_then(|sum| sum.checked_add(CHECKSUM_LEN))
+        .ok_or_else(|| HdfsError::InvalidArgument("edit op length overflows".into()))?;
+    if total > MAX_OP_BYTES {
+        return Err(HdfsError::InvalidArgument(format!(
+            "edit op is {total} bytes; max is {MAX_OP_BYTES}"
+        )));
+    }
+    let mut frame = Vec::with_capacity(total);
+    frame.push(code);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(&txid.to_be_bytes());
+    frame.extend_from_slice(body);
+    let sum = crc32(&frame);
+    frame.extend_from_slice(&sum.to_be_bytes());
+    Ok(frame)
+}
+
+/// A validated edit inside one segment. `body` is empty when the caller asked
+/// not to keep it. `logical_crc` covers the opcode through the body.
+pub(crate) struct ReadFrame {
+    pub code: u8,
+    pub txid: u64,
+    pub body: Vec<u8>,
+    pub start: u64,
+    pub logical_crc: u32,
+}
+
+pub(crate) struct SegmentReader {
+    file: File,
+    path: PathBuf,
+    valid_end: u64,
+}
+
+impl SegmentReader {
+    pub(crate) fn open(path: &Path) -> Result<Self, HdfsError> {
+        let scan = scan_segment(path, true)?;
+        let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
+        let header = u64::try_from(scan.header_len).unwrap_or(0);
+        file.seek(SeekFrom::Start(header))
+            .map_err(|err| io_err(path, &err))?;
+        Ok(Self {
+            file,
+            path: path.to_path_buf(),
+            valid_end: scan.valid_len,
+        })
+    }
+
+    pub(crate) fn position(&mut self) -> Result<u64, HdfsError> {
+        self.file
+            .stream_position()
+            .map_err(|err| io_err(&self.path, &err))
+    }
+
+    pub(crate) fn seek_to(&mut self, pos: u64) -> Result<(), HdfsError> {
+        self.file
+            .seek(SeekFrom::Start(pos))
+            .map_err(|err| io_err(&self.path, &err))?;
+        Ok(())
+    }
+
+    /// Read the next frame that `scan_segment` accepted. `keep_body` retains
+    /// the bytes after the txid. The checksum is checked either way, and the
+    /// body is copied in 8 KiB pieces so a large op is still bounded by
+    /// [`MAX_OP_BYTES`].
+    pub(crate) fn next_frame(&mut self, keep_body: bool) -> Result<Option<ReadFrame>, HdfsError> {
+        let start = self.position()?;
+        if start >= self.valid_end {
+            return Ok(None);
+        }
+        let mut code_buf = [0u8; 1];
+        read_exact_some(&mut self.file, &mut code_buf, &self.path)?;
+        let code = code_buf[0];
+        if code == 0xff {
+            return Err(HdfsError::Protocol(format!(
+                "{} has padding inside its validated prefix",
+                self.path.display()
+            )));
+        }
+        let mut len_buf = [0u8; 4];
+        read_exact_some(&mut self.file, &mut len_buf, &self.path)?;
+        let length = i32::from_be_bytes(len_buf);
+        if length < MIN_BODY_LEN {
+            return Err(HdfsError::Protocol(format!(
+                "{} edit op length {length} is below {MIN_BODY_LEN}",
+                self.path.display()
+            )));
+        }
+        let length_us = usize::try_from(length).map_err(|_| {
+            HdfsError::Protocol(format!(
+                "{} edit op length {length} does not fit",
+                self.path.display()
+            ))
+        })?;
+        let total = 1usize
+            .checked_add(length_us)
+            .and_then(|sum| sum.checked_add(CHECKSUM_LEN))
+            .ok_or_else(|| {
+                HdfsError::Protocol(format!("{} edit op length overflows", self.path.display()))
+            })?;
+        if total > MAX_OP_BYTES {
+            return Err(HdfsError::Protocol(format!(
+                "{} edit op is {total} bytes; max is {MAX_OP_BYTES}",
+                self.path.display()
+            )));
+        }
+        let mut txid_buf = [0u8; 8];
+        read_exact_some(&mut self.file, &mut txid_buf, &self.path)?;
+        let txid = u64::from_be_bytes(txid_buf);
+        if txid == 0 || txid > i64::MAX as u64 {
+            return Err(HdfsError::InvalidArgument(format!(
+                "{} txid {txid} is outside Java's positive long range",
+                self.path.display()
+            )));
+        }
+        let mut logical = Crc32::new();
+        logical.update(&code_buf);
+        logical.update(&len_buf);
+        logical.update(&txid_buf);
+        let mut left = length_us - 12;
+        let mut buf = [0u8; 8192];
+        let mut body = Vec::new();
+        if keep_body {
+            body.reserve(left);
+        }
+        while left > 0 {
+            let n = left.min(buf.len());
+            read_exact_some(&mut self.file, &mut buf[..n], &self.path)?;
+            logical.update(&buf[..n]);
+            if keep_body {
+                body.extend_from_slice(&buf[..n]);
+            }
+            left -= n;
+        }
+        let mut sum = [0u8; 4];
+        read_exact_some(&mut self.file, &mut sum, &self.path)?;
+        let stored = u32::from_be_bytes(sum);
+        let logical_crc = logical.finish();
+        if stored != logical_crc {
+            return Err(HdfsError::Protocol(format!(
+                "{} edit op checksum is {stored:08x}",
+                self.path.display()
+            )));
+        }
+        let end = self.position()?;
+        if end > self.valid_end {
+            return Err(HdfsError::Protocol(format!(
+                "{} frame extends past its validated prefix",
+                self.path.display()
+            )));
+        }
+        Ok(Some(ReadFrame {
+            code,
+            txid,
+            body,
+            start,
+            logical_crc,
+        }))
+    }
 }
 
 #[cfg(test)]

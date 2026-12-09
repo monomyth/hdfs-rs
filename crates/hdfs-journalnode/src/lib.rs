@@ -16,6 +16,7 @@ mod journal;
 mod quorum;
 mod segment;
 mod storage;
+mod tail;
 
 use hdfs_config::HdfsSettings;
 use hdfs_proto::HdfsError;
@@ -25,9 +26,11 @@ pub use epoch::Epoch;
 pub use journal::{Journal, JournalState};
 pub use quorum::Quorum;
 pub use segment::{
-    encode_marker, SegmentMarker, LAYOUT_VERSION, OP_END_LOG_SEGMENT, OP_START_LOG_SEGMENT,
+    encode_edit, encode_marker, SegmentMarker, LAYOUT_VERSION, OP_END_LOG_SEGMENT,
+    OP_START_LOG_SEGMENT,
 };
 pub use storage::JournalFormat;
+pub use tail::{inspect_journal, EditCursor, EditFrame, FrameMeta, JournalTail};
 
 /// Log the configured address and return.
 ///

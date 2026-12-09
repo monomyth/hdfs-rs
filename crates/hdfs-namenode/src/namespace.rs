@@ -1,25 +1,828 @@
-//! Directory tree. Not implemented.
+//! In-memory namespace rebuilt from an fsimage and later edits.
 //!
-//! TODO: inodes, paths, and the block list for each file. This waits until
-//! the DataNode can join a Java NameNode. See `docs/ROADMAP.md`.
+//! Block lengths and ids stay `u64`. Deleting an inode drops it from this
+//! tree only. This process does not delete block files and does not ask a
+//! DataNode to change replication.
+
+use std::collections::BTreeMap;
 
 use hdfs_proto::HdfsError;
 
-#[derive(Debug, Default)]
-pub struct Namespace;
+/// `INodeId.ROOT_INODE_ID` on the Hadoop 3.5.0 tag.
+pub const ROOT_INODE_ID: u64 = 16_385;
+
+/// `SequentialBlockIdGenerator.LAST_RESERVED_BLOCK_ID`.
+pub const LAST_RESERVED_BLOCK_ID: u64 = 1024 * 1024 * 1024;
+
+/// `Long.MIN_VALUE`, the initial striped block id from `BlockIdManager.clear`.
+pub const INITIAL_STRIPED_BLOCK_ID: u64 = 1 << 63;
+
+/// `GenerationStamp.LAST_RESERVED_STAMP`.
+pub const LAST_RESERVED_STAMP: u64 = 1000;
+
+const MAX_COMPONENT: usize = 255;
+const MAX_PATH: usize = 8 * 1024;
+const MAX_DEPTH: usize = 1_024;
+const USER_SHIFT: u32 = 40;
+const GROUP_SHIFT: u32 = 16;
+const SERIAL_BITS: u32 = 24;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlockMeta {
+    pub id: u64,
+    pub num_bytes: u64,
+    pub gen_stamp: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    File,
+    Directory,
+    Symlink,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Node {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub name: String,
+    pub kind: Kind,
+    pub user: String,
+    pub group: String,
+    pub mode: u16,
+    pub mtime: u64,
+    pub atime: u64,
+    pub replication: u32,
+    pub block_size: u64,
+    pub blocks: Vec<BlockMeta>,
+    pub client_name: Option<String>,
+    pub client_machine: Option<String>,
+    pub storage_policy: u32,
+    pub ns_quota: i64,
+    pub ds_quota: i64,
+    pub target: String,
+    pub child_ids: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Namespace {
+    pub(crate) namespace_id: i32,
+    pub(crate) txid: u64,
+    pub(crate) genstamp_v1: u64,
+    pub(crate) genstamp_v2: u64,
+    pub(crate) genstamp_v1_limit: u64,
+    pub(crate) last_block_id: u64,
+    pub(crate) last_striped_block_id: u64,
+    pub(crate) last_inode_id: u64,
+    pub(crate) snapshot_counter: u32,
+    pub(crate) rolling_upgrade_start: Option<u64>,
+    pub(crate) nodes: BTreeMap<u64, Node>,
+    children: BTreeMap<(u64, String), u64>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Symlink {
+    pub inode_id: u64,
+    pub path: String,
+    pub target: String,
+    pub mtime: u64,
+    pub atime: u64,
+    pub user: String,
+    pub group: String,
+    pub mode: u16,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NewFile {
+    pub inode_id: u64,
+    pub path: String,
+    pub replication: u32,
+    pub mtime: u64,
+    pub atime: u64,
+    pub block_size: u64,
+    pub blocks: Vec<BlockMeta>,
+    pub user: String,
+    pub group: String,
+    pub mode: u16,
+    pub client_name: String,
+    pub client_machine: String,
+    pub overwrite: bool,
+    pub storage_policy: u32,
+    pub under_construction: bool,
+}
 
 impl Namespace {
     #[must_use]
     pub fn new() -> Self {
-        Self
+        Self::fresh(0)
     }
 
     pub const fn note() -> &'static str {
-        "namespace tree is not implemented"
+        "standby namespace; it does not serve client RPC"
     }
 
-    pub fn mkdir(&mut self, path: &str) -> Result<(), HdfsError> {
-        let _ = path;
-        Err(HdfsError::Unimplemented("namenode namespace"))
+    pub(crate) fn fresh(namespace_id: i32) -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(ROOT_INODE_ID, root_node());
+        Self {
+            namespace_id,
+            txid: 0,
+            genstamp_v1: LAST_RESERVED_STAMP,
+            genstamp_v2: LAST_RESERVED_STAMP,
+            genstamp_v1_limit: 0,
+            last_block_id: LAST_RESERVED_BLOCK_ID,
+            last_striped_block_id: INITIAL_STRIPED_BLOCK_ID,
+            last_inode_id: ROOT_INODE_ID,
+            snapshot_counter: 0,
+            rolling_upgrade_start: None,
+            nodes,
+            children: BTreeMap::new(),
+        }
     }
+
+    pub(crate) fn mkdir(
+        &mut self,
+        inode_id: u64,
+        path: &str,
+        timestamp: u64,
+        user: &str,
+        group: &str,
+        mode: u16,
+    ) -> Result<(), HdfsError> {
+        if path == "/" {
+            let root = self.node_mut(ROOT_INODE_ID)?;
+            root.mtime = timestamp;
+            root.user = user.to_string();
+            root.group = group.to_string();
+            root.mode = mode;
+            return Ok(());
+        }
+        if let Some(existing) = self.find(path)? {
+            let node = self.node(existing)?;
+            if node.kind != Kind::Directory || node.id != inode_id {
+                return Err(HdfsError::AlreadyExists(path.to_string()));
+            }
+            let node = self.node_mut(existing)?;
+            node.mtime = timestamp;
+            node.user = user.to_string();
+            node.group = group.to_string();
+            node.mode = mode;
+            return Ok(());
+        }
+        let (parent, name) = self.parent_of(path)?;
+        self.note_inode(inode_id)?;
+        self.insert(
+            parent,
+            Node {
+                id: inode_id,
+                parent: Some(parent),
+                name,
+                kind: Kind::Directory,
+                user: user.to_string(),
+                group: group.to_string(),
+                mode,
+                mtime: timestamp,
+                atime: timestamp,
+                replication: 0,
+                block_size: 0,
+                blocks: Vec::new(),
+                client_name: None,
+                client_machine: None,
+                storage_policy: 0,
+                ns_quota: -1,
+                ds_quota: -1,
+                target: String::new(),
+                child_ids: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) fn add_file(&mut self, file: NewFile) -> Result<(), HdfsError> {
+        self.require_owner(&file.user, &file.group)?;
+        if file.replication == 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{} has replication 0",
+                file.path
+            )));
+        }
+        if file.block_size == 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{} has a zero block size",
+                file.path
+            )));
+        }
+        self.note_blocks(&file.blocks)?;
+        if let Some(existing) = self.find(&file.path)? {
+            if !file.overwrite {
+                return Err(HdfsError::AlreadyExists(file.path));
+            }
+            if self.node(existing)?.kind == Kind::Directory {
+                return Err(HdfsError::AlreadyExists(file.path));
+            }
+            self.unlink(existing)?;
+        }
+        let (parent, name) = self.parent_of(&file.path)?;
+        self.note_inode(file.inode_id)?;
+        let client = if file.under_construction {
+            (Some(file.client_name), Some(file.client_machine))
+        } else {
+            (None, None)
+        };
+        self.insert(
+            parent,
+            Node {
+                id: file.inode_id,
+                parent: Some(parent),
+                name,
+                kind: Kind::File,
+                user: file.user,
+                group: file.group,
+                mode: file.mode,
+                mtime: file.mtime,
+                atime: file.atime,
+                replication: file.replication,
+                block_size: file.block_size,
+                blocks: file.blocks,
+                client_name: client.0,
+                client_machine: client.1,
+                storage_policy: file.storage_policy,
+                ns_quota: -1,
+                ds_quota: -1,
+                target: String::new(),
+                child_ids: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) fn close_file(&mut self, file: NewFile) -> Result<(), HdfsError> {
+        self.note_blocks(&file.blocks)?;
+        let id = self.file_id(&file.path)?;
+        if id != file.inode_id && file.inode_id != 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{} closes inode {id} as {}",
+                file.path, file.inode_id
+            )));
+        }
+        let node = self.node_mut(id)?;
+        node.replication = file.replication;
+        node.block_size = file.block_size;
+        node.mtime = file.mtime;
+        node.atime = file.atime;
+        node.blocks = file.blocks;
+        node.user = file.user;
+        node.group = file.group;
+        node.mode = file.mode;
+        node.client_name = None;
+        node.client_machine = None;
+        node.storage_policy = file.storage_policy;
+        Ok(())
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        path: &str,
+        client: &str,
+        machine: &str,
+    ) -> Result<(), HdfsError> {
+        let id = self.file_id(path)?;
+        let node = self.node_mut(id)?;
+        node.client_name = Some(client.to_string());
+        node.client_machine = Some(machine.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn add_block(
+        &mut self,
+        path: &str,
+        penultimate: Option<BlockMeta>,
+        last: BlockMeta,
+    ) -> Result<(), HdfsError> {
+        if let Some(block) = &penultimate {
+            self.note_block(block)?;
+        }
+        self.note_block(&last)?;
+        let id = self.file_id(path)?;
+        let node = self.node_mut(id)?;
+        if let Some(previous) = penultimate {
+            match node.blocks.last_mut() {
+                Some(existing) if existing.id == previous.id => *existing = previous,
+                _ => {
+                    return Err(HdfsError::Protocol(format!(
+                        "{path} addBlock penultimate block does not match the file"
+                    )));
+                }
+            }
+        }
+        if node.blocks.last().is_some_and(|block| block.id == last.id) {
+            let existing = node.blocks.last_mut().expect("last block");
+            *existing = last;
+        } else {
+            node.blocks.push(last);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn update_blocks(
+        &mut self,
+        path: &str,
+        blocks: Vec<BlockMeta>,
+    ) -> Result<(), HdfsError> {
+        self.note_blocks(&blocks)?;
+        let id = self.file_id(path)?;
+        self.node_mut(id)?.blocks = blocks;
+        Ok(())
+    }
+
+    /// Record a replication edit. This does not copy or delete a replica.
+    pub(crate) fn set_replication(
+        &mut self,
+        path: &str,
+        replication: u32,
+    ) -> Result<(), HdfsError> {
+        if replication == 0 {
+            return Err(HdfsError::Protocol(format!("{path} replication edit is 0")));
+        }
+        let id = self.file_id(path)?;
+        self.node_mut(id)?.replication = replication;
+        Ok(())
+    }
+
+    pub(crate) fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
+        if path == "/" {
+            return Err(HdfsError::Protocol("refusing to delete /".into()));
+        }
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        self.unlink(id)
+    }
+
+    pub(crate) fn rename(
+        &mut self,
+        src: &str,
+        dst: &str,
+        overwrite: bool,
+    ) -> Result<(), HdfsError> {
+        if src == "/" || dst == "/" {
+            return Err(HdfsError::Protocol("refusing to rename /".into()));
+        }
+        let id = self
+            .find(src)?
+            .ok_or_else(|| HdfsError::NotFound(src.to_string()))?;
+        if let Some(dest) = self.find(dst)? {
+            if !overwrite {
+                return Err(HdfsError::AlreadyExists(dst.to_string()));
+            }
+            if dest == id {
+                return Err(HdfsError::Protocol(format!("rename {src} onto itself")));
+            }
+            self.unlink(dest)?;
+        }
+        let (parent, name) = self.parent_of(dst)?;
+        self.detach(id)?;
+        let node = self.node_mut(id)?;
+        node.parent = Some(parent);
+        node.name = name;
+        self.attach(parent, id)
+    }
+
+    pub(crate) fn set_permission(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        self.node_mut(id)?.mode = mode;
+        Ok(())
+    }
+
+    pub(crate) fn set_owner(
+        &mut self,
+        path: &str,
+        user: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        if let Some(user) = user {
+            node.user = user.to_string();
+        }
+        if let Some(group) = group {
+            node.group = group.to_string();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_times(
+        &mut self,
+        path: &str,
+        mtime: i64,
+        atime: i64,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        if mtime >= 0 {
+            node.mtime = mtime as u64;
+        } else if mtime != -1 {
+            return Err(HdfsError::Protocol(format!("{path} mtime is {mtime}")));
+        }
+        if atime >= 0 {
+            node.atime = atime as u64;
+        } else if atime != -1 {
+            return Err(HdfsError::Protocol(format!("{path} atime is {atime}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_genstamp_v1(&mut self, stamp: u64) {
+        self.genstamp_v1 = self.genstamp_v1.max(stamp);
+    }
+
+    pub(crate) fn set_genstamp_v2(&mut self, stamp: u64) {
+        self.genstamp_v2 = self.genstamp_v2.max(stamp);
+    }
+
+    pub(crate) fn allocate_block_id(&mut self, id: u64) -> Result<(), HdfsError> {
+        if id >= INITIAL_STRIPED_BLOCK_ID {
+            return Err(HdfsError::Protocol(format!(
+                "striped block id {id} is not checkpointed"
+            )));
+        }
+        self.last_block_id = self.last_block_id.max(id);
+        Ok(())
+    }
+
+    pub(crate) fn set_quota(
+        &mut self,
+        path: &str,
+        ns_quota: i64,
+        ds_quota: i64,
+    ) -> Result<(), HdfsError> {
+        let id = self.directory_id(path)?;
+        let node = self.node_mut(id)?;
+        node.ns_quota = ns_quota;
+        node.ds_quota = ds_quota;
+        Ok(())
+    }
+
+    pub(crate) fn set_ns_quota(&mut self, path: &str, ns_quota: i64) -> Result<(), HdfsError> {
+        let id = self.directory_id(path)?;
+        self.node_mut(id)?.ns_quota = ns_quota;
+        Ok(())
+    }
+
+    pub(crate) fn clear_ns_quota(&mut self, path: &str) -> Result<(), HdfsError> {
+        self.set_ns_quota(path, -1)
+    }
+
+    pub(crate) fn symlink(&mut self, link: Symlink) -> Result<(), HdfsError> {
+        self.require_owner(&link.user, &link.group)?;
+        if self.find(&link.path)?.is_some() {
+            return Err(HdfsError::AlreadyExists(link.path));
+        }
+        let (parent, name) = self.parent_of(&link.path)?;
+        self.note_inode(link.inode_id)?;
+        self.insert(
+            parent,
+            Node {
+                id: link.inode_id,
+                parent: Some(parent),
+                name,
+                kind: Kind::Symlink,
+                user: link.user,
+                group: link.group,
+                mode: link.mode,
+                mtime: link.mtime,
+                atime: link.atime,
+                replication: 0,
+                block_size: 0,
+                blocks: Vec::new(),
+                client_name: None,
+                client_machine: None,
+                storage_policy: 0,
+                ns_quota: -1,
+                ds_quota: -1,
+                target: link.target,
+                child_ids: Vec::new(),
+            },
+        )
+    }
+
+    pub(crate) fn concat(&mut self, target: &str, sources: &[String]) -> Result<(), HdfsError> {
+        let target_id = self.file_id(target)?;
+        let mut extra = Vec::new();
+        let mut source_ids = Vec::new();
+        for source in sources {
+            let id = self.file_id(source)?;
+            if id == target_id {
+                return Err(HdfsError::Protocol(format!("concat {source} onto itself")));
+            }
+            extra.extend(self.node(id)?.blocks.clone());
+            source_ids.push(id);
+        }
+        self.note_blocks(&extra)?;
+        self.node_mut(target_id)?.blocks.extend(extra);
+        for id in source_ids {
+            self.unlink(id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn truncate(
+        &mut self,
+        path: &str,
+        new_length: u64,
+        client: &str,
+        machine: &str,
+        block: Option<BlockMeta>,
+    ) -> Result<(), HdfsError> {
+        if let Some(block) = &block {
+            self.note_block(block)?;
+        }
+        let id = self.file_id(path)?;
+        let node = self.node_mut(id)?;
+        let mut kept = Vec::new();
+        let mut seen = 0u64;
+        for existing in node.blocks.drain(..) {
+            let next = seen.saturating_add(existing.num_bytes);
+            if next <= new_length {
+                seen = next;
+                kept.push(existing);
+                continue;
+            }
+            if let Some(block) = block.clone() {
+                kept.push(block);
+            }
+            break;
+        }
+        node.blocks = kept;
+        node.client_name = Some(client.to_string());
+        node.client_machine = Some(machine.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn reassign_lease(&mut self, path: &str, holder: &str) -> Result<(), HdfsError> {
+        let id = self.file_id(path)?;
+        self.node_mut(id)?.client_name = Some(holder.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn set_storage_policy(&mut self, path: &str, policy: u32) -> Result<(), HdfsError> {
+        let id = self.file_id(path)?;
+        self.node_mut(id)?.storage_policy = policy;
+        Ok(())
+    }
+
+    pub(crate) fn full_path(&self, id: u64) -> Result<String, HdfsError> {
+        let mut names = Vec::new();
+        let mut current = id;
+        for _ in 0..MAX_DEPTH {
+            if current == ROOT_INODE_ID {
+                names.reverse();
+                return Ok(format!("/{}", names.join("/")));
+            }
+            let node = self.node(current)?;
+            names.push(node.name.clone());
+            current = node
+                .parent
+                .ok_or_else(|| HdfsError::Protocol(format!("inode {id} is not under /")))?;
+        }
+        Err(HdfsError::Protocol(format!(
+            "inode {id} path is deeper than {MAX_DEPTH}"
+        )))
+    }
+
+    pub(crate) fn adopt(&mut self, parent: u64, name: String, child: u64) -> Option<u64> {
+        self.children.insert((parent, name), child)
+    }
+
+    pub(crate) fn node(&self, id: u64) -> Result<&Node, HdfsError> {
+        self.nodes
+            .get(&id)
+            .ok_or_else(|| HdfsError::NotFound(format!("inode {id}")))
+    }
+
+    fn node_mut(&mut self, id: u64) -> Result<&mut Node, HdfsError> {
+        self.nodes
+            .get_mut(&id)
+            .ok_or_else(|| HdfsError::NotFound(format!("inode {id}")))
+    }
+
+    fn find(&self, path: &str) -> Result<Option<u64>, HdfsError> {
+        let parts = components(path)?;
+        let mut id = ROOT_INODE_ID;
+        for part in parts {
+            match self.children.get(&(id, part)) {
+                Some(child) => id = *child,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(id))
+    }
+
+    fn file_id(&self, path: &str) -> Result<u64, HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        if self.node(id)?.kind != Kind::File {
+            return Err(HdfsError::NotAFile(path.to_string()));
+        }
+        Ok(id)
+    }
+
+    fn directory_id(&self, path: &str) -> Result<u64, HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        if self.node(id)?.kind != Kind::Directory {
+            return Err(HdfsError::NotADirectory(path.to_string()));
+        }
+        Ok(id)
+    }
+
+    fn parent_of(&self, path: &str) -> Result<(u64, String), HdfsError> {
+        let mut parts = components(path)?;
+        let Some(name) = parts.pop() else {
+            return Err(HdfsError::InvalidPath(path.to_string()));
+        };
+        let mut id = ROOT_INODE_ID;
+        for part in parts {
+            id = *self
+                .children
+                .get(&(id, part.clone()))
+                .ok_or_else(|| HdfsError::NotFound(format!("parent of {path}")))?;
+            if self.node(id)?.kind != Kind::Directory {
+                return Err(HdfsError::NotADirectory(path.to_string()));
+            }
+        }
+        Ok((id, name))
+    }
+
+    fn insert(&mut self, parent: u64, node: Node) -> Result<(), HdfsError> {
+        let id = node.id;
+        if self.nodes.contains_key(&id) {
+            return Err(HdfsError::AlreadyExists(format!("inode {id}")));
+        }
+        self.nodes.insert(id, node);
+        if let Err(err) = self.attach(parent, id) {
+            self.nodes.remove(&id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn attach(&mut self, parent: u64, id: u64) -> Result<(), HdfsError> {
+        let name = self.node(id)?.name.clone();
+        if self.children.contains_key(&(parent, name.clone())) {
+            return Err(HdfsError::AlreadyExists(name));
+        }
+        self.children.insert((parent, name), id);
+        self.node_mut(parent)?.child_ids.push(id);
+        Ok(())
+    }
+
+    fn detach(&mut self, id: u64) -> Result<(), HdfsError> {
+        let node = self.node(id)?;
+        let Some(parent) = node.parent else {
+            return Err(HdfsError::Protocol("cannot detach /".into()));
+        };
+        let name = node.name.clone();
+        self.children.remove(&(parent, name));
+        self.node_mut(parent)?
+            .child_ids
+            .retain(|child| *child != id);
+        Ok(())
+    }
+
+    fn unlink(&mut self, id: u64) -> Result<(), HdfsError> {
+        if id == ROOT_INODE_ID {
+            return Err(HdfsError::Protocol("refusing to delete /".into()));
+        }
+        self.detach(id)?;
+        let mut stack = vec![id];
+        let mut guard = 0usize;
+        while let Some(current) = stack.pop() {
+            guard += 1;
+            if guard > self.nodes.len().saturating_add(1) {
+                return Err(HdfsError::Protocol("inode tree has a cycle".into()));
+            }
+            let Some(node) = self.nodes.remove(&current) else {
+                continue;
+            };
+            for child in node.child_ids {
+                if let Some(child_node) = self.nodes.get(&child) {
+                    self.children.remove(&(current, child_node.name.clone()));
+                }
+                stack.push(child);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_inode(&mut self, id: u64) -> Result<(), HdfsError> {
+        if id == 0 || id > i64::MAX as u64 {
+            return Err(HdfsError::Protocol(format!(
+                "inode id {id} is outside Java's positive long range"
+            )));
+        }
+        self.last_inode_id = self.last_inode_id.max(id);
+        Ok(())
+    }
+
+    fn note_blocks(&mut self, blocks: &[BlockMeta]) -> Result<(), HdfsError> {
+        for block in blocks {
+            self.note_block(block)?;
+        }
+        Ok(())
+    }
+
+    fn note_block(&mut self, block: &BlockMeta) -> Result<(), HdfsError> {
+        if block.id == 0 || block.id >= INITIAL_STRIPED_BLOCK_ID {
+            return Err(HdfsError::Protocol(format!(
+                "block id {} is not a contiguous id",
+                block.id
+            )));
+        }
+        self.last_block_id = self.last_block_id.max(block.id);
+        self.genstamp_v2 = self.genstamp_v2.max(block.gen_stamp);
+        Ok(())
+    }
+
+    fn require_owner(&self, user: &str, group: &str) -> Result<(), HdfsError> {
+        if user.is_empty() || group.is_empty() {
+            Err(HdfsError::Protocol(
+                "file owner and group must be set".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Default for Namespace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn root_node() -> Node {
+    Node {
+        id: ROOT_INODE_ID,
+        parent: None,
+        name: String::new(),
+        kind: Kind::Directory,
+        user: "hdfs".to_string(),
+        group: "supergroup".to_string(),
+        mode: 0o755,
+        mtime: 0,
+        atime: 0,
+        replication: 0,
+        block_size: 0,
+        blocks: Vec::new(),
+        client_name: None,
+        client_machine: None,
+        storage_policy: 0,
+        ns_quota: -1,
+        ds_quota: -1,
+        target: String::new(),
+        child_ids: Vec::new(),
+    }
+}
+
+fn components(path: &str) -> Result<Vec<String>, HdfsError> {
+    if path.len() > MAX_PATH || !path.starts_with('/') {
+        return Err(HdfsError::InvalidPath(path.to_string()));
+    }
+    if path.ends_with('/') && path != "/" {
+        return Err(HdfsError::InvalidPath(path.to_string()));
+    }
+    let mut parts = Vec::new();
+    for part in path.split('/').skip(1) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "." || part == ".." || part.len() > MAX_COMPONENT {
+            return Err(HdfsError::InvalidPath(path.to_string()));
+        }
+        parts.push(part.to_string());
+    }
+    Ok(parts)
+}
+
+pub(crate) fn pack_permission(user: u32, group: u32, mode: u16) -> Result<u64, HdfsError> {
+    if user == 0 || user >= (1 << SERIAL_BITS) || group >= (1 << SERIAL_BITS) {
+        return Err(HdfsError::Protocol(
+            "permission string id does not fit the 24-bit field".into(),
+        ));
+    }
+    Ok((u64::from(user) << USER_SHIFT) | (u64::from(group) << GROUP_SHIFT) | u64::from(mode))
+}
+
+pub(crate) fn unpack_permission(value: u64) -> (u32, u32, u16) {
+    let mode = value as u16;
+    let group = ((value >> GROUP_SHIFT) & ((1 << SERIAL_BITS) - 1)) as u32;
+    let user = ((value >> USER_SHIFT) & ((1 << SERIAL_BITS) - 1)) as u32;
+    (user, group, mode)
 }
