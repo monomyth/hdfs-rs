@@ -47,6 +47,7 @@ Defaults confirmed in the 3.5.0 tag (`core-default.xml`, `hdfs-default.xml`):
 - `dfs.heartbeat.interval` = `3`
 - `dfs.checksum.type` = `CRC32C`
 - `dfs.journalnode.rpc-address` = `0.0.0.0:8485`
+- `dfs.journalnode.http-address` = `0.0.0.0:8480`
 - `dfs.journalnode.edits.dir` = `/tmp/hadoop/dfs/journalnode/`
 - `GenerationStamp.LAST_RESERVED_STAMP` = `1000`
 

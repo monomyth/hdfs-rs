@@ -6,6 +6,7 @@
 //! `fsync`s them. It does not move `committed-txid`; the quorum does that
 //! after a majority has the bytes.
 
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -77,6 +78,21 @@ impl Journal {
             stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
         })
+    }
+
+    /// Open a journal that already has `current/VERSION`.
+    ///
+    /// The on-disk namespace is the expected one. `format` is how a new
+    /// journal is created; this path does not invent a namespace.
+    pub fn open_existing(edits_dir: &Path, journal_id: &str) -> Result<Self, HdfsError> {
+        let version = edits_dir.join(journal_id).join("current").join("VERSION");
+        if !version.is_file() {
+            return Err(HdfsError::Protocol(format!(
+                "journal {journal_id} is not formatted"
+            )));
+        }
+        let format = storage::read_version(&version)?;
+        Self::open(edits_dir, journal_id, &format)
     }
 
     #[must_use]
@@ -221,6 +237,33 @@ impl Journal {
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        self.open_segment(epoch, txid, self.format.layout_version, false)
+    }
+
+    /// QJournal `startLogSegment`. A later non-overlapping txid is allowed so a
+    /// node can rejoin after a gap, and the segment header uses the layout the
+    /// NameNode asked for.
+    pub(crate) fn start_segment_for_rpc(
+        &mut self,
+        epoch: Epoch,
+        txid: u64,
+        layout: i32,
+    ) -> Result<(), HdfsError> {
+        if !segment::layout_is_supported(layout) {
+            return Err(HdfsError::InvalidArgument(format!(
+                "layout {layout} is not a length-prefixed edit log"
+            )));
+        }
+        self.open_segment(epoch, txid, layout, true)
+    }
+
+    fn open_segment(
+        &mut self,
+        epoch: Epoch,
+        txid: u64,
+        layout: i32,
+        allow_gap: bool,
+    ) -> Result<(), HdfsError> {
         self.wait_stall();
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
@@ -241,7 +284,7 @@ impl Journal {
                 self.paths.current.display()
             )));
         }
-        ensure_no_overlap(&self.paths.current, txid)?;
+        ensure_no_overlap(&self.paths.current, txid, allow_gap)?;
         if self.last_writer != epoch.get() {
             let path = self.paths.current.join("last-writer-epoch");
             storage::store_long(&path, epoch.get())?;
@@ -249,12 +292,11 @@ impl Journal {
         }
         let in_progress = self.paths.current.join(segment::in_progress_name(txid));
         let segment = if in_progress.is_file() {
-            let segment =
-                OpenSegment::resume(&self.paths.current, txid, self.format.layout_version)?;
+            let segment = OpenSegment::resume(&self.paths.current, txid, layout)?;
             self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
             segment
         } else {
-            OpenSegment::create(&self.paths.current, txid, self.format.layout_version)?
+            OpenSegment::create(&self.paths.current, txid, layout)?
         };
         self.segment = Some(segment);
         Ok(())
@@ -335,6 +377,26 @@ impl Journal {
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
+        self.finalize_open(start_txid, end_txid)
+    }
+
+    /// Finalize when `epoch` is the promised epoch. Does not write
+    /// `last-writer-epoch`. A failed length check must leave an older tail's
+    /// writer epoch alone, or recovery can prefer that tail over an accepted end.
+    pub(crate) fn finalize_at_promise(
+        &mut self,
+        epoch: Epoch,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
+        self.wait_stall();
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_writer(epoch)?;
+        self.finalize_open(start_txid, end_txid)
+    }
+
+    fn finalize_open(&mut self, start_txid: u64, end_txid: u64) -> Result<(), HdfsError> {
         if finalized_matches(&self.paths.current, start_txid, end_txid)? {
             self.segment = None;
             return Ok(());
@@ -346,10 +408,15 @@ impl Journal {
                 .join(segment::in_progress_name(start_txid))
                 .is_file()
         {
+            let path = self
+                .paths
+                .current
+                .join(segment::in_progress_name(start_txid));
+            let scan = segment::scan_segment(&path, true)?;
             self.segment = Some(OpenSegment::resume(
                 &self.paths.current,
                 start_txid,
-                self.format.layout_version,
+                scan.layout,
             )?);
         }
         let Some(segment) = self.segment.as_ref() else {
@@ -364,17 +431,78 @@ impl Journal {
             )));
         }
         let segment = self.segment.take().expect("segment was just checked");
+        let layout = segment_layout_of(&segment);
         match segment.finalize(end_txid) {
             Ok(()) => Ok(()),
             Err(err) => {
-                if let Ok(resumed) =
-                    OpenSegment::resume(&self.paths.current, start_txid, self.format.layout_version)
-                {
+                if let Ok(resumed) = OpenSegment::resume(&self.paths.current, start_txid, layout) {
                     self.segment = Some(resumed);
                 }
                 Err(err)
             }
         }
+    }
+
+    pub(crate) fn note_highest(&mut self, txid: u64) {
+        self.highest = self.highest.max(txid);
+    }
+
+    pub(crate) fn refresh_highest(&mut self) -> Result<(), HdfsError> {
+        self.highest = highest_txid(&self.paths.current)?;
+        Ok(())
+    }
+
+    /// Drop the in-memory segment. The file stays on disk.
+    pub(crate) fn abort_segment(&mut self) {
+        self.segment = None;
+    }
+
+    /// A new writer may start a segment after a divergent batch.
+    pub(crate) fn resume_sync(&mut self) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("out-of-sync");
+        if path.exists() {
+            fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+        }
+        self.out_of_sync = false;
+        Ok(())
+    }
+
+    /// Java's `BestEffortLongFile` watermark. It may move ahead of the
+    /// transactions stored on this disk, and it never moves backward.
+    pub(crate) fn record_committed_watermark(&mut self, txid: u64) -> Result<(), HdfsError> {
+        if txid == 0 {
+            return Ok(());
+        }
+        storage::positive_java_long(txid, "committed txid")?;
+        if let Some(current) = self.committed {
+            if txid < current {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "cannot move committed txid backward from {current} to {txid}"
+                )));
+            }
+            if txid == current {
+                return Ok(());
+            }
+        }
+        let path = self.paths.current.join("committed-txid");
+        storage::store_committed(&path, txid)?;
+        self.committed = Some(txid);
+        Ok(())
+    }
+
+    /// `discardSegments` resets the watermark, including back to "none".
+    pub(crate) fn reset_committed(&mut self, txid: u64) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("committed-txid");
+        if txid == 0 {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+            }
+            self.committed = None;
+            return Ok(());
+        }
+        storage::store_committed(&path, txid)?;
+        self.committed = Some(txid);
+        Ok(())
     }
 
     fn ensure_accepting(&self) -> Result<(), HdfsError> {
@@ -469,7 +597,13 @@ fn in_progress_conflict(current: &Path, txid: u64) -> Result<bool, HdfsError> {
     Ok(false)
 }
 
-fn ensure_no_overlap(current: &Path, txid: u64) -> Result<(), HdfsError> {
+fn segment_layout_of(segment: &OpenSegment) -> i32 {
+    segment::scan_segment(segment.path(), true)
+        .map(|scan| scan.layout)
+        .unwrap_or(segment::LAYOUT_VERSION)
+}
+
+fn ensure_no_overlap(current: &Path, txid: u64, allow_gap: bool) -> Result<(), HdfsError> {
     let mut max_end = None;
     for path in segment::logical_files(current)? {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
@@ -490,7 +624,7 @@ fn ensure_no_overlap(current: &Path, txid: u64) -> Result<(), HdfsError> {
         let next = end
             .checked_add(1)
             .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {end} has no successor")))?;
-        if txid != next && !resuming {
+        if !allow_gap && txid != next && !resuming {
             return Err(HdfsError::InvalidArgument(format!(
                 "next segment must start at {next}"
             )));
@@ -506,4 +640,106 @@ fn finalized_matches(current: &Path, start_txid: u64, end_txid: u64) -> Result<b
     }
     let scan = segment::scan_segment(&path, false)?;
     Ok(scan.first_txid == Some(start_txid) && scan.last_txid == Some(end_txid))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::segment::{encode_edit, encode_marker, SegmentMarker};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("hdfs-jn-{name}-{}-{}", std::process::id(), name));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn open_ns(dir: &std::path::Path) -> Journal {
+        Journal::open(dir, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap()
+    }
+
+    fn permissions(src: &str, mode: u16) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend(u16::try_from(src.len()).unwrap().to_be_bytes());
+        body.extend(src.as_bytes());
+        body.extend(mode.to_be_bytes());
+        body
+    }
+
+    #[test]
+    fn a_failed_finalize_does_not_record_the_new_writer_epoch() {
+        let dir = scratch("writer-epoch");
+        let mut journal = open_ns(&dir);
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal.start_segment(Epoch::new(1), 1).unwrap();
+        let mut records = encode_marker(SegmentMarker::Start, 1);
+        records.extend(encode_edit(7, 2, &permissions("/a", 0o755)).unwrap());
+        journal.journal(Epoch::new(1), 1, 1, &records).unwrap();
+        journal.new_epoch(Epoch::new(7), "ns1").unwrap();
+        let err = journal.finalize_at_promise(Epoch::new(7), 1, 1);
+        assert!(err.is_err(), "end 1 cannot accept a tail through 2");
+        let writer = fs::read_to_string(journal.current_dir().join("last-writer-epoch")).unwrap();
+        assert_eq!(
+            writer, "1\n",
+            "writer epoch moved before the length was accepted"
+        );
+        assert!(journal
+            .current_dir()
+            .join(segment::in_progress_name(1))
+            .is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_start_allows_a_later_segment_and_keeps_history() {
+        let dir = scratch("gap");
+        let mut journal = open_ns(&dir);
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal.start_segment(Epoch::new(1), 1).unwrap();
+        let mut records = encode_marker(SegmentMarker::Start, 1);
+        records.extend(encode_marker(SegmentMarker::End, 2));
+        journal.journal(Epoch::new(1), 1, 1, &records).unwrap();
+        journal.finalize_segment(Epoch::new(1), 1, 2).unwrap();
+        let strict = journal.start_segment(Epoch::new(1), 5);
+        assert!(
+            strict.is_err(),
+            "the quorum writer still requires the next txid"
+        );
+        journal
+            .start_segment_for_rpc(Epoch::new(1), 5, segment::LAYOUT_VERSION)
+            .unwrap();
+        assert!(journal
+            .current_dir()
+            .join(segment::finalized_name(1, 2))
+            .is_file());
+        assert!(journal
+            .current_dir()
+            .join(segment::in_progress_name(5))
+            .is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_start_uses_the_requested_segment_layout() {
+        let dir = scratch("layout");
+        let format = JournalFormat {
+            namespace_id: 7,
+            cluster_id: "CID-test".into(),
+            ctime: 0,
+            layout_version: -66,
+        };
+        let mut journal = Journal::open(&dir, "ns1", &format).unwrap();
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal
+            .start_segment_for_rpc(Epoch::new(1), 1, -67)
+            .unwrap();
+        let bytes = fs::read(journal.current_dir().join(segment::in_progress_name(1))).unwrap();
+        assert_eq!(&bytes[..4], &(-67i32).to_be_bytes());
+        let version = fs::read_to_string(journal.current_dir().join("VERSION")).unwrap();
+        assert!(version.contains("layoutVersion=-66"), "{version}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

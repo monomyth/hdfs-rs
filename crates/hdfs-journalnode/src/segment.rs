@@ -173,6 +173,10 @@ impl OpenSegment {
         })
     }
 
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub(crate) fn start_txid(&self) -> u64 {
         self.start_txid
     }
@@ -434,6 +438,175 @@ pub(crate) fn logical_files(dir: &Path) -> Result<Vec<PathBuf>, HdfsError> {
     Ok(paths)
 }
 
+/// Bytes returned by `getJournaledEdits`, including one layout header.
+///
+/// The batch is contiguous from `since`. A board with a few hundred megabytes
+/// of RAM cannot hold every selected segment at once, so `max_bytes` stops
+/// the batch early and `txn_count` is only what was copied.
+#[derive(Debug)]
+pub(crate) struct JournaledEdits {
+    pub txn_count: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Aggregate cap for one `getJournaledEdits` response, header included.
+pub(crate) const JOURNALED_EDITS_BUDGET: usize = 8 * 1024 * 1024;
+
+pub(crate) fn copy_journaled_edits(
+    dir: &Path,
+    since: u64,
+    max_txns: u32,
+    max_bytes: usize,
+) -> Result<JournaledEdits, HdfsError> {
+    let mut out = Vec::new();
+    let mut count = 0u32;
+    let mut expected = since;
+    let mut layout = None;
+    if max_txns == 0 {
+        return Ok(JournaledEdits {
+            txn_count: 0,
+            bytes: out,
+        });
+    }
+    for path in logical_files(dir)? {
+        if count >= max_txns {
+            break;
+        }
+        let scan = scan_segment(&path, true)?;
+        if scan.last_txid.is_some_and(|last| last < since) {
+            continue;
+        }
+        if let Some(started) = layout {
+            if scan.layout != started {
+                break;
+            }
+        }
+        let file = File::open(&path).map_err(|err| io_err(&path, &err))?;
+        let mut limited = file.take(scan.valid_len);
+        let mut header = vec![0u8; scan.header_len];
+        if limited.read_exact(&mut header).is_err() {
+            continue;
+        }
+        loop {
+            if count >= max_txns {
+                break;
+            }
+            let Some(frame) = read_one_frame(&mut limited, &path)? else {
+                break;
+            };
+            let txid = frame_txid(&frame)?;
+            if txid < expected {
+                continue;
+            }
+            if txid != expected {
+                if count == 0 {
+                    return Err(HdfsError::NotFound(format!(
+                        "journal edits cache miss at txid {since}"
+                    )));
+                }
+                return Ok(JournaledEdits {
+                    txn_count: count,
+                    bytes: out,
+                });
+            }
+            let header_len = if layout.is_none() {
+                header_bytes(scan.layout).len()
+            } else {
+                0
+            };
+            if out
+                .len()
+                .saturating_add(header_len)
+                .saturating_add(frame.len())
+                > max_bytes
+            {
+                if count == 0 {
+                    return Err(HdfsError::Protocol(
+                        "journaled edits response budget cannot hold one edit".into(),
+                    ));
+                }
+                return Ok(JournaledEdits {
+                    txn_count: count,
+                    bytes: out,
+                });
+            }
+            if layout.is_none() {
+                out.extend(header_bytes(scan.layout));
+                layout = Some(scan.layout);
+            }
+            out.extend(frame);
+            count += 1;
+            expected = expected
+                .checked_add(1)
+                .ok_or_else(|| HdfsError::InvalidArgument("txid overflow".into()))?;
+        }
+    }
+    if count == 0 {
+        return Err(HdfsError::NotFound(format!(
+            "journal edits cache miss at txid {since}"
+        )));
+    }
+    Ok(JournaledEdits {
+        txn_count: count,
+        bytes: out,
+    })
+}
+
+fn read_one_frame(file: &mut impl Read, path: &Path) -> Result<Option<Vec<u8>>, HdfsError> {
+    let mut opcode = [0u8; 1];
+    match file.read(&mut opcode) {
+        Ok(0) => return Ok(None),
+        Ok(_) => {}
+        Err(err) => return Err(io_err(path, &err)),
+    }
+    if opcode[0] == 0xff {
+        return Ok(None);
+    }
+    let mut len_buf = [0u8; 4];
+    if file.read_exact(&mut len_buf).is_err() {
+        return Ok(None);
+    }
+    let length = i32::from_be_bytes(len_buf);
+    if length < MIN_BODY_LEN {
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op length {length} is below {MIN_BODY_LEN}",
+            path.display()
+        )));
+    }
+    let length_us = usize::try_from(length).map_err(|_| {
+        HdfsError::Protocol(format!(
+            "{} edit op length {length} does not fit",
+            path.display()
+        ))
+    })?;
+    let total = 5usize.saturating_add(length_us);
+    if total > MAX_OP_BYTES {
+        return Err(HdfsError::Protocol(format!(
+            "{} edit op is {total} bytes; max is {MAX_OP_BYTES}",
+            path.display()
+        )));
+    }
+    let mut frame = vec![0u8; total];
+    frame[0] = opcode[0];
+    frame[1..5].copy_from_slice(&len_buf);
+    if file.read_exact(&mut frame[5..]).is_err() {
+        return Ok(None);
+    }
+    take_frame(&frame)?;
+    Ok(Some(frame))
+}
+
+fn frame_txid(frame: &[u8]) -> Result<u64, HdfsError> {
+    if frame.len() < 13 {
+        return Err(HdfsError::Protocol(
+            "edit op is shorter than its txid".into(),
+        ));
+    }
+    let mut txid = [0u8; 8];
+    txid.copy_from_slice(&frame[5..13]);
+    Ok(u64::from_be_bytes(txid))
+}
+
 fn hash_prefix(path: &Path, mut left: u64, crc: &mut Crc32) -> Result<(), HdfsError> {
     let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
     let mut buf = [0u8; 8192];
@@ -548,19 +721,9 @@ fn validated_batch(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
             "journal batch has no transactions".into(),
         ));
     }
-    if records.len() != ops.len() * 17 {
-        return Err(HdfsError::InvalidArgument(
-            "journal batches only carry empty start and end segment ops".into(),
-        ));
-    }
-    for op in &ops {
-        if op.code != OP_START_LOG_SEGMENT && op.code != OP_END_LOG_SEGMENT {
-            return Err(HdfsError::InvalidArgument(format!(
-                "opcode {} is not a segment marker this writer can validate",
-                op.code
-            )));
-        }
-    }
+    // A NameNode batch is the raw length-prefixed ops, including bodies.
+    // Segment markers are the empty ops the quorum tests write; mkdir and
+    // the other edit opcodes use the same frame.
     for pair in ops.windows(2) {
         if pair[1].txid != pair[0].txid + 1 {
             return Err(HdfsError::InvalidArgument(format!(
@@ -1179,11 +1342,20 @@ impl SegmentReader {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
     fn crc32_matches_java_util_zip() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn an_edit_with_a_body_parses_as_one_op() {
+        let frame = encode_edit(7, 2, b"hello").unwrap();
+        let ops = parse_ops(&frame).unwrap();
+        assert_eq!(ops, vec![ParsedOp { code: 7, txid: 2 }]);
     }
 
     #[test]
@@ -1274,5 +1446,59 @@ mod tests {
         fs::write(&interior, &corrupt).unwrap();
         assert!(scan_segment(&interior, true).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journaled_edits_start_with_the_layout_header() {
+        let dir = write_segment("header", 1);
+        let batch = copy_journaled_edits(&dir, 1, 10, JOURNALED_EDITS_BUDGET).unwrap();
+        assert!(batch.txn_count >= 1);
+        assert_eq!(&batch.bytes[..4], &LAYOUT_VERSION.to_be_bytes());
+        assert_ne!(&batch.bytes[..4], &0x1800_0000u32.to_be_bytes());
+    }
+
+    #[test]
+    fn journaled_edits_stop_at_the_byte_budget() {
+        let dir = write_segment("budget", 1);
+        let one = header_bytes(LAYOUT_VERSION).len() + 17;
+        let batch = copy_journaled_edits(&dir, 1, 10, one).unwrap();
+        assert_eq!(batch.txn_count, 1);
+        assert!(batch.bytes.len() <= one);
+    }
+
+    #[test]
+    fn journaled_edits_reject_a_request_that_starts_in_a_gap() {
+        let dir = write_segment("gap-read", 101);
+        let err = copy_journaled_edits(&dir, 50, 10, JOURNALED_EDITS_BUDGET).unwrap_err();
+        assert!(err.to_string().contains("cache miss"), "{err}");
+    }
+
+    fn write_segment(name: &str, start: u64) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("hdfs-jn-copy-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let mut journal = crate::Journal::open(
+            &root,
+            "ns1",
+            &crate::JournalFormat::hadoop_3_5(7, "CID-test"),
+        )
+        .unwrap();
+        journal.new_epoch(crate::Epoch::new(1), "ns1").unwrap();
+        journal
+            .start_segment_for_rpc(crate::Epoch::new(1), start, LAYOUT_VERSION)
+            .unwrap();
+        let records = if start == 1 {
+            let mut records = encode_marker(SegmentMarker::Start, 1);
+            records.extend(encode_marker(SegmentMarker::End, 2));
+            records
+        } else {
+            encode_marker(SegmentMarker::Start, start)
+        };
+        let count = if start == 1 { 2 } else { 1 };
+        let _ = count;
+        journal
+            .journal(crate::Epoch::new(1), start, start, &records)
+            .unwrap();
+        journal.current_dir().to_path_buf()
     }
 }

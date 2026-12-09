@@ -9,6 +9,7 @@ pub const DFS_DATANODE_IPC_ADDRESS: &str = "dfs.datanode.ipc.address";
 pub const DFS_DATANODE_HTTP_ADDRESS: &str = "dfs.datanode.http.address";
 pub const DFS_DATANODE_HOSTNAME: &str = "dfs.datanode.hostname";
 pub const DFS_JOURNALNODE_RPC_ADDRESS: &str = "dfs.journalnode.rpc-address";
+pub const DFS_JOURNALNODE_HTTP_ADDRESS: &str = "dfs.journalnode.http-address";
 pub const DFS_JOURNALNODE_EDITS_DIR: &str = "dfs.journalnode.edits.dir";
 pub const DFS_HEARTBEAT_INTERVAL: &str = "dfs.heartbeat.interval";
 pub const DFS_CHECKSUM_TYPE: &str = "dfs.checksum.type";
@@ -35,6 +36,7 @@ pub fn is_typed(key: &str) -> bool {
             | DFS_DATANODE_HTTP_ADDRESS
             | DFS_DATANODE_HOSTNAME
             | DFS_JOURNALNODE_RPC_ADDRESS
+            | DFS_JOURNALNODE_HTTP_ADDRESS
             | DFS_JOURNALNODE_EDITS_DIR
             | DFS_HEARTBEAT_INTERVAL
             | DFS_CHECKSUM_TYPE

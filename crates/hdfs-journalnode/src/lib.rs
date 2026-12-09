@@ -8,19 +8,25 @@
 //! are the Hadoop 3.5.0 edit log (`layoutVersion` -67), so a Java process can
 //! read them on rollback.
 //!
-//! `run` does not listen and does not create or write the configured edits
-//! directory.
+//! [`run`] binds `dfs.journalnode.rpc-address` and serves Hadoop
+//! `QJournalProtocol` until the process is stopped. It also serves
+//! `GET /getJournal` on `dfs.journalnode.http-address` so a Java NameNode can
+//! read those segments.
 
 mod epoch;
+mod http;
 mod journal;
 mod quorum;
+mod rpc;
 mod segment;
+mod service;
 mod storage;
 mod tail;
 
+use std::collections::BTreeMap;
+
 use hdfs_config::HdfsSettings;
 use hdfs_proto::HdfsError;
-use tracing::info;
 
 pub use epoch::Epoch;
 pub use journal::{Journal, JournalState};
@@ -32,36 +38,21 @@ pub use segment::{
 pub use storage::JournalFormat;
 pub use tail::{inspect_journal, EditCursor, EditFrame, FrameMeta, JournalTail};
 
-/// Log the configured address and return.
+/// Bind the journal RPC address and serve `QJournalProtocol`.
 ///
-/// This does not open a socket and does not write `dfs.journalnode.edits.dir`.
+/// Returns only when a listener cannot be created. The accept loop does not
+/// return, so a successful start is not a process exit.
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
-    info!(
-        dir = %settings.dfs_journalnode_edits_dir,
-        addr = %settings.dfs_journalnode_rpc_address,
-        "journalnode initialized; it does not listen or write the edits directory"
-    );
-    Ok(())
+    run_with(settings, &BTreeMap::new())
 }
 
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use hdfs_config::{load, JsonSource, LoadOptions};
-
-    use super::*;
-
-    #[test]
-    fn run_does_not_create_the_edits_directory() {
-        let dir = std::env::temp_dir().join(format!("hdfs-jn-run-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let json = JsonSource {
-            source: "test".into(),
-            text: format!("{{\"dfs.journalnode.edits.dir\":\"{}\"}}", dir.display()),
-        };
-        let loaded = load(&[], Some(&json), &LoadOptions::for_user("ada")).unwrap();
-        run(&loaded.settings).unwrap();
-        assert!(!dir.exists(), "run wrote {}", dir.display());
-    }
+/// [`run`], plus Hadoop keys this process does not model on [`HdfsSettings`].
+///
+/// `dfs.journalnode.edits.dir.<nameservice>` and `dfs.journalnode.rpc-bind-host`
+/// live in that map.
+pub fn run_with(
+    settings: &HdfsSettings,
+    extra: &BTreeMap<String, String>,
+) -> Result<(), HdfsError> {
+    service::run(settings, extra)
 }

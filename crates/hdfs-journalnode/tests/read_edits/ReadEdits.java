@@ -78,6 +78,17 @@ public final class ReadEdits {
                     throw new IOException(
                             "checksum txid " + txid + " stored " + stored + " computed " + actual);
                 }
+                if (code == 7) {
+                    java.io.DataInputStream op = new java.io.DataInputStream(
+                            new java.io.ByteArrayInputStream(body));
+                    String src = op.readUTF();
+                    int mode = op.readUnsignedShort();
+                    if (op.available() != 0) {
+                        throw new IOException("set-permissions body has trailing bytes");
+                    }
+                    System.out.println("src " + src);
+                    System.out.println("mode " + mode);
+                }
                 System.out.println("op " + code + " " + txid);
             }
         }

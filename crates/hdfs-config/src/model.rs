@@ -57,6 +57,11 @@ pub struct HdfsSettings {
     )]
     pub dfs_journalnode_rpc_address: String,
     #[serde(
+        rename = "dfs.journalnode.http-address",
+        default = "defaults::dfs_journalnode_http_address"
+    )]
+    pub dfs_journalnode_http_address: String,
+    #[serde(
         rename = "dfs.journalnode.edits.dir",
         default = "defaults::dfs_journalnode_edits_dir"
     )]
@@ -110,6 +115,9 @@ mod defaults {
     pub fn dfs_journalnode_rpc_address() -> String {
         "0.0.0.0:8485".to_string()
     }
+    pub fn dfs_journalnode_http_address() -> String {
+        "0.0.0.0:8480".to_string()
+    }
     pub fn dfs_journalnode_edits_dir() -> String {
         "/tmp/hadoop/dfs/journalnode/".to_string()
     }
@@ -135,6 +143,7 @@ impl Default for HdfsSettings {
             dfs_datanode_http_address: defaults::dfs_datanode_http_address(),
             dfs_datanode_hostname: defaults::dfs_datanode_hostname(),
             dfs_journalnode_rpc_address: defaults::dfs_journalnode_rpc_address(),
+            dfs_journalnode_http_address: defaults::dfs_journalnode_http_address(),
             dfs_journalnode_edits_dir: defaults::dfs_journalnode_edits_dir(),
             dfs_heartbeat_interval_sec: defaults::dfs_heartbeat_interval(),
             dfs_checksum_type: defaults::dfs_checksum_type(),
@@ -164,6 +173,7 @@ impl HdfsSettings {
             (keys::DFS_DATANODE_HTTP_ADDRESS, "0.0.0.0:9864"),
             (keys::DFS_DATANODE_HOSTNAME, ""),
             (keys::DFS_JOURNALNODE_RPC_ADDRESS, "0.0.0.0:8485"),
+            (keys::DFS_JOURNALNODE_HTTP_ADDRESS, "0.0.0.0:8480"),
             (
                 keys::DFS_JOURNALNODE_EDITS_DIR,
                 "/tmp/hadoop/dfs/journalnode/",
