@@ -282,7 +282,7 @@ impl Node {
     fn journal(&self, request: &qj::JournalRequestProto) -> Result<Vec<u8>, RpcError> {
         self.with_live(
             jid(&request.req_info.journal_id),
-            ns(&request.name_service_id),
+            ns(&request.req_info.name_service_id),
             |live| {
                 check_request(live, &request.req_info)?;
                 if request.num_txns == 0 {
@@ -993,6 +993,16 @@ fn install_segment(
             scan.last_txid, state.end_tx_id
         )));
     }
+    commit_recovered_segment(dir, state, epoch)
+}
+
+/// Persist the decision, sync the directory that holds it, then replace the
+/// live segment. The sync result is checked before the rename.
+fn commit_recovered_segment(
+    dir: &Path,
+    state: &qj::SegmentStateProto,
+    epoch: u64,
+) -> Result<(), RpcError> {
     persist_paxos(dir, state, epoch)?;
     complete_half_done(
         dir,
@@ -1010,6 +1020,8 @@ fn complete_half_done(dir: &Path, paxos: &qj::PersistedRecoveryPaxosData) -> Res
     if !staged.is_file() {
         return Ok(());
     }
+    #[cfg(test)]
+    note_recovery_step("rename-segment");
     let dest = dir.join(segment::in_progress_name(start));
     fs::rename(&staged, &dest).map_err(|err| storage::io_err(&dest, &err))?;
     if let Some(parent) = dest.parent() {
@@ -1031,7 +1043,32 @@ fn persist_paxos(dir: &Path, state: &qj::SegmentStateProto, epoch: u64) -> Resul
         .map_err(|err| RpcError::Io(err.to_string()))?;
     body.push(b'\n');
     body.extend(format!("segment {} epoch {epoch}\n", state.start_tx_id).into_bytes());
-    write_atomic(&path, &body)
+    write_atomic(&path, &body)?;
+    sync_paxos_dir(&paxos)
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECOVERY_STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static FAIL_PAXOS_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn note_recovery_step(step: &'static str) {
+    RECOVERY_STEPS.with(|steps| steps.borrow_mut().push(step));
+}
+
+fn sync_paxos_dir(dir: &Path) -> Result<(), RpcError> {
+    #[cfg(test)]
+    {
+        note_recovery_step("sync-paxos-dir");
+        if FAIL_PAXOS_DIR_SYNC.with(std::cell::Cell::get) {
+            return Err(RpcError::Io("paxos directory sync failed".into()));
+        }
+    }
+    let file = File::open(dir).map_err(|err| map_err(storage::io_err(dir, &err)))?;
+    file.sync_all()
+        .map_err(|err| map_err(storage::io_err(dir, &err)))
 }
 
 fn load_paxos(dir: &Path, start: u64) -> Result<Option<qj::PersistedRecoveryPaxosData>, RpcError> {
@@ -1169,6 +1206,104 @@ mod tests {
             .is_file());
         assert!(!global.join("ns1").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn journal_uses_the_nested_nameservice_id() {
+        let root = scratch("nested-ns");
+        let global = root.join("global");
+        let specific = root.join("ns1");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&specific).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("ns1".into(), specific.clone());
+        let node = Node::new(global.clone(), map, "127.0.0.1:9".parse().unwrap());
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: Some("ns1".into()),
+            force: None,
+        })
+        .unwrap();
+        node.new_epoch(&qj::NewEpochRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            epoch: 1,
+            name_service_id: Some("ns1".into()),
+        })
+        .unwrap();
+        let nested = qj::RequestInfoProto {
+            journal_id: jid,
+            epoch: 1,
+            ipc_serial_number: 1,
+            committed_tx_id: None,
+            name_service_id: Some("ns1".into()),
+        };
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: nested.clone(),
+            txid: 1,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        let mut append = nested.clone();
+        append.ipc_serial_number = 2;
+        node.journal(&qj::JournalRequestProto {
+            req_info: append,
+            first_txn_id: 1,
+            num_txns: 1,
+            records: encode_marker(SegmentMarker::Start, 1),
+            segment_txn_id: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        assert!(specific
+            .join("ns1")
+            .join("current")
+            .join(segment::in_progress_name(1))
+            .is_file());
+        assert!(!global.join("ns1").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_syncs_the_paxos_directory_before_replacing_the_segment() {
+        let dir = scratch("paxos-sync");
+        fs::create_dir_all(&dir).unwrap();
+        let original = dir.join(segment::in_progress_name(1));
+        let mut kept = header_bytes(LAYOUT_VERSION);
+        kept.extend(encode_marker(SegmentMarker::Start, 1));
+        fs::write(&original, &kept).unwrap();
+        let staged = staged_recovery_path(&dir, 1, 4);
+        let mut replacement = header_bytes(LAYOUT_VERSION);
+        replacement.extend(encode_marker(SegmentMarker::End, 1));
+        fs::write(&staged, &replacement).unwrap();
+        let state = qj::SegmentStateProto {
+            start_tx_id: 1,
+            end_tx_id: 1,
+            is_in_progress: true,
+        };
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_PAXOS_DIR_SYNC.with(|flag| flag.set(false));
+            }
+        }
+        let _reset = Reset;
+        RECOVERY_STEPS.with(|steps| steps.borrow_mut().clear());
+        FAIL_PAXOS_DIR_SYNC.with(|flag| flag.set(true));
+        let err = commit_recovered_segment(&dir, &state, 4).unwrap_err();
+        let RpcError::Io(message) = err else {
+            panic!("expected the directory sync to fail, got {err:?}");
+        };
+        assert!(message.contains("paxos directory sync failed"), "{message}");
+        let steps = RECOVERY_STEPS.with(|steps| steps.borrow().clone());
+        assert_eq!(steps, ["sync-paxos-dir"]);
+        assert_eq!(fs::read(&original).unwrap(), kept);
+        assert_eq!(fs::read(&staged).unwrap(), replacement);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

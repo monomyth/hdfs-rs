@@ -457,11 +457,34 @@ pub(crate) fn reformat_in_place(root: &Path) -> Result<(), HdfsError> {
     let _lock = lock_storage(root)?;
     validate_journal_tree(root)?;
     let current = root.join("current");
-    if current.is_dir() {
-        remove_tree_files(&current)?;
+    if current.exists() {
+        // `current` itself must be a real directory. A symlink would make
+        // cleanup follow it into some other tree.
+        if !is_real_dir(&current)? {
+            return Err(HdfsError::Protocol(format!(
+                "{} is not a journal directory",
+                current.display()
+            )));
+        }
+        clear_current(&current)?;
         fs::remove_dir(&current).map_err(|err| io_err(&current, &err))?;
     }
     Ok(())
+}
+
+/// A directory that is not a symlink. `Path::is_dir` follows links.
+fn is_real_dir(path: &Path) -> Result<bool, HdfsError> {
+    let kind = fs::symlink_metadata(path)
+        .map_err(|err| io_err(path, &err))?
+        .file_type();
+    Ok(kind.is_dir() && !kind.is_symlink())
+}
+
+fn is_real_file(path: &Path) -> Result<bool, HdfsError> {
+    let kind = fs::symlink_metadata(path)
+        .map_err(|err| io_err(path, &err))?
+        .file_type();
+    Ok(kind.is_file() && !kind.is_symlink())
 }
 
 fn validate_journal_tree(root: &Path) -> Result<(), HdfsError> {
@@ -486,21 +509,30 @@ fn validate_journal_tree(root: &Path) -> Result<(), HdfsError> {
             current.display()
         )));
     }
+    if !is_real_dir(&current)? {
+        return Err(HdfsError::Protocol(format!(
+            "{} is not a journal directory",
+            current.display()
+        )));
+    }
     for entry in fs::read_dir(&current).map_err(|err| io_err(&current, &err))? {
         let entry = entry.map_err(|err| io_err(&current, &err))?;
         let name = entry.file_name();
         let name = name.to_str().unwrap_or("");
+        let path = entry.path();
         if name == "paxos" {
-            if !entry.path().is_dir() {
+            if !is_real_dir(&path)? {
                 return Err(HdfsError::Protocol(format!(
                     "{} paxos is not a directory",
                     current.display()
                 )));
             }
-            validate_paxos(&entry.path())?;
+            validate_paxos(&path)?;
             continue;
         }
-        if !is_journal_current_file(name) {
+        // A recognized name that is a directory or a symlink is not a journal
+        // file. Do not open it. A block file can sit underneath.
+        if !is_journal_current_file(name) || !is_real_file(&path)? {
             return Err(HdfsError::Protocol(format!(
                 "{} contains non-journal entry {name}",
                 current.display()
@@ -515,7 +547,7 @@ fn validate_paxos(dir: &Path) -> Result<(), HdfsError> {
         let entry = entry.map_err(|err| io_err(dir, &err))?;
         let name = entry.file_name();
         let name = name.to_str().unwrap_or("");
-        if name.parse::<u64>().is_err() {
+        if name.parse::<u64>().is_err() || !is_real_file(&entry.path())? {
             return Err(HdfsError::Protocol(format!(
                 "{} contains non-journal entry {name}",
                 dir.display()
@@ -548,16 +580,56 @@ fn is_edit_filename(name: &str) -> bool {
         || crate::segment::parse_finalized_name(base).is_some()
 }
 
-fn remove_tree_files(dir: &Path) -> Result<(), HdfsError> {
-    for entry in fs::read_dir(dir).map_err(|err| io_err(dir, &err))? {
-        let entry = entry.map_err(|err| io_err(dir, &err))?;
+/// Delete only regular files whose names are journal files. Never follow a
+/// directory or a symlink, even when the name is `VERSION` or an edit log.
+fn clear_current(current: &Path) -> Result<(), HdfsError> {
+    let entries = fs::read_dir(current)
+        .map_err(|err| io_err(current, &err))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| io_err(current, &err))?;
+    for entry in entries {
         let path = entry.path();
-        if path.is_dir() {
-            remove_tree_files(&path)?;
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
+        if name == "paxos" {
+            if !is_real_dir(&path)? {
+                return Err(HdfsError::Protocol(format!(
+                    "{} contains non-journal entry {name}",
+                    current.display()
+                )));
+            }
+            clear_paxos_files(&path)?;
             fs::remove_dir(&path).map_err(|err| io_err(&path, &err))?;
-        } else {
-            fs::remove_file(&path).map_err(|err| io_err(&path, &err))?;
+            continue;
         }
+        if is_journal_current_file(name) && is_real_file(&path)? {
+            fs::remove_file(&path).map_err(|err| io_err(&path, &err))?;
+            continue;
+        }
+        return Err(HdfsError::Protocol(format!(
+            "{} contains non-journal entry {name}",
+            current.display()
+        )));
+    }
+    Ok(())
+}
+
+fn clear_paxos_files(dir: &Path) -> Result<(), HdfsError> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| io_err(dir, &err))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| io_err(dir, &err))?;
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_str().unwrap_or("");
+        if name.parse::<u64>().is_err() || !is_real_file(&path)? {
+            return Err(HdfsError::Protocol(format!(
+                "{} contains non-journal entry {name}",
+                dir.display()
+            )));
+        }
+        fs::remove_file(&path).map_err(|err| io_err(&path, &err))?;
     }
     Ok(())
 }
@@ -779,5 +851,37 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reformat_does_not_descend_into_a_version_directory_or_symlink() {
+        let root =
+            std::env::temp_dir().join(format!("hdfs-jn-reformat-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("current")).unwrap();
+        fs::write(root.join("in_use.lock"), b"").unwrap();
+        let version = root.join("current").join("VERSION");
+        fs::create_dir(&version).unwrap();
+        let block = version.join("blk_42");
+        fs::write(&block, b"block-in-version-dir").unwrap();
+        let err = reformat_in_place(&root).unwrap_err();
+        assert!(err.to_string().contains("non-journal"), "{err}");
+        assert_eq!(fs::read(&block).unwrap(), b"block-in-version-dir");
+
+        let link_root =
+            std::env::temp_dir().join(format!("hdfs-jn-reformat-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&link_root);
+        fs::create_dir_all(link_root.join("current")).unwrap();
+        fs::write(link_root.join("in_use.lock"), b"").unwrap();
+        let outside = link_root.join("block-dir");
+        fs::create_dir(&outside).unwrap();
+        let linked = outside.join("blk_7");
+        fs::write(&linked, b"block-behind-symlink").unwrap();
+        std::os::unix::fs::symlink(&outside, link_root.join("current").join("VERSION")).unwrap();
+        let err = reformat_in_place(&link_root).unwrap_err();
+        assert!(err.to_string().contains("non-journal"), "{err}");
+        assert_eq!(fs::read(&linked).unwrap(), b"block-behind-symlink");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&link_root);
     }
 }
