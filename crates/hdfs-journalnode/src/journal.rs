@@ -104,15 +104,22 @@ fn accept_existing(
 }
 
 fn open_journal_dir(root: &Path, create: bool) -> Result<OwnedFd, HdfsError> {
-    let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match open(root, flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
-        Err(err) if create && err == rustix::io::Errno::NOENT => {
+        Err(rustix::io::Errno::NOENT) if create => {
             fs::create_dir_all(root).map_err(|err| storage::io_err(root, &err))?;
             let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
             open(root, flags, Mode::empty())
                 .map_err(|err| storage::io_err(root, &std::io::Error::from(err)))
         }
+        Err(rustix::io::Errno::NOENT) => Err(HdfsError::Protocol(format!(
+            "journal {} is not formatted",
+            root.display()
+        ))),
+        Err(rustix::io::Errno::LOOP) | Err(rustix::io::Errno::NOTDIR) => Err(HdfsError::Protocol(
+            format!("{} is a symlink", root.display()),
+        )),
         Err(err) => Err(storage::io_err(root, &std::io::Error::from(err))),
     }
 }
@@ -167,22 +174,6 @@ fn open_current(dir: &OwnedFd, root: &Path, create: bool) -> Result<OwnedFd, Hdf
     }
 }
 
-fn move_aside_other_in_progress(
-    dir: &crate::dirfd::JournalDir<'_>,
-    keep: u64,
-) -> Result<(), HdfsError> {
-    for name in dir.file_names()? {
-        let Some(start) = segment::parse_in_progress_name(&name) else {
-            continue;
-        };
-        if start == keep {
-            continue;
-        }
-        dir.rename(&name, &format!("{name}.stale"))?;
-    }
-    Ok(())
-}
-
 /// Shared journal. The mutex is the critical section for epoch and segment writes.
 pub struct Journal {
     directory_id: JournalId,
@@ -193,7 +184,8 @@ pub struct Journal {
 }
 
 impl Journal {
-    pub fn open(
+    /// Registry claim for a new or existing journal. Not a public path-to-handle API.
+    pub(crate) fn open(
         edits_dir: &Path,
         journal_id: &str,
         format: &JournalFormat,
@@ -201,7 +193,11 @@ impl Journal {
         Self::claim(edits_dir, journal_id, Some(format))
     }
 
-    pub fn open_existing(edits_dir: &Path, journal_id: &str) -> Result<Arc<Self>, HdfsError> {
+    /// Registry claim for a journal that already has `current/VERSION`.
+    pub(crate) fn open_existing(
+        edits_dir: &Path,
+        journal_id: &str,
+    ) -> Result<Arc<Self>, HdfsError> {
         Self::claim(edits_dir, journal_id, None)
     }
 
@@ -400,9 +396,10 @@ impl Journal {
         core.ensure_accepting()?;
         core.ensure_in_sync()?;
         core.ensure_writer(epoch)?;
+        // `Journal.startLogSegment` aborts the open stream and leaves the
+        // previous `edits_inprogress_*` name in place.
         core.abort_segment();
         core.resume_sync()?;
-        move_aside_other_in_progress(&core.dir(), txid)?;
         core.start_segment_for_rpc(epoch, txid, layout)
     }
 
@@ -727,6 +724,18 @@ impl JournalCore {
                 "layout {layout} is not a length-prefixed edit log"
             )));
         }
+        let name = segment::in_progress_name(txid);
+        if self.dir().is_file(&name) {
+            let mut file = self.dir().open_ro(&name)?;
+            let scan = segment::scan_file(&mut file, true)?;
+            // `Journal.startLogSegment` refuses an in-progress file at this
+            // txid that already holds more than its start transaction.
+            if scan.last_txid.is_some_and(|end| end != txid) {
+                return Err(HdfsError::Protocol(format!(
+                    "log file {name} seems to contain valid transactions"
+                )));
+            }
+        }
         self.open_segment(epoch, txid, layout, true)
     }
 
@@ -755,11 +764,6 @@ impl JournalCore {
                 "journal is writing segment {}, not {txid}",
                 segment.start_txid()
             )));
-        }
-        if in_progress_conflict(&self.dir(), txid)? {
-            return Err(HdfsError::InvalidArgument(
-                "another in-progress segment is already in current".into(),
-            ));
         }
         ensure_no_overlap(&self.dir(), txid, allow_gap)?;
         let name = segment::in_progress_name(txid);
@@ -1069,20 +1073,6 @@ fn edit_names(current: &crate::dirfd::JournalDir<'_>) -> Result<Vec<String>, Hdf
         }
     }
     Ok(names)
-}
-
-fn in_progress_conflict(
-    current: &crate::dirfd::JournalDir<'_>,
-    txid: u64,
-) -> Result<bool, HdfsError> {
-    for name in current.file_names()? {
-        if let Some(start) = segment::parse_in_progress_name(&name) {
-            if start != txid {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 fn segment_layout_of(segment: &mut OpenSegment) -> i32 {

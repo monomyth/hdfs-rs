@@ -265,24 +265,32 @@ impl Node {
         storage::check_name("journal id", id).map_err(map_err)?;
         let spec = format_from_ns(&request.ns_info)?;
         let force = request.force.unwrap_or(false);
-        let root = self.edits_root(ns(&request.name_service_id));
-        let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-        if cached_live(&map, id, &root).is_some() {
-            if !force {
-                return Err(RpcError::Io(format!("journal {id} is already formatted")));
+        let name_service = ns(&request.name_service_id);
+        match self.get_or_open(id, name_service) {
+            Ok(live) => {
+                if !force {
+                    return Err(RpcError::Io(format!("journal {id} is already formatted")));
+                }
+                drop(live);
+                let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+                if !release_idle_live(&mut map, id)? {
+                    return Err(RpcError::Io(format!("journal {id} is in use")));
+                }
+                let root = self.edits_root(name_service);
+                storage::reformat_in_place(&root.join(id)).map_err(map_err)?;
+                let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
+                remember_journal(&mut map, journal);
+                Ok(encoded(&qj::FormatResponseProto {}))
             }
-            if !release_idle_live(&mut map, id)? {
-                return Err(RpcError::Io(format!("journal {id} is in use")));
+            Err(RpcError::NotFormatted(_)) => {
+                let root = self.edits_root(name_service);
+                let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
+                let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+                remember_journal(&mut map, journal);
+                Ok(encoded(&qj::FormatResponseProto {}))
             }
-        } else if self.version_file(&root, id).is_file() && !force {
-            return Err(RpcError::Io(format!("journal {id} is already formatted")));
+            Err(err) => Err(err),
         }
-        if force {
-            storage::reformat_in_place(&root.join(id)).map_err(map_err)?;
-        }
-        let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
-        remember_journal(&mut map, journal);
-        Ok(encoded(&qj::FormatResponseProto {}))
     }
 
     fn new_epoch(&self, request: &qj::NewEpochRequestProto) -> Result<Vec<u8>, RpcError> {
@@ -431,11 +439,17 @@ impl Node {
                 .journal
                 .with_current(|dir| list_logs(dir, since, in_progress_ok))
                 .map_err(map_err)?;
+            // `Journal.getCommittedTxnId`: a missing tracker is `INVALID_TXID`.
             let committed = live.journal.committed_txid();
+            let committed_txn_id = if committed == 0 {
+                INVALID_TXID
+            } else {
+                committed
+            };
             Ok(encoded(&qj::GetEditLogManifestResponseProto {
                 manifest: RemoteEditLogManifestProto {
                     logs,
-                    committed_txn_id: (committed > 0).then_some(committed),
+                    committed_txn_id: Some(committed_txn_id),
                 },
                 http_port: self.http_port,
                 from_url: self.from_url.clone(),
@@ -657,10 +671,6 @@ impl Node {
         }
     }
 
-    fn version_file(&self, root: &Path, id: &str) -> PathBuf {
-        root.join(id).join("current").join("VERSION")
-    }
-
     fn edits_root(&self, name_service: Option<&str>) -> PathBuf {
         if let Some(name_service) = name_service {
             if let Some(dir) = self.nameservice_edits.get(name_service) {
@@ -841,7 +851,8 @@ fn release_idle_live(
         .values()
         .filter(|entry| Arc::ptr_eq(entry, &live))
         .count();
-    if Arc::strong_count(&live) > holders {
+    // `live` is the Arc cloned above. It is not another caller.
+    if Arc::strong_count(&live) > holders + 1 {
         return Ok(false);
     }
     let guard = live.lock().unwrap_or_else(|err| err.into_inner());
@@ -1012,6 +1023,15 @@ fn segment_state(
     Ok(None)
 }
 
+/// `HdfsServerConstants.INVALID_TXID`. The manifest proto stores it as
+/// `uint64`; these are the same bits Java writes for the signed long.
+const INVALID_TXID: u64 = (-12345i64) as u64;
+
+/// `FileJournalManager.getRemoteEditLogs`. Finalized logs, plus in-progress
+/// logs when `inProgressOk` is set. A log is skipped when its last txid is
+/// before `since`. In-progress files are scanned for the last valid txid.
+/// `Journal.getEditLogManifest` then sorts and passes the list to
+/// `RemoteEditLogManifest.checkState`.
 fn list_logs(
     dir: &JournalDir<'_>,
     since: u64,
@@ -1020,7 +1040,10 @@ fn list_logs(
     let mut logs = Vec::new();
     for name in dir.file_names()? {
         match segment::classify_segment_name(&name) {
-            Some(segment::SegmentFile::Finalized { start, end }) if end >= since => {
+            Some(segment::SegmentFile::Finalized { start, end }) => {
+                if end < since {
+                    continue;
+                }
                 logs.push(RemoteEditLogProto {
                     start_tx_id: start,
                     end_tx_id: end,
@@ -1028,21 +1051,27 @@ fn list_logs(
                 });
             }
             Some(segment::SegmentFile::InProgress { start }) if in_progress_ok => {
-                let mut file = dir.open_ro(&name)?;
-                let scan = segment::scan_file(&mut file, true)?;
-                if let Some(end) = scan.last_txid.filter(|end| *end >= since) {
-                    logs.push(RemoteEditLogProto {
-                        start_tx_id: start,
-                        end_tx_id: end,
-                        is_in_progress: Some(true),
-                    });
+                let mut file = match dir.open_ro(&name) {
+                    Ok(file) => file,
+                    Err(_) => continue,
+                };
+                let scan = match segment::scan_file(&mut file, true) {
+                    Ok(scan) => scan,
+                    Err(_) => continue,
+                };
+                let Some(end) = scan.last_txid else {
+                    continue;
+                };
+                if end < since {
+                    continue;
                 }
+                logs.push(RemoteEditLogProto {
+                    start_tx_id: start,
+                    end_tx_id: end,
+                    is_in_progress: Some(true),
+                });
             }
-            Some(
-                segment::SegmentFile::Finalized { .. }
-                | segment::SegmentFile::InProgress { .. }
-                | segment::SegmentFile::Moved { .. },
-            )
+            Some(segment::SegmentFile::InProgress { .. } | segment::SegmentFile::Moved { .. })
             | None => {}
         }
     }
@@ -1051,27 +1080,16 @@ fn list_logs(
     Ok(logs)
 }
 
-/// `RemoteEditLogManifest.checkState` from Hadoop 3.5.0. Logs are already
-/// ordered by start txid. Overlap and a gap are both rejected.
+/// `RemoteEditLogManifest.checkState`. Logs do not need to be contiguous.
+/// Overlap, including a later log that starts at or before the previous end,
+/// is rejected.
 fn check_manifest(logs: &[RemoteEditLogProto]) -> Result<(), HdfsError> {
     let mut previous: Option<&RemoteEditLogProto> = None;
     for log in logs {
-        if log.start_tx_id > log.end_tx_id {
-            return Err(HdfsError::Protocol(format!(
-                "Invalid log manifest (log {}-{} starts after it ends)",
-                log.start_tx_id, log.end_tx_id
-            )));
-        }
         if let Some(previous) = previous {
             if log.start_tx_id <= previous.end_tx_id {
                 return Err(HdfsError::Protocol(format!(
                     "Invalid log manifest (log {}-{} overlaps {}-{})",
-                    log.start_tx_id, log.end_tx_id, previous.start_tx_id, previous.end_tx_id
-                )));
-            }
-            if log.start_tx_id != previous.end_tx_id.saturating_add(1) {
-                return Err(HdfsError::Protocol(format!(
-                    "Invalid log manifest (log {}-{} follows {}-{} with a gap)",
                     log.start_tx_id, log.end_tx_id, previous.start_tx_id, previous.end_tx_id
                 )));
             }
@@ -1628,7 +1646,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, 100, Some(false)), (101, 200, Some(false))]
         );
-        assert!(logs.committed_txn_id.is_none());
+        assert_eq!(logs.committed_txn_id, Some(INVALID_TXID));
         let from_middle = manifest(150, false);
         assert_eq!(from_middle.logs.len(), 1);
         assert_eq!(from_middle.logs[0].start_tx_id, 101);
@@ -1639,18 +1657,15 @@ mod tests {
 
         fs::remove_file(current.join(segment::finalized_name(101, 200))).unwrap();
         fs::write(current.join(segment::finalized_name(301, 400)), b"gap").unwrap();
-        let err = node
-            .manifest(&qj::GetEditLogManifestRequestProto {
-                jid: jid.clone(),
-                since_tx_id: 1,
-                in_progress_ok: Some(false),
-                name_service_id: None,
-            })
-            .unwrap_err();
-        let RpcError::Io(message) = err else {
-            panic!("expected a gap, got {err:?}");
-        };
-        assert!(message.contains("gap"), "{message}");
+        let gapped = manifest(1, false);
+        assert_eq!(
+            gapped
+                .logs
+                .iter()
+                .map(|log| (log.start_tx_id, log.end_tx_id))
+                .collect::<Vec<_>>(),
+            vec![(1, 100), (301, 400)]
+        );
 
         fs::remove_file(current.join(segment::finalized_name(301, 400))).unwrap();
         fs::write(current.join(segment::finalized_name(50, 120)), b"overlap").unwrap();
@@ -1666,6 +1681,155 @@ mod tests {
             panic!("expected an overlap, got {err:?}");
         };
         assert!(message.contains("overlaps"), "{message}");
+        let _ = fs::remove_dir_all(&edits);
+    }
+
+    #[test]
+    fn an_abandoned_in_progress_segment_stays_visible() {
+        let edits = scratch("abandoned");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        node.new_epoch(&qj::NewEpochRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            epoch: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let info = qj::RequestInfoProto {
+            journal_id: jid.clone(),
+            epoch: 1,
+            ipc_serial_number: 1,
+            committed_tx_id: None,
+            name_service_id: None,
+        };
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: info.clone(),
+            txid: 1,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        let mut records = Vec::new();
+        for txid in 1..=10 {
+            records.extend(encode_marker(SegmentMarker::Start, txid));
+        }
+        let mut append = info.clone();
+        append.ipc_serial_number = 2;
+        node.journal(&qj::JournalRequestProto {
+            req_info: append,
+            first_txn_id: 1,
+            num_txns: 10,
+            records,
+            segment_txn_id: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let mut next = info.clone();
+        next.ipc_serial_number = 3;
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: next.clone(),
+            txid: 11,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        let mut written = next;
+        written.ipc_serial_number = 4;
+        node.journal(&qj::JournalRequestProto {
+            req_info: written,
+            first_txn_id: 11,
+            num_txns: 1,
+            records: encode_marker(SegmentMarker::Start, 11),
+            segment_txn_id: 11,
+            name_service_id: None,
+        })
+        .unwrap();
+        let current = edits.join("ns1").join("current");
+        let older = current.join(segment::in_progress_name(1));
+        assert!(
+            older.is_file(),
+            "startLogSegment renamed the abandoned segment"
+        );
+        assert!(!current
+            .join(format!("{}.stale", segment::in_progress_name(1)))
+            .exists());
+        assert!(current.join(segment::in_progress_name(11)).is_file());
+        let fetched = node.journal_segment("ns1", 1, true, None).unwrap();
+        assert!(fetched.metadata().unwrap().len() > 8);
+
+        let manifest = |in_progress_ok| {
+            let response = node
+                .manifest(&qj::GetEditLogManifestRequestProto {
+                    jid: jid.clone(),
+                    since_tx_id: 1,
+                    in_progress_ok: Some(in_progress_ok),
+                    name_service_id: None,
+                })
+                .unwrap();
+            qj::GetEditLogManifestResponseProto::decode(response.as_slice())
+                .unwrap()
+                .manifest
+                .logs
+        };
+        assert!(manifest(false).is_empty());
+        assert_eq!(
+            manifest(true)
+                .iter()
+                .map(|log| (log.start_tx_id, log.end_tx_id, log.is_in_progress))
+                .collect::<Vec<_>>(),
+            vec![(1, 10, Some(true)), (11, 11, Some(true))]
+        );
+        let _ = fs::remove_dir_all(&edits);
+    }
+
+    #[test]
+    fn a_missing_journal_is_not_formatted_and_an_idle_one_can_be_reformatted() {
+        let edits = scratch("format-idle");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let response = node
+            .is_formatted(&qj::IsFormattedRequestProto {
+                jid: qj::JournalIdProto {
+                    identifier: "missing".into(),
+                },
+                name_service_id: None,
+            })
+            .unwrap();
+        let response = qj::IsFormattedResponseProto::decode(response.as_slice()).unwrap();
+        assert!(!response.is_formatted);
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        node.format_journal(&qj::FormatRequestProto {
+            jid,
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: Some(true),
+        })
+        .unwrap();
+        assert!(edits.join("ns1").join("current").join("VERSION").is_file());
         let _ = fs::remove_dir_all(&edits);
     }
 
