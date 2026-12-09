@@ -90,10 +90,20 @@ impl Quorum {
             to_open.push(dir.as_ref());
         }
         let members = edits_dirs.len();
-        let mut journals = Vec::new();
+        let mut journals: Vec<Member> = Vec::new();
         for dir in to_open {
             match Journal::open(dir, journal_id, format) {
                 Ok(journal) => {
+                    if journals.iter().any(|member| {
+                        Arc::ptr_eq(&member.journal, &journal)
+                            || member.journal.directory_id() == journal.directory_id()
+                            || member.journal.current_id() == journal.current_id()
+                    }) {
+                        return Err(HdfsError::InvalidArgument(format!(
+                            "journal {} is an alias of another member",
+                            dir.display()
+                        )));
+                    }
                     #[cfg(test)]
                     let stalled = journal.stall_flag();
                     journals.push(Member {
@@ -166,7 +176,6 @@ impl Quorum {
         let owned = records.to_vec();
         let authority = self.authority_dir();
         let results = self.drive(move |journal| {
-            journal.reopen_in_progress(segment_txid)?;
             if journal.extends_segment(segment_txid, first_txid) {
                 gate(journal, authority.as_deref())?;
             }
@@ -747,6 +756,147 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_path_and_a_symlink_return_the_same_journal() {
+        let scratch = Scratch::new("rel");
+        let edits = scratch.0.join("edits");
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let first = Journal::open(&edits, "ns1", &format).unwrap();
+        let via = edits.join("ns1").join("..");
+        let second = Journal::open(&via, "ns1", &format).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let link = scratch.0.join("link");
+        std::os::unix::fs::symlink(&edits, &link).unwrap();
+        let third = Journal::open(&link, "ns1", &format).unwrap();
+        assert!(Arc::ptr_eq(&first, &third));
+    }
+
+    #[test]
+    fn a_second_open_checks_the_cluster_before_returning_the_handle() {
+        let scratch = Scratch::new("cluster");
+        let edits = scratch.0.join("edits");
+        let first = Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(7, "CID-a")).unwrap();
+        let err = match Journal::open(&edits, "ns1", &JournalFormat::hadoop_3_5(9, "CID-b")) {
+            Ok(_) => panic!("a different cluster received the open journal"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(text.contains("CID-a"), "{text}");
+        assert_eq!(first.state().cluster_id, "CID-a");
+        assert_eq!(first.state().namespace_id, 7);
+    }
+
+    #[test]
+    fn two_aliases_are_not_two_votes() {
+        let scratch = Scratch::new("alias-vote");
+        let edits = scratch.0.join("edits");
+        let link = scratch.0.join("link");
+        fs::create_dir_all(&edits).unwrap();
+        std::os::unix::fs::symlink(&edits, &link).unwrap();
+        let err = Quorum::open(
+            &[edits, link],
+            "ns1",
+            &JournalFormat::hadoop_3_5(7, "CID-ns1"),
+        );
+        assert!(
+            err.is_err(),
+            "two paths to one directory counted as two members"
+        );
+    }
+
+    #[test]
+    fn a_fenced_append_does_not_leave_the_new_writer_at_the_old_epoch() {
+        let scratch = Scratch::new("fenced-writer");
+        let dir = scratch.0.join("jn0");
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let quorum = Quorum::open(std::slice::from_ref(&dir), "ns1", &format).unwrap();
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &encode_marker(SegmentMarker::Start, 1))
+            .unwrap();
+        quorum.new_epoch(Epoch::new(2), "ns1").unwrap();
+        assert!(quorum
+            .journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2))
+            .is_err());
+        quorum.start_segment(Epoch::new(2), 1).unwrap();
+        let writer =
+            fs::read_to_string(dir.join("ns1").join("current").join("last-writer-epoch")).unwrap();
+        assert_eq!(
+            writer.trim(),
+            "2",
+            "start_segment left last-writer-epoch at {writer:?}"
+        );
+    }
+
+    #[test]
+    fn java_record_lock_and_the_journal_lock_exclude_each_other() {
+        let scratch = Scratch::new("java-lock");
+        let edits = scratch.0.join("edits");
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let held = Journal::open(&edits, "ns1", &format).unwrap();
+        let lock_path = edits.join("ns1").join("in_use.lock");
+        let denied = java_try_lock(&lock_path, false);
+        assert_eq!(
+            denied.code(),
+            Some(2),
+            "Java FileChannel.tryLock acquired a lock Rust holds"
+        );
+        drop(held);
+
+        let mut java = java_try_lock_hold(&lock_path);
+        let stdout = java.stdout.as_mut().unwrap();
+        let mut buf = [0u8; 7];
+        std::io::Read::read_exact(stdout, &mut buf).unwrap();
+        assert_eq!(&buf, b"locked\n");
+        let err = match Journal::open(&edits, "ns1", &format) {
+            Ok(_) => panic!("Rust opened a journal Java had locked"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("locked"),
+            "Rust opened a journal Java had locked: {err}"
+        );
+        let _ = java.kill();
+        let _ = java.wait();
+    }
+
+    fn java_try_lock(lock_path: &Path, hold: bool) -> std::process::ExitStatus {
+        let mut command = java_try_lock_command(lock_path);
+        if hold {
+            command.arg("hold");
+        }
+        command.status().unwrap()
+    }
+
+    fn java_try_lock_hold(lock_path: &Path) -> std::process::Child {
+        java_try_lock_command(lock_path)
+            .arg("hold")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn java_try_lock_command(lock_path: &Path) -> std::process::Command {
+        let classes = std::env::temp_dir().join(format!("hdfs-jn-trylock-{}", std::process::id()));
+        fs::create_dir_all(&classes).unwrap();
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/try_lock/TryLock.java");
+        let compiled = std::process::Command::new("javac")
+            .arg("-d")
+            .arg(&classes)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(compiled.success(), "javac {}", source.display());
+        let mut command = std::process::Command::new("java");
+        command
+            .arg("-cp")
+            .arg(&classes)
+            .arg("TryLock")
+            .arg(lock_path);
+        command
+    }
+
+    #[test]
     fn opening_refuses_an_unfinished_java_transition() {
         let scratch = Scratch::new("upgrade");
         let root = scratch.0.join("edits").join("ns1");
@@ -1187,6 +1337,60 @@ mod tests {
                 before[index]
             );
         }
+    }
+
+    #[test]
+    fn two_roots_sharing_current_are_one_journal() {
+        if std::env::var_os("HDFS_RS_CURRENT_INNER").is_some() {
+            shared_current_inner();
+            return;
+        }
+        let scratch = Scratch::new("shared-current");
+        let status = std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("quorum::tests::two_roots_sharing_current_are_one_journal")
+            .arg("--exact")
+            .env("HDFS_RS_CURRENT_INNER", "1")
+            .env("HDFS_RS_CURRENT_DIR", &scratch.0)
+            .status()
+            .unwrap();
+        assert!(status.success(), "shared current test failed: {status}");
+    }
+
+    fn shared_current_inner() {
+        let scratch = PathBuf::from(std::env::var("HDFS_RS_CURRENT_DIR").unwrap());
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let primary = scratch.join("primary");
+        let other = scratch.join("other");
+        let first = Journal::open(&primary, "ns1", &format).unwrap();
+        let current = other.join("ns1").join("current");
+        fs::create_dir_all(&current).unwrap();
+        let mounted = std::process::Command::new("mount")
+            .args(["--bind"])
+            .arg(first.current_dir())
+            .arg(&current)
+            .status()
+            .unwrap();
+        assert!(mounted.success(), "bind mount of current failed: {mounted}");
+        let second = Journal::open(&other, "ns1", &format).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a second root with the same current directory built another Journal"
+        );
+        first.new_epoch(Epoch::new(1), "ns1").unwrap();
+        first.start_segment(Epoch::new(1), 1).unwrap();
+        let start = encode_marker(SegmentMarker::Start, 1);
+        first.journal(Epoch::new(1), 1, 1, &start).unwrap();
+        let before = fs::read(first.current_dir().join(in_progress_name(1))).unwrap();
+        second.new_epoch(Epoch::new(2), "ns1").unwrap();
+        assert!(first
+            .journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2))
+            .is_err());
+        assert_eq!(
+            fs::read(first.current_dir().join(in_progress_name(1))).unwrap(),
+            before
+        );
     }
 
     #[test]

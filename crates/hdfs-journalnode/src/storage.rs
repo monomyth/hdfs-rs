@@ -4,18 +4,21 @@
 //! `last-promised-epoch` and `last-writer-epoch` are the decimal files
 //! `PersistentLongFile` writes. `committed-txid` is `BestEffortLongFile`:
 //! eight big-endian bytes, or missing/empty for Java's `INVALID_TXID`.
-//! `in_use.lock` is held with `flock` `LOCK_EX|LOCK_NB` for the journal's life.
-//! The file contains `pid@hostname`, the same text Java's `Storage.tryLock` writes.
+//! `in_use.lock` is held two ways for the journal's life. `fcntl` `F_SETLK`
+//! `F_WRLCK` on the whole file is the record lock Java's `FileChannel.tryLock`
+//! uses. `flock` `LOCK_EX|LOCK_NB` stops a second open in this process, which
+//! `fcntl` does not. Either failure refuses the open. The file contains
+//! `pid@hostname`, the same text Java's `Storage.tryLock` writes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
 
 use hdfs_proto::HdfsError;
-use rustix::fs::{flock, FlockOperation};
+use rustix::fs::{fcntl_lock, flock, openat, FlockOperation, Mode, OFlags};
 
 use crate::segment::{layout_is_supported, LAYOUT_VERSION};
 
@@ -33,9 +36,6 @@ const PENDING_TRANSITIONS: &[&str] = &[
     "lastcheckpoint.tmp",
 ];
 
-static OPEN_JOURNALS: LazyLock<Mutex<HashSet<(u64, u64)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
 pub(crate) struct StoragePaths {
     #[allow(dead_code)]
     pub root: PathBuf,
@@ -43,17 +43,11 @@ pub(crate) struct StoragePaths {
     _lock: LockGuard,
 }
 
-struct LockGuard {
-    file: Option<File>,
-    key: (u64, u64),
-}
-
-impl Drop for LockGuard {
-    fn drop(&mut self) {
-        let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
-        self.file.take();
-        open.remove(&self.key);
-    }
+/// Both descriptors stay open until the journal is dropped. Closing either
+/// one would release this process's `fcntl` lock on `in_use.lock`.
+pub(crate) struct LockGuard {
+    _fcntl: File,
+    _flock: File,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,6 +74,7 @@ pub(crate) fn open_storage(
     edits_dir: &Path,
     journal_id: &str,
     format: &JournalFormat,
+    lock: LockGuard,
 ) -> Result<(StoragePaths, JournalFormat), HdfsError> {
     check_name("journal id", journal_id)?;
     check_cluster_id(&format.cluster_id)?;
@@ -95,10 +90,6 @@ pub(crate) fn open_storage(
     } else {
         create_private_dir(&root)?;
     }
-    // Lock before reading or writing VERSION, epochs, or segments. A second
-    // open in this process must fail before it opens another descriptor:
-    // closing that descriptor would drop the process-owned F_SETLK.
-    let lock = lock_storage(&root)?;
     let current = root.join("current");
     let version_path = current.join("VERSION");
     let on_disk = if version_path.is_file() {
@@ -257,59 +248,70 @@ fn write_atomic(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
     Ok(())
 }
 
-fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
+pub(crate) fn lock_directory(dir: impl AsFd, root: &Path) -> Result<LockGuard, HdfsError> {
     let path = root.join("in_use.lock");
-    let mut open = OPEN_JOURNALS.lock().unwrap_or_else(|err| err.into_inner());
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(FILE_MODE)
-        .open(&path)
-        .map_err(|err| io_err(&path, &err))?;
-    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
-    let meta = file.metadata().map_err(|err| io_err(&path, &err))?;
-    let key = (meta.dev(), meta.ino());
-    if open.contains(&key) {
-        return Err(HdfsError::Protocol(format!(
-            "{} is already open in this process",
-            path.display()
-        )));
-    }
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {
-            let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-            let body = format!("{}@{}\n", std::process::id(), host.trim());
-            file.set_len(0).map_err(|err| io_err(&path, &err))?;
-            file.seek(std::io::SeekFrom::Start(0))
-                .map_err(|err| io_err(&path, &err))?;
-            file.write_all(body.as_bytes())
-                .map_err(|err| io_err(&path, &err))?;
-            file.sync_all().map_err(|err| io_err(&path, &err))?;
-            open.insert(key);
-            Ok(LockGuard {
-                file: Some(file),
-                key,
-            })
-        }
+    let create_flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
+    let fcntl_fd = openat(
+        &dir,
+        "in_use.lock",
+        create_flags,
+        Mode::from_raw_mode(FILE_MODE),
+    )
+    .map_err(|err| io_err(&path, &std::io::Error::from(err)))?;
+    let flock_fd = match openat(
+        &dir,
+        "in_use.lock",
+        OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
         Err(err) => {
-            let io = std::io::Error::from(err);
-            if io.kind() == std::io::ErrorKind::WouldBlock
-                || io.kind() == std::io::ErrorKind::PermissionDenied
-            {
-                Err(HdfsError::Protocol(format!(
-                    "{} is locked by another JournalNode",
-                    path.display()
-                )))
-            } else {
-                Err(HdfsError::Protocol(format!(
-                    "cannot lock {}: {io}",
-                    path.display()
-                )))
-            }
+            drop(fcntl_fd);
+            return Err(io_err(&path, &std::io::Error::from(err)));
         }
+    };
+    if let Err(err) = fcntl_lock(&fcntl_fd, FlockOperation::NonBlockingLockExclusive) {
+        return Err(lock_failure(&path, err));
     }
+    if let Err(err) = flock(&flock_fd, FlockOperation::NonBlockingLockExclusive) {
+        return Err(lock_failure(&path, err));
+    }
+    let _ = fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE));
+    let mut fcntl_file = File::from(fcntl_fd);
+    let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let body = format!("{}@{}\n", std::process::id(), host.trim());
+    fcntl_file.set_len(0).map_err(|err| io_err(&path, &err))?;
+    fcntl_file
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|err| io_err(&path, &err))?;
+    fcntl_file
+        .write_all(body.as_bytes())
+        .map_err(|err| io_err(&path, &err))?;
+    fcntl_file.sync_all().map_err(|err| io_err(&path, &err))?;
+    Ok(LockGuard {
+        _fcntl: fcntl_file,
+        _flock: File::from(flock_fd),
+    })
+}
+
+fn lock_failure(path: &Path, err: rustix::io::Errno) -> HdfsError {
+    let io = std::io::Error::from(err);
+    if io.kind() == std::io::ErrorKind::WouldBlock
+        || io.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        HdfsError::Protocol(format!(
+            "{} is locked by another JournalNode",
+            path.display()
+        ))
+    } else {
+        HdfsError::Protocol(format!("cannot lock {}: {io}", path.display()))
+    }
+}
+
+fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
+    let dir = rustix::fs::open(root, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|err| io_err(root, &std::io::Error::from(err)))?;
+    lock_directory(&dir, root)
 }
 
 fn write_version(path: &Path, format: &JournalFormat) -> Result<(), HdfsError> {

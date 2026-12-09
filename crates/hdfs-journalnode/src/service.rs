@@ -18,7 +18,7 @@ use tracing::info;
 
 use crate::epoch::Epoch;
 use crate::http;
-use crate::journal::Journal;
+use crate::journal::{Journal, JournalId};
 use crate::rpc;
 use crate::segment::{self, layout_is_supported};
 use crate::storage::{self, JournalFormat};
@@ -41,6 +41,17 @@ pub(crate) enum SegmentLookup {
 }
 
 impl RpcError {
+    fn message(&self) -> String {
+        match self {
+            Self::Io(text)
+            | Self::OutOfSync(text)
+            | Self::NotFormatted(text)
+            | Self::IllegalState(text)
+            | Self::IllegalArgument(text) => text.clone(),
+            Self::NoSuchMethod => "no such method".into(),
+        }
+    }
+
     pub(crate) fn class(&self) -> &'static str {
         match self {
             Self::Io(_) | Self::NoSuchMethod => "java.io.IOException",
@@ -67,7 +78,7 @@ pub(crate) struct Node {
     nameservice_edits: BTreeMap<String, PathBuf>,
     http_port: u32,
     from_url: Option<String>,
-    journals: Mutex<HashMap<String, Arc<Mutex<Live>>>>,
+    journals: Mutex<HashMap<JournalId, Arc<Mutex<Live>>>>,
 }
 
 pub(crate) fn run(
@@ -79,6 +90,10 @@ pub(crate) fn run(
     fs::create_dir_all(&edits).map_err(|err| storage::io_err(&edits, &err))?;
     for dir in nameservice_edits.values() {
         fs::create_dir_all(dir).map_err(|err| storage::io_err(dir, &err))?;
+    }
+    let mut claimed = claim_formatted_journals(&edits)?;
+    for dir in nameservice_edits.values() {
+        claimed.extend(claim_formatted_journals(dir)?);
     }
     let bind = bind_rpc_address(
         &settings.dfs_journalnode_rpc_address,
@@ -109,6 +124,7 @@ pub(crate) fn run(
         "journalnode listening"
     );
     let node = Arc::new(Node::new(edits, nameservice_edits, http_addr));
+    node.remember(claimed);
     let http_node = Arc::clone(&node);
     thread::Builder::new()
         .name("jn-http".into())
@@ -234,31 +250,16 @@ impl Node {
         let spec = format_from_ns(&request.ns_info)?;
         let force = request.force.unwrap_or(false);
         let root = self.edits_root(ns(&request.name_service_id));
-        let key = journal_key(&root, id);
         let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
         if self.version_file(&root, id).is_file() && !force {
             return Err(RpcError::Io(format!("journal {id} is already formatted")));
         }
-        if let Some(existing) = map.remove(&key) {
-            match Arc::try_unwrap(existing) {
-                Ok(mutex) => drop(mutex),
-                Err(existing) => {
-                    map.insert(key, existing);
-                    return Err(RpcError::Io(format!("journal {id} is in use")));
-                }
-            }
-        }
         if force {
+            release_live(&mut map, &root, id);
             storage::reformat_in_place(&root.join(id)).map_err(map_err)?;
         }
         let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
-        map.insert(
-            key,
-            Arc::new(Mutex::new(Live {
-                journal,
-                ipc_serial: None,
-            })),
-        );
+        remember_journal(&mut map, journal);
         Ok(encoded(&qj::FormatResponseProto {}))
     }
 
@@ -526,10 +527,40 @@ impl Node {
                             "cannot replace an already-finalized segment".into(),
                         ));
                     }
-                    install_segment(&dir, state, request.req_info.epoch, &request.from_url)?;
+                    let staged =
+                        staged_recovery_path(&dir, state.start_tx_id, request.req_info.epoch);
+                    http::fetch_segment(&request.from_url, &staged).map_err(map_err)?;
+                    let scan = segment::scan_segment(&staged, true).map_err(|err| {
+                        let _ = fs::remove_file(&staged);
+                        map_err(err)
+                    })?;
+                    if scan.last_txid != Some(state.end_tx_id) {
+                        let _ = fs::remove_file(&staged);
+                        return Err(RpcError::Io(format!(
+                            "recovered segment ends at {:?}, writer sent {}",
+                            scan.last_txid, state.end_tx_id
+                        )));
+                    }
+                    let epoch = request.req_info.epoch;
+                    let dir_for_publish = dir.clone();
+                    let state = *state;
+                    live.journal
+                        .publish_if_epoch(epoch, || {
+                            commit_recovered_segment(&dir_for_publish, &state, epoch)
+                                .map_err(|err| HdfsError::Protocol(err.message()))
+                        })
+                        .map_err(map_err)?;
                     live.journal.note_highest(state.end_tx_id);
                 } else {
-                    persist_paxos(&dir, state, request.req_info.epoch)?;
+                    let epoch = request.req_info.epoch;
+                    let dir_for_publish = dir.clone();
+                    let state = *state;
+                    live.journal
+                        .publish_if_epoch(epoch, || {
+                            persist_paxos(&dir_for_publish, &state, epoch)
+                                .map_err(|err| HdfsError::Protocol(err.message()))
+                        })
+                        .map_err(map_err)?;
                 }
                 live.journal.resume_sync().map_err(map_err)?;
                 Ok(encoded(&qj::AcceptRecoveryResponseProto {}))
@@ -573,11 +604,6 @@ impl Node {
     ) -> Result<Arc<Mutex<Live>>, RpcError> {
         storage::check_name("journal id", id).map_err(map_err)?;
         let root = self.edits_root(name_service);
-        let key = journal_key(&root, id);
-        let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(live) = map.get(&key) {
-            return Ok(Arc::clone(live));
-        }
         if !self.version_file(&root, id).is_file() {
             return Err(RpcError::NotFormatted(format!(
                 "Journal {} not formatted",
@@ -585,12 +611,15 @@ impl Node {
             )));
         }
         let journal = Journal::open_existing(&root, id).map_err(map_err)?;
-        let live = Arc::new(Mutex::new(Live {
-            journal,
-            ipc_serial: None,
-        }));
-        map.insert(key, Arc::clone(&live));
-        Ok(live)
+        let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+        Ok(remember_journal(&mut map, journal))
+    }
+
+    fn remember(&self, journals: Vec<Arc<Journal>>) {
+        let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+        for journal in journals {
+            remember_journal(&mut map, journal);
+        }
     }
 
     fn version_file(&self, root: &Path, id: &str) -> PathBuf {
@@ -731,12 +760,52 @@ fn ns(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|text| !text.is_empty())
 }
 
-fn journal_key(root: &Path, id: &str) -> String {
-    format!(
-        "{}{sep}{id}",
-        root.display(),
-        sep = std::path::MAIN_SEPARATOR
-    )
+fn remember_journal(
+    map: &mut HashMap<JournalId, Arc<Mutex<Live>>>,
+    journal: Arc<Journal>,
+) -> Arc<Mutex<Live>> {
+    if let Some(live) = map.get(&journal.directory_id()) {
+        return Arc::clone(live);
+    }
+    if let Some(live) = map.get(&journal.current_id()) {
+        return Arc::clone(live);
+    }
+    let live = Arc::new(Mutex::new(Live {
+        journal: Arc::clone(&journal),
+        ipc_serial: None,
+    }));
+    map.insert(journal.directory_id(), Arc::clone(&live));
+    map.insert(journal.current_id(), Arc::clone(&live));
+    live
+}
+
+fn release_live(map: &mut HashMap<JournalId, Arc<Mutex<Live>>>, root: &Path, id: &str) {
+    let Ok(journal) = Journal::open_existing(root, id) else {
+        return;
+    };
+    map.remove(&journal.directory_id());
+    map.remove(&journal.current_id());
+}
+
+/// Take the journal lock for every formatted journal before a listener exists.
+pub(crate) fn claim_formatted_journals(edits: &Path) -> Result<Vec<Arc<Journal>>, HdfsError> {
+    let mut claimed = Vec::new();
+    if !edits.is_dir() {
+        return Ok(claimed);
+    }
+    for entry in fs::read_dir(edits).map_err(|err| storage::io_err(edits, &err))? {
+        let entry = entry.map_err(|err| storage::io_err(edits, &err))?;
+        let Some(id) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if storage::check_name("journal id", &id).is_err() {
+            continue;
+        }
+        if entry.path().join("current").join("VERSION").is_file() {
+            claimed.push(Journal::open_existing(edits, &id)?);
+        }
+    }
+    Ok(claimed)
 }
 
 /// `dfs.journalnode.rpc-bind-host` selects the interface. The port stays the
@@ -971,31 +1040,6 @@ fn staged_recovery_path(dir: &Path, start: u64, epoch: u64) -> PathBuf {
     ))
 }
 
-/// Download beside the live segment, record the Paxos decision, then rename.
-/// The previous segment stays in place until both the new bytes and the
-/// decision are durable.
-fn install_segment(
-    dir: &Path,
-    state: &qj::SegmentStateProto,
-    epoch: u64,
-    from_url: &str,
-) -> Result<(), RpcError> {
-    let staged = staged_recovery_path(dir, state.start_tx_id, epoch);
-    http::fetch_segment(from_url, &staged).map_err(map_err)?;
-    let scan = segment::scan_segment(&staged, true).map_err(|err| {
-        let _ = fs::remove_file(&staged);
-        map_err(err)
-    })?;
-    if scan.last_txid != Some(state.end_tx_id) {
-        let _ = fs::remove_file(&staged);
-        return Err(RpcError::Io(format!(
-            "recovered segment ends at {:?}, writer sent {}",
-            scan.last_txid, state.end_tx_id
-        )));
-    }
-    commit_recovered_segment(dir, state, epoch)
-}
-
 /// Persist the decision, sync the directory that holds it, then replace the
 /// live segment. The sync result is checked before the rename.
 fn commit_recovered_segment(
@@ -1144,6 +1188,53 @@ mod tests {
     use crate::epoch::Epoch;
     use crate::segment::{self, encode_marker, header_bytes, SegmentMarker, LAYOUT_VERSION};
     use crate::Journal;
+
+    #[test]
+    fn a_second_process_fails_at_start_before_it_listens() {
+        if std::env::var_os("HDFS_RS_JN_START_PROBE").is_some() {
+            let edits = std::env::var("HDFS_RS_JN_START_DIR").unwrap();
+            let json = hdfs_config::JsonSource {
+                source: "test".into(),
+                text: format!(
+                    "{{\"dfs.journalnode.edits.dir\":\"{edits}\",\"dfs.journalnode.rpc-address\":\"127.0.0.1:0\",\"dfs.journalnode.http-address\":\"127.0.0.1:0\"}}"
+                ),
+            };
+            let loaded =
+                hdfs_config::load(&[], Some(&json), &hdfs_config::LoadOptions::for_user("ada"))
+                    .unwrap_or_else(|err| {
+                        eprintln!("{err}");
+                        std::process::exit(3);
+                    });
+            let err = crate::run(&loaded.settings);
+            std::process::exit(if err.is_err() { 0 } else { 2 });
+        }
+        let root = scratch("start-lock");
+        let edits = root.join("edits");
+        let format = crate::JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let _held = Journal::open(&edits, "ns1", &format).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("service::tests::a_second_process_fails_at_start_before_it_listens")
+            .arg("--exact")
+            .env("HDFS_RS_JN_START_PROBE", "1")
+            .env("HDFS_RS_JN_START_DIR", &edits)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    status.success(),
+                    "the second process stayed up or failed for another reason: {status}"
+                );
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "the second process bound a listener before the journal lock failed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("hdfs-jn-svc-{name}-{}", std::process::id()));
@@ -1505,14 +1596,7 @@ mod tests {
             BTreeMap::new(),
             "127.0.0.1:9".parse().unwrap(),
         );
-        let key = journal_key(&root, "ns1");
-        node.journals.lock().unwrap().insert(
-            key,
-            Arc::new(Mutex::new(Live {
-                journal,
-                ipc_serial: None,
-            })),
-        );
+        node.remember(vec![journal]);
         let response = node
             .journaled_edits(&qj::GetJournaledEditsRequestProto {
                 jid: qj::JournalIdProto {

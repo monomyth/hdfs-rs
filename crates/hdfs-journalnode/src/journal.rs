@@ -8,10 +8,13 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use rustix::fs::{fstat, open, openat, Mode, OFlags};
 
 use hdfs_proto::HdfsError;
 
@@ -63,16 +66,77 @@ pub(crate) fn install_registry() {
     let _ = registry();
 }
 
-fn journal_id_of(root: &Path) -> Result<JournalId, HdfsError> {
-    let meta = fs::metadata(root).map_err(|err| storage::io_err(root, &err))?;
+fn id_of(fd: &OwnedFd) -> Result<JournalId, HdfsError> {
+    let stat = fstat(fd).map_err(|err| {
+        HdfsError::Protocol(format!(
+            "cannot fstat a journal directory: {}",
+            std::io::Error::from(err)
+        ))
+    })?;
     Ok(JournalId {
-        dev: meta.dev(),
-        ino: meta.ino(),
+        dev: stat.st_dev,
+        ino: stat.st_ino,
     })
+}
+
+fn live(map: &mut HashMap<JournalId, Weak<Journal>>, id: JournalId) -> Option<Arc<Journal>> {
+    let alive = map.get(&id).and_then(Weak::upgrade);
+    if alive.is_none() {
+        map.remove(&id);
+    }
+    alive
+}
+
+fn accept_existing(
+    existing: &Arc<Journal>,
+    format: Option<&JournalFormat>,
+) -> Result<Arc<Journal>, HdfsError> {
+    if let Some(format) = format {
+        let state = existing.state();
+        if state.cluster_id != format.cluster_id || state.namespace_id != format.namespace_id {
+            return Err(HdfsError::Protocol(format!(
+                "journal is already open for cluster {} namespace {}, not {} {}",
+                state.cluster_id, state.namespace_id, format.cluster_id, format.namespace_id
+            )));
+        }
+    }
+    Ok(Arc::clone(existing))
+}
+
+fn open_journal_dir(root: &Path, create: bool) -> Result<OwnedFd, HdfsError> {
+    let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+    match open(root, flags, Mode::empty()) {
+        Ok(fd) => Ok(fd),
+        Err(err) if create && err == rustix::io::Errno::NOENT => {
+            fs::create_dir_all(root).map_err(|err| storage::io_err(root, &err))?;
+            let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o700));
+            open(root, flags, Mode::empty())
+                .map_err(|err| storage::io_err(root, &std::io::Error::from(err)))
+        }
+        Err(err) => Err(storage::io_err(root, &std::io::Error::from(err))),
+    }
+}
+
+fn current_directory_id(dir: &OwnedFd, root: &Path) -> Result<Option<JournalId>, HdfsError> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(dir, "current", flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(id_of(&fd)?)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(rustix::io::Errno::LOOP) => Err(HdfsError::Protocol(format!(
+            "{} current is a symlink",
+            root.display()
+        ))),
+        Err(err) => Err(storage::io_err(
+            &root.join("current"),
+            &std::io::Error::from(err),
+        )),
+    }
 }
 
 /// Shared journal. The mutex is the critical section for epoch and segment writes.
 pub struct Journal {
+    directory_id: JournalId,
+    current_id: JournalId,
     core: Mutex<JournalCore>,
     yield_before_fsync: AtomicBool,
     yield_entered: AtomicUsize,
@@ -84,38 +148,80 @@ impl Journal {
         journal_id: &str,
         format: &JournalFormat,
     ) -> Result<Arc<Self>, HdfsError> {
-        let root = edits_dir.join(journal_id);
-        Self::shared(&root, || JournalCore::open(edits_dir, journal_id, format))
+        Self::claim(edits_dir, journal_id, Some(format))
     }
 
     pub fn open_existing(edits_dir: &Path, journal_id: &str) -> Result<Arc<Self>, HdfsError> {
-        let root = edits_dir.join(journal_id);
-        Self::shared(&root, || JournalCore::open_existing(edits_dir, journal_id))
+        Self::claim(edits_dir, journal_id, None)
     }
 
-    fn shared(
-        root: &Path,
-        create: impl FnOnce() -> Result<JournalCore, HdfsError>,
+    /// The only constructor. Lookup, both locks, and insert happen under the
+    /// registry mutex. `format` is checked before an existing handle is returned.
+    fn claim(
+        edits_dir: &Path,
+        journal_id: &str,
+        format: Option<&JournalFormat>,
     ) -> Result<Arc<Self>, HdfsError> {
+        let root = edits_dir.join(journal_id);
         let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
-        if root.exists() {
-            let id = journal_id_of(root)?;
-            if let Some(existing) = map.get(&id).and_then(Weak::upgrade) {
-                return Ok(existing);
+        let dir = open_journal_dir(&root, format.is_some())?;
+        let directory_id = id_of(&dir)?;
+        if let Some(existing) = live(&mut map, directory_id) {
+            return accept_existing(&existing, format);
+        }
+        if let Some(current_id) = current_directory_id(&dir, &root)? {
+            if let Some(existing) = live(&mut map, current_id) {
+                return accept_existing(&existing, format);
             }
         }
-        let data = create()?;
-        let id = journal_id_of(&data.paths.root)?;
-        if let Some(existing) = map.get(&id).and_then(Weak::upgrade) {
-            return Ok(existing);
+        let lock = storage::lock_directory(&dir, &root)?;
+        let data = match format {
+            Some(format) => JournalCore::open(edits_dir, journal_id, format, lock)?,
+            None => JournalCore::open_existing(edits_dir, journal_id, lock)?,
+        };
+        let current_id = current_directory_id(&dir, &root)?.ok_or_else(|| {
+            HdfsError::Protocol(format!("{} has no current directory", root.display()))
+        })?;
+        if let Some(existing) = live(&mut map, current_id) {
+            return accept_existing(&existing, format);
         }
         let journal = Arc::new(Self {
+            directory_id,
+            current_id,
             core: Mutex::new(data),
             yield_before_fsync: AtomicBool::new(false),
             yield_entered: AtomicUsize::new(0),
         });
-        map.insert(id, Arc::downgrade(&journal));
+        let weak = Arc::downgrade(&journal);
+        map.insert(directory_id, weak.clone());
+        map.insert(current_id, weak);
         Ok(journal)
+    }
+
+    #[must_use]
+    pub fn directory_id(&self) -> JournalId {
+        self.directory_id
+    }
+
+    #[must_use]
+    pub fn current_id(&self) -> JournalId {
+        self.current_id
+    }
+
+    pub(crate) fn publish_if_epoch(
+        &self,
+        epoch: u64,
+        publish: impl FnOnce() -> Result<(), HdfsError>,
+    ) -> Result<(), HdfsError> {
+        let core = self.lock();
+        core.promise_matches_disk()?;
+        if epoch != core.last_promised {
+            return Err(HdfsError::StaleEpoch {
+                offered: epoch,
+                current: core.last_promised,
+            });
+        }
+        publish()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, JournalCore> {
@@ -194,10 +300,6 @@ impl Journal {
 
     pub(crate) fn admit(&self, epoch: u64) {
         self.lock().admit(epoch);
-    }
-
-    pub(crate) fn reopen_in_progress(&self, segment_txid: u64) -> Result<(), HdfsError> {
-        self.lock().reopen_in_progress(segment_txid)
     }
 
     pub(crate) fn extends_segment(&self, segment_txid: u64, first_txid: u64) -> bool {
@@ -305,8 +407,9 @@ impl JournalCore {
         edits_dir: &Path,
         journal_id: &str,
         format: &JournalFormat,
+        lock: storage::LockGuard,
     ) -> Result<Self, HdfsError> {
-        let (paths, format) = storage::open_storage(edits_dir, journal_id, format)?;
+        let (paths, format) = storage::open_storage(edits_dir, journal_id, format, lock)?;
         let last_promised = storage::load_long(&paths.current.join("last-promised-epoch"))?;
         let last_writer = storage::load_long(&paths.current.join("last-writer-epoch"))?;
         let committed = storage::load_committed(&paths.current.join("committed-txid"))?;
@@ -339,7 +442,11 @@ impl JournalCore {
     ///
     /// The on-disk namespace is the expected one. `format` is how a new
     /// journal is created; this path does not invent a namespace.
-    pub fn open_existing(edits_dir: &Path, journal_id: &str) -> Result<Self, HdfsError> {
+    pub fn open_existing(
+        edits_dir: &Path,
+        journal_id: &str,
+        lock: storage::LockGuard,
+    ) -> Result<Self, HdfsError> {
         let version = edits_dir.join(journal_id).join("current").join("VERSION");
         if !version.is_file() {
             return Err(HdfsError::Protocol(format!(
@@ -347,7 +454,7 @@ impl JournalCore {
             )));
         }
         let format = storage::read_version(&version)?;
-        Self::open(edits_dir, journal_id, &format)
+        Self::open(edits_dir, journal_id, &format, lock)
     }
 
     #[must_use]
@@ -526,6 +633,11 @@ impl JournalCore {
         self.ensure_in_sync()?;
         self.ensure_writer(epoch)?;
         storage::positive_java_long(txid, "segment txid")?;
+        if self.last_writer != epoch.get() {
+            let path = self.paths.current.join("last-writer-epoch");
+            storage::store_long(&path, epoch.get())?;
+            self.last_writer = epoch.get();
+        }
         if let Some(segment) = &self.segment {
             if segment.start_txid() == txid {
                 return Ok(());
@@ -542,11 +654,6 @@ impl JournalCore {
             )));
         }
         ensure_no_overlap(&self.paths.current, txid, allow_gap)?;
-        if self.last_writer != epoch.get() {
-            let path = self.paths.current.join("last-writer-epoch");
-            storage::store_long(&path, epoch.get())?;
-            self.last_writer = epoch.get();
-        }
         let in_progress = self.paths.current.join(segment::in_progress_name(txid));
         let segment = if in_progress.is_file() {
             let segment = OpenSegment::resume(&self.paths.current, txid, layout)?;
@@ -932,6 +1039,33 @@ mod tests {
 
     fn open_ns(dir: &std::path::Path) -> Arc<Journal> {
         Journal::open(dir, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap()
+    }
+
+    #[test]
+    fn journal_is_constructed_in_one_function() {
+        let src =
+            fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/journal.rs")).unwrap();
+        let implementation = src.split("mod tests").next().unwrap();
+        assert_eq!(
+            implementation.matches("Arc::new(Self").count(),
+            1,
+            "Journal has more than one constructor"
+        );
+        assert!(src.contains("fn claim("));
+        for name in [
+            "quorum.rs",
+            "service.rs",
+            "storage.rs",
+            "segment.rs",
+            "lib.rs",
+        ] {
+            let text =
+                fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            assert!(
+                !text.contains("JournalCore::open"),
+                "{name} opens a journal without claim()"
+            );
+        }
     }
 
     fn permissions(src: &str, mode: u16) -> Vec<u8> {
