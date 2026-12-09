@@ -228,11 +228,22 @@ fn roll_edits_command() -> Result<(), CliError> {
     let client_name = format!("hdfs-rs-{}", std::process::id());
     let mut dial = authority_dial(user.clone());
     let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
-    let report = roll_edits_report(&mut names)?;
-    for warning in &report.warnings {
+    match roll_edits_report(&mut names) {
+        Ok(report) => {
+            write_roll_warnings(&report.warnings);
+            print_text(&report.text)
+        }
+        Err(failure) => {
+            write_roll_warnings(&failure.warnings);
+            Err(CliError::Hdfs(failure.error))
+        }
+    }
+}
+
+fn write_roll_warnings(warnings: &[String]) {
+    for warning in warnings {
         eprintln!("hdfs: {warning}");
     }
-    print_text(&report.text)
 }
 
 fn roll_edits_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {

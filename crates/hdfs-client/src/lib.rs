@@ -16,8 +16,8 @@ mod rpc;
 use hdfs_proto::{FileStatus, INodeKind};
 
 pub use admin::{
-    admin_text, roll_edits_report, roll_edits_targets, AdminAction, RollReport, RollTarget,
-    SafeMode,
+    admin_text, roll_edits_report, roll_edits_targets, AdminAction, RollFailure, RollReport,
+    RollTarget, SafeMode,
 };
 pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
@@ -469,6 +469,56 @@ mod tests {
             report.warnings
         );
         assert_eq!(silent.calls, vec!["getHAServiceState".to_string()]);
+        assert_eq!(
+            active.calls,
+            vec!["getHAServiceState".to_string(), "rollEdits".to_string()]
+        );
+    }
+
+    #[test]
+    fn roll_edits_keeps_the_standby_warning_when_the_roll_fails() {
+        let mut silent = Seq::new(|method, _| {
+            assert_eq!(method, "getHAServiceState");
+            Err(hdfs_proto::HdfsError::from_io(&std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "Resource temporarily unavailable (os error 11)",
+            )))
+        });
+        let mut active = Seq::new(|method, _| match method {
+            "getHAServiceState" => Ok(service_status(HaServiceStateProto::Active)),
+            "rollEdits" => Err(hdfs_proto::HdfsError::Protocol("roll failed".into())),
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut silent,
+                },
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "chip-hdfs".into(),
+                    rpc: &mut active,
+                },
+            ],
+        };
+        let err = roll_edits_report(&mut names).unwrap_err();
+        assert!(err.to_string().contains("roll failed"), "{err}");
+        assert!(
+            err.warnings
+                .iter()
+                .any(|warning| warning.contains("standby")),
+            "{:?}",
+            err.warnings
+        );
+        assert!(err.warnings.iter().any(|warning| warning.contains("nn2")));
         assert_eq!(
             active.calls,
             vec!["getHAServiceState".to_string(), "rollEdits".to_string()]

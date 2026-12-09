@@ -33,7 +33,9 @@ pub fn admin_text<R: Rpc>(
     match action {
         AdminAction::Report => report(names),
         AdminAction::Safemode(mode) => safemode(names, mode),
-        AdminAction::RollEdits => Ok(roll_edits_report(names)?.text),
+        AdminAction::RollEdits => roll_edits_report(names)
+            .map(|report| report.text)
+            .map_err(|failure| failure.error),
     }
 }
 
@@ -124,9 +126,22 @@ pub struct RollReport {
     pub warnings: Vec<String>,
 }
 
+/// A failed roll. Probe warnings are kept so stderr still names a silent standby.
+#[derive(Debug)]
+pub struct RollFailure {
+    pub error: HdfsError,
+    pub warnings: Vec<String>,
+}
+
+impl std::fmt::Display for RollFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
 /// Probe each NameNode, roll the one that answers `ACTIVE`, and keep going
 /// when another NameNode does not answer.
-pub fn roll_edits_report<R: Rpc>(names: &mut Names<'_, R>) -> Result<RollReport, HdfsError> {
+pub fn roll_edits_report<R: Rpc>(names: &mut Names<'_, R>) -> Result<RollReport, RollFailure> {
     let selected = names.nameservice;
     let mut warnings = Vec::new();
     let mut active = None;
@@ -147,16 +162,23 @@ pub fn roll_edits_report<R: Rpc>(names: &mut Names<'_, R>) -> Result<RollReport,
         }
     }
     let Some(index) = active.or(standalone) else {
-        return Err(HdfsError::Protocol("no active namenode".into()));
+        return Err(fail(
+            HdfsError::Protocol("no active namenode".into()),
+            warnings,
+        ));
     };
-    let response: RollEditsResponseProto = call_peer(
+    let response: RollEditsResponseProto = match call_peer(
         &mut names.peers[index],
         "rollEdits",
         &RollEditsRequestProto {},
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(error) => return Err(fail(error, warnings)),
+    };
     if response.new_segment_tx_id == 0 {
-        return Err(HdfsError::Protocol(
-            "rollEdits did not return a segment txid".into(),
+        return Err(fail(
+            HdfsError::Protocol("rollEdits did not return a segment txid".into()),
+            warnings,
         ));
     }
     Ok(RollReport {
@@ -182,6 +204,10 @@ where
 {
     let body = peer.rpc.call(method, &message.encode_to_vec())?;
     M::decode(body.as_slice()).map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+fn fail(error: HdfsError, warnings: Vec<String>) -> RollFailure {
+    RollFailure { error, warnings }
 }
 
 fn silent_probe(err: &HdfsError) -> bool {

@@ -140,7 +140,13 @@ fn roll_edits_exits_zero_when_a_standby_probe_times_out() {
     thread::spawn(move || {
         accept_for(active, Duration::from_secs(8), move |stream| {
             active_accepts.fetch_add(1, Ordering::SeqCst);
-            serve_namenode(stream, HaServiceStateProto::Active, 77, &active_calls);
+            serve_namenode(
+                stream,
+                HaServiceStateProto::Active,
+                77,
+                false,
+                &active_calls,
+            );
         });
     });
     let dir = conf_dir(
@@ -182,12 +188,12 @@ fn roll_edits_does_not_roll_when_no_namenode_is_active() {
     let nn2_calls = Arc::clone(&calls);
     thread::spawn(move || {
         accept_for(nn1, Duration::from_secs(8), move |stream| {
-            serve_namenode(stream, HaServiceStateProto::Standby, 1, &nn1_calls);
+            serve_namenode(stream, HaServiceStateProto::Standby, 1, false, &nn1_calls);
         });
     });
     thread::spawn(move || {
         accept_for(nn2, Duration::from_secs(8), move |stream| {
-            serve_namenode(stream, HaServiceStateProto::Standby, 1, &nn2_calls);
+            serve_namenode(stream, HaServiceStateProto::Standby, 1, false, &nn2_calls);
         });
     });
     let dir = conf_dir("no-active", &nn1_addr.to_string(), &nn2_addr.to_string());
@@ -203,6 +209,39 @@ fn roll_edits_does_not_roll_when_no_namenode_is_active() {
         "{seen:?} stderr {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn roll_edits_prints_the_standby_when_the_roll_fails() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let active = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    let active_addr = active.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let active_calls = Arc::clone(&calls);
+    thread::spawn(move || accept_for(silent, Duration::from_secs(8), hang));
+    thread::spawn(move || {
+        accept_for(active, Duration::from_secs(8), move |stream| {
+            serve_namenode(stream, HaServiceStateProto::Active, 77, true, &active_calls);
+        });
+    });
+    let dir = conf_dir(
+        "roll-fails",
+        &silent_addr.to_string(),
+        &active_addr.to_string(),
+    );
+    let output = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["dfsadmin", "-rollEdits"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert_ne!(output.status.code(), Some(0), "{err}");
+    assert!(err.contains("standby"), "{err}");
+    assert!(err.contains("nn1"), "{err}");
+    let seen = calls.lock().unwrap().clone();
+    assert!(seen.contains(&"rollEdits".to_string()), "{seen:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -261,6 +300,7 @@ fn serve_namenode(
     mut stream: TcpStream,
     state: HaServiceStateProto,
     txid: u64,
+    fail_roll: bool,
     calls: &Mutex<Vec<String>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -282,6 +322,12 @@ fn serve_namenode(
         };
         calls.lock().unwrap().push(method.to_string());
         let call_id = request_call_id(&frame);
+        if method == "rollEdits" && fail_roll {
+            if stream.write_all(&error_frame(call_id)).is_err() {
+                return;
+            }
+            continue;
+        }
         let body = if method == "rollEdits" {
             RollEditsResponseProto {
                 new_segment_tx_id: txid,
@@ -318,6 +364,27 @@ fn first_delimited(buf: &[u8]) -> &[u8] {
         shift += 7;
     }
     &buf[index..index + value]
+}
+
+fn error_frame(call_id: u32) -> Vec<u8> {
+    let header = RpcResponseHeaderProto {
+        call_id,
+        status: rpc_response_header_proto::RpcStatusProto::Error as i32,
+        server_ipc_version_num: Some(9),
+        exception_class_name: Some("java.io.IOException".into()),
+        error_msg: Some("roll failed".into()),
+        error_detail: None,
+        client_id: None,
+        retry_count: None,
+        state_id: None,
+        router_federated_state: None,
+    };
+    let mut payload = Vec::new();
+    header.encode_length_delimited(&mut payload).unwrap();
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+    frame.extend_from_slice(&payload);
+    frame
 }
 
 fn success_frame(call_id: u32, message: &[u8]) -> Vec<u8> {
