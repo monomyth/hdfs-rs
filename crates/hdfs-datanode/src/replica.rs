@@ -110,6 +110,8 @@ impl ReplicaSet {
         list_native(&self.storage.root())
             .into_iter()
             .filter(|replica| include_rbw || replica.state == ReplicaState::Finalized)
+            // A sidecar with no pool is not advertised until `adopt_native_pool`
+            // records the NameNode or VERSION pool. The check stays.
             .filter(|replica| !replica.block_pool_id.is_empty())
             .map(|replica| ReportedBlock {
                 block_id: replica.block_id,
@@ -147,6 +149,43 @@ impl ReplicaSet {
             }
         }
         total
+    }
+
+    /// Record `pool` on native sidecars that have no `pool` line.
+    ///
+    /// `pool` comes from the NameNode handshake, or from a Java
+    /// `BP-*/current/VERSION` when that file is already in the data
+    /// directory. Block bytes are not deleted or moved. A sidecar that
+    /// already names a pool is left alone. Sidecars that still have no pool
+    /// stay out of the block report.
+    pub fn adopt_native_pool(&self, handshake_pool: &str) -> usize {
+        if self.storage.is_java() {
+            return 0;
+        }
+        let root = self.storage.root();
+        let on_disk = version_block_pool(&root);
+        let pool = on_disk
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| handshake_pool.to_string());
+        if pool.is_empty() {
+            return 0;
+        }
+        if let Some(on_disk) = on_disk {
+            if !handshake_pool.is_empty() && handshake_pool != on_disk {
+                tracing::warn!(
+                    handshake = %handshake_pool,
+                    version = %on_disk,
+                    "not adopting native replicas; NameNode pool differs from VERSION"
+                );
+                return 0;
+            }
+        }
+        let mut adopted = 0usize;
+        for sub in ["blocks", "rbw"] {
+            adopted += stamp_empty_pools(&root.join(sub), &pool);
+        }
+        adopted
     }
 
     pub fn publish(&self, event: BlockEvent) {
@@ -635,6 +674,86 @@ fn collect_ids(dir: &Path, ids: &mut BTreeSet<u64>) {
             }
         }
     }
+}
+
+fn version_block_pool(root: &Path) -> Option<String> {
+    let current = root.join("current");
+    let entries = fs::read_dir(&current).ok()?;
+    let mut pools = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("BP-") {
+            continue;
+        }
+        let path = entry.path().join("current").join("VERSION");
+        if let Some(id) = property_value(&path, "blockpoolID") {
+            if !id.is_empty() {
+                pools.push(id);
+            }
+        }
+    }
+    if pools.len() == 1 {
+        pools.pop()
+    } else {
+        None
+    }
+}
+
+fn property_value(path: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let prefix = format!("{key}=");
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            return Some(rest.trim().to_string());
+        }
+    }
+    None
+}
+
+fn stamp_empty_pools(dir: &Path, pool: &str) -> usize {
+    if !is_real_dir(dir) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut adopted = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_regular(&path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".chk") {
+            continue;
+        }
+        let Some(mut side) = read_sidecar(&path) else {
+            continue;
+        };
+        if !side.block_pool_id.is_empty() {
+            continue;
+        }
+        let block_id = name.trim_end_matches(".chk");
+        tracing::warn!(
+            block_id,
+            pool,
+            path = %path.display(),
+            "native sidecar has no block pool; adopting it"
+        );
+        side.block_pool_id = pool.to_string();
+        if write_sidecar(&path, &side).is_err() {
+            tracing::warn!(path = %path.display(), "could not record the adopted block pool");
+            continue;
+        }
+        adopted += 1;
+    }
+    adopted
 }
 
 fn is_real_dir(path: &Path) -> bool {
@@ -1209,6 +1328,72 @@ mod tests {
         let again = started.storage().locate(15).unwrap();
         assert_eq!(again.generation, 1005);
         assert_eq!(again.length, bytes.len() as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_sidecar_with_no_pool_line_is_adopted_and_reported() {
+        let dir = scratch("no-pool-line");
+        let bytes = b"metrics-jsonl";
+        let data = dir.join("blocks").join("1073742032");
+        fs_create(&data, bytes);
+        let meta = dir.join("blocks").join("1073742032.chk");
+        write_sidecar(
+            &meta,
+            &Sidecar {
+                generation: 1796284080,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: bytes.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                block_pool_id: String::new(),
+            },
+        )
+        .unwrap();
+        let with_pool_line = std::fs::read_to_string(&meta).unwrap();
+        let without_pool_line = with_pool_line
+            .lines()
+            .filter(|line| !line.starts_with("pool="))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        assert!(!without_pool_line.contains("pool="));
+        std::fs::write(&meta, &without_pool_line).unwrap();
+        let other = b"other-pool";
+        write_native(&dir, "blocks", 1073742534, 50, other, "BP-other");
+        let other_meta = std::fs::read(dir.join("blocks").join("1073742534.chk")).unwrap();
+        let orphan = dir.join("rbw").join("1073742510");
+        fs_create(&orphan, b"no-sidecar");
+        let data_before = std::fs::read(&data).unwrap();
+
+        let started = start_datanode(&dir);
+        assert!(started
+            .block_report()
+            .iter()
+            .all(|block| block.block_id != 1_073_742_032));
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        assert_eq!(started.adopt_native_pool(pool), 1);
+        let adopted = super::read_sidecar(&meta).unwrap();
+        assert_eq!(adopted.block_pool_id, pool);
+        assert_eq!(adopted.generation, 1796284080);
+        assert_eq!(adopted.len, bytes.len() as u64);
+        assert_eq!(std::fs::read(&data).unwrap(), data_before);
+        assert_eq!(data, started.storage().block_file(1_073_742_032).unwrap());
+        let found = started
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 1_073_742_032)
+            .unwrap();
+        assert_eq!(found.block_pool_id, pool);
+        assert_eq!(found.generation, 1796284080);
+        assert_eq!(found.len, bytes.len() as u64);
+        assert_eq!(
+            std::fs::read(dir.join("blocks").join("1073742534.chk")).unwrap(),
+            other_meta
+        );
+        assert_eq!(std::fs::read(&orphan).unwrap(), b"no-sidecar");
+        assert!(!dir.join("rbw").join("1073742510.chk").exists());
+        assert_eq!(started.adopt_native_pool(pool), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

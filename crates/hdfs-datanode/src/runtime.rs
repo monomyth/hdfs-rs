@@ -131,8 +131,7 @@ fn actor_loop(
                 if let Some(identity) = replicas.storage().java_identity() {
                     actor.expect_java_volume(&identity);
                 }
-                let initial = replicas.block_report();
-                if let Err(err) = actor.startup_reporting(&initial) {
+                if let Err(err) = actor.startup_reporting(Some(&replicas)) {
                     warn!(namenode = %addr, %err, "register failed");
                     thread::sleep(interval);
                     continue;

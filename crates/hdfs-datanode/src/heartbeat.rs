@@ -89,12 +89,14 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
 
     /// `versionRequest`, `registerDatanode`, then a full block report.
     pub fn startup(&mut self) -> Result<ActorBeat, HdfsError> {
-        self.startup_reporting(&[])
+        self.startup_reporting(None)
     }
 
+    /// Register, then report `replicas` after adopting native sidecars that
+    /// have no pool into the NameNode's block pool. `None` reports nothing.
     pub fn startup_reporting(
         &mut self,
-        blocks: &[crate::messages::ReportedBlock],
+        replicas: Option<&crate::replica::ReplicaSet>,
     ) -> Result<ActorBeat, HdfsError> {
         let started = Instant::now();
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
@@ -108,7 +110,21 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             "datanode registered"
         );
         let report_started = Instant::now();
-        let reported = self.blocks_for_report(blocks);
+        let blocks = if let Some(replicas) = replicas {
+            let pool = self.registration.block_pool_id.clone();
+            let adopted = replicas.adopt_native_pool(&pool);
+            if adopted > 0 {
+                info!(
+                    %pool,
+                    adopted,
+                    "adopted native replicas whose sidecars had no block pool"
+                );
+            }
+            replicas.block_report()
+        } else {
+            Vec::new()
+        };
+        let reported = self.blocks_for_report(&blocks);
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
