@@ -291,6 +291,33 @@ pub fn stored_checksums_match(
     at == crcs.len()
 }
 
+/// Chunk checksums of `data`, read one chunk at a time.
+///
+/// The buffer is `bytes_per_checksum` bytes, not the whole replica. The last
+/// chunk may be short. `NULL` produces no checksum bytes.
+pub fn checksum_reader(
+    mut data: impl Read,
+    kind: ChecksumKind,
+    bytes_per_checksum: u32,
+) -> std::io::Result<Vec<u8>> {
+    if kind == ChecksumKind::Null {
+        return Ok(Vec::new());
+    }
+    let chunk = usize::try_from(bytes_per_checksum)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let mut buf = vec![0u8; chunk];
+    let mut out = Vec::new();
+    loop {
+        let n = read_chunk(&mut data, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&checksum_bytes(kind, bytes_per_checksum, &buf[..n]));
+    }
+    Ok(out)
+}
+
 fn read_chunk(data: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -361,5 +388,20 @@ mod tests {
         );
         assert!(checksum_bytes(ChecksumKind::Crc32c, 512, b"").is_empty());
         assert!(checksum_bytes(ChecksumKind::Null, 512, b"123456789").is_empty());
+    }
+
+    #[test]
+    fn checksum_reader_matches_one_shot_including_a_short_tail() {
+        let streamed =
+            checksum_reader(std::io::Cursor::new(b"123456789"), ChecksumKind::Crc32c, 4).unwrap();
+        assert_eq!(
+            streamed,
+            checksum_bytes(ChecksumKind::Crc32c, 4, b"123456789")
+        );
+        assert!(
+            checksum_reader(std::io::Cursor::new(b"123456789"), ChecksumKind::Null, 512)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -25,7 +25,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 use hdfs_proto::HdfsError;
 use prost::Message;
 
-use crate::checksum::{checksum_bytes, md5, stored_checksums_match, ChecksumKind, RunningCrc};
+use crate::checksum::{checksum_reader, md5, stored_checksums_match, ChecksumKind, RunningCrc};
 use crate::java_layout;
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
@@ -190,7 +190,6 @@ fn write_block(
         change: BlockChange::Receiving,
     });
 
-    let mut crcs = Vec::new();
     let mut read_half = upstream.try_clone()?;
     let mut reader = PacketReader::new(&mut read_half, kind, bpc)?;
     while let Some(packet) = reader.read_packet()? {
@@ -208,7 +207,6 @@ fn write_block(
             }
             if !packet.data.is_empty() {
                 file.write_all_at(&packet.data, packet.offset_in_block)?;
-                crcs.extend(checksum_bytes(kind, bpc, &packet.data));
                 on_disk = on_disk.saturating_add(data_len);
             }
         }
@@ -227,7 +225,7 @@ fn write_block(
                 kind,
                 bpc,
                 len: on_disk,
-                crcs: crcs.clone(),
+                crcs: Vec::new(),
             };
             replica::write_sidecar(&io_path(replicas.storage().rbw_sidecar(block_id))?, &meta)?;
             finalize_replica(replicas, block_id)?;
@@ -348,6 +346,9 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
     if let Some(parent) = data_dst.parent() {
         fs::create_dir_all(parent)?;
     }
+    // Packets in this connection may be only the tail, or only the empty
+    // last packet. The meta has to cover every byte still in the replica.
+    refresh_replica_checksums(&data_src, &meta_src)?;
     fs::rename(&data_src, &data_dst)?;
     if let Err(err) = fs::rename(&meta_src, &meta_dst) {
         let _ = fs::rename(&data_dst, &data_src);
@@ -357,6 +358,19 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
         .note_finalized(block_id)
         .map_err(|err| io::Error::other(err.to_string()))?;
     Ok(())
+}
+
+fn refresh_replica_checksums(data: &Path, meta: &Path) -> io::Result<()> {
+    let Some(mut sidecar) = replica::read_sidecar(meta) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "replica meta is missing",
+        ));
+    };
+    let file = File::open(data)?;
+    sidecar.len = file.metadata()?.len();
+    sidecar.crcs = checksum_reader(file, sidecar.kind, sidecar.bpc)?;
+    replica::write_sidecar(meta, &sidecar)
 }
 
 fn io_path(result: Result<PathBuf, HdfsError>) -> io::Result<PathBuf> {
@@ -769,6 +783,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::checksum::checksum_bytes;
     use crate::messages::Registration;
     use crate::storage::BlockStorage;
 
@@ -935,6 +950,106 @@ mod tests {
         assert_eq!(fs::read(&replica.data).unwrap(), b"second-generation");
         crate::java_layout::verify_block(&replica.data, &new_meta).unwrap();
         let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    #[test]
+    fn close_recovery_checksums_bytes_it_does_not_resend() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-xceiver-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let before = fs::read(&sample.existing_data).unwrap();
+        let before_meta = fs::read(&sample.existing_meta).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let metrics_bg = metrics.clone();
+        let ident = identity();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+            }
+        });
+        let block_id = 76_293u64;
+        let payload = b"0123456789A";
+        assert_eq!(payload.len(), 11);
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_stage_write(&mut client, block_id, 1001, STAGE_CREATE, 0, payload);
+        let mut recovery = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_close_recovery_without_data(&mut recovery, block_id, 1002, 11);
+        server.join().unwrap();
+        drop(replicas);
+        let reopened = crate::java_layout::JavaVolume::open(&sample.root).unwrap();
+        let replica = reopened
+            .replicas()
+            .into_iter()
+            .find(|replica| replica.block_id == block_id)
+            .unwrap();
+        assert_eq!(replica.generation, 1002);
+        assert!(replica.meta.ends_with("blk_76293_1002.meta"));
+        assert_eq!(fs::read(&replica.data).unwrap(), payload);
+        crate::java_layout::verify_block(&replica.data, &replica.meta).unwrap();
+        assert_eq!(fs::read(&sample.existing_data).unwrap(), before);
+        assert_eq!(fs::read(&sample.existing_meta).unwrap(), before_meta);
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    fn send_close_recovery_without_data(
+        stream: &mut TcpStream,
+        block: u64,
+        generation: u64,
+        kept: u64,
+    ) {
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        stream.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let op = OpWriteBlockProto {
+            header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
+                base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                    block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                        pool_id: "BP".into(),
+                        block_id: block,
+                        generation_stamp: generation,
+                        num_bytes: Some(kept),
+                    },
+                    token: None,
+                    trace_info: None,
+                },
+                client_name: "test".into(),
+            },
+            targets: Vec::new(),
+            source: None,
+            stage: STAGE_CLOSE_RECOVERY,
+            pipeline_size: 1,
+            min_bytes_rcvd: kept,
+            max_bytes_rcvd: kept,
+            latest_generation_stamp: generation,
+            requested_checksum: ChecksumProto {
+                r#type: ChecksumTypeProto::ChecksumCrc32c as i32,
+                bytes_per_checksum: 512,
+            },
+            caching_strategy: None,
+            storage_type: None,
+            target_storage_types: Vec::new(),
+            allow_lazy_persist: None,
+            pinning: None,
+            target_pinnings: Vec::new(),
+            storage_id: None,
+            target_storage_ids: Vec::new(),
+        };
+        write_delimited(stream, &op.encode_to_vec()).unwrap();
+        let status = read_response_status(stream).unwrap();
+        assert_eq!(status, Status::Success as i32);
+        let mut writer = PacketWriter::new(&mut *stream, ChecksumKind::Crc32c, 512).unwrap();
+        writer.set_offset(kept);
+        writer.finish(false).unwrap();
+        let _ = read_ack(stream).unwrap();
     }
 
     fn send_write(stream: &mut TcpStream, block: u64, data: &[u8]) {
