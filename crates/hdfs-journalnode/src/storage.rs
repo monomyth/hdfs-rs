@@ -109,19 +109,13 @@ pub(crate) fn open_storage(
     let dir = crate::dirfd::borrow_dir(lock.current_file(), "current");
     let on_disk = if dir.is_file("VERSION") {
         read_format_in(&dir, format)?
-    } else if dir
-        .file_names()
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?
-        .iter()
-        .any(|name| name != "paxos")
-    {
-        return Err(HdfsError::Protocol(format!(
-            "{} exists without VERSION",
-            current.display()
-        )));
     } else {
-        // Java `JNStorage.format` writes VERSION only. Epoch files appear on
-        // the first promise or writer update. `paxos` appears on recovery.
+        // `JNStorage.format` (`JNStorage.java` 227-229): `clearDirectory`
+        // then `writeProperties`. Children include directories such as
+        // `paxos` and unrelated regular files. The caller already decided
+        // this is a format; a non-empty directory without `force` is
+        // rejected before this runs.
+        dir.clear_contents()?;
         write_version_in(&dir, format)?;
         dir.sync()?;
         format.clone()

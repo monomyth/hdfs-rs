@@ -31,6 +31,9 @@ pub(crate) enum RpcError {
     NotFormatted(String),
     IllegalState(String),
     IllegalArgument(String),
+    /// Java `AssertionError` / `alwaysAssert` on a recovery that would drop
+    /// a committed txid or rewrite a finalized segment.
+    Assertion(String),
     NoSuchMethod,
 }
 
@@ -48,7 +51,8 @@ impl RpcError {
             | Self::OutOfSync(text)
             | Self::NotFormatted(text)
             | Self::IllegalState(text)
-            | Self::IllegalArgument(text) => text.clone(),
+            | Self::IllegalArgument(text)
+            | Self::Assertion(text) => text.clone(),
             Self::NoSuchMethod => "no such method".into(),
         }
     }
@@ -64,6 +68,7 @@ impl RpcError {
             }
             Self::IllegalState(_) => "java.lang.IllegalStateException",
             Self::IllegalArgument(_) => "java.lang.IllegalArgumentException",
+            Self::Assertion(_) => "java.lang.AssertionError",
         }
     }
 }
@@ -89,13 +94,20 @@ pub(crate) fn run(
 ) -> Result<(), HdfsError> {
     let edits = local_edits_dir(&settings.dfs_journalnode_edits_dir)?;
     let nameservice_edits = nameservice_dirs(extra)?;
-    let mut edits_locks = vec![storage::lock_edits_root(&edits)?];
-    for dir in nameservice_edits.values() {
-        edits_locks.push(storage::lock_edits_root(dir)?);
-    }
-    let mut claimed = claim_formatted_journals(&edits)?;
-    for dir in nameservice_edits.values() {
-        claimed.extend(claim_formatted_journals(dir)?);
+    let mut dirs = vec![edits.clone()];
+    dirs.extend(nameservice_edits.values().cloned());
+    let edits_locks = lock_roots(&dirs)?;
+    // `JournalNode.getOrCreateJournal` (`JournalNode.java` 104-109) keeps
+    // the first binding for a journal id.
+    let mut claimed = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for dir in std::iter::once(&edits).chain(nameservice_edits.values()) {
+        for journal in claim_formatted_journals(dir)? {
+            let id = journal.state().journal_id;
+            if seen_ids.insert(id) {
+                claimed.push(journal);
+            }
+        }
     }
     let bind = bind_rpc_address(
         &settings.dfs_journalnode_rpc_address,
@@ -278,6 +290,9 @@ impl Node {
             }
             Err(RpcError::NotFormatted(_)) => {
                 let root = self.edits_root(name_service);
+                if !force && current_has_entries(&root.join(id).join("current")) {
+                    return Err(RpcError::Io(format!("journal {id} directory is not empty")));
+                }
                 let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
                 let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
                 remember_journal(&mut map, journal);
@@ -298,7 +313,11 @@ impl Node {
             live.journal.resume_sync().map_err(map_err)?;
             let last = live
                 .journal
-                .with_current(latest_segment_start)
+                .with_current(|dir| {
+                    // `Journal.newEpoch` (`Journal.java` 358-362) reports the
+                    // start of the newest file that contains a transaction.
+                    segment::retire_empty_logs(dir).map(|found| found.map(|(start, _)| start))
+                })
                 .map_err(map_err)?;
             Ok(encoded(&qj::NewEpochResponseProto {
                 last_segment_tx_id: last,
@@ -417,8 +436,9 @@ impl Node {
             ns(&request.req_info.name_service_id),
             |live| {
                 check_request(live, &request.req_info)?;
+                let writing = live.journal.writing_segment();
                 live.journal
-                    .with_current(|dir| purge_files(dir, request.min_tx_id_to_keep))
+                    .with_current(|dir| purge_files(dir, request.min_tx_id_to_keep, writing))
                     .map_err(map_err)?;
                 Ok(encoded(&qj::PurgeLogsResponseProto {}))
             },
@@ -429,9 +449,10 @@ impl Node {
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
             let in_progress_ok = request.in_progress_ok.unwrap_or(false);
             let since = request.since_tx_id;
+            let highest = live.journal.highest_txid();
             let logs = live
                 .journal
-                .with_current(|dir| list_logs(dir, since, in_progress_ok))
+                .with_current(|dir| list_logs(dir, since, in_progress_ok, highest))
                 .map_err(map_err)?;
             // `Journal.getEditLogManifest` / `BestEffortLongFile.get`.
             let committed_txn_id = match live.journal.stored_committed() {
@@ -531,12 +552,14 @@ impl Node {
                     }
                     _ => (on_disk, None),
                 };
-                let committed = live.journal.committed_txid();
+                // `Journal.prepareRecovery` (`Journal.java` 857-860). A stored
+                // 0 is present. A missing file is `INVALID_TXID` and is omitted.
+                let last_committed_tx_id = live.journal.stored_committed();
                 Ok(encoded(&qj::PrepareRecoveryResponseProto {
                     segment_state,
                     accepted_in_epoch,
                     last_writer_epoch: live.journal.last_writer_epoch(),
-                    last_committed_tx_id: (committed > 0).then_some(committed),
+                    last_committed_tx_id,
                 }))
             },
         )
@@ -559,17 +582,55 @@ impl Node {
                     )));
                 }
                 live.journal.abort_segment();
+                // `Journal.acceptRecovery` (`Journal.java` 888-901). A decision
+                // for another start, or a higher accepted epoch, is rejected
+                // before any download.
+                if let Some(old) = live
+                    .journal
+                    .with_current(|dir| load_paxos(dir, state.start_tx_id))?
+                {
+                    if old.segment_state.start_tx_id != state.start_tx_id {
+                        return Err(RpcError::Assertion(format!(
+                            "persisted decision starts at {}, not {}",
+                            old.segment_state.start_tx_id, state.start_tx_id
+                        )));
+                    }
+                    if old.accepted_in_epoch > request.req_info.epoch {
+                        return Err(RpcError::Assertion(format!(
+                            "Bad paxos transition, out-of-order epochs. Old: {} New: {}",
+                            old.accepted_in_epoch, request.req_info.epoch
+                        )));
+                    }
+                }
                 let current = live
                     .journal
                     .with_current(|dir| segment_state(dir, state.start_tx_id))
                     .map_err(map_err)?;
-                let matches = current.as_ref().is_some_and(|have| {
-                    have.end_tx_id == state.end_tx_id && have.is_in_progress == state.is_in_progress
-                });
+                // `Journal.java` 921-934, before `syncLog`.
+                if let Some(have) = &current {
+                    if let Some(committed) = live.journal.stored_committed() {
+                        let have_committed =
+                            have.start_tx_id <= committed && committed <= have.end_tx_id;
+                        let proposal_committed =
+                            state.start_tx_id <= committed && committed <= state.end_tx_id;
+                        if have_committed && !proposal_committed {
+                            return Err(RpcError::Assertion(format!(
+                                "Cannot replace segment {}-{} with {}-{}: would discard already-committed txn {committed}",
+                                have.start_tx_id, have.end_tx_id, state.start_tx_id, state.end_tx_id
+                            )));
+                        }
+                    }
+                }
+                // `Journal.java` 907-908 compares the end txid, not the
+                // in-progress flag.
+                let matches = current
+                    .as_ref()
+                    .is_some_and(|have| have.end_tx_id == state.end_tx_id);
                 if !matches {
                     if current.as_ref().is_some_and(|have| !have.is_in_progress) {
-                        return Err(RpcError::IllegalState(
-                            "cannot replace an already-finalized segment".into(),
+                        // `Journal.java` 938-940 `alwaysAssert`.
+                        return Err(RpcError::Assertion(
+                            "Should never be asked to synchronize a different log on top of an already-finalized segment".into(),
                         ));
                     }
                     let staged = staged_recovery_name(state.start_tx_id, request.req_info.epoch);
@@ -806,9 +867,10 @@ fn remember_journal(
 fn cached_live(
     map: &HashMap<JournalId, Arc<Mutex<Live>>>,
     id: &str,
-    root: &Path,
+    _root: &Path,
 ) -> Option<Arc<Mutex<Live>>> {
-    let mut fallback = None;
+    // `JournalNode.java` 104: the map is keyed by journal id. The first
+    // binding is the only one.
     let mut seen = Vec::new();
     for live in map.values() {
         if seen.iter().any(|prior| Arc::ptr_eq(prior, live)) {
@@ -816,17 +878,35 @@ fn cached_live(
         }
         seen.push(Arc::clone(live));
         let guard = live.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.journal.state().journal_id != id {
-            continue;
-        }
-        let current = guard.journal.current_dir();
-        drop(guard);
-        if current.starts_with(root) {
+        if guard.journal.state().journal_id == id {
             return Some(Arc::clone(live));
         }
-        fallback = Some(Arc::clone(live));
     }
-    fallback
+    None
+}
+
+/// One exclusive flock per directory inode. A nameservice edits dir that is
+/// the default dir must not lock that directory twice.
+pub(crate) fn lock_roots(dirs: &[PathBuf]) -> Result<Vec<File>, HdfsError> {
+    let mut locks = Vec::new();
+    let mut seen = Vec::new();
+    for dir in dirs {
+        fs::create_dir_all(dir).map_err(|err| storage::io_err(dir, &err))?;
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+        if seen.iter().any(|have: &PathBuf| have == &canonical) {
+            continue;
+        }
+        locks.push(storage::lock_edits_root(&canonical)?);
+        seen.push(canonical);
+    }
+    Ok(locks)
+}
+
+fn current_has_entries(current: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(current) else {
+        return false;
+    };
+    entries.flatten().next().is_some()
 }
 
 /// Take the journal lock for every formatted journal before a listener exists.
@@ -910,24 +990,11 @@ fn open_segment_file(
             Err(err) => return Err(SegmentLookup::Failed(err)),
         }
     }
-    let names = dir.file_names().map_err(SegmentLookup::Failed)?;
-    let mut in_progress = None;
-    let mut finalized = None;
-    for name in names {
-        if segment::parse_in_progress_name(&name) == Some(start) {
-            in_progress = Some(name);
-        } else if segment::parse_finalized_name(&name)
-            .is_some_and(|(file_start, _)| file_start == start)
-        {
-            finalized = Some(name);
-        }
-    }
-    let name = if let Some(name) = finalized {
-        name
-    } else if in_progress_ok {
-        in_progress.ok_or(SegmentLookup::NotFound)?
-    } else {
-        return Err(SegmentLookup::NotFound);
+    let found = segment::locate_segment(dir, start).map_err(SegmentLookup::Failed)?;
+    let name = match found {
+        Some(segment::LocatedSegment::Finalized { name, .. }) => name,
+        Some(segment::LocatedSegment::InProgress { name, .. }) if in_progress_ok => name,
+        _ => return Err(SegmentLookup::NotFound),
     };
     dir.open_ro(&name).map_err(SegmentLookup::Failed)
 }
@@ -945,46 +1012,31 @@ fn storage_matches(format: &JournalFormat, storage_info: &str) -> Result<bool, H
     Ok(namespace_id == format.namespace_id && parts[3] == format.cluster_id)
 }
 
-fn latest_segment_start(dir: &JournalDir<'_>) -> Result<Option<u64>, HdfsError> {
-    let mut latest = None;
-    for name in dir.file_names()? {
-        let start = segment::parse_in_progress_name(&name)
-            .or_else(|| segment::parse_finalized_name(&name).map(|(start, _)| start));
-        if let Some(start) = start {
-            latest = Some(latest.map_or(start, |current: u64| current.max(start)));
-        }
-    }
-    Ok(latest)
-}
-
 fn segment_state(
     dir: &JournalDir<'_>,
     start: u64,
 ) -> Result<Option<qj::SegmentStateProto>, HdfsError> {
-    for name in dir.file_names()? {
-        if segment::parse_in_progress_name(&name) == Some(start) {
-            let mut file = dir.open_rw(&name)?;
+    // `FileJournalManager.getLogFile` (`FileJournalManager.java` 499-519).
+    match segment::locate_segment(dir, start)? {
+        Some(segment::LocatedSegment::InProgress { name, .. }) => {
+            let mut file = dir.open_ro(&name)?;
             let scan = segment::scan_file(&mut file, true)?;
             let Some(end) = scan.last_txid else {
                 return Ok(None);
             };
-            return Ok(Some(qj::SegmentStateProto {
+            Ok(Some(qj::SegmentStateProto {
                 start_tx_id: start,
                 end_tx_id: end,
                 is_in_progress: true,
-            }));
+            }))
         }
-        if let Some((file_start, end)) = segment::parse_finalized_name(&name) {
-            if file_start == start {
-                return Ok(Some(qj::SegmentStateProto {
-                    start_tx_id: start,
-                    end_tx_id: end,
-                    is_in_progress: false,
-                }));
-            }
-        }
+        Some(segment::LocatedSegment::Finalized { end, .. }) => Ok(Some(qj::SegmentStateProto {
+            start_tx_id: start,
+            end_tx_id: end,
+            is_in_progress: false,
+        })),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 /// `HdfsServerConstants.INVALID_TXID`. The manifest proto stores it as
@@ -1000,6 +1052,7 @@ fn list_logs(
     dir: &JournalDir<'_>,
     since: u64,
     in_progress_ok: bool,
+    highest_written: u64,
 ) -> Result<Vec<RemoteEditLogProto>, HdfsError> {
     let mut logs = Vec::new();
     for name in dir.file_names()? {
@@ -1045,11 +1098,12 @@ fn list_logs(
     if in_progress_ok {
         if let Some(index) = logs.iter().position(|log| log.is_in_progress == Some(true)) {
             let start = logs[index].start_tx_id;
-            let highest = logs.iter().map(|log| log.end_tx_id).max().unwrap_or(0);
+            // `Journal.getEditLogManifest` (`Journal.java` 734-736) uses
+            // `highestWrittenTxId`, not the maximum end in this listing.
             logs.remove(index);
             logs.push(RemoteEditLogProto {
                 start_tx_id: start,
-                end_tx_id: highest,
+                end_tx_id: highest_written,
                 is_in_progress: Some(true),
             });
         }
@@ -1077,11 +1131,39 @@ fn check_manifest(logs: &[RemoteEditLogProto]) -> Result<(), HdfsError> {
     Ok(())
 }
 
-fn purge_files(dir: &JournalDir<'_>, min_tx_id: u64) -> Result<(), HdfsError> {
-    for name in dir.file_names()? {
-        if let Some((_, end)) = segment::parse_finalized_name(&name) {
-            if end < min_tx_id {
-                dir.unlink(&name)?;
+fn purge_files(
+    dir: &JournalDir<'_>,
+    min_tx_id: u64,
+    writing: Option<u64>,
+) -> Result<(), HdfsError> {
+    // `FileJournalManager.purgeLogsOlderThan` (`FileJournalManager.java` 198-223).
+    // A failed unlink or rename is ignored. The listing error still fails.
+    let names = dir.file_names()?;
+    for name in names {
+        if let Some((start, end)) = segment::parse_finalized_name(&name) {
+            if start < min_tx_id && end < min_tx_id {
+                let _ = dir.unlink(&name);
+            }
+            continue;
+        }
+        let Some(start) = segment::parse_in_progress_name(&name) else {
+            continue;
+        };
+        let mut file = match dir.open_ro(&name) {
+            Ok(file) => file,
+            Err(_) => continue,
+        };
+        let last = segment::scan_file(&mut file, true)
+            .ok()
+            .and_then(|scan| scan.last_txid)
+            .unwrap_or(0);
+        drop(file);
+        if start < min_tx_id && last < min_tx_id {
+            let _ = dir.unlink(&name);
+        } else if start >= min_tx_id && writing != Some(start) {
+            let dest = format!("{name}.stale");
+            if !dir.exists(&dest) {
+                let _ = dir.rename(&name, &dest);
             }
         }
     }
@@ -1147,6 +1229,11 @@ fn fetch_recovered(
     end: u64,
 ) -> Result<(), HdfsError> {
     let label = Path::new(name);
+    // A same-epoch retry replaces `edits_inprogress_….epoch=N` left by an
+    // interrupted download. Java's temporary file is not exclusive.
+    if dir.exists(name) {
+        dir.unlink(name)?;
+    }
     let mut file = dir.write_new(name)?;
     if let Err(err) = http::fetch_segment_file(url, &mut file, label) {
         let _ = dir.unlink(name);
@@ -1204,7 +1291,13 @@ fn complete_half_done(
     }
     #[cfg(test)]
     note_recovery_step("rename-segment");
-    let dest = segment::in_progress_name(start);
+    let dest = match segment::locate_segment(dir, start)? {
+        Some(segment::LocatedSegment::InProgress { name, .. }) => name,
+        _ => segment::in_progress_name(start),
+    };
+    if dir.is_file(&dest) {
+        dir.unlink(&dest)?;
+    }
     dir.rename(&staged, &dest)?;
     dir.sync()
 }

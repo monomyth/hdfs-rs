@@ -106,7 +106,12 @@ impl OpenSegment {
                 "segment txid must be at least 1".into(),
             ));
         }
-        let name = in_progress_name(start_txid);
+        // Reuse the file `getLogFile` found, including `edits_inprogress_1`,
+        // so a second 19-digit sibling is not created beside it.
+        let name = match locate_segment(dir, start_txid)? {
+            Some(LocatedSegment::InProgress { name, .. }) => name,
+            _ => in_progress_name(start_txid),
+        };
         let mut file = if dir.is_file(&name) {
             let existing = dir.open_rw(&name)?;
             existing
@@ -699,6 +704,85 @@ pub(crate) enum SegmentFile {
 
 /// `FileJournalManager` `EDITS_REGEX` and `EDITS_INPROGRESS_REGEX`.
 /// Suffixes such as `.trash` do not match.
+/// One segment file `FileJournalManager.getLogFile` would return.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocatedSegment {
+    Finalized { name: String, start: u64, end: u64 },
+    InProgress { name: String, start: u64 },
+}
+
+/// `FileJournalManager.getLogFile` (`FileJournalManager.java` 499-519).
+/// Any digit width. More than one match is an error.
+pub(crate) fn locate_segment(
+    dir: &JournalDir<'_>,
+    start: u64,
+) -> Result<Option<LocatedSegment>, HdfsError> {
+    let mut found = Vec::new();
+    for name in dir.file_names()? {
+        match classify_segment_name(&name) {
+            Some(SegmentFile::Finalized {
+                start: file_start,
+                end,
+            }) if file_start == start => found.push(LocatedSegment::Finalized {
+                name,
+                start: file_start,
+                end,
+            }),
+            Some(SegmentFile::InProgress { start: file_start }) if file_start == start => found
+                .push(LocatedSegment::InProgress {
+                    name,
+                    start: file_start,
+                }),
+            _ => {}
+        }
+    }
+    match found.len() {
+        0 => Ok(None),
+        1 => Ok(found.pop()),
+        _ => Err(HdfsError::AlreadyExists(format!(
+            "More than one log segment starting at txid {start}"
+        ))),
+    }
+}
+
+/// `Journal.scanStorageForLatestEdits` (`Journal.java` 221-243).
+/// Walks newest start first, renames a header-only file to `.empty`, and
+/// returns the latest file that contains a transaction.
+pub(crate) fn retire_empty_logs(dir: &JournalDir<'_>) -> Result<Option<(u64, u64)>, HdfsError> {
+    let mut files = Vec::new();
+    for name in dir.file_names()? {
+        let start = match classify_segment_name(&name) {
+            Some(SegmentFile::Finalized { start, .. })
+            | Some(SegmentFile::InProgress { start }) => start,
+            None => continue,
+        };
+        files.push((start, name));
+    }
+    files.sort_by_key(|(start, _)| *start);
+    while let Some((_, name)) = files.pop() {
+        let mut file = dir.open_ro(&name)?;
+        let scan = scan_file(&mut file, true)?;
+        drop(file);
+        if scan.last_txid.is_none() {
+            // `EditLogFile.moveAsideEmptyFile` renames with `.empty`.
+            let dest = format!("{name}.empty");
+            if dir.exists(&dest) {
+                let _ = dir.unlink(&dest);
+            }
+            dir.rename(&name, &dest)?;
+            continue;
+        }
+        let start = match classify_segment_name(&name) {
+            Some(SegmentFile::Finalized { start, .. })
+            | Some(SegmentFile::InProgress { start }) => start,
+            None => continue,
+        };
+        return Ok(Some((start, scan.last_txid.unwrap_or(start))));
+    }
+    dir.sync()?;
+    Ok(None)
+}
+
 pub(crate) fn classify_segment_name(name: &str) -> Option<SegmentFile> {
     if let Some((start, end)) = parse_finalized_name(name) {
         return Some(SegmentFile::Finalized { start, end });
@@ -796,6 +880,13 @@ fn take_frame(records: &[u8]) -> Result<Frame, HdfsError> {
     else {
         return Err(HdfsError::Protocol("edit op length overflows".into()));
     };
+    if total > MAX_OP_BYTES {
+        // Same ceiling as the scanner. An edit this writer accepts must
+        // still be one `scan_file` can reopen.
+        return Err(HdfsError::Protocol(format!(
+            "edit op is {total} bytes; max is {MAX_OP_BYTES}"
+        )));
+    }
     if records.len() < total {
         return Ok(Frame::Torn);
     }

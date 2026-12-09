@@ -125,7 +125,9 @@ fn open_journal_dir(root: &Path, create: bool) -> Result<OwnedFd, HdfsError> {
 }
 
 fn retiring(map: &HashMap<JournalId, Weak<Journal>>, id: JournalId) -> bool {
-    map.get(&id).is_some_and(|weak| weak.upgrade().is_none())
+    // `upgrade` would be the last `Arc` if the other owner drops, and `Drop`
+    // would lock this same mutex. `strong_count` does not take ownership.
+    map.get(&id).is_some_and(|weak| weak.strong_count() == 0)
 }
 
 fn refuse_pending(dir: &OwnedFd, root: &Path) -> Result<(), HdfsError> {
@@ -471,6 +473,10 @@ impl Journal {
         self.lock().abort_segment();
     }
 
+    pub(crate) fn writing_segment(&self) -> Option<u64> {
+        self.lock().writing_segment()
+    }
+
     pub(crate) fn resume_sync(&self) -> Result<(), HdfsError> {
         self.lock().resume_sync()
     }
@@ -526,6 +532,9 @@ impl JournalCore {
         lock: storage::LockGuard,
     ) -> Result<Self, HdfsError> {
         let (paths, format) = storage::open_storage(edits_dir, journal_id, format, lock)?;
+        // `Journal` constructor (`Journal.java` 174-177) scans and moves
+        // header-only files aside before remembering the newest txid.
+        segment::retire_empty_logs(&paths.dir())?;
         let last_promised = storage::load_long_in(&paths.dir(), "last-promised-epoch")?;
         let last_writer = storage::load_long_in(&paths.dir(), "last-writer-epoch")?;
         let committed = storage::load_committed_in(&paths.dir(), "committed-txid")?;
@@ -734,22 +743,36 @@ impl JournalCore {
                 "layout {layout} is not a length-prefixed edit log"
             )));
         }
-        // `Journal.startLogSegment` aborts the open stream and leaves that
-        // file's name in place. It does not rename it to `.stale`.
+        // `Journal.startLogSegment` (`Journal.java` 574-583) aborts the open
+        // stream and leaves that file's name in place.
         self.segment.take();
-        let name = segment::in_progress_name(txid);
-        if self.dir().is_file(&name) {
-            let mut file = self.dir().open_ro(&name)?;
-            let scan = segment::scan_file(&mut file, true)?;
-            // Refuses an in-progress file at this txid that already holds
-            // more than its start transaction.
-            if scan.last_txid.is_some_and(|end| end != txid) {
-                return Err(HdfsError::Protocol(format!(
-                    "log file {name} seems to contain valid transactions"
-                )));
+        // `Journal.java` 585-604: the finalized and in-progress checks happen
+        // before `lastWriterEpoch` is persisted at 606-611. `getLogFile`
+        // matches any digit width (`FileJournalManager.java` 499-519).
+        if let Some(found) = segment::locate_segment(&self.dir(), txid)? {
+            match found {
+                segment::LocatedSegment::Finalized { name, .. } => {
+                    return Err(HdfsError::AlreadyExists(format!(
+                        "Already have a finalized segment {name} beginning at {txid}"
+                    )));
+                }
+                segment::LocatedSegment::InProgress { name, .. } => {
+                    let mut file = self.dir().open_ro(&name)?;
+                    let scan = segment::scan_file(&mut file, true)?;
+                    // Exactly the start transaction. A header-only file has
+                    // no txid, so last != start and the restart is refused.
+                    if scan.last_txid != Some(txid) {
+                        return Err(HdfsError::AlreadyExists(format!(
+                            "The log file {name} seems to contain valid transactions"
+                        )));
+                    }
+                }
             }
         }
-        self.open_segment(epoch, txid, layout, true, true)
+        self.open_segment(epoch, txid, layout, true, true)?;
+        // `Journal.java` 614-618: starting this txid aborts an older decision.
+        purge_paxos_file(&self.dir(), txid)?;
+        Ok(())
     }
 
     fn open_segment(
@@ -894,9 +917,15 @@ impl JournalCore {
     fn finalize_open(&mut self, start_txid: u64, end_txid: u64) -> Result<(), HdfsError> {
         if finalized_matches(&self.dir(), start_txid, end_txid)? {
             self.segment = None;
+            // `Journal.java` 680-684: a finalized segment no longer needs
+            // its accepted decision.
+            purge_paxos_file(&self.dir(), start_txid)?;
             return Ok(());
         }
-        let in_progress = segment::in_progress_name(start_txid);
+        let in_progress = match segment::locate_segment(&self.dir(), start_txid)? {
+            Some(segment::LocatedSegment::InProgress { name, .. }) => name,
+            _ => segment::in_progress_name(start_txid),
+        };
         // A segment this process is not writing is renamed in place.
         // `EditLogFileOutputStream.close` truncates padding only for the
         // stream that was just writing. After a restart that stream is gone,
@@ -915,6 +944,7 @@ impl JournalCore {
             self.dir().rename(&in_progress, &finalized)?;
             self.dir().sync()?;
             self.highest = self.highest.max(end_txid);
+            purge_paxos_file(&self.dir(), start_txid)?;
             return Ok(());
         }
         let Some(segment) = self.segment.as_ref() else {
@@ -931,7 +961,10 @@ impl JournalCore {
         let mut segment = self.segment.take().expect("segment was just checked");
         let layout = segment_layout_of(&mut segment);
         match segment.finalize_in(&self.dir(), end_txid) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                purge_paxos_file(&self.dir(), start_txid)?;
+                Ok(())
+            }
             Err(err) => {
                 if let Ok(resumed) = OpenSegment::resume_in(&self.dir(), start_txid, layout) {
                     self.segment = Some(resumed);
@@ -955,6 +988,12 @@ impl JournalCore {
         self.segment = None;
     }
 
+    /// The segment this process is writing, if any. Purge treats every other
+    /// in-progress file as stale (`FileJournalManager.java` 216-223).
+    pub(crate) fn writing_segment(&self) -> Option<u64> {
+        self.segment.as_ref().map(|segment| segment.start_txid())
+    }
+
     /// A new writer may start a segment after a divergent batch.
     pub(crate) fn resume_sync(&mut self) -> Result<(), HdfsError> {
         if self.dir().exists("out-of-sync") {
@@ -967,14 +1006,18 @@ impl JournalCore {
     /// Java's `BestEffortLongFile` watermark. It may move ahead of the
     /// transactions stored on this disk, and it never moves backward.
     pub(crate) fn record_committed_watermark(&mut self, txid: u64) -> Result<(), HdfsError> {
-        if txid == 0 {
-            return Ok(());
+        // `Journal.checkRequest` (`Journal.java` 503-510). Zero is a stored
+        // watermark. A decrease, including an explicit 0 after a positive
+        // value, is rejected. An explicit 0 on an unset journal is recorded.
+        if txid > i64::MAX as u64 {
+            return Err(HdfsError::InvalidArgument(format!(
+                "committed txid {txid} does not fit a Java long"
+            )));
         }
-        storage::positive_java_long(txid, "committed txid")?;
         if let Some(current) = self.committed {
             if txid < current {
                 return Err(HdfsError::InvalidArgument(format!(
-                    "cannot move committed txid backward from {current} to {txid}"
+                    "Client trying to move committed txid backward from {current} to {txid}"
                 )));
             }
             if txid == current {
@@ -1151,13 +1194,22 @@ fn finalized_matches(
     start_txid: u64,
     end_txid: u64,
 ) -> Result<bool, HdfsError> {
-    let name = segment::finalized_name(start_txid, end_txid);
-    if !current.is_file(&name) {
-        return Ok(false);
+    // `Journal.finalizeLogSegment` (`Journal.java` 673-677) accepts an
+    // already-finalized file by the end txid in its name. A preallocated
+    // `0xff` tail does not change that name.
+    match segment::locate_segment(current, start_txid)? {
+        Some(segment::LocatedSegment::Finalized { end, .. }) => Ok(end == end_txid),
+        _ => Ok(false),
     }
-    let mut file = current.open_rw(&name)?;
-    let scan = segment::scan_file(&mut file, false)?;
-    Ok(scan.first_txid == Some(start_txid) && scan.last_txid == Some(end_txid))
+}
+
+/// `Journal.purgePaxosDecision` (`Journal.java` 704-711).
+fn purge_paxos_file(dir: &crate::dirfd::JournalDir<'_>, txid: u64) -> Result<(), HdfsError> {
+    let name = format!("paxos/{txid}");
+    if dir.is_file(&name) {
+        dir.unlink(&name)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

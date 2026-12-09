@@ -100,9 +100,12 @@ PY
 }
 
 CP="$("$HADOOP_HOME/bin/hadoop" classpath):$HERE"
-javac -cp "$CP" "$HERE/CompareJournals.java"
+javac -cp "$CP" "$HERE/CompareJournals.java" "$HERE/RecheckFindings.java"
 run_phase() {
   java -cp "$CP" CompareJournals "$1" 127.0.0.1:11020 127.0.0.1:12020 "$JAVA_EDITS" "$RUST_EDITS"
+}
+run_recheck() {
+  java -cp "$CP" RecheckFindings "$1" 127.0.0.1:11020 127.0.0.1:12020 "$JAVA_EDITS" "$RUST_EDITS"
 }
 
 : > "$ROOT/java.log"
@@ -141,4 +144,34 @@ PY
 
 start_nodes
 run_phase stored-zero
+run_recheck rpc
+stop_nodes
+python3 - "$JAVA_EDITS" "$RUST_EDITS" <<'PY'
+import pathlib, struct, sys, zlib
+java, rust = map(pathlib.Path, sys.argv[1:])
+def op(txid):
+    prefix = bytes([24]) + struct.pack(">i", 12) + struct.pack(">q", txid)
+    return prefix + struct.pack(">I", zlib.crc32(prefix) & 0xFFFFFFFF)
+header = struct.pack(">ii", -67, 0)
+def plant(root):
+    source = (root / "gate" / "current" / "VERSION").read_bytes()
+    current = root / "disk" / "current"
+    current.mkdir(parents=True, exist_ok=True)
+    (current / "VERSION").write_bytes(source)
+    (current / "last-promised-epoch").write_text("1\n")
+    (current / "last-writer-epoch").write_text("1\n")
+    (current / "edits_inprogress_1").write_bytes(header + op(1) + op(2))
+    (current / "edits_inprogress_5").write_bytes(header)
+    trashed = root / "gate" / "current" / "edits_0000000000000000001-0000000000000000002.trash"
+    if trashed.is_file():
+        (current / "edits_3-4").write_bytes(trashed.read_bytes())
+    paxos = current / "paxos"
+    paxos.mkdir(exist_ok=True)
+    (paxos / "9").write_bytes(b"old-decision")
+    (current / "notes").write_bytes(b"unrelated")
+for root in (java, rust):
+    plant(root)
+PY
+start_nodes
+run_recheck disk
 echo "logs: $ROOT"

@@ -144,7 +144,10 @@ impl Quorum {
 
     pub fn new_epoch(&self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
         let namespace = namespace.to_string();
-        let results = self.drive(move |journal| journal.new_epoch(epoch, &namespace));
+        // Stop once one history is a majority of the quorum. Two different
+        // histories are not that majority, so the call keeps reading until
+        // the matching journal answers or every member has answered.
+        let results = self.drive_for_history(move |journal| journal.new_epoch(epoch, &namespace));
         self.require_majority("new epoch", &results)?;
         let promised = results
             .iter()
@@ -314,7 +317,55 @@ impl Quorum {
         }
     }
 
+    fn drive_for_history<F>(&self, op: F) -> Vec<(usize, Result<(), HdfsError>)>
+    where
+        F: Fn(&Journal) -> Result<(), HdfsError> + Send + Sync + 'static,
+    {
+        let op = Arc::new(op);
+        let (tx, rx) = mpsc::channel();
+        for (index, member) in self.journals.iter().enumerate() {
+            let tx = tx.clone();
+            let journal = Arc::clone(&member.journal);
+            let op = Arc::clone(&op);
+            thread::spawn(move || {
+                let _ = tx.send((index, op(&journal)));
+            });
+        }
+        drop(tx);
+        let mut out = Vec::new();
+        while let Ok(item) = rx.recv() {
+            out.push(item);
+            let promised = out
+                .iter()
+                .filter_map(|(index, result)| result.is_ok().then_some(*index))
+                .collect::<Vec<_>>();
+            if self.has_history_majority(&promised) && !self.waits_for_all() {
+                break;
+            }
+        }
+        out
+    }
+
+    fn has_history_majority(&self, indexes: &[usize]) -> bool {
+        let mut counts = BTreeMap::<(u64, u32), usize>::new();
+        for index in indexes {
+            let Ok(history) = self.journals[*index].journal.history() else {
+                continue;
+            };
+            *counts.entry(history).or_default() += 1;
+        }
+        counts.values().any(|count| *count >= self.majority())
+    }
+
     fn drive<T, F>(&self, op: F) -> Vec<(usize, Result<T, HdfsError>)>
+    where
+        T: Send + 'static,
+        F: Fn(&Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
+    {
+        self.drive_wait(op, false)
+    }
+
+    fn drive_wait<T, F>(&self, op: F, wait_all: bool) -> Vec<(usize, Result<T, HdfsError>)>
     where
         T: Send + 'static,
         F: Fn(&Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
@@ -340,7 +391,7 @@ impl Quorum {
             }
             let enough = successes >= need;
             out.push(item);
-            if enough && !self.waits_for_all() {
+            if enough && !wait_all && !self.waits_for_all() {
                 break;
             }
         }
@@ -387,7 +438,9 @@ impl Quorum {
             for index in indexes {
                 self.journals[*index].journal.mark_out_of_sync()?;
             }
-            return Ok(());
+            return Err(HdfsError::Protocol(
+                "new epoch histories do not contain a majority".into(),
+            ));
         }
         let authority_index = authority.1[0];
         *self.authority.lock().unwrap_or_else(|err| err.into_inner()) = Some(authority_index);
@@ -1551,5 +1604,47 @@ mod tests {
                 before[index]
             );
         }
+    }
+
+    #[test]
+    fn new_epoch_waits_for_a_matching_history() {
+        let scratch = Scratch::new("history-majority");
+        let quorum = three(&scratch);
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        quorum
+            .journal(Epoch::new(1), 1, 1, &encode_marker(SegmentMarker::Start, 1))
+            .unwrap();
+        quorum.with_journal(0, |journal| {
+            journal
+                .journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2))
+                .unwrap();
+        });
+        quorum.with_journal(1, |journal| {
+            journal
+                .journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::Start, 2))
+                .unwrap();
+        });
+        quorum.with_journal(2, |journal| {
+            journal
+                .journal(Epoch::new(1), 1, 2, &encode_marker(SegmentMarker::End, 2))
+                .unwrap();
+        });
+        // 0 and 2 match. 1 does not. Stall the second match so the first two
+        // answers are the divergent pair. Success before 2 answers would be
+        // a quorum the protocol does not have.
+        quorum.set_member_stalled(2, true);
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| quorum.new_epoch(Epoch::new(2), "ns1"));
+            thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                !worker.is_finished(),
+                "new_epoch returned before the matching journal answered"
+            );
+            quorum.set_member_stalled(2, false);
+            worker.join().unwrap().unwrap();
+        });
+        assert!(quorum.with_journal(1, |journal| journal.is_out_of_sync()));
+        assert!(!quorum.with_journal(0, |journal| journal.is_out_of_sync()));
     }
 }

@@ -200,7 +200,8 @@ fn write_failure(
         | RpcError::OutOfSync(message)
         | RpcError::NotFormatted(message)
         | RpcError::IllegalState(message)
-        | RpcError::IllegalArgument(message) => (
+        | RpcError::IllegalArgument(message)
+        | RpcError::Assertion(message) => (
             Some(failure.class().to_string()),
             Some(message.clone()),
             Some(rpc_response_header_proto::RpcErrorCodeProto::ErrorApplication as i32),
