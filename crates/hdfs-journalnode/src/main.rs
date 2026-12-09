@@ -9,7 +9,7 @@ use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
 #[derive(Parser)]
 #[command(
     name = "hdfs-journalnode",
-    about = "hdfs-rs JournalNode. Does not listen or write the edits directory."
+    about = "hdfs-rs JournalNode. Serves QJournalProtocol on dfs.journalnode.rpc-address."
 )]
 struct Args {
     #[arg(long, value_name = "FILE")]
@@ -24,8 +24,7 @@ struct Args {
     allow_xml: bool,
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     init_tracing();
     let args = Args::parse();
     match start(&args) {

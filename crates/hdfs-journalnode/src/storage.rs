@@ -341,6 +341,19 @@ fn write_version(path: &Path, format: &JournalFormat) -> Result<(), HdfsError> {
 }
 
 fn read_format(path: &Path, expected: &JournalFormat) -> Result<JournalFormat, HdfsError> {
+    let on_disk = read_version(path)?;
+    if on_disk.namespace_id != expected.namespace_id || on_disk.cluster_id != expected.cluster_id {
+        return Err(HdfsError::Protocol(format!(
+            "{} is namespace {} cluster {}",
+            path.display(),
+            on_disk.namespace_id,
+            on_disk.cluster_id
+        )));
+    }
+    Ok(on_disk)
+}
+
+pub(crate) fn read_version(path: &Path) -> Result<JournalFormat, HdfsError> {
     let text = fs::read_to_string(path).map_err(|err| io_err(path, &err))?;
     let fields = parse_properties(&text);
     let storage_type = require(&fields, "storageType", path)?;
@@ -370,12 +383,6 @@ fn read_format(path: &Path, expected: &JournalFormat) -> Result<JournalFormat, H
             path.display()
         )));
     }
-    if namespace_id != expected.namespace_id || cluster_id != expected.cluster_id {
-        return Err(HdfsError::Protocol(format!(
-            "{} is namespace {namespace_id} cluster {cluster_id}",
-            path.display()
-        )));
-    }
     Ok(JournalFormat {
         namespace_id,
         cluster_id,
@@ -398,7 +405,7 @@ fn require<'a>(
     }
 }
 
-fn check_name(what: &str, name: &str) -> Result<(), HdfsError> {
+pub(crate) fn check_name(what: &str, name: &str) -> Result<(), HdfsError> {
     let ok = !name.is_empty()
         && name != "."
         && name != ".."

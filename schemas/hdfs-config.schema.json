@@ -45,6 +45,10 @@
       "default": "/tmp/hadoop/dfs/journalnode/",
       "type": "string"
     },
+    "dfs.journalnode.http-address": {
+      "default": "0.0.0.0:8480",
+      "type": "string"
+    },
     "dfs.journalnode.rpc-address": {
       "default": "0.0.0.0:8485",
       "type": "string"

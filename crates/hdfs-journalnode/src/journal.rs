@@ -6,6 +6,7 @@
 //! `fsync`s them. It does not move `committed-txid`; the quorum does that
 //! after a majority has the bytes.
 
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -77,6 +78,21 @@ impl Journal {
             stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
         })
+    }
+
+    /// Open a journal that already has `current/VERSION`.
+    ///
+    /// The on-disk namespace is the expected one. `format` is how a new
+    /// journal is created; this path does not invent a namespace.
+    pub fn open_existing(edits_dir: &Path, journal_id: &str) -> Result<Self, HdfsError> {
+        let version = edits_dir.join(journal_id).join("current").join("VERSION");
+        if !version.is_file() {
+            return Err(HdfsError::Protocol(format!(
+                "journal {journal_id} is not formatted"
+            )));
+        }
+        let format = storage::read_version(&version)?;
+        Self::open(edits_dir, journal_id, &format)
     }
 
     #[must_use]
@@ -375,6 +391,73 @@ impl Journal {
                 Err(err)
             }
         }
+    }
+
+    /// Drop the in-memory segment. The file stays on disk.
+    pub(crate) fn abort_segment(&mut self) {
+        self.segment = None;
+    }
+
+    /// A new writer may start a segment after a divergent batch.
+    pub(crate) fn resume_sync(&mut self) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("out-of-sync");
+        if path.exists() {
+            fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+        }
+        self.out_of_sync = false;
+        Ok(())
+    }
+
+    /// Java's `BestEffortLongFile` watermark. It may move ahead of the
+    /// transactions stored on this disk, and it never moves backward.
+    pub(crate) fn record_committed_watermark(&mut self, txid: u64) -> Result<(), HdfsError> {
+        if txid == 0 {
+            return Ok(());
+        }
+        storage::positive_java_long(txid, "committed txid")?;
+        if let Some(current) = self.committed {
+            if txid < current {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "cannot move committed txid backward from {current} to {txid}"
+                )));
+            }
+            if txid == current {
+                return Ok(());
+            }
+        }
+        let path = self.paths.current.join("committed-txid");
+        storage::store_committed(&path, txid)?;
+        self.committed = Some(txid);
+        Ok(())
+    }
+
+    /// `discardSegments` resets the watermark, including back to "none".
+    pub(crate) fn reset_committed(&mut self, txid: u64) -> Result<(), HdfsError> {
+        let path = self.paths.current.join("committed-txid");
+        if txid == 0 {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+            }
+            self.committed = None;
+            return Ok(());
+        }
+        storage::store_committed(&path, txid)?;
+        self.committed = Some(txid);
+        Ok(())
+    }
+
+    /// Remember the writer epoch when it is already the promised epoch.
+    ///
+    /// `start_segment` does this too. Recovery finalizes a segment in the
+    /// new epoch before another `start_segment`.
+    pub(crate) fn adopt_writer(&mut self, epoch: Epoch) -> Result<(), HdfsError> {
+        self.ensure_writer(epoch)?;
+        if self.last_writer != epoch.get() {
+            let path = self.paths.current.join("last-writer-epoch");
+            storage::store_long(&path, epoch.get())?;
+            self.last_writer = epoch.get();
+        }
+        Ok(())
     }
 
     fn ensure_accepting(&self) -> Result<(), HdfsError> {

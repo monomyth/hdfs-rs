@@ -434,6 +434,87 @@ pub(crate) fn logical_files(dir: &Path) -> Result<Vec<PathBuf>, HdfsError> {
     Ok(paths)
 }
 
+/// Copy journaled op frames starting at `since`, at most `max_txns`.
+///
+/// The bytes are the same records `journal` stored: opcode through checksum,
+/// without the segment header. A segment larger than 64 MiB is left for the
+/// HTTP reader.
+pub(crate) fn copy_journaled_edits(
+    dir: &Path,
+    since: u64,
+    max_txns: u32,
+) -> Result<(u32, Vec<u8>), HdfsError> {
+    const MAX_RPC_EDITS: u64 = 64 * 1024 * 1024;
+    let mut out = Vec::new();
+    let mut count = 0u32;
+    if max_txns == 0 {
+        return Ok((0, out));
+    }
+    for path in logical_files(dir)? {
+        if count >= max_txns {
+            break;
+        }
+        let scan = scan_segment(&path, true)?;
+        if scan.last_txid.is_some_and(|last| last < since) {
+            continue;
+        }
+        if scan.valid_len > MAX_RPC_EDITS {
+            return Err(HdfsError::Protocol(format!(
+                "{} is {} bytes; read it from the journal HTTP port",
+                path.display(),
+                scan.valid_len
+            )));
+        }
+        let header = u64::try_from(scan.header_len).unwrap_or(u64::MAX);
+        if scan.valid_len < header {
+            continue;
+        }
+        let len = usize::try_from(scan.valid_len).map_err(|_| {
+            HdfsError::Protocol(format!(
+                "{} is {} bytes; it does not fit this platform",
+                path.display(),
+                scan.valid_len
+            ))
+        })?;
+        let mut file = File::open(&path).map_err(|err| io_err(&path, &err))?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .map_err(|err| io_err(&path, &err))?;
+        let header_len = usize::try_from(header).unwrap_or(buf.len());
+        let records = buf.get(header_len..).unwrap_or_default();
+        count += copy_ops(records, since, max_txns - count, &mut out)?;
+    }
+    Ok((count, out))
+}
+
+fn copy_ops(
+    records: &[u8],
+    since: u64,
+    max_txns: u32,
+    out: &mut Vec<u8>,
+) -> Result<u32, HdfsError> {
+    let mut offset = 0usize;
+    let mut count = 0u32;
+    while offset < records.len() && count < max_txns {
+        match take_frame(&records[offset..])? {
+            Frame::Op(op, total) => {
+                if op.txid >= since {
+                    let end = offset
+                        .checked_add(total)
+                        .ok_or_else(|| HdfsError::Protocol("edit op offset overflows".into()))?;
+                    out.extend_from_slice(records.get(offset..end).ok_or_else(|| {
+                        HdfsError::Protocol("edit op extends past the segment".into())
+                    })?);
+                    count += 1;
+                }
+                offset = offset.saturating_add(total);
+            }
+            Frame::Padding | Frame::Torn => break,
+        }
+    }
+    Ok(count)
+}
+
 fn hash_prefix(path: &Path, mut left: u64, crc: &mut Crc32) -> Result<(), HdfsError> {
     let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
     let mut buf = [0u8; 8192];
@@ -548,19 +629,9 @@ fn validated_batch(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
             "journal batch has no transactions".into(),
         ));
     }
-    if records.len() != ops.len() * 17 {
-        return Err(HdfsError::InvalidArgument(
-            "journal batches only carry empty start and end segment ops".into(),
-        ));
-    }
-    for op in &ops {
-        if op.code != OP_START_LOG_SEGMENT && op.code != OP_END_LOG_SEGMENT {
-            return Err(HdfsError::InvalidArgument(format!(
-                "opcode {} is not a segment marker this writer can validate",
-                op.code
-            )));
-        }
-    }
+    // A NameNode batch is the raw length-prefixed ops, including bodies.
+    // Segment markers are the empty ops the quorum tests write; mkdir and
+    // the other edit opcodes use the same frame.
     for pair in ops.windows(2) {
         if pair[1].txid != pair[0].txid + 1 {
             return Err(HdfsError::InvalidArgument(format!(
@@ -1184,6 +1255,13 @@ mod tests {
     #[test]
     fn crc32_matches_java_util_zip() {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+    }
+
+    #[test]
+    fn an_edit_with_a_body_parses_as_one_op() {
+        let frame = encode_edit(7, 2, b"hello").unwrap();
+        let ops = parse_ops(&frame).unwrap();
+        assert_eq!(ops, vec![ParsedOp { code: 7, txid: 2 }]);
     }
 
     #[test]

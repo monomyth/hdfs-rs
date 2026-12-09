@@ -406,6 +406,11 @@ fn parse_loaded(
         dfs_datanode_http_address: require(&expanded, keys::DFS_DATANODE_HTTP_ADDRESS, false)?,
         dfs_datanode_hostname: require(&expanded, keys::DFS_DATANODE_HOSTNAME, true)?,
         dfs_journalnode_rpc_address: require(&expanded, keys::DFS_JOURNALNODE_RPC_ADDRESS, false)?,
+        dfs_journalnode_http_address: require(
+            &expanded,
+            keys::DFS_JOURNALNODE_HTTP_ADDRESS,
+            false,
+        )?,
         dfs_journalnode_edits_dir: require(&expanded, keys::DFS_JOURNALNODE_EDITS_DIR, false)?,
         dfs_heartbeat_interval_sec: parse_seconds(
             keys::DFS_HEARTBEAT_INTERVAL,

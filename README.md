@@ -55,7 +55,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-`hdfs-namenode` and `hdfs-journalnode` load config and exit. They do not listen. `hdfs-namenode --standby --journal DIR` (repeat `--journal` once per quorum member) reads those journals and writes `current/fsimage_<txid>` under `dfs.namenode.name.dir`. It does not take the journal lock, roll a segment, or become active.
+`hdfs-namenode` loads config and exits. It does not listen. `hdfs-journalnode` binds `dfs.journalnode.rpc-address` and serves Hadoop 3.5.0 `QJournalProtocol` until the process is stopped. `hdfs-namenode --standby --journal DIR` (repeat `--journal` once per quorum member) reads those journals and writes `current/fsimage_<txid>` under `dfs.namenode.name.dir`. It does not take the journal lock, roll a segment, or become active.
 
 ```sh
 cargo run -p hdfs-datanode -- --config examples/hdfs.json
