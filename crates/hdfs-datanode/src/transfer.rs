@@ -77,6 +77,21 @@ impl<W: Write> PacketWriter<W> {
         self.offset = offset;
     }
 
+    /// One data packet with `syncBlock`, not the last packet of the block.
+    ///
+    /// This is the `hsync` packet: the DataNode must persist checksums for the
+    /// bytes it acks, and the block stays open.
+    pub fn write_synced(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "synced packet needs data",
+            ));
+        }
+        self.write_data(data, true)?;
+        self.inner.flush()
+    }
+
     /// Read `src` in packet-sized pieces and write one packet per piece.
     ///
     /// The read buffer is `max_packet_data` bytes. It is not sized to the block.

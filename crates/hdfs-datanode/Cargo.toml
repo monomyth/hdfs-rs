@@ -12,6 +12,7 @@ clap = { workspace = true }
 hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

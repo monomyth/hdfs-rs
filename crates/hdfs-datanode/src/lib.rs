@@ -13,6 +13,7 @@ mod commands;
 mod data_xceiver;
 mod endpoints;
 mod heartbeat;
+mod java_layout;
 mod messages;
 mod metrics;
 mod replica;
