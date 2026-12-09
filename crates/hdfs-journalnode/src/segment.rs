@@ -410,7 +410,9 @@ pub fn parse_ops(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn read_segment(path: &Path) -> Result<(i32, Vec<ParsedOp>), HdfsError> {
-    let scan = scan_segment(path, false)?;
+    // In-progress files keep Java's 1MiB `OP_INVALID` tail. The ops are the
+    // valid prefix; the tail is not part of the record.
+    let scan = scan_segment(path, true)?;
     let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
     let mut header = vec![0u8; scan.header_len];
     file.read_exact(&mut header)
