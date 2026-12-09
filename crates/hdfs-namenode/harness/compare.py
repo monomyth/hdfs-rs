@@ -204,6 +204,9 @@ def inode_record(node):
             tuple((child.tag, (child.text or "").strip()) for child in list(xattr))
             for xattr in node.findall("./xattrs/xattr")
         ),
+        "acls": tuple(
+            (child.text or "").strip() for child in node.findall("./acls/acl")
+        ),
     }
 
 
@@ -281,7 +284,43 @@ def section_names(path):
     return [name for _index, name in found]
 
 
+def canonicalize(node):
+    records = []
+
+    def walk(current, path):
+        children = list(current)
+        if not children:
+            records.append((path, (current.text or "").strip()))
+            return
+        for child in children:
+            walk(child, path + "/" + child.tag)
+
+    walk(node, node.tag)
+    return tuple(records)
+
+
+def section_record(root, tag):
+    node = root.find(tag)
+    if node is None:
+        return None
+    return canonicalize(node)
+
+
+def load_allowlist(path):
+    if not path:
+        return set()
+    allowed = set()
+    for line in open(path, encoding="utf-8"):
+        line = line.split("#", 1)[0].strip()
+        if line:
+            allowed.add(line)
+    return allowed
+
+
 def cmd_image(args):
+    allow = load_allowlist(args.allowlist)
+    java_root = ET.parse(args.java_xml).getroot()
+    rust_root = ET.parse(args.rust_xml).getroot()
     java_paths, java_summary, java_ec = namespace_view(args.java_xml)
     rust_paths, rust_summary, rust_ec = namespace_view(args.rust_xml)
     if java_paths != rust_paths:
@@ -310,7 +349,36 @@ def cmd_image(args):
         print(f"sections java {java_sections}", file=sys.stderr)
         print(f"sections rust {rust_sections}", file=sys.stderr)
         return 1
-    print(f"image paths={len(java_paths)} sections={','.join(java_sections)}")
+    for tag in ("SnapshotSection", "SnapshotDiffSection", "SecretManagerSection"):
+        java_section = section_record(java_root, tag)
+        rust_section = section_record(rust_root, tag)
+        if java_section != rust_section:
+            key = f"section:{tag}"
+            print(f"diff {tag}", file=sys.stderr)
+            print(f"  java {java_section}", file=sys.stderr)
+            print(f"  rust {rust_section}", file=sys.stderr)
+            if key not in allow:
+                return fail(f"{tag} differs and {key} is not in the allowlist")
+            print(f"allow {key}")
+    java_bytes = open(args.java_image, "rb").read()
+    rust_bytes = open(args.rust_image, "rb").read()
+    if java_bytes != rust_bytes:
+        if "image-bytes" not in allow:
+            return fail(
+                "fsimage bytes differ and image-bytes is not in the allowlist"
+            )
+        print(
+            "allow image-bytes: string-table serial assignment may differ; "
+            "oiv resolves names"
+        )
+    print(
+        "image paths={paths} sections={sections} erasure={ec} allowlist={allow}".format(
+            paths=len(java_paths),
+            sections=",".join(java_sections),
+            ec=len(java_ec),
+            allow=",".join(sorted(allow)) or "none",
+        )
+    )
     return 0
 
 
@@ -329,6 +397,7 @@ def main():
     image.add_argument("--rust-xml", required=True)
     image.add_argument("--java-image", required=True)
     image.add_argument("--rust-image", required=True)
+    image.add_argument("--allowlist")
     args = parser.parse_args()
     if args.cmd == "tail":
         code = cmd_tail(args)

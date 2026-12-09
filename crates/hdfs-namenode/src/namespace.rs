@@ -63,6 +63,13 @@ pub(crate) struct Node {
     pub ds_quota: i64,
     pub target: String,
     pub child_ids: Vec<u64>,
+    /// Access and default ACL entries from `OP_SET_ACL`. Empty means no ACL feature.
+    pub acls: Vec<AclRecord>,
+    /// XAttrs other than the directory storage-policy xattr, which stays on `storage_policy`.
+    pub xattrs: Vec<XAttrRecord>,
+    pub snapshottable: bool,
+    /// Snapshots of this directory, oldest first. The image writes them newest first.
+    pub snapshots: Vec<TakenSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,11 +84,68 @@ pub struct Namespace {
     pub(crate) last_inode_id: u64,
     pub(crate) snapshot_counter: u32,
     pub(crate) rolling_upgrade_start: Option<u64>,
-    /// Built-in and persisted erasure-coding policies from the base image.
-    /// Policy-changing edits are still refused.
+    /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
     children: BTreeMap<(u64, String), u64>,
+    /// `DelegationTokenSecretManager.currentId`.
+    pub(crate) delegation_key_id: u32,
+    /// Next delegation sequence number (`delegationTokenSequenceNumber`).
+    pub(crate) delegation_sequence: u32,
+    pub(crate) delegation_keys: Vec<DelegKey>,
+    pub(crate) delegation_tokens: Vec<DelegToken>,
+}
+
+/// One ACL entry. Ordinals match `AclEntryType`, `AclEntryScope`, and `FsAction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AclRecord {
+    pub scope: u8,
+    pub kind: u8,
+    pub perm: u8,
+    pub name: String,
+}
+
+/// One xattr other than the directory storage-policy marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XAttrRecord {
+    pub namespace: u8,
+    pub name: String,
+    pub value: Vec<u8>,
+}
+
+/// A snapshot as `Snapshot(id, name, dir)` records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TakenSnapshot {
+    pub id: u32,
+    pub name: String,
+    pub mtime: u64,
+    pub mode: u16,
+    pub user: String,
+    pub group: String,
+    pub ns_quota: i64,
+    pub ds_quota: i64,
+    pub children: u32,
+}
+
+/// `DelegationKey.write`, then stored in `SecretManagerSection.DelegationKey`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DelegKey {
+    pub id: u32,
+    pub expiry: u64,
+    pub key: Vec<u8>,
+}
+
+/// `PersistToken` built from a delegation-token edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DelegToken {
+    pub owner: String,
+    pub renewer: String,
+    pub real_user: String,
+    pub issue_date: u64,
+    pub max_date: u64,
+    pub sequence: u32,
+    pub master_key_id: u32,
+    pub expiry: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +206,10 @@ impl Namespace {
             erasure_policies: Vec::new(),
             nodes,
             children: BTreeMap::new(),
+            delegation_key_id: 0,
+            delegation_sequence: 0,
+            delegation_keys: Vec::new(),
+            delegation_tokens: Vec::new(),
         }
     }
 
@@ -199,6 +267,10 @@ impl Namespace {
                 ds_quota: -1,
                 target: String::new(),
                 child_ids: Vec::new(),
+                acls: Vec::new(),
+                xattrs: Vec::new(),
+                snapshottable: false,
+                snapshots: Vec::new(),
             },
         )
     }
@@ -257,6 +329,10 @@ impl Namespace {
                 ds_quota: -1,
                 target: String::new(),
                 child_ids: Vec::new(),
+                acls: Vec::new(),
+                xattrs: Vec::new(),
+                snapshottable: false,
+                snapshots: Vec::new(),
             },
         )
     }
@@ -530,6 +606,10 @@ impl Namespace {
                 ds_quota: -1,
                 target: link.target,
                 child_ids: Vec::new(),
+                acls: Vec::new(),
+                xattrs: Vec::new(),
+                snapshottable: false,
+                snapshots: Vec::new(),
             },
         )
     }
@@ -864,6 +944,10 @@ fn root_node() -> Node {
         ds_quota: -1,
         target: String::new(),
         child_ids: Vec::new(),
+        acls: Vec::new(),
+        xattrs: Vec::new(),
+        snapshottable: false,
+        snapshots: Vec::new(),
     }
 }
 

@@ -1109,21 +1109,32 @@ storageType=NAME_NODE
 
     #[test]
     fn an_unknown_opcode_does_not_publish_an_image() {
-        let scratch = Scratch::new("unknown");
-        let dir = scratch.0.join("jn");
-        let mut bytes = header();
-        bytes.extend(frame(49, 1, &[]));
-        write_member(&dir, &bytes, 1);
-        let name = scratch.0.join("name");
-        seed_base(&name);
-        let error = checkpoint(&[dir], &name).unwrap_err();
-        assert!(error.to_string().contains("opcode 49"));
-        let image = name.join("current").join("fsimage_0000000000000000001");
-        assert!(
-            !image.exists(),
-            "unknown opcode published {}",
-            image.display()
-        );
+        // ACL, xattr, snapshot, delegation token, erasure-coding policy, and
+        // any other unapplied opcode. Each one must refuse the checkpoint and
+        // leave the previous image bytes in place.
+        for opcode in [18_u8, 26, 40, 43, 49, 34] {
+            let scratch = Scratch::new(&format!("unknown-{opcode}"));
+            let dir = scratch.0.join("jn");
+            let mut bytes = header();
+            bytes.extend(frame(opcode, 1, &[]));
+            write_member(&dir, &bytes, 1);
+            let name = scratch.0.join("name");
+            seed_base(&name);
+            let previous = name.join("current").join("fsimage_0000000000000000000");
+            let before = fs::read(&previous).unwrap();
+            let error = checkpoint(&[dir], &name).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("opcode {opcode}")),
+                "{error}"
+            );
+            let image = name.join("current").join("fsimage_0000000000000000001");
+            assert!(
+                !image.exists(),
+                "opcode {opcode} published {}",
+                image.display()
+            );
+            assert_eq!(fs::read(&previous).unwrap(), before);
+        }
     }
 
     #[test]

@@ -10,18 +10,15 @@
 # in-progress files, and the preallocated tail). This script stays on that
 # stack.
 #
-# Shared limits, same as Java for this workload:
-# - ACLs, xattrs, snapshots, delegation tokens, and erasure-coding policy
-#   edits are not part of the workload. An opcode this standby cannot apply
-#   still fails the checkpoint and leaves the previous image.
-# - A second upload of an image the active already stored for that txid is
-#   rejected. Java's ImageServlet does the same.
-# - This one-shot standby does not call rollEdits. It reads the open segment,
-#   which is the in-progress tail TestEditLogTailer covers. The periodic roll
-#   is a separate Java thread (dfs.ha.log-roll.period) and is not required to
-#   see committed bytes.
-# - Raw fsimage bytes are not the check. OfflineImageViewer records, the name
-#   section, and the section list are.
+# ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits
+# fail the checkpoint and leave the previous image. The format image's
+# erasure-coding, empty snapshot, and empty secret-manager sections are
+# compared through OfflineImageViewer.
+# A second upload of an image the active already stored for that txid is
+# rejected. Java's ImageServlet does the same.
+# This one-shot standby does not call rollEdits. It reads the open segment.
+# Image comparison is OfflineImageViewer section by section. image-allowlist.txt
+# names any byte difference that comparison may ignore.
 #
 # Hadoop tests this stands in for (they construct a Java NameNode in-process,
 # so they cannot be pointed at this binary):
@@ -220,7 +217,7 @@ write_common_site() {
   <property><name>dfs.namenode.checkpoint.period</name><value>$checkpoint_period</value></property>
   <property><name>dfs.namenode.checkpoint.txns</name><value>$checkpoint_txns</value></property>
   <property><name>dfs.namenode.checkpoint.check.period</name><value>$checkpoint_period</value></property>
-  <property><name>dfs.namenode.acls.enabled</name><value>false</value></property>
+  <property><name>dfs.namenode.acls.enabled</name><value>true</value></property>
   <property><name>dfs.datanode.address</name><value>127.0.0.1:14061</value></property>
   <property><name>dfs.datanode.http.address</name><value>127.0.0.1:14071</value></property>
   <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:14081</value></property>
@@ -588,7 +585,8 @@ hdfs_as "$ROOT/conf-client" oiv -i "$JAVA_IMAGE" -o "$ROOT/out/java-image.xml" -
 hdfs_as "$ROOT/conf-client" oiv -i "$RUST_IMAGE" -o "$ROOT/out/rust-image.xml" -p XML >> "$ROOT/out/oiv.log" 2>&1
 if python3 "$HERE/compare.py" image \
   --java-xml "$ROOT/out/java-image.xml" --rust-xml "$ROOT/out/rust-image.xml" \
-  --java-image "$JAVA_IMAGE" --rust-image "$RUST_IMAGE"; then
+  --java-image "$JAVA_IMAGE" --rust-image "$RUST_IMAGE" \
+  --allowlist "$HERE/image-allowlist.txt"; then
   pass "checkpoint image matches java oiv (TestStandbyCheckpoints.testSBNCheckpoints, TestCheckpoint.testCheckpointSignature)"
 else
   fail "checkpoint image differs from java"

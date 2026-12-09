@@ -26,14 +26,30 @@ const OP_SET_QUOTA: u8 = 14;
 const OP_RENAME: u8 = 15;
 const OP_CONCAT_DELETE: u8 = 16;
 const OP_SYMLINK: u8 = 17;
+const OP_GET_DELEGATION_TOKEN: u8 = 18;
+const OP_RENEW_DELEGATION_TOKEN: u8 = 19;
+const OP_CANCEL_DELEGATION_TOKEN: u8 = 20;
+const OP_UPDATE_MASTER_KEY: u8 = 21;
 const OP_REASSIGN_LEASE: u8 = 22;
 const OP_UPDATE_BLOCKS: u8 = 25;
+const OP_CREATE_SNAPSHOT: u8 = 26;
+const OP_DELETE_SNAPSHOT: u8 = 27;
+const OP_RENAME_SNAPSHOT: u8 = 28;
+const OP_ALLOW_SNAPSHOT: u8 = 29;
+const OP_DISALLOW_SNAPSHOT: u8 = 30;
 const OP_SET_GENSTAMP_V2: u8 = 31;
 const OP_ALLOCATE_BLOCK_ID: u8 = 32;
 const OP_ADD_BLOCK: u8 = 33;
 const OP_TRUNCATE: u8 = 46;
 const OP_APPEND: u8 = 47;
 const OP_SET_STORAGE_POLICY: u8 = 45;
+const OP_SET_XATTR: u8 = 43;
+const OP_REMOVE_XATTR: u8 = 44;
+const OP_SET_ACL: u8 = 40;
+const OP_ADD_ERASURE_CODING_POLICY: u8 = 49;
+const OP_ENABLE_ERASURE_CODING_POLICY: u8 = 50;
+const OP_DISABLE_ERASURE_CODING_POLICY: u8 = 51;
+const OP_REMOVE_ERASURE_CODING_POLICY: u8 = 52;
 
 pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<(), HdfsError> {
     match code {
@@ -62,10 +78,36 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         OP_TRUNCATE => truncate(namespace, body),
         OP_REASSIGN_LEASE => reassign_lease(namespace, body),
         OP_SET_STORAGE_POLICY => set_storage_policy(namespace, body),
-        other => Err(HdfsError::Protocol(format!(
-            "opcode {other} is not applied by this standby, so no checkpoint was written"
-        ))),
+        // These families are applied by Java's standby. This checkpoint does
+        // not apply them yet, so it stops and leaves the previous image.
+        OP_GET_DELEGATION_TOKEN
+        | OP_RENEW_DELEGATION_TOKEN
+        | OP_CANCEL_DELEGATION_TOKEN
+        | OP_UPDATE_MASTER_KEY
+        | OP_CREATE_SNAPSHOT
+        | OP_DELETE_SNAPSHOT
+        | OP_RENAME_SNAPSHOT
+        | OP_ALLOW_SNAPSHOT
+        | OP_DISALLOW_SNAPSHOT
+        | OP_SET_ACL
+        | OP_SET_XATTR
+        | OP_REMOVE_XATTR
+        | OP_ADD_ERASURE_CODING_POLICY
+        | OP_ENABLE_ERASURE_CODING_POLICY
+        | OP_DISABLE_ERASURE_CODING_POLICY
+        | OP_REMOVE_ERASURE_CODING_POLICY => refuse(code),
+        _ => refuse(code),
     }
+}
+
+fn refuse(opcode: u8) -> Result<(), HdfsError> {
+    tracing::error!(
+        opcode,
+        "refusing to checkpoint; the previous image is unchanged"
+    );
+    Err(HdfsError::Protocol(format!(
+        "opcode {opcode} is not applied by this standby; refusing to checkpoint and leaving the previous image"
+    )))
 }
 
 fn empty(body: &[u8]) -> Result<(), HdfsError> {
