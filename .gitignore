@@ -1,3 +1,4 @@
 /target
+crates/hdfs-journalnode/harness/out/
 **/*.rs.bk
 .DS_Store

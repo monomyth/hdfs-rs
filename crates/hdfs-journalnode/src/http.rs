@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -219,14 +219,33 @@ fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
             "recovery URL needs a host and port".into(),
         ));
     }
-    let mut addrs = authority
+    // Java builds this URL from the journal hostname
+    // (IPCLoggerChannel.buildURLToFetchLogs). That name can resolve to an
+    // IPv6 address before the IPv4 address the JournalNode bound. Try each.
+    let mut addrs: Vec<SocketAddr> = authority
         .to_socket_addrs()
-        .map_err(|err| HdfsError::Protocol(format!("cannot resolve {authority}: {err}")))?;
-    let Some(addr) = addrs.next() else {
+        .map_err(|err| HdfsError::Protocol(format!("cannot resolve {authority}: {err}")))?
+        .collect();
+    if addrs.is_empty() {
         return Err(HdfsError::Protocol(format!("cannot resolve {authority}")));
-    };
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|err| HdfsError::Protocol(format!("cannot fetch journal: {err}")))?;
+    }
+    addrs.sort_by_key(|addr| !addr.is_ipv4());
+    let mut last_err = String::from("no address");
+    let mut stream = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        HdfsError::Protocol(format!(
+            "cannot fetch journal from {authority}: {last_err}"
+        ))
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
