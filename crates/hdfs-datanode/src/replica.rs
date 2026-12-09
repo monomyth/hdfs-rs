@@ -208,8 +208,10 @@ impl ReplicaSet {
     /// The handshake has to equal the single pool id already on the volume.
     /// A second pool id, or any mismatch, adopts nothing. Each untagged
     /// replica is stamped only when the NameNode lookup knows the block and
-    /// its generation and length match the bytes on disk, and those bytes
-    /// match the sidecar checksums. A failure is logged and that replica
+    /// its generation and length match the bytes on disk. The local sidecar
+    /// CRC is not the NameNode's checksum. When another live replica exists,
+    /// its bytes are read with the data-transfer client and must match. When
+    /// none exists, the local checksum is used and that is logged. A failure
     /// stays hidden. A replica that passes is hard-linked into `blk_` and
     /// reported even when another replica failed. The numeric file is not
     /// deleted, moved, or rewritten.
@@ -409,6 +411,28 @@ impl ReplicaSet {
             );
             return false;
         }
+        match &nn.peer {
+            PeerReplica::Bytes(remote) => {
+                let Some(local) = read_prefix(&pair.data, side.len) else {
+                    leave_hidden(pair.block_id, "data could not be read");
+                    return false;
+                };
+                if local.as_slice() != remote.as_slice() {
+                    leave_hidden(pair.block_id, "bytes do not match the other live replica");
+                    return false;
+                }
+            }
+            PeerReplica::Unreadable => {
+                leave_hidden(pair.block_id, "another replica could not be read");
+                return false;
+            }
+            PeerReplica::None => {
+                tracing::warn!(
+                    block_id = pair.block_id,
+                    "checksum was local-only; no other live replica"
+                );
+            }
+        }
         if matching_prefix(&pair.data, &side, side.len) != Some(side.len) {
             leave_hidden(pair.block_id, "data does not match its checksums");
             return false;
@@ -475,10 +499,25 @@ pub struct NativeAdoption {
 }
 
 /// Generation and length the NameNode has for one block id.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `peer` is another live replica's bytes, read by the data-transfer client.
+/// It is not a checksum from this DataNode's sidecar.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NnBlock {
     pub generation: u64,
     pub length: u64,
+    pub peer: PeerReplica,
+}
+
+/// Bytes of another replica of the same block, if one could be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerReplica {
+    /// The NameNode listed no other DataNode for this block.
+    None,
+    /// `client_read_block` returned these bytes.
+    Bytes(Vec<u8>),
+    /// Another DataNode was listed and every read failed.
+    Unreadable,
 }
 
 /// NameNode block lookup. This is not the DataNode's own sidecar.
@@ -488,7 +527,7 @@ pub trait NameNodeBlocks {
 
 impl NameNodeBlocks for BTreeMap<u64, NnBlock> {
     fn lookup_block(&mut self, block_id: u64) -> Option<NnBlock> {
-        self.get(&block_id).copied()
+        self.get(&block_id).cloned()
     }
 }
 
@@ -1386,6 +1425,16 @@ fn consider_pair(
     });
 }
 
+fn read_prefix(path: &Path, len: u64) -> Option<Vec<u8>> {
+    let n = usize::try_from(len).ok()?;
+    let file = open_read_nofollow(path).ok()?;
+    let mut buf = vec![0u8; n];
+    if n > 0 {
+        file.take(len).read_exact(&mut buf).ok()?;
+    }
+    Some(buf)
+}
+
 fn matching_prefix(path: &Path, side: &Sidecar, limit: u64) -> Option<u64> {
     if side.kind == ChecksumKind::Null {
         return side.crcs.is_empty().then_some(limit.min(side.len));
@@ -1553,11 +1602,17 @@ fn promote_native(root: &Path, block_id: u64) -> Result<(), HdfsError> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::net::TcpListener;
     use std::os::unix::fs::MetadataExt;
+    use std::thread;
 
     use super::{write_sidecar, ReplicaSet, Sidecar};
     use crate::checksum::{checksum_bytes, ChecksumKind};
+    use crate::data_xceiver::{client_write_block, handle_connection, TransferNode};
     use crate::java_layout::ReplicaState;
+    use crate::messages::Registration;
+    use crate::metrics::DnMetrics;
+    use crate::nn_blocks::peer_bytes;
     use crate::storage::BlockStorage;
 
     /// Same startup `runtime::serve` uses: prepare the data directory, then
@@ -1578,6 +1633,7 @@ mod tests {
                     super::NnBlock {
                         generation: *generation,
                         length: *length,
+                        peer: super::PeerReplica::None,
                     },
                 )
             })
@@ -2288,6 +2344,119 @@ mod tests {
         assert!(started.invalidate(3));
         assert!(!dir.join("blocks").join("3").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aaaa_is_not_adopted_when_the_other_replica_is_bbbb() {
+        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let remote = serve_block(1_073_742_825, 1001, pool, b"BBBB");
+        let peer = peer_bytes(pool, 1_073_742_825, 1001, 4, &[remote]);
+        assert_eq!(peer, super::PeerReplica::Bytes(b"BBBB".to_vec()));
+
+        let dir = scratch("aaaa-bbbb");
+        write_native(&dir, "blocks", 1_073_742_826, 1, b"tagged", pool);
+        let data = dir.join("blocks").join("1073741825");
+        fs_create(&data, b"AAAA");
+        let crcs = checksum_bytes(ChecksumKind::Crc32, 512, b"AAAA");
+        assert_eq!(crcs.as_slice(), 0x9b0d_08f1u32.to_be_bytes());
+        let meta = dir.join("blocks").join("1073741825.chk");
+        write_sidecar(
+            &meta,
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32,
+                bpc: 512,
+                len: 4,
+                crcs,
+                block_pool_id: String::new(),
+            },
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&meta).unwrap();
+        std::fs::write(
+            &meta,
+            text.lines()
+                .filter(|line| !line.starts_with("pool="))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let sidecar_before = std::fs::read(&meta).unwrap();
+        let started = start_datanode(&dir);
+        let mut known = BTreeMap::new();
+        known.insert(
+            1_073_742_825,
+            super::NnBlock {
+                generation: 1001,
+                length: 4,
+                peer,
+            },
+        );
+        assert_eq!(
+            started.adopt_native_pool(&volume_adoption(pool), &mut known),
+            0
+        );
+        assert_eq!(std::fs::read(&data).unwrap(), b"AAAA");
+        assert_eq!(std::fs::read(&meta).unwrap(), sidecar_before);
+        assert!(!std::fs::read_to_string(&meta).unwrap().contains("pool="));
+        assert!(started
+            .namenode_block_report()
+            .iter()
+            .all(|block| block.block_id != 1_073_742_825));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serve_block(block_id: u64, generation: u64, pool: &str, bytes: &[u8]) -> TransferNode {
+        let dir = scratch(&format!("peer-{block_id}"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir_bg = dir.clone();
+        let pool_bg = pool.to_string();
+        thread::spawn(move || {
+            let storage = BlockStorage::open(dir_bg.to_string_lossy().to_string(), "CRC32")
+                .prepare()
+                .unwrap();
+            let replicas = ReplicaSet::new(storage);
+            let metrics = DnMetrics::new();
+            let ident = Registration {
+                ip_addr: "127.0.0.1".into(),
+                hostname: "localhost".into(),
+                uuid: "other-dn".into(),
+                xfer_port: u32::from(port),
+                info_port: 0,
+                ipc_port: 0,
+                layout_version: 0,
+                namespace_id: 0,
+                cluster_id: String::new(),
+                ctime: 0,
+                block_pool_id: pool_bg,
+                storage_uuid: "other-ds".into(),
+            };
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+            }
+        });
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "localhost".into(),
+            uuid: "other-dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        client_write_block(
+            "hdfs-rs",
+            pool,
+            block_id,
+            generation,
+            512,
+            std::slice::from_ref(&node),
+            bytes,
+        )
+        .unwrap();
+        node
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //!
 //! `DatanodeProtocol` has no lookup by block id. This walks `ClientProtocol`
 //! `getListing` (with locations) and `getBlockLocations`, and keeps the
-//! generation and length the NameNode returns. The DataNode's sidecar is
-//! not a source for this map.
+//! generation and length the NameNode returns. Another DataNode's bytes are
+//! read with `client_read_block`. The local sidecar CRC is not that proof.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -20,8 +20,16 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 use tracing::warn;
 
-use crate::replica::NnBlock;
+use crate::data_xceiver::{client_read_block, TransferNode};
+use crate::replica::{NnBlock, PeerReplica};
 use crate::rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN};
+
+/// This DataNode, so its own address is not treated as another replica.
+pub struct SelfDataNode {
+    pub ip: String,
+    pub xfer_port: u32,
+    pub uuid: String,
+}
 
 const CLIENT_PROTOCOL: &str = "org.apache.hadoop.hdfs.protocol.ClientProtocol";
 const CLIENT_PROTOCOL_VERSION: u64 = 1;
@@ -30,8 +38,8 @@ const LISTING_LIMIT: u64 = 100_000;
 /// NameNode generation and length for every block id the namespace lists.
 /// A failed connection or a failed page returns an empty map: untagged
 /// replicas then stay hidden.
-pub fn namenode_block_index(addr: &str) -> BTreeMap<u64, NnBlock> {
-    match connect(addr).and_then(|mut rpc| index_blocks(&mut rpc)) {
+pub fn namenode_block_index(addr: &str, me: &SelfDataNode) -> BTreeMap<u64, NnBlock> {
+    match connect(addr).and_then(|mut rpc| index_blocks(&mut rpc, me)) {
         Ok(found) => found,
         Err(err) => {
             warn!(
@@ -44,11 +52,14 @@ pub fn namenode_block_index(addr: &str) -> BTreeMap<u64, NnBlock> {
     }
 }
 
-pub fn index_blocks(rpc: &mut impl NamenodeRpc) -> Result<BTreeMap<u64, NnBlock>, HdfsError> {
-    let mut found = BTreeMap::new();
-    let mut pending = vec!["/".to_string()];
+pub fn index_blocks(
+    rpc: &mut impl NamenodeRpc,
+    me: &SelfDataNode,
+) -> Result<BTreeMap<u64, NnBlock>, HdfsError> {
+    let mut pending_dirs = vec!["/".to_string()];
+    let mut located = BTreeMap::new();
     let mut seen = 0u64;
-    while let Some(dir) = pending.pop() {
+    while let Some(dir) = pending_dirs.pop() {
         for status in list_dir(rpc, &dir)? {
             seen = seen.saturating_add(1);
             if seen > LISTING_LIMIT {
@@ -58,15 +69,76 @@ pub fn index_blocks(rpc: &mut impl NamenodeRpc) -> Result<BTreeMap<u64, NnBlock>
             }
             let child = child_path(&dir, &status.path);
             match hdfs_file_status_proto::FileType::try_from(status.file_type) {
-                Ok(hdfs_file_status_proto::FileType::IsDir) => pending.push(child),
+                Ok(hdfs_file_status_proto::FileType::IsDir) => pending_dirs.push(child),
                 Ok(hdfs_file_status_proto::FileType::IsFile) => {
-                    record_file(rpc, &child, &status, &mut found)?;
+                    record_file(rpc, &child, &status, me, &mut located)?;
                 }
                 Ok(hdfs_file_status_proto::FileType::IsSymlink) | Err(_) => {}
             }
         }
     }
+    let mut found = BTreeMap::new();
+    for (block_id, item) in located {
+        found.insert(block_id, resolve_peer(block_id, item));
+    }
     Ok(found)
+}
+
+struct Located {
+    pool: String,
+    generation: u64,
+    length: u64,
+    peers: Vec<TransferNode>,
+}
+
+fn resolve_peer(block_id: u64, item: Located) -> NnBlock {
+    let peer = if item.peers.is_empty() {
+        PeerReplica::None
+    } else {
+        peer_bytes(
+            &item.pool,
+            block_id,
+            item.generation,
+            item.length,
+            &item.peers,
+        )
+    };
+    NnBlock {
+        generation: item.generation,
+        length: item.length,
+        peer,
+    }
+}
+
+/// Read one other live replica with the data-transfer client.
+///
+/// An empty peer list is [`PeerReplica::None`]. A listed peer that cannot
+/// be read is [`PeerReplica::Unreadable`]. The bytes are that replica's
+/// block, not this DataNode's sidecar checksum.
+pub fn peer_bytes(
+    pool: &str,
+    block_id: u64,
+    generation: u64,
+    length: u64,
+    peers: &[TransferNode],
+) -> PeerReplica {
+    if peers.is_empty() {
+        return PeerReplica::None;
+    }
+    for peer in peers {
+        if let Ok(bytes) = client_read_block(
+            "hdfs-rs",
+            pool,
+            block_id,
+            generation,
+            std::slice::from_ref(peer),
+            0,
+            length,
+        ) {
+            return PeerReplica::Bytes(bytes);
+        }
+    }
+    PeerReplica::Unreadable
 }
 
 fn connect(addr: &str) -> Result<RpcClient<TcpStream>, HdfsError> {
@@ -140,10 +212,11 @@ fn record_file(
     rpc: &mut impl NamenodeRpc,
     path: &str,
     status: &HdfsFileStatusProto,
-    found: &mut BTreeMap<u64, NnBlock>,
+    me: &SelfDataNode,
+    found: &mut BTreeMap<u64, Located>,
 ) -> Result<(), HdfsError> {
     if let Some(locations) = &status.locations {
-        record_located(locations, found);
+        record_located(locations, me, found);
         return Ok(());
     }
     if status.length == 0 {
@@ -158,31 +231,57 @@ fn record_file(
     let response = GetBlockLocationsResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     if let Some(locations) = response.locations {
-        record_located(&locations, found);
+        record_located(&locations, me, found);
     }
     Ok(())
 }
 
-fn record_located(locations: &LocatedBlocksProto, found: &mut BTreeMap<u64, NnBlock>) {
+fn record_located(
+    locations: &LocatedBlocksProto,
+    me: &SelfDataNode,
+    found: &mut BTreeMap<u64, Located>,
+) {
     for block in &locations.blocks {
-        record_block(block, found);
+        record_block(block, me, found);
     }
     if let Some(block) = &locations.last_block {
-        record_block(block, found);
+        record_block(block, me, found);
     }
 }
 
-fn record_block(block: &LocatedBlockProto, found: &mut BTreeMap<u64, NnBlock>) {
+fn record_block(block: &LocatedBlockProto, me: &SelfDataNode, found: &mut BTreeMap<u64, Located>) {
     if block.b.block_id == 0 {
         return;
     }
+    let peers = block
+        .locs
+        .iter()
+        .filter(|info| !is_self(me, &info.id))
+        .map(|info| TransferNode {
+            ip: info.id.ip_addr.clone(),
+            host: info.id.host_name.clone(),
+            uuid: info.id.datanode_uuid.clone(),
+            xfer_port: info.id.xfer_port,
+            info_port: info.id.info_port,
+            ipc_port: info.id.ipc_port,
+        })
+        .collect();
     found.insert(
         block.b.block_id,
-        NnBlock {
+        Located {
+            pool: block.b.pool_id.clone(),
             generation: block.b.generation_stamp,
             length: block.b.num_bytes.unwrap_or(0),
+            peers,
         },
     );
+}
+
+fn is_self(me: &SelfDataNode, id: &hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto) -> bool {
+    if !me.uuid.is_empty() && id.datanode_uuid == me.uuid {
+        return true;
+    }
+    !me.ip.is_empty() && id.ip_addr == me.ip && id.xfer_port == me.xfer_port
 }
 
 fn child_path(parent: &str, name: &[u8]) -> String {
@@ -236,12 +335,18 @@ mod tests {
     #[test]
     fn a_listing_and_block_lookup_are_the_namenode_view() {
         let mut rpc = Script { calls: Vec::new() };
-        let found = index_blocks(&mut rpc).unwrap();
+        let me = SelfDataNode {
+            ip: "127.0.0.1".into(),
+            xfer_port: 9866,
+            uuid: "dn".into(),
+        };
+        let found = index_blocks(&mut rpc, &me).unwrap();
         assert_eq!(
             found.get(&1_073_742_032),
             Some(&NnBlock {
                 generation: 1_796_284_080,
                 length: 12,
+                peer: PeerReplica::None,
             })
         );
         assert_eq!(
@@ -249,6 +354,7 @@ mod tests {
             Some(&NnBlock {
                 generation: 4,
                 length: 11,
+                peer: PeerReplica::None,
             })
         );
         assert!(rpc.calls.contains(&"getBlockLocations".to_string()));
