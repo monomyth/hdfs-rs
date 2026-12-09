@@ -31,6 +31,12 @@ struct Args {
     /// contains `current/`, or `current` itself.
     #[arg(long = "journal", value_name = "DIR")]
     journal: Vec<PathBuf>,
+    /// Print each applied edit and the checkpoint txid on stdout.
+    #[arg(long)]
+    dump_tail: bool,
+    /// PUT the new image to this active NameNode, `http://host:port`.
+    #[arg(long = "upload-to", value_name = "URL")]
+    upload_to: Option<String>,
 }
 
 #[tokio::main]
@@ -58,7 +64,14 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     report_warnings(&loaded.warnings);
     if args.standby {
         let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
-        let checkpoint = hdfs_namenode::checkpoint(&args.journal, &name_dir)?;
+        let checkpoint = hdfs_namenode::checkpoint_with(
+            &args.journal,
+            &name_dir,
+            &hdfs_namenode::CheckpointOptions {
+                dump_tail: args.dump_tail,
+                upload_to: args.upload_to.clone(),
+            },
+        )?;
         tracing::info!(
             txid = checkpoint.txid,
             wrote = checkpoint.wrote,

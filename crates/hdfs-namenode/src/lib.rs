@@ -35,7 +35,7 @@ pub use ha::{serve_ha, FailoverLease};
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
 pub use registry::DatanodeRegistry;
-pub use standby::{checkpoint, local_name_dir, Checkpoint};
+pub use standby::{checkpoint, checkpoint_with, local_name_dir, Checkpoint, CheckpointOptions};
 
 /// Load-time check only. Does not open a socket.
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {

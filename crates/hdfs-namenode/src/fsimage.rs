@@ -24,6 +24,7 @@ use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_directory_section::DirEntr
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::i_node::Type;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::{
     FileUnderConstructionFeature, INode, INodeDirectory, INodeFile, INodeSymlink,
+    XAttrCompactProto, XAttrFeatureProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::string_table_section::Entry as StringEntry;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::{
@@ -44,6 +45,11 @@ const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const STRING_MASK_BITS: u32 = 3;
 const USER_TABLE: u32 = 1;
 const GROUP_TABLE: u32 = 2;
+const XATTR_TABLE: u32 = 3;
+/// `BlockStoragePolicySuite.STORAGE_POLICY_XATTR_NAME`. A directory policy is
+/// this system xattr; a file policy is `INodeFile.storage_policy_id`.
+const STORAGE_POLICY_XATTR: &str = "hsm.block.storage.policy.id";
+const XATTR_NS_SYSTEM: u32 = 3;
 
 pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), HdfsError> {
     file.write_all(MAGIC)
@@ -410,7 +416,7 @@ fn inode_message(node: &Node, strings: &StringIds) -> Result<INode, HdfsError> {
                 ds_quota: Some(node.ds_quota as u64),
                 permission: Some(permission),
                 acl: None,
-                x_attrs: None,
+                x_attrs: directory_storage_xattr(node, strings)?,
                 type_quotas: None,
             }),
             None,
@@ -475,23 +481,63 @@ fn file_message(node: &Node, permission: u64) -> Result<INodeFile, HdfsError> {
         file_uc,
         acl: None,
         x_attrs: None,
-        storage_policy_id: (node.storage_policy != 0).then_some(node.storage_policy),
+        storage_policy_id: Some(node.storage_policy),
         block_type: None,
         erasure_coding_policy_id: None,
     })
 }
 
+fn directory_storage_xattr(
+    node: &Node,
+    strings: &StringIds,
+) -> Result<Option<XAttrFeatureProto>, HdfsError> {
+    if node.storage_policy == 0 {
+        return Ok(None);
+    }
+    let policy = u8::try_from(node.storage_policy).map_err(|_| {
+        HdfsError::Protocol(format!(
+            "directory storage policy {} does not fit a byte",
+            node.storage_policy
+        ))
+    })?;
+    let serial = strings.xattr(STORAGE_POLICY_XATTR)?;
+    Ok(Some(XAttrFeatureProto {
+        x_attrs: vec![XAttrCompactProto {
+            name: compact_xattr_name(XATTR_NS_SYSTEM, serial),
+            value: Some(vec![policy]),
+        }],
+    }))
+}
+
+/// `XAttrFormat.toInt`. `LongBitFormat` lays the fields out from bit 0 as
+/// reserved (5), namespace extension (1), name serial (24), namespace (2).
+fn compact_xattr_name(namespace: u32, serial: u32) -> u32 {
+    let ns = namespace & 0b11;
+    let ns_ext = (namespace >> 2) & 0b1;
+    (ns << 30) | (ns_ext << 5) | ((serial & 0x00FF_FFFF) << 6)
+}
+
+fn unpack_xattr_name(record: u32) -> (u32, u32) {
+    let ns = (record >> 30) & 0b11;
+    let ns_ext = (record >> 5) & 0b1;
+    let serial = (record >> 6) & 0x00FF_FFFF;
+    (ns | (ns_ext << 2), serial)
+}
+
 struct StringIds {
     users: BTreeMap<String, u32>,
     groups: BTreeMap<String, u32>,
+    xattrs: BTreeMap<String, u32>,
 }
 
 impl StringIds {
     fn from_namespace(namespace: &Namespace) -> Result<Self, HdfsError> {
         let mut users = BTreeMap::new();
         let mut groups = BTreeMap::new();
+        let mut xattrs = BTreeMap::new();
         let mut next_user = 1u32;
         let mut next_group = 1u32;
+        let mut saw_directory_policy = false;
         for node in namespace.nodes.values() {
             if !users.contains_key(&node.user) {
                 users.insert(node.user.clone(), next_user);
@@ -505,8 +551,18 @@ impl StringIds {
                     .checked_add(1)
                     .ok_or_else(|| HdfsError::Protocol("group string table overflowed".into()))?;
             }
+            if node.kind == Kind::Directory && node.storage_policy != 0 {
+                saw_directory_policy = true;
+            }
         }
-        Ok(Self { users, groups })
+        if saw_directory_policy {
+            xattrs.insert(STORAGE_POLICY_XATTR.to_string(), 1);
+        }
+        Ok(Self {
+            users,
+            groups,
+            xattrs,
+        })
     }
 
     fn user(&self, name: &str) -> Result<u32, HdfsError> {
@@ -523,6 +579,13 @@ impl StringIds {
             .ok_or_else(|| HdfsError::Protocol(format!("group {name} has no string id")))
     }
 
+    fn xattr(&self, name: &str) -> Result<u32, HdfsError> {
+        self.xattrs
+            .get(name)
+            .copied()
+            .ok_or_else(|| HdfsError::Protocol(format!("xattr {name} has no string id")))
+    }
+
     fn entries(&self) -> Vec<(u32, String)> {
         let mut entries = Vec::new();
         for (name, serial) in &self.users {
@@ -530,6 +593,9 @@ impl StringIds {
         }
         for (name, serial) in &self.groups {
             entries.push((table_id(GROUP_TABLE, *serial), name.clone()));
+        }
+        for (name, serial) in &self.xattrs {
+            entries.push((table_id(XATTR_TABLE, *serial), name.clone()));
         }
         entries.sort_by_key(|(id, _)| *id);
         entries
@@ -788,12 +854,13 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
             let dir = inode.directory.as_ref().ok_or_else(|| {
                 HdfsError::Protocol(format!("inode {} has no directory body", inode.id))
             })?;
-            if dir.acl.is_some() || dir.x_attrs.is_some() || dir.type_quotas.is_some() {
+            if dir.acl.is_some() || dir.type_quotas.is_some() {
                 return Err(HdfsError::Protocol(format!(
-                    "inode {} has ACLs, xattrs, or storage-type quotas",
+                    "inode {} has ACLs or storage-type quotas",
                     inode.id
                 )));
             }
+            let policy = directory_storage_policy(inode.id, dir, strings)?;
             let (user, group, mode) = names(strings, dir.permission.unwrap_or(0))?;
             (
                 user,
@@ -804,6 +871,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
                 Extra::dir(
                     dir.ns_quota.unwrap_or(u64::MAX) as i64,
                     dir.ds_quota.unwrap_or(u64::MAX) as i64,
+                    policy,
                 ),
             )
         }
@@ -891,14 +959,14 @@ struct Extra {
 }
 
 impl Extra {
-    fn dir(ns_quota: i64, ds_quota: i64) -> Self {
+    fn dir(ns_quota: i64, ds_quota: i64, storage_policy: u32) -> Self {
         Self {
             replication: 0,
             block_size: 0,
             blocks: Vec::new(),
             client_name: None,
             client_machine: None,
-            storage_policy: 0,
+            storage_policy,
             ns_quota,
             ds_quota,
             target: String::new(),
@@ -954,6 +1022,41 @@ fn names(
     let user = lookup_string(strings, USER_TABLE, user_id)?;
     let group = lookup_string(strings, GROUP_TABLE, group_id)?;
     Ok((user, group, mode))
+}
+
+fn directory_storage_policy(
+    inode_id: u64,
+    dir: &INodeDirectory,
+    strings: &BTreeMap<u32, String>,
+) -> Result<u32, HdfsError> {
+    let Some(feature) = &dir.x_attrs else {
+        return Ok(0);
+    };
+    if feature.x_attrs.len() != 1 {
+        return Err(HdfsError::Protocol(format!(
+            "inode {inode_id} has xattrs this standby cannot apply"
+        )));
+    }
+    let xattr = &feature.x_attrs[0];
+    let (namespace, serial) = unpack_xattr_name(xattr.name);
+    if namespace != XATTR_NS_SYSTEM {
+        return Err(HdfsError::Protocol(format!(
+            "inode {inode_id} xattr namespace {namespace} is not system"
+        )));
+    }
+    let name = lookup_string(strings, XATTR_TABLE, serial)?;
+    if name != STORAGE_POLICY_XATTR {
+        return Err(HdfsError::Protocol(format!(
+            "inode {inode_id} has xattr {name}"
+        )));
+    }
+    let value = xattr.value.as_deref().unwrap_or(&[]);
+    let [policy] = value else {
+        return Err(HdfsError::Protocol(format!(
+            "inode {inode_id} storage policy xattr is not one byte"
+        )));
+    };
+    Ok(u32::from(*policy))
 }
 
 fn lookup_string(
@@ -1124,6 +1227,7 @@ mod tests {
         namespace
             .mkdir(16_388, "/é", 1, "hadoop", "hadoop", 0o755)
             .unwrap();
+        namespace.set_storage_policy("/a", 7).unwrap();
         namespace.erasure_policies.push(ErasureCodingPolicyProto {
             name: Some("RS-6-3-1024k".to_string()),
             schema: None,
@@ -1148,6 +1252,8 @@ mod tests {
         assert_eq!(names, ["é", "a", "z"]);
         assert_eq!(loaded.erasure_policies.len(), 1);
         assert_eq!(loaded.erasure_policies[0].id, 1);
+        let policy_dir = loaded.nodes.values().find(|node| node.name == "a").unwrap();
+        assert_eq!(policy_dir.storage_policy, 7);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

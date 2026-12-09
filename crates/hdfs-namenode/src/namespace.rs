@@ -175,6 +175,7 @@ impl Namespace {
             return Ok(());
         }
         let (parent, name) = self.parent_of(path)?;
+        self.touch(parent, timestamp)?;
         self.note_inode(inode_id)?;
         self.insert(
             parent,
@@ -227,6 +228,7 @@ impl Namespace {
             self.unlink(existing)?;
         }
         let (parent, name) = self.parent_of(&file.path)?;
+        self.touch(parent, file.mtime)?;
         self.note_inode(file.inode_id)?;
         let client = if file.under_construction {
             (Some(file.client_name), Some(file.client_machine))
@@ -352,20 +354,26 @@ impl Namespace {
         Ok(())
     }
 
-    pub(crate) fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
+    pub(crate) fn delete(&mut self, path: &str, timestamp: u64) -> Result<(), HdfsError> {
         if path == "/" {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
         }
         let id = self
             .find(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
-        self.unlink(id)
+        let parent = self.node(id)?.parent;
+        self.unlink(id)?;
+        if let Some(parent) = parent {
+            self.touch(parent, timestamp)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn rename(
         &mut self,
         src: &str,
         dst: &str,
+        timestamp: u64,
         overwrite: bool,
     ) -> Result<(), HdfsError> {
         if src == "/" || dst == "/" {
@@ -383,12 +391,22 @@ impl Namespace {
             }
             self.unlink(dest)?;
         }
+        let src_parent = self.node(id)?.parent;
         let (parent, name) = self.parent_of(dst)?;
         self.detach(id)?;
         let node = self.node_mut(id)?;
         node.parent = Some(parent);
         node.name = name;
-        self.attach(parent, id)
+        self.attach(parent, id)?;
+        if let Some(src_parent) = src_parent {
+            self.touch(src_parent, timestamp)?;
+        }
+        self.touch(parent, timestamp)
+    }
+
+    fn touch(&mut self, id: u64, mtime: u64) -> Result<(), HdfsError> {
+        self.node_mut(id)?.mtime = mtime;
+        Ok(())
     }
 
     pub(crate) fn set_permission(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -488,6 +506,7 @@ impl Namespace {
             return Err(HdfsError::AlreadyExists(link.path));
         }
         let (parent, name) = self.parent_of(&link.path)?;
+        self.touch(parent, link.mtime)?;
         self.note_inode(link.inode_id)?;
         self.insert(
             parent,
@@ -621,7 +640,12 @@ impl Namespace {
     }
 
     pub(crate) fn set_storage_policy(&mut self, path: &str, policy: u32) -> Result<(), HdfsError> {
-        let id = self.file_id(path)?;
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        if self.node(id)?.kind == Kind::Symlink {
+            return Err(HdfsError::NotAFile(path.to_string()));
+        }
         self.node_mut(id)?.storage_policy = policy;
         Ok(())
     }
@@ -912,7 +936,7 @@ mod tests {
         for (id, name) in [(16_387, "/d/a"), (16_388, "/d/b"), (16_389, "/d/c")] {
             namespace.add_file(file(id, name, Vec::new())).unwrap();
         }
-        namespace.delete("/d").unwrap();
+        namespace.delete("/d", 1).unwrap();
         assert_eq!(namespace.nodes.len(), 1);
     }
 

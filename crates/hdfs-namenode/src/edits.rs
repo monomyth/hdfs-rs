@@ -203,27 +203,27 @@ fn set_replication(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsErr
 fn delete(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
     let path = cursor.utf8()?;
-    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
     cursor.skip_rpc()?;
     cursor.finish()?;
-    namespace.delete(&path)
+    namespace.delete(&path, timestamp)
 }
 
 fn rename_old(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
     let src = cursor.utf8()?;
     let dst = cursor.utf8()?;
-    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
     cursor.skip_rpc()?;
     cursor.finish()?;
-    namespace.rename(&src, &dst, false)
+    namespace.rename(&src, &dst, timestamp, false)
 }
 
 fn rename(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
     let src = cursor.utf8()?;
     let dst = cursor.utf8()?;
-    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
     let options = cursor.u32()?;
     if options > 8 {
         return Err(HdfsError::Protocol(format!(
@@ -239,7 +239,7 @@ fn rename(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     }
     cursor.skip_rpc()?;
     cursor.finish()?;
-    namespace.rename(&src, &dst, overwrite)
+    namespace.rename(&src, &dst, timestamp, overwrite)
 }
 
 fn set_permissions(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {

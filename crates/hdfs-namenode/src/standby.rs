@@ -10,9 +10,10 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hdfs_journalnode::{inspect_journal, EditCursor, FrameMeta, JournalTail, LAYOUT_VERSION};
 use hdfs_proto::HdfsError;
@@ -32,6 +33,18 @@ pub struct Checkpoint {
     pub wrote: bool,
 }
 
+/// Options for one checkpoint. The defaults only write a local image.
+#[derive(Clone, Debug, Default)]
+pub struct CheckpointOptions {
+    /// Print `txid=<n> op=<code>` for each applied edit, then one
+    /// `checkpoint txid=<n> wrote=<0|1>` line, on stdout.
+    pub dump_tail: bool,
+    /// `http://host:port` of the active NameNode. After a new image is
+    /// published, PUT it to that node's `/imagetransfer` the way
+    /// `StandbyCheckpointer` does.
+    pub upload_to: Option<String>,
+}
+
 /// Tail `journals` and write one image under `name_dir/current`.
 ///
 /// Each journal path is the directory that contains `current/`, or `current`
@@ -39,6 +52,15 @@ pub struct Checkpoint {
 /// is the highest txid at least a majority have committed and stored, and
 /// only when that majority agrees on the bytes.
 pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, HdfsError> {
+    checkpoint_with(journals, name_dir, &CheckpointOptions::default())
+}
+
+/// [`checkpoint`] with a tail dump and an upload to the active.
+pub fn checkpoint_with(
+    journals: &[PathBuf],
+    name_dir: &Path,
+    opts: &CheckpointOptions,
+) -> Result<Checkpoint, HdfsError> {
     if journals.is_empty() {
         return Err(HdfsError::InvalidArgument(
             "a standby needs at least one journal directory".into(),
@@ -79,6 +101,9 @@ pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, H
         )));
     }
     if existing.txid == safe {
+        if opts.dump_tail {
+            println!("checkpoint txid={safe} wrote=0");
+        }
         return Ok(Checkpoint {
             txid: safe,
             image: Some(existing.path),
@@ -87,9 +112,22 @@ pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, H
     }
     let mut namespace = existing.namespace;
     let from = namespace.txid;
-    apply_edits(&voters, majority, from, safe, &mut namespace)?;
+    apply_edits(
+        &voters,
+        majority,
+        from,
+        safe,
+        &mut namespace,
+        opts.dump_tail,
+    )?;
     namespace.txid = safe;
     let image = publish(&current, &namespace, safe)?;
+    if let Some(target) = &opts.upload_to {
+        upload_image(target, &current, &image, safe)?;
+    }
+    if opts.dump_tail {
+        println!("checkpoint txid={safe} wrote=1");
+    }
     Ok(Checkpoint {
         txid: safe,
         image: Some(image),
@@ -167,6 +205,7 @@ fn apply_edits(
     from: u64,
     safe: u64,
     namespace: &mut Namespace,
+    dump_tail: bool,
 ) -> Result<(), HdfsError> {
     let mut cursors = Vec::new();
     for tail in voters {
@@ -196,7 +235,10 @@ fn apply_edits(
             metas.push(meta);
         }
         let group = crc_shortlist(&metas, majority)?;
-        apply_matching_body(&mut cursors, &metas, &group, majority, namespace)?;
+        let code = apply_matching_body(&mut cursors, &metas, &group, majority, namespace)?;
+        if dump_tail {
+            println!("txid={expect} op={code}");
+        }
         expect += 1;
     }
     Ok(())
@@ -208,7 +250,7 @@ fn apply_matching_body(
     group: &[usize],
     majority: usize,
     namespace: &mut Namespace,
-) -> Result<(), HdfsError> {
+) -> Result<u8, HdfsError> {
     for &candidate in group {
         let frame = cursors[candidate].load_at(metas[candidate])?;
         let mut agree = 1usize;
@@ -221,7 +263,8 @@ fn apply_matching_body(
             }
         }
         if agree >= majority {
-            return edits::apply(namespace, frame.code, &frame.body);
+            edits::apply(namespace, frame.code, &frame.body)?;
+            return Ok(frame.code);
         }
     }
     Err(HdfsError::Protocol(
@@ -620,6 +663,140 @@ fn sync_dir(path: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
+/// PUT `image` to the active NameNode the way `TransferFsImage.uploadImage` does.
+///
+/// The query is `txid`, `storageInfo` (`layout:namespace:cTime:cluster`),
+/// `File-Length`, and `imageFile=IMAGE`. `storageInfo` comes from this name
+/// directory's `VERSION`, which bootstrap copies from the active. The body is
+/// the image. `X-MD5-Digest` is the hex digest in the `.md5` sidecar.
+fn upload_image(target: &str, current: &Path, image: &Path, txid: u64) -> Result<(), HdfsError> {
+    let (host, port) = parse_http_host(target)?;
+    let version = fs::read_to_string(current.join("VERSION"))
+        .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    let storage = storage_info_string(&version)?;
+    let len = image
+        .metadata()
+        .map_err(|err| HdfsError::Protocol(format!("{err}")))?
+        .len();
+    let digest = hash_file(image)?;
+    let query = image_put_query(&storage, txid, len);
+    let mut body = Vec::new();
+    File::open(image)
+        .and_then(|mut file| file.read_to_end(&mut body))
+        .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    if u64::try_from(body.len()).unwrap_or(u64::MAX) != len {
+        return Err(HdfsError::Protocol(format!(
+            "{} changed length while it was read for upload",
+            image.display()
+        )));
+    }
+    let head = format!(
+        "PUT /imagetransfer?{query} HTTP/1.1\r\n\
+         Host: {host}:{port}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Transfer-Encoding: binary\r\n\
+         Content-Length: {len}\r\n\
+         X-MD5-Digest: {digest}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    );
+    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|err| {
+        HdfsError::Protocol(format!("upload to {host}:{port} failed to connect: {err}"))
+    })?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .map_err(|err| HdfsError::Protocol(format!("upload timeout: {err}")))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(60)))
+        .map_err(|err| HdfsError::Protocol(format!("upload timeout: {err}")))?;
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|()| stream.write_all(&body))
+        .and_then(|()| stream.flush())
+        .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|err| HdfsError::Protocol(format!("upload response: {err}")))?;
+    let text = String::from_utf8_lossy(&response);
+    let status = http_status(&text).ok_or_else(|| {
+        HdfsError::Protocol(format!(
+            "upload to {host}:{port} returned no status: {}",
+            text.chars().take(200).collect::<String>()
+        ))
+    })?;
+    if status != 200 {
+        let snippet: String = text.chars().take(400).collect();
+        return Err(HdfsError::Protocol(format!(
+            "upload to {host}:{port} failed with HTTP {status}: {snippet}"
+        )));
+    }
+    Ok(())
+}
+
+/// `StorageInfo.toColonSeparatedString` in Hadoop 3.5.0.
+fn storage_info_string(version: &str) -> Result<String, HdfsError> {
+    let layout = property(version, "layoutVersion")
+        .ok_or_else(|| HdfsError::Protocol("VERSION has no layoutVersion".into()))?;
+    let namespace = property(version, "namespaceID")
+        .ok_or_else(|| HdfsError::Protocol("VERSION has no namespaceID".into()))?;
+    let ctime = property(version, "cTime")
+        .ok_or_else(|| HdfsError::Protocol("VERSION has no cTime".into()))?;
+    let cluster = property(version, "clusterID")
+        .ok_or_else(|| HdfsError::Protocol("VERSION has no clusterID".into()))?;
+    Ok(format!("{layout}:{namespace}:{ctime}:{cluster}"))
+}
+
+/// Query string for `ImageServlet.getParamsForPutImage`.
+fn image_put_query(storage: &str, txid: u64, len: u64) -> String {
+    format!(
+        "txid={txid}&storageInfo={}&File-Length={len}&imageFile=IMAGE",
+        form_encode(storage)
+    )
+}
+
+fn form_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+fn parse_http_host(target: &str) -> Result<(String, u16), HdfsError> {
+    let rest = target
+        .strip_prefix("http://")
+        .ok_or_else(|| HdfsError::InvalidArgument(format!("upload target {target} is not http")))?;
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| HdfsError::InvalidArgument(format!("upload target {target} has no port")))?;
+    if host.is_empty() {
+        return Err(HdfsError::InvalidArgument(format!(
+            "upload target {target} has no host"
+        )));
+    }
+    let port = port.parse::<u16>().map_err(|_| {
+        HdfsError::InvalidArgument(format!("upload target {target} has a bad port"))
+    })?;
+    Ok((host.to_string(), port))
+}
+
+fn http_status(response: &str) -> Option<u16> {
+    let line = response.lines().next()?;
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -635,6 +812,28 @@ mod tests {
     use crate::fsimage::read_image;
     use crate::namespace::{Kind, ROOT_INODE_ID};
     use crate::wire::Writer;
+
+    #[test]
+    fn upload_query_matches_the_3_5_0_servlet() {
+        let version = "\
+namespaceID=42
+clusterID=CID-standby
+cTime=1700000000000
+layoutVersion=-67
+storageType=NAME_NODE
+";
+        let storage = storage_info_string(version).unwrap();
+        assert_eq!(storage, "-67:42:1700000000000:CID-standby");
+        assert_eq!(
+            image_put_query(&storage, 9, 100),
+            "txid=9&storageInfo=-67%3A42%3A1700000000000%3ACID-standby&File-Length=100&imageFile=IMAGE"
+        );
+        assert_eq!(
+            parse_http_host("http://127.0.0.1:9870").unwrap(),
+            ("127.0.0.1".to_string(), 9870)
+        );
+        assert_eq!(http_status("HTTP/1.1 200 OK\r\n\r\n"), Some(200));
+    }
 
     const ADD: u8 = 0;
     const MKDIR: u8 = 3;
