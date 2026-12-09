@@ -492,6 +492,7 @@ dependencies = [
  "hdfs-journalnode",
  "hdfs-namenode",
  "hdfs-proto",
+ "prost",
  "thiserror",
 ]
 
