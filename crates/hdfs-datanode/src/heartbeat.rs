@@ -89,17 +89,48 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
 
     /// `versionRequest`, `registerDatanode`, then a full block report.
     pub fn startup(&mut self) -> Result<ActorBeat, HdfsError> {
-        self.startup_reporting(&[])
+        self.startup_reporting(None)
     }
 
+    /// Register, then report `replicas` after adopting native sidecars that
+    /// have no pool into the NameNode's block pool. `None` reports nothing.
     pub fn startup_reporting(
         &mut self,
-        blocks: &[crate::messages::ReportedBlock],
+        replicas: Option<&crate::replica::ReplicaSet>,
     ) -> Result<ActorBeat, HdfsError> {
         let started = Instant::now();
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
         self.ensure_adopted_volume()?;
+        // Checksum the volume before register. The NameNode's expiry clock
+        // starts at registration, and the first heartbeat reuses this scan.
+        let blocks = if let Some(replicas) = replicas {
+            let me = crate::nn_blocks::SelfDataNode {
+                ip: self.registration.ip_addr.clone(),
+                xfer_port: self.registration.xfer_port,
+                uuid: self.registration.uuid.clone(),
+            };
+            let mut known = crate::nn_blocks::namenode_block_index(&self.endpoint.rpc_address, &me);
+            let adopted = replicas.adopt_native_pool(
+                &crate::replica::NativeAdoption {
+                    handshake_pool: self.registration.block_pool_id.clone(),
+                    cluster_id: self.registration.cluster_id.clone(),
+                    namespace_id: self.registration.namespace_id,
+                    ctime: self.registration.ctime,
+                },
+                &mut known,
+            );
+            if adopted > 0 {
+                info!(
+                    pool = %self.registration.block_pool_id,
+                    adopted,
+                    "adopted native replicas whose sidecars had no block pool"
+                );
+            }
+            replicas.namenode_block_report()
+        } else {
+            Vec::new()
+        };
         self.register()?;
         let register_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         info!(
@@ -108,10 +139,13 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             "datanode registered"
         );
         let report_started = Instant::now();
-        let reported = self.blocks_for_report(blocks);
+        let reported = self.blocks_for_report(&blocks);
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
+        if let Some(replicas) = replicas {
+            replicas.note_block_report_sent();
+        }
         let block_report_ms =
             u64::try_from(report_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         info!(

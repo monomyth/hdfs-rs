@@ -390,6 +390,7 @@ fn open_replica(
 }
 
 fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
+    let _guard = replicas.storage().lock_disk();
     let storage = replicas.storage();
     if storage.is_protected(block_id) {
         return Err(io::Error::new(
@@ -421,6 +422,7 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
     storage
         .note_finalized(block_id)
         .map_err(|err| io::Error::other(err.to_string()))?;
+    storage.bump_epoch();
     Ok(())
 }
 
@@ -497,6 +499,7 @@ fn rbw_sidecar(
 }
 
 fn write_rbw_meta(replicas: &ReplicaSet, block_id: u64, meta: &Sidecar) -> io::Result<()> {
+    let _guard = replicas.storage().lock_disk();
     let path = io_path(replicas.storage().rbw_sidecar(block_id))?;
     replica::write_sidecar(&path, meta)?;
     // A new generation stamp is a new filename. Java refuses a directory
@@ -507,6 +510,7 @@ fn write_rbw_meta(replicas: &ReplicaSet, block_id: u64, meta: &Sidecar) -> io::R
     replicas
         .storage()
         .retarget_rbw(block_id, path, meta.generation, meta.len);
+    replicas.storage().bump_epoch();
     Ok(())
 }
 
