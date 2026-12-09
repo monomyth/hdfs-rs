@@ -232,10 +232,15 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
     }
 
     pub fn send_incremental(&mut self, events: &[BlockEvent]) -> Result<(), HdfsError> {
-        if events.is_empty() {
+        let mine: Vec<BlockEvent> = events
+            .iter()
+            .filter(|event| event.block_pool_id == self.registration.block_pool_id)
+            .cloned()
+            .collect();
+        if mine.is_empty() {
             return Ok(());
         }
-        let request = encode_incremental(&self.registration, events)?;
+        let request = encode_incremental(&self.registration, &mine)?;
         decode_incremental_ack(&self.rpc.call("blockReceivedAndDeleted", &request)?)?;
         self.metrics
             .incr_incremental_block_report(&rpc_suffix(&self.endpoint));
@@ -498,6 +503,7 @@ mod tests {
             generation: 1001,
             num_bytes: 4,
             change: BlockChange::Received,
+            block_pool_id: "BP-chip".into(),
         };
         let beats = offer.heartbeat_round(&stats, &[event]).unwrap();
         assert_eq!(beats[0].role, HaRole::Active);
@@ -547,5 +553,50 @@ mod tests {
             assert_eq!(incremental.blocks[0].blocks[0].block.block_id, 7);
             assert_eq!(incremental.blocks[0].blocks[0].block.num_bytes, Some(4));
         }
+    }
+
+    #[test]
+    fn incremental_report_is_not_sent_to_another_pool() {
+        let mut actor = actor(
+            "nn1",
+            "192.168.1.41:8020",
+            nnha_status_heartbeat_proto::State::Active as i32,
+            Vec::new(),
+        );
+        actor.startup().unwrap();
+        let foreign = BlockEvent {
+            block_id: 9,
+            generation: 3,
+            num_bytes: 4,
+            change: BlockChange::Received,
+            block_pool_id: "BP-other".into(),
+        };
+        let stats = StorageStats::default();
+        actor.heartbeat(&stats, &[foreign]).unwrap();
+        assert!(actor
+            .rpc
+            .calls
+            .iter()
+            .all(|(method, _)| method != "blockReceivedAndDeleted"));
+        let owned = BlockEvent {
+            block_id: 9,
+            generation: 3,
+            num_bytes: 4,
+            change: BlockChange::Received,
+            block_pool_id: "BP-chip".into(),
+        };
+        actor.heartbeat(&stats, &[owned]).unwrap();
+        let incremental = actor
+            .rpc
+            .calls
+            .iter()
+            .rfind(|(method, _)| method == "blockReceivedAndDeleted")
+            .unwrap();
+        let decoded = hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReceivedAndDeletedRequestProto::decode(
+            incremental.1.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded.block_pool_id, "BP-chip");
+        assert_eq!(decoded.blocks[0].blocks[0].block.block_id, 9);
     }
 }

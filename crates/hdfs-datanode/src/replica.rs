@@ -198,6 +198,10 @@ impl ReplicaSet {
                 generation: meta.as_ref().map(|item| item.generation).unwrap_or(0),
                 num_bytes: meta.as_ref().map(|item| item.len).unwrap_or(0),
                 change: BlockChange::Deleted,
+                block_pool_id: meta
+                    .as_ref()
+                    .map(|item| item.block_pool_id.clone())
+                    .unwrap_or_default(),
             });
         }
         existed
@@ -658,6 +662,20 @@ fn load_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
         ReplicaState::Rbw,
         &mut found,
     );
+    // Append finalize renames the data first. The new checksum can still be
+    // in rbw while the previous checksum is still in blocks.
+    let rbw_data = root.join("rbw").join(block_id.to_string());
+    let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
+    if !is_regular(&rbw_data) && is_regular(&rbw_meta) {
+        consider_pair(
+            root,
+            block_id,
+            &root.join("blocks").join(block_id.to_string()),
+            &rbw_meta,
+            ReplicaState::Finalized,
+            &mut found,
+        );
+    }
     found.into_iter().max_by_key(|replica| {
         (
             replica.generation,
@@ -755,16 +773,17 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 }
 
 /// Data already renamed into `blocks/` and the checksum still in `rbw/`.
+///
+/// An append replaces `blocks/<id>` before `blocks/<id>.chk`. The previous
+/// checksum is still there, and the generation that matches the new bytes is
+/// `rbw/<id>.chk`. That checksum is moved only when it fully matches the
+/// data and is newer than the checksum it would replace.
 fn finish_split_finalize(root: &Path, block_id: u64) {
     let data = root.join("blocks").join(block_id.to_string());
     let final_meta = root.join("blocks").join(format!("{block_id}.chk"));
     let rbw_data = root.join("rbw").join(block_id.to_string());
     let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
-    if !is_regular(&data)
-        || is_regular(&final_meta)
-        || is_regular(&rbw_data)
-        || !is_regular(&rbw_meta)
-    {
+    if !is_regular(&data) || is_regular(&rbw_data) || !is_regular(&rbw_meta) {
         return;
     }
     let Some(side) = read_sidecar(&rbw_meta) else {
@@ -773,8 +792,15 @@ fn finish_split_finalize(root: &Path, block_id: u64) {
     let Some(file_len) = regular_len(&data) else {
         return;
     };
-    if matching_prefix(&data, &side, file_len.min(side.len)).is_none() {
+    if file_len < side.len || matching_prefix(&data, &side, side.len) != Some(side.len) {
         return;
+    }
+    if is_regular(&final_meta) {
+        if let Some(old) = read_sidecar(&final_meta) {
+            if old.generation >= side.generation {
+                return;
+            }
+        }
     }
     let _ = fs::rename(&rbw_meta, &final_meta);
 }
@@ -1077,6 +1103,41 @@ mod tests {
         assert_eq!(located.generation, 77);
         assert!(located.meta.ends_with("42.chk"));
         assert_eq!(std::fs::read(&located.data).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_interrupted_append_finalize_keeps_the_newer_generation() {
+        let dir = scratch("append-split");
+        let old = b"old-finalized";
+        let newer = b"generation-101-appended";
+        write_native(&dir, "blocks", 42, 100, old, "BP-native");
+        std::fs::write(dir.join("blocks").join("42"), newer).unwrap();
+        write_sidecar(
+            &dir.join("rbw").join("42.chk"),
+            &Sidecar {
+                generation: 101,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: newer.len() as u64,
+                crcs: checksum_bytes(ChecksumKind::Crc32c, 512, newer),
+                block_pool_id: "BP-native".into(),
+            },
+        )
+        .unwrap();
+        let started = start_datanode(&dir);
+        let found = started
+            .block_report()
+            .into_iter()
+            .find(|block| block.block_id == 42)
+            .unwrap();
+        assert_eq!(found.generation, 101);
+        assert_eq!(found.len, newer.len() as u64);
+        assert_eq!(std::fs::read(dir.join("blocks").join("42")).unwrap(), newer);
+        let located = started.storage().locate(42).unwrap();
+        assert_eq!(located.generation, 101);
+        assert_eq!(located.length, newer.len() as u64);
+        assert_eq!(super::read_sidecar(&located.meta).unwrap().generation, 101);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
