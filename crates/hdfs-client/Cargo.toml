@@ -8,8 +8,8 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
+prost = { workspace = true }
 
 [lints]
 workspace = true

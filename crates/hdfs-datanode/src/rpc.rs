@@ -257,9 +257,7 @@ fn decode_success(call_id: i32, frame: &[u8]) -> Result<Vec<u8>, HdfsError> {
     if status != rpc_response_header_proto::RpcStatusProto::Success {
         let class = header.exception_class_name.unwrap_or_default();
         let message = header.error_msg.unwrap_or_default();
-        return Err(HdfsError::Protocol(format!(
-            "RPC {status:?} {class}: {message}"
-        )));
+        return Err(HdfsError::Remote { class, message });
     }
     let (body, consumed) = split_delimited(rest)?;
     if consumed != rest.len() {

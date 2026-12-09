@@ -48,6 +48,6 @@ Done when three JournalNodes accept a new epoch only if it fences `last-promised
 
 Done when a Hadoop client of the chosen version can `-ls`, `-put`, and `-get` against an hdfs-rs NameNode, and hdfs-rs can read an fsimage, an edit segment, and a `blk_*` / `.meta` pair produced by that version.
 
-CLI work that belongs here, not in phase 1: Hadoop's listing format, the rest of the `hdfs dfs` flag set, and `hdfs dfsadmin`. The command names (`-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`, `namenode`, `datanode`, `journalnode`, `dfsadmin`, `config convert`) already parse.
+CLI work that belongs here, not in phase 1: the rest of the `hdfs dfs` flag set. `dfs`, `dfsadmin -report` and `-safemode`, `fsck`, and `haadmin` already call the Hadoop 3.5.0 NameNode protocols. `-setrep` is refused.
 
 Config work that belongs here: the key set covers HA and the DataNode properties a real `hdfs-site.xml` uses; `hdfs config convert` round-trips that directory for the keys we model; the opt-in XML policy is covered by tests (the warn policy and the drop-in override already are).

@@ -1,5 +1,4 @@
-use hdfs_client::{format_status_line, Client};
-use hdfs_config::HdfsSettings;
+use hdfs_client::{cat, format_entry, get, list_status, mkdir, put, remove, Blocks, Names, Rpc};
 use hdfs_proto::HdfsError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,20 +39,29 @@ pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
         "-mkdir" => parse_mkdir(rest),
         "-rm" => parse_rm(rest),
         "-cat" => parse_cat(rest),
+        "-setrep" => {
+            Err("hdfs dfs -setrep is refused; this client does not change replication".into())
+        }
         other => Err(format!(
             "unknown dfs command {other}; expected -ls, -put, -get, -mkdir, -rm, or -cat"
         )),
     }
 }
 
-pub fn execute_dfs(op: &DfsOp, settings: &HdfsSettings) -> Result<Vec<u8>, HdfsError> {
-    let client = Client::new(settings);
+pub fn execute_dfs<R: Rpc, B: Blocks>(
+    op: &DfsOp,
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+) -> Result<Vec<u8>, HdfsError> {
     match op {
         DfsOp::Ls { path } => {
-            let entries = client.list_status(path)?;
+            let listing = list_status(names, path)?;
             let mut lines = Vec::new();
-            for entry in &entries {
-                lines.push(format_status_line(entry));
+            if listing.directory {
+                lines.push(format!("Found {} items", listing.entries.len()));
+            }
+            for entry in &listing.entries {
+                lines.push(format_entry(entry));
             }
             let mut text = lines.join("\n");
             if !text.is_empty() {
@@ -62,16 +70,16 @@ pub fn execute_dfs(op: &DfsOp, settings: &HdfsSettings) -> Result<Vec<u8>, HdfsE
             Ok(text.into_bytes())
         }
         DfsOp::Put { local, remote } => {
-            client.put(local, remote)?;
+            put(names, blocks, local, remote)?;
             Ok(Vec::new())
         }
         DfsOp::Get { remote, local } => {
-            client.get(remote, local)?;
+            get(names, blocks, remote, local)?;
             Ok(Vec::new())
         }
         DfsOp::Mkdir { parents, paths } => {
             for path in paths {
-                client.mkdir(path, *parents)?;
+                mkdir(names, path, *parents)?;
             }
             Ok(Vec::new())
         }
@@ -81,7 +89,7 @@ pub fn execute_dfs(op: &DfsOp, settings: &HdfsSettings) -> Result<Vec<u8>, HdfsE
             paths,
         } => {
             for path in paths {
-                match client.delete(path, *recursive) {
+                match remove(names, path, *recursive) {
                     Err(HdfsError::NotFound(_)) if *force => {}
                     other => other?,
                 }
@@ -91,7 +99,7 @@ pub fn execute_dfs(op: &DfsOp, settings: &HdfsSettings) -> Result<Vec<u8>, HdfsE
         DfsOp::Cat { paths } => {
             let mut out = Vec::new();
             for path in paths {
-                out.extend(client.cat(path)?);
+                out.extend(cat(names, blocks, path)?);
             }
             Ok(out)
         }
@@ -234,13 +242,7 @@ mod tests {
                 paths: vec!["/a".into()],
             }
         );
-    }
-
-    #[test]
-    fn commands_are_unimplemented() {
-        let settings = hdfs_config::HdfsSettings::default();
-        let op = parse_dfs(&args(&["-ls", "/"])).unwrap();
-        let err = execute_dfs(&op, &settings).unwrap_err();
-        assert!(matches!(err, HdfsError::Unimplemented("list")));
+        let refused = parse_dfs(&args(&["-setrep", "3", "/a"])).unwrap_err();
+        assert!(refused.contains("refused"), "{refused}");
     }
 }

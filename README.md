@@ -28,7 +28,7 @@ Drop-in, in three layers:
 
 - DataNode wire compatibility is phase 1 ([docs/ROADMAP.md](docs/ROADMAP.md)).
 - Configuration reads Hadoop XML and JSON ([docs/CONFIG.md](docs/CONFIG.md)).
-- The `hdfs` command accepts `dfs -ls/-put/-get/-mkdir/-rm/-cat`, plus `namenode`, `datanode`, `journalnode`, `dfsadmin`, and `config convert`. Filesystem commands are not implemented yet. On-disk block layout matching Java is later; phase 1 starts from an empty data directory.
+- The `hdfs` command runs `dfs` (`-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`), `dfsadmin` (`-report`, `-safemode`), `fsck`, and `haadmin` against the NameNodes in Hadoop XML or JSON. `-setrep`, `fsck -delete`, `fsck -move`, and `haadmin -failover` are refused. On-disk block layout matching Java is later; phase 1 starts from an empty data directory.
 
 ## Layout
 
@@ -67,7 +67,7 @@ cargo run -p hdfs-cli -- config convert \
   --out /tmp/hdfs.json
 ```
 
-`dfs -ls` exits non-zero until the client is implemented. `config convert` works.
+`dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config (`dfs.namenode.rpc-address`, or the HA keys). With no address they exit non-zero and do not open a socket. `config convert` works.
 
 ### Cross builds
 

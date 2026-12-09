@@ -1,7 +1,10 @@
 use std::process::Command;
 
 fn hdfs() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_hdfs"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hdfs"));
+    command.env_remove("HADOOP_CONF_DIR");
+    command.env_remove("HADOOP_HOME");
+    command
 }
 
 #[test]
@@ -13,6 +16,8 @@ fn help_lists_server_commands() {
     assert!(text.contains("datanode"));
     assert!(text.contains("journalnode"));
     assert!(text.contains("dfsadmin"));
+    assert!(text.contains("fsck"));
+    assert!(text.contains("haadmin"));
     assert!(text.contains("config"));
 }
 
@@ -27,11 +32,36 @@ fn datanode_with_defaults_exits_zero() {
 }
 
 #[test]
-fn dfs_ls_is_not_implemented() {
+fn dfs_without_a_namenode_does_not_run() {
     let output = hdfs().args(["dfs", "-ls", "/"]).output().unwrap();
     assert!(!output.status.success());
     let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("not implemented"), "{err}");
+    assert!(err.contains("no namenode address"), "{err}");
+}
+
+#[test]
+fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
+    for args in [
+        vec!["dfs", "-setrep", "3", "/a"],
+        vec!["fsck", "/", "-delete"],
+        vec!["fsck", "-move", "/"],
+        vec!["haadmin", "-failover", "nn1", "nn2"],
+    ] {
+        let output = hdfs().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("refused"), "{args:?} {err}");
+    }
+    for args in [
+        vec!["dfsadmin", "-report"],
+        vec!["fsck", "/"],
+        vec!["haadmin", "-getAllServiceState"],
+    ] {
+        let output = hdfs().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("no namenode address"), "{args:?} {err}");
+    }
 }
 
 #[test]

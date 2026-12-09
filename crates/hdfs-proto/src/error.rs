@@ -25,6 +25,8 @@ pub enum HdfsError {
     StaleEpoch { offered: u64, current: u64 },
     #[error("protocol: {0}")]
     Protocol(String),
+    #[error("{class}: {message}")]
+    Remote { class: String, message: String },
 }
 
 impl HdfsError {
