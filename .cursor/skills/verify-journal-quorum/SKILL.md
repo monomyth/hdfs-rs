@@ -17,7 +17,7 @@ The check covers these functions:
 
 `set_accepting` exists only so a test can mark a journal down. It is not a second write path.
 
-The edit-log bytes are not part of this check. `segment.rs` and `tests/read_edits/ReadEdits.java` cover the Hadoop 3.5.0 frame.
+The edit-log bytes are not part of the model. `segment.rs` and `tests/read_edits/ReadEdits.java` cover the Hadoop 3.5.0 frame. A divergent tail is excluded by `a_divergent_tail_cannot_vote_again` in `quorum.rs`; the model has one transaction payload, so it cannot see two different edits with the same txid.
 
 ## Run the code check
 
@@ -87,4 +87,4 @@ The same two breaks fail `quorum_epoch_bounds` when made in the Rust functions: 
 
 ## Keeping it true
 
-The sync commit is `7ac54a54c664b3a319f5fc163bc615c736979ce5`. Move it forward only after the model and this skill still describe the code at the new commit and both checks have been run there. Use `/maintain-formal-verification-skill` when the covered functions changed and this check was not re-run.
+The sync commit is `704d6c1dd1ce57e42d470e9ccd910879875c3aae`. Move it forward only after the model and this skill still describe the code at the new commit and both checks have been run there. Use `/maintain-formal-verification-skill` when the covered functions changed and this check was not re-run.
