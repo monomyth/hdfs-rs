@@ -60,3 +60,16 @@ systemctl enable hdfs@datanode
 
 Those two commands change which DataNode unit is enabled for the next boot.
 Leave the Java JournalNode, NameNode, and ZKFC units alone.
+
+## ZKFC
+
+Not installed. Do not copy the unit, do not reload systemd, and do not enable it. Nothing here fails over.
+
+`deploy/hdfs-rs-zkfc.service` is what a later reboot would start. The Java unit stays `hdfs@zkfc.service`. Leave that unit installed. Rollback, after a later install, disables Rust and re-enables Java:
+
+```sh
+systemctl disable hdfs-rs-zkfc
+systemctl enable hdfs@zkfc
+```
+
+The unit sets `Conflicts=hdfs@zkfc.service`, `Wants=network-online.target`, `After=network-online.target`, `Restart=on-failure`, and `RestartSec=10`. ZKFC has no data directory. The election records stay in ZooKeeper. See `docs/ZKFC.md`.

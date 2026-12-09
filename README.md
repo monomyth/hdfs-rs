@@ -34,7 +34,9 @@ xattrs, snapshots, delegation tokens, and erasure-coding policies. Java
 applies those edits. They are open work here. PR 13 (takeover and recovery
 of unclosed edits) is unmerged and has not been started.
 
-**ZKFC.** Not in this tree. PR 10 is unmerged. Java ZKFC stays in charge.
+**ZKFC.** `hdfs-zkfc` is in this tree and is not installed. It does not
+fail over unless that process is running. Java ZKFC stays in charge until
+then. See [docs/ZKFC.md](docs/ZKFC.md).
 
 **CLI.** `hdfs dfs` (`-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`),
 `dfsadmin` (`-report`, `-safemode`, `-rollEdits`), `fsck`, and `haadmin`
@@ -77,7 +79,8 @@ different Hadoop release. See [docs/PROTOCOL.md](docs/PROTOCOL.md).
 ## Run
 
 `examples/hdfs.json`, `examples/core-site.xml`, and `examples/hdfs-site.xml`
-are localhost samples. They are not a live cluster.
+are localhost samples. They are not a live cluster. `hdfs-zkfc` is not
+installed by this tree.
 
 ```sh
 cargo run -p hdfs-datanode -- --config examples/hdfs.json

@@ -7,7 +7,7 @@ The drop-in goal has three parts, and they are not the same phase:
 - **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
 - **NameNode, edit log, and QJM** come after that.
 
-The standby checkpoint on main tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over, and it has not been started. It fails closed on ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits. Java applies those. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Takeover is unmerged (PR 13). ZKFC is unmerged (PR 10); Java ZKFC stays in charge. Router-based federation is out of scope.
+The standby checkpoint on main tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over, and it has not been started. It fails closed on ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits. Java applies those. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Takeover is unmerged (PR 13). `hdfs-zkfc` is in the tree and is not installed; Java ZKFC stays in charge. Router-based federation is out of scope.
 
 Where the pieces stand is in the [README](../README.md). This file is the original phase list, not a claim that every later phase is running.
 
@@ -46,7 +46,7 @@ Done when a NameNode restart restores the namespace from an fsimage plus later e
 
 ## Phase 5 — Quorum journal
 
-Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. The serve loop for that protocol is on main. The journals that are in service were rolled back to Java, so main is not what they are running. PR 16 is open and is not deployed. Automatic failover and ZKFC are not in this tree.
+Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. The serve loop for that protocol is on main. The journals that are in service were rolled back to Java, so main is not what they are running. PR 16 is open and is not deployed. `hdfs-zkfc` elects and fences; it is not installed, and a standby NameNode does not take over.
 
 ## Phase 6 — Client wire, CLI, and image compatibility
 

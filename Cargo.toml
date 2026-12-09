@@ -6,6 +6,7 @@ members = [
     "crates/hdfs-namenode",
     "crates/hdfs-datanode",
     "crates/hdfs-journalnode",
+    "crates/hdfs-zkfc",
     "crates/hdfs-client",
     "crates/hdfs-cli",
 ]
@@ -24,6 +25,7 @@ hdfs-config = { path = "crates/hdfs-config" }
 hdfs-datanode = { path = "crates/hdfs-datanode" }
 hdfs-journalnode = { path = "crates/hdfs-journalnode" }
 hdfs-namenode = { path = "crates/hdfs-namenode" }
+hdfs-zkfc = { path = "crates/hdfs-zkfc" }
 hdfs-proto = { path = "crates/hdfs-proto" }
 prost = "0.13"
 prost-build = "0.13"

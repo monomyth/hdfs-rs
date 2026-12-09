@@ -1,0 +1,18 @@
+[Unit]
+Description=hdfs-rs ZooKeeper failover controller
+After=network-online.target
+Wants=network-online.target
+Conflicts=hdfs@zkfc.service
+
+[Service]
+Type=simple
+User=hdfs
+Group=hdfs
+Environment=HADOOP_CONF_DIR=/opt/hadoop/etc/hadoop
+Environment=USER=hdfs
+ExecStart=/usr/local/bin/hdfs-zkfc
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

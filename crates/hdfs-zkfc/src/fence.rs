@@ -1,0 +1,603 @@
+//! Fencing methods from `dfs.ha.fencing.methods`.
+//!
+//! A graceful `transitionToStandby` is attempted first. It is not enough on
+//! its own: the old process can still apply a later `transitionToActive`.
+//! `sshfence` has to observe the NameNode RPC port die (`fuser -k`, then a
+//! check that nothing is listening). `shell` has to exit 0. If every method
+//! fails, the elector must not become active.
+
+use std::io::{self, ErrorKind};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::active_info::ActiveNodeInfo;
+use crate::ZkfcError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FenceMethod {
+    Ssh {
+        user: Option<String>,
+        port: u16,
+    },
+    Shell(String),
+    /// Hadoop accepts `powershell`. This process cannot run it, so the method
+    /// fails and a later method can still fence.
+    Unsupported(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FenceError {
+    #[error("{0}")]
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerNn {
+    pub id: String,
+    pub host: String,
+    pub port: u16,
+}
+
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub timeout: Duration,
+}
+
+pub trait CommandRunner {
+    fn run(&mut self, spec: &CommandSpec) -> io::Result<i32>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessRunner;
+
+impl CommandRunner for ProcessRunner {
+    fn run(&mut self, spec: &CommandSpec) -> io::Result<i32> {
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        let mut child = command.spawn()?;
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status.code().unwrap_or(1));
+            }
+            if started.elapsed() > spec.timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::new(
+                    ErrorKind::TimedOut,
+                    "fence command timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+pub struct HadoopFencer<R> {
+    pub methods: Vec<FenceMethod>,
+    pub runner: R,
+    pub nameservice: String,
+    pub local_id: String,
+    pub peers: Vec<PeerNn>,
+    pub graceful: Box<dyn FnMut(&PeerNn) -> bool>,
+    pub ssh_timeout: Duration,
+    pub ssh_user: String,
+    pub ssh_keys: Vec<PathBuf>,
+}
+
+impl<R: CommandRunner> HadoopFencer<R> {
+    pub fn fence(&mut self, info: &ActiveNodeInfo) -> Result<(), ZkfcError> {
+        let peer = self.resolve(info)?;
+        let graceful = (self.graceful)(&peer);
+        if graceful {
+            tracing::info!(
+                namenode = %peer.id,
+                "graceful standby returned; still requiring a fencing method"
+            );
+        }
+        if self.methods.is_empty() {
+            return Err(ZkfcError::msg(
+                "dfs.ha.fencing.methods is empty; refusing to become active",
+            ));
+        }
+        for method in self.methods.clone() {
+            match self.try_method(&method, &peer) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    tracing::warn!(method = %method_name(&method), "fencing method failed");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        method = %method_name(&method),
+                        error = %err,
+                        "fencing method failed"
+                    );
+                }
+            }
+        }
+        Err(ZkfcError::msg(format!(
+            "unable to fence {} at {}:{}",
+            peer.id, peer.host, peer.port
+        )))
+    }
+
+    fn resolve(&self, info: &ActiveNodeInfo) -> Result<PeerNn, ZkfcError> {
+        if info.nameservice_id != self.nameservice {
+            return Err(ZkfcError::msg(format!(
+                "breadcrumb nameservice {} is not {}",
+                info.nameservice_id, self.nameservice
+            )));
+        }
+        let peer = self
+            .peers
+            .iter()
+            .find(|peer| peer.id == info.namenode_id)
+            .ok_or_else(|| {
+                ZkfcError::msg(format!(
+                    "breadcrumb namenode {} is not in the local configuration",
+                    info.namenode_id
+                ))
+            })?;
+        if peer.id == self.local_id {
+            return Err(ZkfcError::msg(
+                "refusing to fence the local namenode".to_string(),
+            ));
+        }
+        let port = u16::try_from(info.port).unwrap_or(0);
+        if peer.host != info.hostname || peer.port != port {
+            return Err(ZkfcError::msg(format!(
+                "breadcrumb address {}:{} does not match configured {}:{} for {}",
+                info.hostname, info.port, peer.host, peer.port, peer.id
+            )));
+        }
+        Ok(PeerNn {
+            id: peer.id.clone(),
+            host: peer.host.clone(),
+            port: peer.port,
+        })
+    }
+
+    fn try_method(&mut self, method: &FenceMethod, peer: &PeerNn) -> Result<bool, ZkfcError> {
+        match method {
+            FenceMethod::Unsupported(_) => Ok(false),
+            FenceMethod::Shell(command) => {
+                let spec = shell_spec(command, peer, &self.nameservice, self.ssh_timeout);
+                let code = self.runner.run(&spec).unwrap_or(1);
+                Ok(code == 0)
+            }
+            FenceMethod::Ssh { user, port } => self.ssh_fence(peer, user.as_deref(), *port),
+        }
+    }
+
+    fn ssh_fence(
+        &mut self,
+        peer: &PeerNn,
+        user: Option<&str>,
+        ssh_port: u16,
+    ) -> Result<bool, ZkfcError> {
+        let user = user.unwrap_or(self.ssh_user.as_str());
+        let kill = ssh_spec(
+            user,
+            ssh_port,
+            &self.ssh_keys,
+            &peer.host,
+            &fuser_command(peer.port),
+            self.ssh_timeout,
+        );
+        let code = match self.runner.run(&kill) {
+            Ok(code) => code,
+            Err(_) => return Ok(false),
+        };
+        if code == 0 {
+            tracing::info!(
+                host = %peer.host,
+                port = peer.port,
+                "fuser killed the process on the namenode rpc port"
+            );
+            return Ok(true);
+        }
+        if code != 1 {
+            return Ok(false);
+        }
+        let check = ssh_spec(
+            user,
+            ssh_port,
+            &self.ssh_keys,
+            &peer.host,
+            &port_closed_command(&peer.host, peer.port),
+            self.ssh_timeout,
+        );
+        Ok(self.runner.run(&check).unwrap_or(1) == 0)
+    }
+}
+
+pub fn parse_fencing_methods(spec: &str) -> Result<Vec<FenceMethod>, ZkfcError> {
+    let mut methods = Vec::new();
+    for line in spec.split('\n') {
+        let line = strip_comment(line).trim().trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        methods.push(parse_method(line)?);
+    }
+    if methods.is_empty() {
+        return Err(ZkfcError::msg("dfs.ha.fencing.methods is empty"));
+    }
+    Ok(methods)
+}
+
+fn parse_method(line: &str) -> Result<FenceMethod, ZkfcError> {
+    let (name, arg) = split_method(line)?;
+    let name = match name {
+        "sshfence" | "org.apache.hadoop.ha.SshFenceByTcpPort" => "sshfence",
+        "shell" | "org.apache.hadoop.ha.ShellCommandFencer" => "shell",
+        "powershell" | "org.apache.hadoop.ha.PowerShellFencer" => "powershell",
+        other => {
+            return Err(ZkfcError::msg(format!(
+                "unsupported fencing method {other}"
+            )));
+        }
+    };
+    match name {
+        "sshfence" => {
+            let (user, port) = parse_ssh_arg(arg)?;
+            Ok(FenceMethod::Ssh { user, port })
+        }
+        "shell" => {
+            let command = arg.unwrap_or("").trim();
+            if command.is_empty() {
+                return Err(ZkfcError::msg("shell fencing needs a command"));
+            }
+            let command = command.split(',').next().unwrap_or(command).trim();
+            if command.is_empty() {
+                return Err(ZkfcError::msg("shell fencing needs a command"));
+            }
+            Ok(FenceMethod::Shell(command.to_string()))
+        }
+        "powershell" => Ok(FenceMethod::Unsupported(line.to_string())),
+        _ => Err(ZkfcError::msg(format!("unsupported fencing method {name}"))),
+    }
+}
+
+fn split_method(line: &str) -> Result<(&str, Option<&str>), ZkfcError> {
+    if let Some(open) = line.find('(') {
+        if !line.ends_with(')') || open == 0 {
+            return Err(ZkfcError::msg(format!(
+                "unable to parse fencing method {line}"
+            )));
+        }
+        let name = &line[..open];
+        let arg = &line[open + 1..line.len() - 1];
+        if name.is_empty() || !is_method_name(name) || arg.is_empty() {
+            return Err(ZkfcError::msg(format!(
+                "unable to parse fencing method {line}"
+            )));
+        }
+        Ok((name, Some(arg)))
+    } else if is_method_name(line) {
+        Ok((line, None))
+    } else {
+        Err(ZkfcError::msg(format!(
+            "unable to parse fencing method {line}"
+        )))
+    }
+}
+
+fn is_method_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'$')
+}
+
+fn parse_ssh_arg(arg: Option<&str>) -> Result<(Option<String>, u16), ZkfcError> {
+    let Some(arg) = arg else {
+        return Ok((None, 22));
+    };
+    let (user, port) = match arg.split_once(':') {
+        Some((user, port)) => (user, port),
+        None => (arg, ""),
+    };
+    let user = if user.is_empty() {
+        None
+    } else {
+        Some(user.to_string())
+    };
+    let port = if port.is_empty() {
+        22
+    } else {
+        port.parse::<u16>()
+            .map_err(|_| ZkfcError::msg(format!("ssh fence port {port} is invalid")))?
+    };
+    if port == 0 {
+        return Err(ZkfcError::msg("ssh fence port 0 is invalid"));
+    }
+    Ok((user, port))
+}
+
+fn strip_comment(line: &str) -> &str {
+    match line.find('#') {
+        Some(index) => &line[..index],
+        None => line,
+    }
+}
+
+fn method_name(method: &FenceMethod) -> &'static str {
+    match method {
+        FenceMethod::Ssh { .. } => "sshfence",
+        FenceMethod::Shell(_) => "shell",
+        FenceMethod::Unsupported(_) => "unsupported",
+    }
+}
+
+fn shell_spec(command: &str, peer: &PeerNn, nameservice: &str, timeout: Duration) -> CommandSpec {
+    CommandSpec {
+        program: "bash".to_string(),
+        args: vec!["-e".to_string(), "-c".to_string(), command.to_string()],
+        env: vec![
+            ("target_host".to_string(), peer.host.clone()),
+            ("target_port".to_string(), peer.port.to_string()),
+            (
+                "target_address".to_string(),
+                format!("{}:{}", peer.host, peer.port),
+            ),
+            ("target_nameserviceid".to_string(), nameservice.to_string()),
+            ("target_namenodeid".to_string(), peer.id.clone()),
+        ],
+        timeout,
+    }
+}
+
+pub(crate) fn fuser_command(port: u16) -> String {
+    format!("PATH=$PATH:/sbin:/usr/sbin fuser -v -k -n tcp {port}")
+}
+
+pub(crate) fn port_closed_command(host: &str, port: u16) -> String {
+    format!(
+        "if command -v ss >/dev/null 2>&1; then \
+            if ss -ltn | grep -E '(^|[^0-9]){port}([^0-9]|$)' >/dev/null; then exit 10; fi; \
+         elif command -v nc >/dev/null 2>&1; then \
+            if nc -z {host} {port}; then exit 10; fi; \
+         else exit 11; fi; exit 0"
+    )
+}
+
+impl<R: CommandRunner> crate::elector::Fencer for HadoopFencer<R> {
+    fn fence(&mut self, target: &ActiveNodeInfo) -> Result<(), ZkfcError> {
+        HadoopFencer::fence(self, target)
+    }
+}
+
+fn ssh_spec(
+    user: &str,
+    ssh_port: u16,
+    keys: &[PathBuf],
+    host: &str,
+    remote: &str,
+    timeout: Duration,
+) -> CommandSpec {
+    let mut args = vec![
+        "-n".to_string(),
+        "-T".to_string(),
+        "-p".to_string(),
+        ssh_port.to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=no".to_string(),
+        "-o".to_string(),
+        format!("ConnectTimeout={}", timeout.as_secs().max(1)),
+    ];
+    if !keys.is_empty() {
+        args.push("-o".to_string());
+        args.push("IdentitiesOnly=yes".to_string());
+        for key in keys {
+            args.push("-o".to_string());
+            args.push(format!("IdentityFile={}", key.display()));
+        }
+    }
+    args.push(format!("{user}@{host}"));
+    args.push(remote.to_string());
+    CommandSpec {
+        program: "ssh".to_string(),
+        args,
+        env: Vec::new(),
+        timeout,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Script {
+        codes: Vec<i32>,
+        specs: Vec<CommandSpec>,
+    }
+
+    impl CommandRunner for Script {
+        fn run(&mut self, spec: &CommandSpec) -> io::Result<i32> {
+            self.specs.push(CommandSpec {
+                program: spec.program.clone(),
+                args: spec.args.clone(),
+                env: spec.env.clone(),
+                timeout: spec.timeout,
+            });
+            Ok(self.codes.pop().unwrap_or(1))
+        }
+    }
+
+    fn peer() -> PeerNn {
+        PeerNn {
+            id: "nn2".to_string(),
+            host: "chip002".to_string(),
+            port: 8020,
+        }
+    }
+
+    fn info() -> ActiveNodeInfo {
+        ActiveNodeInfo::try_new("chip-hdfs", "nn2", "chip002", 8020, 8019).unwrap()
+    }
+
+    fn fencer(methods: Vec<FenceMethod>, runner: Script, graceful: bool) -> HadoopFencer<Script> {
+        HadoopFencer {
+            methods,
+            runner,
+            nameservice: "chip-hdfs".to_string(),
+            local_id: "nn1".to_string(),
+            peers: vec![
+                PeerNn {
+                    id: "nn1".to_string(),
+                    host: "chip001".to_string(),
+                    port: 8020,
+                },
+                peer(),
+            ],
+            graceful: Box::new(move |_| graceful),
+            ssh_timeout: Duration::from_secs(30),
+            ssh_user: "hdfs".to_string(),
+            ssh_keys: vec![PathBuf::from("/var/lib/hadoop-hdfs/.ssh/id_rsa")],
+        }
+    }
+
+    #[test]
+    fn parses_sshfence_and_shell_the_way_java_does() {
+        let methods = parse_fencing_methods(
+            "sshfence(hdfs:22)\nshell(/bin/true)\n# comment\n\npowershell(Stop-Service)\n",
+        )
+        .unwrap();
+        assert_eq!(
+            methods[0],
+            FenceMethod::Ssh {
+                user: Some("hdfs".into()),
+                port: 22
+            }
+        );
+        assert_eq!(methods[1], FenceMethod::Shell("/bin/true".into()));
+        assert!(matches!(methods[2], FenceMethod::Unsupported(_)));
+        assert!(parse_fencing_methods("sshfence()").is_err());
+        assert!(parse_fencing_methods("com.example.Custom").is_err());
+    }
+
+    #[test]
+    fn graceful_standby_without_a_kill_is_not_a_fence() {
+        let mut fence = fencer(
+            vec![FenceMethod::Shell("false".into())],
+            Script {
+                codes: vec![1],
+                specs: Vec::new(),
+            },
+            true,
+        );
+        let err = fence.fence(&info()).unwrap_err();
+        assert!(err.to_string().contains("unable to fence"), "{err}");
+    }
+
+    #[test]
+    fn shell_false_is_not_a_fence_and_shell_true_is() {
+        let mut real = HadoopFencer {
+            methods: vec![FenceMethod::Shell("false".into())],
+            runner: ProcessRunner,
+            nameservice: "chip-hdfs".to_string(),
+            local_id: "nn1".to_string(),
+            peers: vec![peer()],
+            graceful: Box::new(|_| false),
+            ssh_timeout: Duration::from_secs(5),
+            ssh_user: "hdfs".to_string(),
+            ssh_keys: Vec::new(),
+        };
+        assert!(real.fence(&info()).is_err());
+        real.methods = vec![FenceMethod::Shell("true".into())];
+        assert!(real.fence(&info()).is_ok());
+    }
+
+    #[test]
+    fn sshfence_succeeds_only_when_the_port_is_dead() {
+        let mut killed = fencer(
+            vec![FenceMethod::Ssh {
+                user: None,
+                port: 22,
+            }],
+            Script {
+                codes: vec![0],
+                specs: Vec::new(),
+            },
+            false,
+        );
+        // Script pops from the end, so the first call gets the last code.
+        killed.runner.codes = vec![0];
+        assert!(killed.fence(&info()).is_ok());
+        let remote = killed.runner.specs[0].args.last().unwrap();
+        assert!(remote.contains("fuser -v -k -n tcp 8020"), "{remote}");
+        assert!(killed.runner.specs[0]
+            .args
+            .iter()
+            .any(|arg| arg == "hdfs@chip002"));
+        assert_eq!(killed.runner.specs.len(), 1);
+
+        let mut still_up = fencer(
+            vec![FenceMethod::Ssh {
+                user: Some("hdfs".into()),
+                port: 22,
+            }],
+            Script {
+                codes: vec![10, 1],
+                specs: Vec::new(),
+            },
+            true,
+        );
+        // pop order: first run gets 1 (fuser indeterminate), second gets 10 (still listening).
+        still_up.runner.codes = vec![10, 1];
+        assert!(still_up.fence(&info()).is_err());
+        let check = still_up.runner.specs[1].args.last().unwrap();
+        assert!(check.contains("exit 10"), "{check}");
+        assert!(check.contains("8020"), "{check}");
+
+        let mut closed = fencer(
+            vec![FenceMethod::Ssh {
+                user: None,
+                port: 22,
+            }],
+            Script {
+                codes: vec![0, 1],
+                specs: Vec::new(),
+            },
+            false,
+        );
+        closed.runner.codes = vec![0, 1];
+        assert!(closed.fence(&info()).is_ok());
+    }
+
+    #[test]
+    fn does_not_ssh_a_host_that_is_not_the_configured_namenode() {
+        let mut fence = fencer(
+            vec![FenceMethod::Shell("true".into())],
+            Script {
+                codes: vec![0],
+                specs: Vec::new(),
+            },
+            false,
+        );
+        let foreign =
+            ActiveNodeInfo::try_new("chip-hdfs", "nn2", "other-host", 8020, 8019).unwrap();
+        assert!(fence.fence(&foreign).is_err());
+        assert!(fence.runner.specs.is_empty());
+        let local = ActiveNodeInfo::try_new("chip-hdfs", "nn1", "chip001", 8020, 8019).unwrap();
+        assert!(fence
+            .fence(&local)
+            .unwrap_err()
+            .to_string()
+            .contains("local"));
+    }
+}
