@@ -105,12 +105,16 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         // Checksum the volume before register. The NameNode's expiry clock
         // starts at registration, and the first heartbeat reuses this scan.
         let blocks = if let Some(replicas) = replicas {
-            let adopted = replicas.adopt_native_pool(&crate::replica::NativeAdoption {
-                handshake_pool: self.registration.block_pool_id.clone(),
-                cluster_id: self.registration.cluster_id.clone(),
-                namespace_id: self.registration.namespace_id,
-                ctime: self.registration.ctime,
-            });
+            let mut known = crate::nn_blocks::namenode_block_index(&self.endpoint.rpc_address);
+            let adopted = replicas.adopt_native_pool(
+                &crate::replica::NativeAdoption {
+                    handshake_pool: self.registration.block_pool_id.clone(),
+                    cluster_id: self.registration.cluster_id.clone(),
+                    namespace_id: self.registration.namespace_id,
+                    ctime: self.registration.ctime,
+                },
+                &mut known,
+            );
             if adopted > 0 {
                 info!(
                     pool = %self.registration.block_pool_id,
@@ -134,6 +138,9 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
+        if let Some(replicas) = replicas {
+            replicas.note_block_report_sent();
+        }
         let block_report_ms =
             u64::try_from(report_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         info!(

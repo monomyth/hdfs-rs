@@ -17,6 +17,7 @@ mod ipc;
 mod java_layout;
 mod messages;
 mod metrics;
+mod nn_blocks;
 mod replica;
 mod rpc;
 mod runtime;

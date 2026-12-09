@@ -131,10 +131,21 @@ fn actor_loop(
                 if let Some(identity) = replicas.storage().java_identity() {
                     actor.expect_java_volume(&identity);
                 }
-                if let Err(err) = actor.startup_reporting(Some(&replicas)) {
-                    warn!(namenode = %addr, %err, "register failed");
-                    thread::sleep(interval);
-                    continue;
+                match actor.startup_reporting(Some(&replicas)) {
+                    Ok(beat) => {
+                        for effect in &beat.effects {
+                            if let CommandEffect::Invalidate { block_ids } = effect {
+                                for id in block_ids {
+                                    replicas.log_fresh_invalidate(*id);
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(namenode = %addr, %err, "register failed");
+                        thread::sleep(interval);
+                        continue;
+                    }
                 }
                 loop {
                     let events = replicas.take(&addr);
