@@ -1,17 +1,22 @@
 //! Standby checkpoint.
 //!
 //! Read committed edits from a quorum of journal directories and write
-//! `fsimage_<txid>` beside any image already in the name directory. This does
-//! not take `in_use.lock`, does not promise an epoch, does not roll a segment,
-//! and does not become active. Java stays the rollback standby.
+//! `fsimage_<txid>` beside any image already in the name directory. Journal
+//! directories are not locked. The name directory's `in_use.lock` is held
+//! while the image is chosen and published, so a Java NameNode or a second
+//! standby cannot interleave a checksum. This does not promise an epoch, roll
+//! a segment, or become active. Java stays the rollback standby.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hdfs_journalnode::{inspect_journal, EditCursor, FrameMeta, JournalTail, LAYOUT_VERSION};
 use hdfs_proto::HdfsError;
+use rustix::fs::{fcntl_lock, FlockOperation};
 
 use crate::edits;
 use crate::fsimage::{self, read_image};
@@ -40,6 +45,7 @@ pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, H
         ));
     }
     let majority = journals.len() / 2 + 1;
+    reject_duplicate_journals(journals)?;
     let mut tails = Vec::new();
     for journal in journals {
         match inspect_journal(journal) {
@@ -62,45 +68,28 @@ pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, H
         )));
     }
     let safe = safe_txid(&voters, majority);
+    let _lock = NameLock::acquire(name_dir)?;
     let current = name_dir.join("current");
-    let existing = newest_image(&current)?;
-    if let Some(image) = &existing {
-        if image.txid > safe {
-            return Err(HdfsError::Protocol(format!(
-                "name directory image {} is ahead of committed txid {safe}",
-                image.txid
-            )));
-        }
-        if image.txid == safe {
-            return Ok(Checkpoint {
-                txid: safe,
-                image: Some(image.path.clone()),
-                wrote: false,
-            });
-        }
+    require_version(&current, &identity)?;
+    let existing = newest_image(&current, identity.namespace_id)?;
+    if existing.txid > safe {
+        return Err(HdfsError::Protocol(format!(
+            "name directory image {} is ahead of committed txid {safe}",
+            existing.txid
+        )));
     }
-    if safe == 0 {
+    if existing.txid == safe {
         return Ok(Checkpoint {
-            txid: 0,
-            image: None,
+            txid: safe,
+            image: Some(existing.path),
             wrote: false,
         });
     }
-    let mut namespace = match &existing {
-        Some(image) => read_image(&image.path)?,
-        None => Namespace::fresh(identity.namespace_id),
-    };
-    if namespace.namespace_id != identity.namespace_id && existing.is_some() {
-        return Err(HdfsError::Protocol(format!(
-            "image namespace {} does not match journal {}",
-            namespace.namespace_id, identity.namespace_id
-        )));
-    }
-    namespace.namespace_id = identity.namespace_id;
+    let mut namespace = existing.namespace;
     let from = namespace.txid;
     apply_edits(&voters, majority, from, safe, &mut namespace)?;
     namespace.txid = safe;
-    let image = publish(&current, &namespace, safe, &identity)?;
+    let image = publish(&current, &namespace, safe)?;
     Ok(Checkpoint {
         txid: safe,
         image: Some(image),
@@ -131,7 +120,6 @@ pub fn local_name_dir(value: &str) -> Result<PathBuf, HdfsError> {
 struct Identity {
     namespace_id: i32,
     cluster_id: String,
-    ctime: i64,
 }
 
 fn same_identity(tails: &[JournalTail]) -> Result<Identity, HdfsError> {
@@ -164,7 +152,6 @@ fn same_identity(tails: &[JournalTail]) -> Result<Identity, HdfsError> {
     Ok(Identity {
         namespace_id: first.namespace_id,
         cluster_id: first.cluster_id.clone(),
-        ctime: first.ctime,
     })
 }
 
@@ -208,16 +195,66 @@ fn apply_edits(
             }
             metas.push(meta);
         }
-        let winner = majority_frame(&metas, majority)?;
-        let body = cursors[winner.index].load_at(metas[winner.index])?;
-        edits::apply(namespace, body.code, &body.body)?;
+        let group = crc_shortlist(&metas, majority)?;
+        apply_matching_body(&mut cursors, &metas, &group, majority, namespace)?;
         expect += 1;
     }
     Ok(())
 }
 
-struct Winner {
-    index: usize,
+fn apply_matching_body(
+    cursors: &mut [EditCursor],
+    metas: &[FrameMeta],
+    group: &[usize],
+    majority: usize,
+    namespace: &mut Namespace,
+) -> Result<(), HdfsError> {
+    for &candidate in group {
+        let frame = cursors[candidate].load_at(metas[candidate])?;
+        let mut agree = 1usize;
+        for &other in group {
+            if other == candidate {
+                continue;
+            }
+            if cursors[other].matches(metas[other], &frame.body)? {
+                agree += 1;
+            }
+        }
+        if agree >= majority {
+            return edits::apply(namespace, frame.code, &frame.body);
+        }
+    }
+    Err(HdfsError::Protocol(
+        "journal quorum does not agree on the edit bytes".into(),
+    ))
+}
+
+fn crc_shortlist(metas: &[FrameMeta], majority: usize) -> Result<Vec<usize>, HdfsError> {
+    let mut best_count = 0usize;
+    let mut best_code = 0u8;
+    let mut best_crc = 0u32;
+    for meta in metas {
+        let count = metas
+            .iter()
+            .filter(|other| other.code == meta.code && other.logical_crc == meta.logical_crc)
+            .count();
+        if count > best_count {
+            best_count = count;
+            best_code = meta.code;
+            best_crc = meta.logical_crc;
+        }
+    }
+    if best_count < majority {
+        return Err(HdfsError::Protocol(
+            "journal quorum does not agree on an edit".into(),
+        ));
+    }
+    Ok(metas
+        .iter()
+        .enumerate()
+        .filter(|(_, meta)| meta.code == best_code && meta.logical_crc == best_crc)
+        .map(|(index, _)| index)
+        .collect())
 }
 
 fn next_after(cursor: &mut EditCursor, from: u64) -> Result<FrameMeta, HdfsError> {
@@ -233,44 +270,20 @@ fn next_after(cursor: &mut EditCursor, from: u64) -> Result<FrameMeta, HdfsError
     }
 }
 
-fn majority_frame(metas: &[FrameMeta], majority: usize) -> Result<Winner, HdfsError> {
-    let mut best: Option<(u8, u32, usize, usize)> = None;
-    for (index, meta) in metas.iter().enumerate() {
-        let count = metas
-            .iter()
-            .filter(|other| other.code == meta.code && other.logical_crc == meta.logical_crc)
-            .count();
-        let replace = match best {
-            Some((_, _, best_count, _)) => count > best_count,
-            None => true,
-        };
-        if replace {
-            best = Some((meta.code, meta.logical_crc, count, index));
-        }
-    }
-    let Some((_, _, count, index)) = best else {
-        return Err(HdfsError::Protocol(
-            "journal quorum produced no edit".into(),
-        ));
-    };
-    if count < majority {
-        return Err(HdfsError::Protocol(
-            "journal quorum does not agree on an edit".into(),
-        ));
-    }
-    Ok(Winner { index })
-}
-
 struct StoredImage {
     txid: u64,
     path: PathBuf,
+    namespace: Namespace,
 }
 
-fn newest_image(current: &Path) -> Result<Option<StoredImage>, HdfsError> {
+fn newest_image(current: &Path, namespace_id: i32) -> Result<StoredImage, HdfsError> {
     if !current.is_dir() {
-        return Ok(None);
+        return Err(HdfsError::Protocol(format!(
+            "{} has no base fsimage",
+            current.display()
+        )));
     }
-    let mut best: Option<StoredImage> = None;
+    let mut best: Option<(u64, PathBuf)> = None;
     for entry in fs::read_dir(current).map_err(|err| HdfsError::Protocol(format!("{err}")))? {
         let entry = entry.map_err(|err| HdfsError::Protocol(format!("{err}")))?;
         let name = entry.file_name();
@@ -280,14 +293,37 @@ fn newest_image(current: &Path) -> Result<Option<StoredImage>, HdfsError> {
         let Some(txid) = image_txid(name) else {
             continue;
         };
-        if best.as_ref().is_some_and(|image| image.txid >= txid) {
+        if best.as_ref().is_some_and(|(have, _)| *have >= txid) {
             continue;
         }
-        let path = entry.path();
-        verify_md5(&path)?;
-        best = Some(StoredImage { txid, path });
+        best = Some((txid, entry.path()));
     }
-    Ok(best)
+    let Some((txid, path)) = best else {
+        return Err(HdfsError::Protocol(format!(
+            "{} has no base fsimage",
+            current.display()
+        )));
+    };
+    verify_md5(&path)?;
+    let namespace = read_image(&path)?;
+    if namespace.txid != txid {
+        return Err(HdfsError::Protocol(format!(
+            "{} is named for txid {txid} but stores {}",
+            path.display(),
+            namespace.txid
+        )));
+    }
+    if namespace.namespace_id != namespace_id {
+        return Err(HdfsError::Protocol(format!(
+            "image namespace {} does not match journal {namespace_id}",
+            namespace.namespace_id
+        )));
+    }
+    Ok(StoredImage {
+        txid,
+        path,
+        namespace,
+    })
 }
 
 fn image_txid(name: &str) -> Option<u64> {
@@ -299,20 +335,21 @@ fn image_txid(name: &str) -> Option<u64> {
 }
 
 fn verify_md5(image: &Path) -> Result<(), HdfsError> {
-    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
-        return Ok(());
-    };
+    let name = image
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| HdfsError::Protocol(format!("{} has no file name", image.display())))?;
     let md5_path = image.with_file_name(format!("{name}.md5"));
     if !md5_path.is_file() {
-        return Ok(());
+        return Err(HdfsError::Protocol(format!(
+            "{} has no Hadoop md5 sidecar",
+            image.display()
+        )));
     }
     let text =
         fs::read_to_string(&md5_path).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
-    let stored = text
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let line = text.lines().next().unwrap_or("");
+    let stored = hadoop_md5_line(line, name)?;
     let actual = hash_file(image)?;
     if stored != actual {
         return Err(HdfsError::Protocol(format!(
@@ -323,48 +360,113 @@ fn verify_md5(image: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
-fn publish(
-    current: &Path,
-    namespace: &Namespace,
-    txid: u64,
-    identity: &Identity,
-) -> Result<PathBuf, HdfsError> {
-    fs::create_dir_all(current).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+/// `MD5FileUtils` accepts `([0-9a-f]{32}) [ \\*](.+)` and the saved line names
+/// the image file. A bare digest is not a sidecar Java will load.
+fn hadoop_md5_line<'a>(line: &'a str, file_name: &str) -> Result<&'a str, HdfsError> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 35
+        || !bytes[..32]
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || bytes[32] != b' '
+        || (bytes[33] != b'*' && bytes[33] != b' ')
+        || &line[34..] != file_name
+    {
+        return Err(HdfsError::Protocol(format!(
+            "md5 sidecar for {file_name} is not in Hadoop's md5sum form"
+        )));
+    }
+    Ok(&line[..32])
+}
+
+fn publish(current: &Path, namespace: &Namespace, txid: u64) -> Result<PathBuf, HdfsError> {
     let name = format!("fsimage_{txid:019}");
     let image = current.join(&name);
-    if image.exists() {
-        return Ok(image);
+    let md5_path = current.join(format!("{name}.md5"));
+    if image.exists() || md5_path.exists() {
+        if image.is_file() && md5_path.is_file() {
+            verify_md5(&image)?;
+            return Ok(image);
+        }
+        return Err(HdfsError::Protocol(format!(
+            "{} already has an incomplete checkpoint pair",
+            image.display()
+        )));
     }
-    ensure_version(current, identity, txid)?;
-    let temp = current.join(format!("{name}.tmp"));
+    let image_tmp = exclusive_temp(current, &name)?;
+    let md5_tmp = exclusive_temp(current, &format!("{name}.md5"))?;
     let mut file = OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(&temp)
+        .open(&image_tmp)
         .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
-    fsimage::write_image(namespace, &mut file)?;
-    file.sync_all()
-        .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
-    drop(file);
-    let digest = hash_file(&temp)?;
-    let md5_name = format!("{name}.md5");
-    let md5_body = format!("{digest} *{name}\n");
-    write_new(
-        &current.join(format!("{md5_name}.tmp")),
-        md5_body.as_bytes(),
-    )?;
-    replace_sidecar(
-        &current.join(format!("{md5_name}.tmp")),
-        &current.join(&md5_name),
-    )?;
-    publish_new(&temp, &image)?;
+    let wrote = (|| {
+        fsimage::write_image(namespace, &mut file)?;
+        file.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("fsimage: {err}")))?;
+        drop(file);
+        let digest = hash_file(&image_tmp)?;
+        let md5_body = format!("{digest} *{name}\n");
+        let mut sidecar = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&md5_tmp)
+            .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+        sidecar
+            .write_all(md5_body.as_bytes())
+            .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+        sidecar
+            .sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+        drop(sidecar);
+        if image.exists() || md5_path.exists() {
+            return Err(HdfsError::Protocol(format!(
+                "{} appeared while the checkpoint was written",
+                image.display()
+            )));
+        }
+        fs::hard_link(&image_tmp, &image).map_err(|err| {
+            HdfsError::Protocol(format!(
+                "linking {} to {}: {err}",
+                image_tmp.display(),
+                image.display()
+            ))
+        })?;
+        if let Err(err) = fs::hard_link(&md5_tmp, &md5_path) {
+            let _ = fs::remove_file(&image);
+            return Err(HdfsError::Protocol(format!(
+                "linking {} to {}: {err}",
+                md5_tmp.display(),
+                md5_path.display()
+            )));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&image_tmp);
+    let _ = fs::remove_file(&md5_tmp);
+    wrote?;
     sync_dir(current)?;
     Ok(image)
 }
 
-fn ensure_version(current: &Path, identity: &Identity, txid: u64) -> Result<(), HdfsError> {
+fn exclusive_temp(dir: &Path, stem: &str) -> Result<PathBuf, HdfsError> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = dir.join(format!(".{stem}.{}.{nanos}.tmp", std::process::id()));
+    if path.exists() {
+        return Err(HdfsError::Protocol(format!(
+            "{} already exists",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn require_version(current: &Path, identity: &Identity) -> Result<(), HdfsError> {
     let path = current.join("VERSION");
     if path.is_file() {
         let text =
@@ -395,28 +497,19 @@ fn ensure_version(current: &Path, identity: &Identity, txid: u64) -> Result<(), 
                 "name directory is namespace {namespace_id} cluster {cluster_id}"
             )));
         }
+        let block_pool = property(&text, "blockpoolID").unwrap_or("");
+        if block_pool.is_empty() {
+            return Err(HdfsError::Protocol(format!(
+                "{} has no blockpoolID",
+                path.display()
+            )));
+        }
         return Ok(());
     }
-    let body = format!(
-        "# hdfs-rs namenode storage\n\
-         layoutVersion={LAYOUT_VERSION}\n\
-         storageType=NAME_NODE\n\
-         namespaceID={}\n\
-         clusterID={}\n\
-         cTime={}\n\
-         blockpoolID=BP-{}-standby-{}\n",
-        identity.namespace_id,
-        identity.cluster_id,
-        identity.ctime,
-        identity.namespace_id,
-        identity.ctime
-    );
-    write_new(&path, body.as_bytes())?;
-    let seen = current.join("seen_txid");
-    if !seen.exists() {
-        write_new(&seen, format!("{txid}\n").as_bytes())?;
-    }
-    Ok(())
+    Err(HdfsError::Protocol(format!(
+        "{} is missing; a checkpoint requires the NameNode VERSION and a base fsimage",
+        path.display()
+    )))
 }
 
 fn property<'a>(text: &'a str, key: &str) -> Option<&'a str> {
@@ -431,42 +524,77 @@ fn property<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
-fn write_new(path: &Path, body: &[u8]) -> Result<(), HdfsError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
-    file.write_all(body)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
-    file.sync_all()
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+fn reject_duplicate_journals(journals: &[PathBuf]) -> Result<(), HdfsError> {
+    let mut seen = HashSet::new();
+    for journal in journals {
+        let Some(key) = journal_identity(journal)? else {
+            continue;
+        };
+        if !seen.insert(key) {
+            return Err(HdfsError::Protocol(format!(
+                "{} is the same journal as another --journal argument",
+                journal.display()
+            )));
+        }
+    }
     Ok(())
 }
 
-fn replace_sidecar(temp: &Path, dest: &Path) -> Result<(), HdfsError> {
-    if dest.exists() {
-        fs::remove_file(dest).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
-    }
-    publish_new(temp, dest)
+fn journal_identity(dir: &Path) -> Result<Option<(u64, u64)>, HdfsError> {
+    let current = if dir.join("current").join("VERSION").is_file() {
+        dir.join("current")
+    } else if dir.join("VERSION").is_file() {
+        dir.to_path_buf()
+    } else {
+        return Ok(None);
+    };
+    let canon = fs::canonicalize(&current)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", current.display())))?;
+    let meta = fs::metadata(&canon).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    Ok(Some((meta.dev(), meta.ino())))
 }
 
-fn publish_new(temp: &Path, dest: &Path) -> Result<(), HdfsError> {
-    if dest.exists() {
-        let _ = fs::remove_file(temp);
-        return Ok(());
+struct NameLock {
+    file: File,
+}
+
+impl Drop for NameLock {
+    fn drop(&mut self) {
+        let _ = self.file.metadata();
     }
-    fs::hard_link(temp, dest).map_err(|err| {
-        HdfsError::Protocol(format!(
-            "linking {} to {}: {err}",
-            temp.display(),
-            dest.display()
-        ))
-    })?;
-    fs::remove_file(temp).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
-    Ok(())
+}
+
+impl NameLock {
+    fn acquire(name_dir: &Path) -> Result<Self, HdfsError> {
+        let path = name_dir.join("in_use.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+        match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Self { file }),
+            Err(err) => {
+                let io = std::io::Error::from(err);
+                if io.kind() == std::io::ErrorKind::WouldBlock
+                    || io.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    Err(HdfsError::Protocol(format!(
+                        "{} is locked by another NameNode",
+                        path.display()
+                    )))
+                } else {
+                    Err(HdfsError::Protocol(format!(
+                        "cannot lock {}: {io}",
+                        path.display()
+                    )))
+                }
+            }
+        }
+    }
 }
 
 fn hash_file(path: &Path) -> Result<String, HdfsError> {
@@ -635,6 +763,39 @@ mod tests {
         (bytes, committed)
     }
 
+    fn seed_base(name: &Path) {
+        let current = name.join("current");
+        fs::create_dir_all(&current).unwrap();
+        let mut namespace = crate::namespace::Namespace::fresh(7);
+        namespace.nodes.get_mut(&ROOT_INODE_ID).unwrap().user = "hadoop".to_string();
+        namespace.nodes.get_mut(&ROOT_INODE_ID).unwrap().group = "hadoop".to_string();
+        let image = current.join("fsimage_0000000000000000000");
+        let mut file = fs::File::create(&image).unwrap();
+        crate::fsimage::write_image(&namespace, &mut file).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let bytes = fs::read(&image).unwrap();
+        let mut hasher = crate::md5::Md5::new();
+        hasher.update(&bytes);
+        let digest = crate::md5::hex(&hasher.finish());
+        fs::write(
+            current.join("fsimage_0000000000000000000.md5"),
+            format!("{digest} *fsimage_0000000000000000000\n"),
+        )
+        .unwrap();
+        fs::write(
+            current.join("VERSION"),
+            "\
+             layoutVersion=-67\n\
+             storageType=NAME_NODE\n\
+             namespaceID=7\n\
+             clusterID=CID-test\n\
+             cTime=9\n\
+             blockpoolID=BP-123-10.0.0.1-1\n",
+        )
+        .unwrap();
+    }
+
     fn three(scratch: &Scratch, extra: [Option<&str>; 3]) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         for (index, extra) in extra.iter().enumerate() {
@@ -654,6 +815,7 @@ mod tests {
         fs::write(name.join("blk_1073741825"), b"block-bytes").ok();
         fs::create_dir_all(&name).unwrap();
         fs::write(name.join("blk_1073741825"), b"block-bytes").unwrap();
+        seed_base(&name);
 
         let written = checkpoint(&journals, &name).unwrap();
         assert!(written.wrote);
@@ -686,12 +848,11 @@ mod tests {
         );
         assert!(!name.join("current").join("in_use.lock").exists());
         let version = fs::read_to_string(name.join("current").join("VERSION")).unwrap();
-        assert!(version.contains("storageType=NAME_NODE"));
-        assert!(version.contains("namespaceID=7"));
-        assert_eq!(
-            fs::read_to_string(name.join("current").join("seen_txid")).unwrap(),
-            "6\n"
-        );
+        assert!(version.contains("blockpoolID=BP-123-10.0.0.1-1"));
+        assert!(!version.contains("standby"));
+        let root = loaded.nodes.get(&ROOT_INODE_ID).unwrap();
+        assert_eq!(root.user, "hadoop");
+        assert_eq!(root.group, "hadoop");
 
         let again = super::checkpoint(&journals, &name).unwrap();
         assert!(!again.wrote);
@@ -703,6 +864,7 @@ mod tests {
         let scratch = Scratch::new("second");
         let journals = three(&scratch, [None, None, None]);
         let name = scratch.0.join("name");
+        seed_base(&name);
         let first = checkpoint(&journals, &name).unwrap();
         let first_bytes = fs::read(first.image.unwrap()).unwrap();
 
@@ -737,6 +899,7 @@ mod tests {
             [Some("/data/a"), Some("/data/b"), Some("/data/c")],
         );
         let name = scratch.0.join("name");
+        seed_base(&name);
         let error = checkpoint(&journals, &name).unwrap_err();
         assert!(error.to_string().contains("does not agree"));
         assert!(!name
@@ -753,6 +916,7 @@ mod tests {
         bytes.extend(frame(49, 1, &[]));
         write_member(&dir, &bytes, 1);
         let name = scratch.0.join("name");
+        seed_base(&name);
         let error = checkpoint(&[dir], &name).unwrap_err();
         assert!(error.to_string().contains("opcode 49"));
         let image = name.join("current").join("fsimage_0000000000000000001");
@@ -770,6 +934,7 @@ mod tests {
         journals.pop();
         journals.push(scratch.0.join("missing"));
         let name = scratch.0.join("name");
+        seed_base(&name);
         let checkpoint = checkpoint(&journals, &name).unwrap();
         assert_eq!(checkpoint.txid, 6);
         assert!(checkpoint.wrote);
@@ -791,7 +956,9 @@ mod tests {
         quorum.journal(Epoch::new(1), 1, 1, &records).unwrap();
         quorum.finalize_segment(Epoch::new(1), 1, 2).unwrap();
         let members: Vec<PathBuf> = dirs.iter().map(|dir| dir.join("ns1")).collect();
-        let checkpoint = checkpoint(&members, &scratch.0.join("name")).unwrap();
+        let name = scratch.0.join("name");
+        seed_base(&name);
+        let checkpoint = checkpoint(&members, &name).unwrap();
         assert_eq!(checkpoint.txid, 2);
         assert!(checkpoint.wrote);
         let loaded = read_image(checkpoint.image.as_ref().unwrap()).unwrap();
@@ -804,5 +971,60 @@ mod tests {
             local_name_dir("file:///var/lib/hadoop/name").unwrap(),
             PathBuf::from("/var/lib/hadoop/name")
         );
+    }
+
+    #[test]
+    fn one_journal_cannot_vote_twice() {
+        let scratch = Scratch::new("dup");
+        let journals = three(&scratch, [None, None, None]);
+        let name = scratch.0.join("name");
+        seed_base(&name);
+        let inputs = vec![
+            journals[0].clone(),
+            journals[0].join("current"),
+            scratch.0.join("missing"),
+        ];
+        let error = checkpoint(&inputs, &name).unwrap_err();
+        assert!(error.to_string().contains("same journal"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_or_bare_md5_is_not_a_checkpoint() {
+        let scratch = Scratch::new("md5");
+        let journals = three(&scratch, [None, None, None]);
+        let name = scratch.0.join("name");
+        seed_base(&name);
+        let sidecar = name.join("current").join("fsimage_0000000000000000000.md5");
+        fs::remove_file(&sidecar).unwrap();
+        let missing = checkpoint(&journals, &name).unwrap_err();
+        assert!(missing.to_string().contains("md5"), "{missing}");
+        fs::write(&sidecar, "d41d8cd98f00b204e9800998ecf8427e\n").unwrap();
+        let bare = checkpoint(&journals, &name).unwrap_err();
+        assert!(bare.to_string().contains("md5sum"), "{bare}");
+    }
+
+    #[test]
+    fn java_close_with_inode_zero_resolves_by_path() {
+        let scratch = Scratch::new("close0");
+        let dir = scratch.0.join("jn");
+        let mut with_dir = header();
+        with_dir.extend(frame(OP_START_LOG_SEGMENT, 1, &[]));
+        with_dir.extend(frame(MKDIR, 2, &mkdir_body(16_386, "/data")));
+        with_dir.extend(frame(ADD, 3, &add_body()));
+        let closed = file_prefix(0, "/data/file", 3);
+        with_dir.extend(frame(CLOSE, 4, &closed.finish()));
+        with_dir.extend(frame(OP_END_LOG_SEGMENT, 5, &[]));
+        write_member(&dir, &with_dir, 5);
+        let name = scratch.0.join("name");
+        seed_base(&name);
+        let written = checkpoint(&[dir], &name).unwrap();
+        let loaded = read_image(&written.image.unwrap()).unwrap();
+        let file = loaded
+            .nodes
+            .values()
+            .find(|node| node.name == "file")
+            .unwrap();
+        assert!(file.client_name.is_none());
+        assert_eq!(file.blocks[0].num_bytes, 5_000_000_000);
     }
 }

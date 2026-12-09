@@ -126,6 +126,22 @@ impl EditCursor {
             logical_crc: frame.logical_crc,
         })
     }
+
+    /// Byte-compare a frame with `body`. CRC equality is not enough: two
+    /// different bodies can share a CRC32. The cursor stays on this frame's
+    /// file and is left just after it.
+    pub fn matches(&mut self, meta: FrameMeta, body: &[u8]) -> Result<bool, HdfsError> {
+        if meta.file_index != self.index {
+            return Err(HdfsError::Protocol(
+                "edit cursor moved past the frame it was asked to compare".into(),
+            ));
+        }
+        let reader = self
+            .reader
+            .as_mut()
+            .ok_or_else(|| HdfsError::Protocol("edit cursor has no open segment".into()))?;
+        reader.matches_body(meta.start, meta.code, meta.txid, body)
+    }
 }
 
 /// Read `dir/current` or `dir` when `dir` is already the `current` directory.

@@ -87,7 +87,7 @@ fn mkdir(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
 
 fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
-    let file = read_add_prefix(&mut cursor)?;
+    let file = read_add_prefix(&mut cursor, false)?;
     cursor.empty_acl()?;
     cursor.empty_xattrs()?;
     let client_name = cursor.utf8()?;
@@ -114,13 +114,20 @@ fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
 
 fn close(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
-    let file = read_add_prefix(&mut cursor)?;
+    // Java's logCloseFile leaves the inode id at 0 and the loader resolves the
+    // file by path.
+    let file = read_add_prefix(&mut cursor, true)?;
     cursor.finish()?;
     namespace.close_file(file)
 }
 
-fn read_add_prefix(cursor: &mut Cursor<'_>) -> Result<NewFile, HdfsError> {
-    let inode_id = wire::positive_long(cursor.u64()?, "inode id")?;
+fn read_add_prefix(cursor: &mut Cursor<'_>, allow_zero_inode: bool) -> Result<NewFile, HdfsError> {
+    let raw_id = cursor.u64()?;
+    let inode_id = if raw_id == 0 && allow_zero_inode {
+        0
+    } else {
+        wire::positive_long(raw_id, "inode id")?
+    };
     let path = cursor.utf8()?;
     let replication = u32::from(cursor.u16()?);
     let mtime = wire::non_negative_long(cursor.u64()?, "mtime")?;
@@ -365,10 +372,10 @@ fn truncate(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let client = cursor.utf8()?;
     let machine = cursor.utf8()?;
     let new_length = wire::non_negative_long(cursor.u64()?, "length")?;
-    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let mtime = wire::non_negative_long(cursor.u64()?, "mtime")?;
     let blocks = cursor.compact_blocks()?;
     cursor.finish()?;
-    let block = match blocks.as_slice() {
+    let recovery = match blocks.as_slice() {
         [] => None,
         [block] => Some(block.clone()),
         _ => {
@@ -377,7 +384,7 @@ fn truncate(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
             ));
         }
     };
-    namespace.truncate(&path, new_length, &client, &machine, block)
+    namespace.truncate(&path, new_length, mtime, &client, &machine, recovery)
 }
 
 fn reassign_lease(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {

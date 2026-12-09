@@ -48,7 +48,7 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
         .map_err(|err| HdfsError::Protocol(format!("fsimage: {err}")))?;
     let mut sections = Vec::new();
     save_name_system(namespace, file, &mut sections)?;
-    save_erasure_coding(file, &mut sections)?;
+    save_erasure_coding(namespace, file, &mut sections)?;
     let strings = StringIds::from_namespace(namespace)?;
     save_inodes(namespace, &strings, file, &mut sections)?;
     save_directories(namespace, file, &mut sections)?;
@@ -139,7 +139,9 @@ pub(crate) fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
             "INODE" => {
                 saw_inodes = true;
             }
-            "ERASURE_CODING" => load_erasure_coding(&mut file, offset, section_len)?,
+            "ERASURE_CODING" => {
+                load_erasure_coding(&mut file, &mut namespace, offset, section_len)?
+            }
             "INODE_DIR" => {}
             "FILES_UNDERCONSTRUCTION" => {}
             "SNAPSHOT" => load_snapshot_header(&mut file, &mut namespace, offset, section_len)?,
@@ -218,12 +220,16 @@ fn save_name_system(
     commit(file, sections, "NS_INFO", start)
 }
 
-fn save_erasure_coding(file: &mut File, sections: &mut Vec<Section>) -> Result<(), HdfsError> {
+fn save_erasure_coding(
+    namespace: &Namespace,
+    file: &mut File,
+    sections: &mut Vec<Section>,
+) -> Result<(), HdfsError> {
     let start = position(file)?;
     write_message(
         file,
         &ErasureCodingSection {
-            policies: Vec::new(),
+            policies: namespace.erasure_policies.clone(),
         },
     )?;
     commit(file, sections, "ERASURE_CODING", start)
@@ -258,7 +264,20 @@ fn save_directories(
             continue;
         }
         let mut children = node.child_ids.clone();
-        children.sort_unstable();
+        // Java binary-searches this list by local name bytes, unsigned.
+        children.sort_by(|left, right| {
+            let left_name = namespace
+                .nodes
+                .get(left)
+                .map(|child| child.name.as_bytes())
+                .unwrap_or(b"");
+            let right_name = namespace
+                .nodes
+                .get(right)
+                .map(|child| child.name.as_bytes())
+                .unwrap_or(b"");
+            left_name.cmp(right_name)
+        });
         write_message(
             file,
             &DirEntry {
@@ -609,18 +628,18 @@ fn load_name_system(
     Ok(())
 }
 
-fn load_erasure_coding(file: &mut File, offset: u64, length: u64) -> Result<(), HdfsError> {
+fn load_erasure_coding(
+    file: &mut File,
+    namespace: &mut Namespace,
+    offset: u64,
+    length: u64,
+) -> Result<(), HdfsError> {
     let mut remaining = length;
     seek(file, offset)?;
     let message = read_message::<ErasureCodingSection>(file, &mut remaining)?;
     expect_consumed(remaining, "ERASURE_CODING")?;
-    if message.policies.is_empty() {
-        Ok(())
-    } else {
-        Err(HdfsError::Protocol(
-            "fsimage has erasure coding policies this standby does not checkpoint".into(),
-        ))
-    }
+    namespace.erasure_policies = message.policies;
+    Ok(())
 }
 
 fn load_snapshot_header(
@@ -742,9 +761,9 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
         })
         .transpose()?
         .unwrap_or_default();
-    let kind = match Type::try_from(inode.r#type).map_err(|_| {
-        HdfsError::Protocol(format!("inode {} has type {}", inode.id, inode.r#type))
-    })? {
+    let kind = match Type::try_from(inode.r#type)
+        .map_err(|_| HdfsError::Protocol(format!("inode {} has type {}", inode.id, inode.r#type)))?
+    {
         Type::Directory => Kind::Directory,
         Type::File => Kind::File,
         Type::Symlink => Kind::Symlink,
@@ -1070,4 +1089,47 @@ fn read_varint(file: &mut File, remaining: &mut u64) -> Result<u64, HdfsError> {
         shift += 7;
     }
     Err(HdfsError::Protocol("fsimage varint is too long".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::namespace::{Namespace, ROOT_INODE_ID};
+    use hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto;
+
+    #[test]
+    fn children_are_stored_in_name_order_and_policies_round_trip() {
+        let mut namespace = Namespace::fresh(7);
+        namespace
+            .mkdir(16_386, "/z", 1, "hadoop", "hadoop", 0o755)
+            .unwrap();
+        namespace
+            .mkdir(16_387, "/a", 1, "hadoop", "hadoop", 0o755)
+            .unwrap();
+        namespace.erasure_policies.push(ErasureCodingPolicyProto {
+            name: Some("RS-6-3-1024k".to_string()),
+            schema: None,
+            cell_size: Some(1_048_576),
+            id: 1,
+            state: Some(1),
+        });
+        let dir = std::env::temp_dir().join(format!("hdfs-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fsimage");
+        let mut file = std::fs::File::create(&path).unwrap();
+        write_image(&namespace, &mut file).unwrap();
+        drop(file);
+        let loaded = read_image(&path).unwrap();
+        let root = loaded.nodes.get(&ROOT_INODE_ID).unwrap();
+        let names: Vec<_> = root
+            .child_ids
+            .iter()
+            .map(|id| loaded.nodes.get(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["a", "z"]);
+        assert_eq!(loaded.erasure_policies.len(), 1);
+        assert_eq!(loaded.erasure_policies[0].id, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

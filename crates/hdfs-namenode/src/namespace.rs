@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto;
 use hdfs_proto::HdfsError;
 
 /// `INodeId.ROOT_INODE_ID` on the Hadoop 3.5.0 tag.
@@ -76,6 +77,9 @@ pub struct Namespace {
     pub(crate) last_inode_id: u64,
     pub(crate) snapshot_counter: u32,
     pub(crate) rolling_upgrade_start: Option<u64>,
+    /// Built-in and persisted erasure-coding policies from the base image.
+    /// Policy-changing edits are still refused.
+    pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
     children: BTreeMap<(u64, String), u64>,
 }
@@ -135,6 +139,7 @@ impl Namespace {
             last_inode_id: ROOT_INODE_ID,
             snapshot_counter: 0,
             rolling_upgrade_start: None,
+            erasure_policies: Vec::new(),
             nodes,
             children: BTreeMap::new(),
         }
@@ -530,33 +535,77 @@ impl Namespace {
         Ok(())
     }
 
+    /// Replay `OP_TRUNCATE` the way `FSDirTruncateOp` does.
+    ///
+    /// A cut on a block boundary drops whole blocks and leaves the file
+    /// closed. A cut through a block keeps that block's id and generation
+    /// stamp, shortens it, and opens a lease. The logged recovery descriptor
+    /// is not installed as the inode block: its stamp is only the recovery
+    /// target, which replicas may not have yet. A new block id is copy-on-truncate
+    /// and is refused so the checkpoint is not published.
     pub(crate) fn truncate(
         &mut self,
         path: &str,
         new_length: u64,
+        mtime: u64,
         client: &str,
         machine: &str,
-        block: Option<BlockMeta>,
+        recovery: Option<BlockMeta>,
     ) -> Result<(), HdfsError> {
-        if let Some(block) = &block {
-            self.note_block(block)?;
-        }
         let id = self.file_id(path)?;
-        let node = self.node_mut(id)?;
+        let blocks = self.node(id)?.blocks.clone();
         let mut kept = Vec::new();
         let mut seen = 0u64;
-        for existing in node.blocks.drain(..) {
-            let next = seen.saturating_add(existing.num_bytes);
+        let mut partial: Option<BlockMeta> = None;
+        for block in blocks {
+            if seen == new_length {
+                break;
+            }
+            let next = seen
+                .checked_add(block.num_bytes)
+                .ok_or_else(|| HdfsError::Protocol(format!("{path} length overflows")))?;
             if next <= new_length {
                 seen = next;
-                kept.push(existing);
-                continue;
-            }
-            if let Some(block) = block.clone() {
                 kept.push(block);
+            } else {
+                partial = Some(block);
+                break;
             }
-            break;
         }
+        if seen < new_length && partial.is_none() {
+            return Err(HdfsError::Protocol(format!(
+                "{path} is shorter than truncate length {new_length}"
+            )));
+        }
+        let node = self.node_mut(id)?;
+        node.mtime = mtime;
+        if partial.is_none() {
+            if recovery.is_some() {
+                return Err(HdfsError::Protocol(format!(
+                    "{path} truncate is on a block boundary but names a recovery block"
+                )));
+            }
+            node.blocks = kept;
+            node.client_name = None;
+            node.client_machine = None;
+            return Ok(());
+        }
+        let Some(recovery) = recovery else {
+            return Err(HdfsError::Protocol(format!(
+                "{path} truncate needs recovery and has no descriptor"
+            )));
+        };
+        let mut old = partial.expect("partial block");
+        if recovery.id != old.id {
+            return Err(HdfsError::Protocol(format!(
+                "{path} copy-on-truncate is not checkpointed"
+            )));
+        }
+        let remain = new_length - seen;
+        old.num_bytes = remain;
+        self.genstamp_v2 = self.genstamp_v2.max(recovery.gen_stamp);
+        kept.push(old);
+        let node = self.node_mut(id)?;
         node.blocks = kept;
         node.client_name = Some(client.to_string());
         node.client_machine = Some(machine.to_string());
@@ -703,9 +752,10 @@ impl Namespace {
         self.detach(id)?;
         let mut stack = vec![id];
         let mut guard = 0usize;
+        let limit = self.nodes.len().saturating_add(1);
         while let Some(current) = stack.pop() {
             guard += 1;
-            if guard > self.nodes.len().saturating_add(1) {
+            if guard > limit {
                 return Err(HdfsError::Protocol("inode tree has a cycle".into()));
             }
             let Some(node) = self.nodes.remove(&current) else {
@@ -825,4 +875,117 @@ pub(crate) fn unpack_permission(value: u64) -> (u32, u32, u16) {
     let group = ((value >> GROUP_SHIFT) & ((1 << SERIAL_BITS) - 1)) as u32;
     let user = ((value >> USER_SHIFT) & ((1 << SERIAL_BITS) - 1)) as u32;
     (user, group, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(id: u64, path: &str, blocks: Vec<BlockMeta>) -> NewFile {
+        NewFile {
+            inode_id: id,
+            path: path.to_string(),
+            replication: 1,
+            mtime: 1,
+            atime: 1,
+            block_size: 128,
+            blocks,
+            user: "hdfs".to_string(),
+            group: "supergroup".to_string(),
+            mode: 0o644,
+            client_name: String::new(),
+            client_machine: String::new(),
+            overwrite: false,
+            storage_policy: 0,
+            under_construction: false,
+        }
+    }
+
+    #[test]
+    fn deleting_a_directory_of_several_files_is_not_a_cycle() {
+        let mut namespace = Namespace::fresh(1);
+        namespace
+            .mkdir(16_386, "/d", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        for (id, name) in [(16_387, "/d/a"), (16_388, "/d/b"), (16_389, "/d/c")] {
+            namespace.add_file(file(id, name, Vec::new())).unwrap();
+        }
+        namespace.delete("/d").unwrap();
+        assert_eq!(namespace.nodes.len(), 1);
+    }
+
+    #[test]
+    fn boundary_truncate_stays_closed_and_mid_block_keeps_the_old_stamp() {
+        let mut namespace = Namespace::fresh(1);
+        namespace
+            .mkdir(16_386, "/d", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        let blocks = vec![
+            BlockMeta {
+                id: 10,
+                num_bytes: 100,
+                gen_stamp: 1001,
+            },
+            BlockMeta {
+                id: 11,
+                num_bytes: 100,
+                gen_stamp: 1002,
+            },
+        ];
+        namespace.add_file(file(16_387, "/d/f", blocks)).unwrap();
+        namespace
+            .truncate("/d/f", 100, 5, "client", "host", None)
+            .unwrap();
+        let closed = namespace
+            .nodes
+            .values()
+            .find(|node| node.name == "f")
+            .unwrap();
+        assert!(closed.client_name.is_none());
+        assert_eq!(closed.blocks.len(), 1);
+        assert_eq!(closed.blocks[0].gen_stamp, 1001);
+
+        let mut again = Namespace::fresh(1);
+        again
+            .mkdir(16_386, "/d", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        again
+            .add_file(file(
+                16_387,
+                "/d/f",
+                vec![
+                    BlockMeta {
+                        id: 10,
+                        num_bytes: 100,
+                        gen_stamp: 1001,
+                    },
+                    BlockMeta {
+                        id: 11,
+                        num_bytes: 100,
+                        gen_stamp: 1002,
+                    },
+                ],
+            ))
+            .unwrap();
+        again
+            .truncate(
+                "/d/f",
+                150,
+                6,
+                "client",
+                "host",
+                Some(BlockMeta {
+                    id: 11,
+                    num_bytes: 50,
+                    gen_stamp: 1003,
+                }),
+            )
+            .unwrap();
+        let open = again.nodes.values().find(|node| node.name == "f").unwrap();
+        assert_eq!(open.client_name.as_deref(), Some("client"));
+        assert_eq!(open.blocks[1].id, 11);
+        assert_eq!(open.blocks[1].num_bytes, 50);
+        assert_eq!(open.blocks[1].gen_stamp, 1002);
+        assert_eq!(again.genstamp_v2, 1003);
+    }
 }

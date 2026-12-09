@@ -551,6 +551,7 @@ dependencies = [
  "hdfs-journalnode",
  "hdfs-proto",
  "prost",
+ "rustix",
  "tokio",
  "tracing",
 ]

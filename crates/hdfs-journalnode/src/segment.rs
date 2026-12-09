@@ -1010,6 +1010,73 @@ impl SegmentReader {
         Ok(())
     }
 
+    /// Compare one frame's body to `body` in 8 KiB pieces. A valid frame with
+    /// different bytes returns false. A bad checksum is an error. The reader
+    /// is left at the end of the frame.
+    pub(crate) fn matches_body(
+        &mut self,
+        start: u64,
+        expect_code: u8,
+        expect_txid: u64,
+        body: &[u8],
+    ) -> Result<bool, HdfsError> {
+        self.seek_to(start)?;
+        let mut code_buf = [0u8; 1];
+        read_exact_some(&mut self.file, &mut code_buf, &self.path)?;
+        let mut len_buf = [0u8; 4];
+        read_exact_some(&mut self.file, &mut len_buf, &self.path)?;
+        let length = i32::from_be_bytes(len_buf);
+        if length < MIN_BODY_LEN {
+            return Err(HdfsError::Protocol(format!(
+                "{} edit op length {length} is below {MIN_BODY_LEN}",
+                self.path.display()
+            )));
+        }
+        let length_us = usize::try_from(length).map_err(|_| {
+            HdfsError::Protocol(format!(
+                "{} edit op length {length} does not fit",
+                self.path.display()
+            ))
+        })?;
+        let mut txid_buf = [0u8; 8];
+        read_exact_some(&mut self.file, &mut txid_buf, &self.path)?;
+        let txid = u64::from_be_bytes(txid_buf);
+        let mut logical = Crc32::new();
+        logical.update(&code_buf);
+        logical.update(&len_buf);
+        logical.update(&txid_buf);
+        let mut left = length_us - 12;
+        let mut offset = 0usize;
+        let mut equal = code_buf[0] == expect_code && txid == expect_txid && left == body.len();
+        let mut buf = [0u8; 8192];
+        while left > 0 {
+            let n = left.min(buf.len());
+            read_exact_some(&mut self.file, &mut buf[..n], &self.path)?;
+            logical.update(&buf[..n]);
+            if equal && buf[..n] != body[offset..offset + n] {
+                equal = false;
+            }
+            offset += n;
+            left -= n;
+        }
+        let mut sum = [0u8; 4];
+        read_exact_some(&mut self.file, &mut sum, &self.path)?;
+        if u32::from_be_bytes(sum) != logical.finish() {
+            return Err(HdfsError::Protocol(format!(
+                "{} edit op checksum does not match",
+                self.path.display()
+            )));
+        }
+        let end = self.position()?;
+        if end > self.valid_end {
+            return Err(HdfsError::Protocol(format!(
+                "{} frame extends past its validated prefix",
+                self.path.display()
+            )));
+        }
+        Ok(equal)
+    }
+
     /// Read the next frame that `scan_segment` accepted. `keep_body` retains
     /// the bytes after the txid. The checksum is checked either way, and the
     /// body is copied in 8 KiB pieces so a large op is still bounded by
