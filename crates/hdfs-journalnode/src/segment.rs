@@ -107,8 +107,26 @@ impl OpenSegment {
             ));
         }
         let name = in_progress_name(start_txid);
-        let mut file = dir.write_new(&name)?;
-        file.write_all(&header_bytes(layout_version))
+        let mut file = if dir.is_file(&name) {
+            let existing = dir.open_rw(&name)?;
+            existing
+                .set_len(0)
+                .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+            existing
+        } else {
+            dir.write_new(&name)?
+        };
+        // `EditLogFileOutputStream.create`: header, then a 1MiB `OP_INVALID`
+        // tail. `abort` leaves that tail; `close` truncates it on finalize.
+        let header = header_bytes(layout_version);
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        preallocate(&mut file, Path::new(&name), header.len() as u64)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        file.write_all(&header)
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        file.seek(SeekFrom::Start(header.len() as u64))
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         file.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
@@ -210,6 +228,10 @@ impl OpenSegment {
             .file
             .stream_position()
             .map_err(|err| io_err(&self.path, &err))?;
+        if let Err(err) = preallocate(&mut self.file, &self.path, records.len() as u64) {
+            self.rollback(start)?;
+            return Err(err);
+        }
         if let Err(err) = self.file.write_all(records) {
             self.rollback(start)?;
             return Err(io_err(&self.path, &err));
@@ -269,7 +291,11 @@ impl OpenSegment {
     }
 
     /// Finalize through the held directory fd: renameat, then fsync that fd.
-    pub(crate) fn finalize_in(self, dir: &JournalDir<'_>, end_txid: u64) -> Result<(), HdfsError> {
+    pub(crate) fn finalize_in(
+        mut self,
+        dir: &JournalDir<'_>,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
         if self.next_txid
             != end_txid.checked_add(1).ok_or_else(|| {
                 HdfsError::InvalidArgument(format!("end txid {end_txid} has no successor"))
@@ -281,6 +307,14 @@ impl OpenSegment {
                 self.next_txid.saturating_sub(1)
             )));
         }
+        let end = self
+            .file
+            .stream_position()
+            .map_err(|err| HdfsError::Protocol(format!("{} segment: {err}", dir.label())))?;
+        // `EditLogFileOutputStream.close` drops the preallocated tail.
+        self.file
+            .set_len(end)
+            .map_err(|err| HdfsError::Protocol(format!("{} segment: {err}", dir.label())))?;
         self.file
             .sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{} segment: {err}", dir.label())))?;
@@ -661,48 +695,58 @@ pub(crate) fn parse_finalized_name(name: &str) -> Option<(u64, u64)> {
 pub(crate) enum SegmentFile {
     Finalized { start: u64, end: u64 },
     InProgress { start: u64 },
-    Moved { start: u64 },
 }
 
+/// `FileJournalManager` `EDITS_REGEX` and `EDITS_INPROGRESS_REGEX`.
+/// Suffixes such as `.trash` do not match.
 pub(crate) fn classify_segment_name(name: &str) -> Option<SegmentFile> {
-    let (base, moved) = strip_moved_aside(name);
-    if let Some((start, end)) = parse_finalized_name(base) {
-        return Some(if moved {
-            SegmentFile::Moved { start }
-        } else {
-            SegmentFile::Finalized { start, end }
-        });
+    if let Some((start, end)) = parse_finalized_name(name) {
+        return Some(SegmentFile::Finalized { start, end });
     }
-    if let Some(start) = parse_in_progress_name(base) {
-        return Some(if moved {
-            SegmentFile::Moved { start }
-        } else {
-            SegmentFile::InProgress { start }
-        });
+    if let Some(start) = parse_in_progress_name(name) {
+        return Some(SegmentFile::InProgress { start });
     }
     None
 }
 
-fn strip_moved_aside(name: &str) -> (&str, bool) {
-    for suffix in [".empty", ".corrupt", ".stale", ".trash"] {
-        if let Some(base) = name.strip_suffix(suffix) {
-            return (base, true);
-        }
-    }
-    if let Some(index) = name.rfind(".empty.") {
-        let rest = &name[index + ".empty.".len()..];
-        if !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()) {
-            return (&name[..index], true);
-        }
-    }
-    (name, false)
-}
-
+/// `FileJournalManager` `edits_(\\d+)` / `edits_inprogress_(\\d+)`.
+/// Any digit count, parsed as a Java `long`. Names this writer creates are
+/// still zero-padded to 19 digits.
 fn parse_fixed_txid(text: &str) -> Option<u64> {
-    if text.len() != 19 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    text.parse().ok()
+    let value = text.parse::<i64>().ok()?;
+    if value < 0 {
+        return None;
+    }
+    Some(value as u64)
+}
+
+/// `EditLogFileOutputStream.MIN_PREALLOCATION_LENGTH`, filled with `OP_INVALID`.
+const PREALLOC_LEN: u64 = 1024 * 1024;
+
+/// Extend the file with 1MiB `0xff` chunks until `incoming` bytes fit after
+/// the current position. The position is unchanged, matching
+/// `EditLogFileOutputStream.preallocate`.
+fn preallocate(file: &mut File, label: &Path, incoming: u64) -> Result<(), HdfsError> {
+    let position = file.stream_position().map_err(|err| io_err(label, &err))?;
+    let mut size = file.metadata().map_err(|err| io_err(label, &err))?.len();
+    let mut need = incoming as i64 - (size as i64 - position as i64);
+    if need <= 0 {
+        return Ok(());
+    }
+    let fill = vec![0xffu8; PREALLOC_LEN as usize];
+    while need > 0 {
+        file.seek(SeekFrom::Start(size))
+            .map_err(|err| io_err(label, &err))?;
+        file.write_all(&fill).map_err(|err| io_err(label, &err))?;
+        need -= PREALLOC_LEN as i64;
+        size += PREALLOC_LEN;
+    }
+    file.seek(SeekFrom::Start(position))
+        .map_err(|err| io_err(label, &err))?;
+    Ok(())
 }
 
 pub(crate) fn header_bytes(layout_version: i32) -> Vec<u8> {
@@ -1416,27 +1460,22 @@ mod tests {
             classify_segment_name("edits_inprogress_0000000000000000201"),
             Some(SegmentFile::InProgress { start: 201 })
         );
-        assert_eq!(
-            classify_segment_name("edits_inprogress_0000000000000000201.empty"),
-            Some(SegmentFile::Moved { start: 201 })
+        assert!(classify_segment_name("edits_inprogress_0000000000000000201.empty").is_none());
+        assert!(classify_segment_name("edits_inprogress_0000000000000000201.corrupt").is_none());
+        assert!(classify_segment_name("edits_inprogress_0000000000000000201.stale").is_none());
+        assert!(
+            classify_segment_name("edits_0000000000000000001-0000000000000000100.trash").is_none()
         );
         assert_eq!(
-            classify_segment_name("edits_inprogress_0000000000000000201.empty.2"),
-            Some(SegmentFile::Moved { start: 201 })
+            classify_segment_name("edits_1-10"),
+            Some(SegmentFile::Finalized { start: 1, end: 10 })
         );
         assert_eq!(
-            classify_segment_name("edits_inprogress_0000000000000000201.corrupt"),
-            Some(SegmentFile::Moved { start: 201 })
-        );
-        assert_eq!(
-            classify_segment_name("edits_inprogress_0000000000000000201.stale"),
-            Some(SegmentFile::Moved { start: 201 })
-        );
-        assert_eq!(
-            classify_segment_name("edits_0000000000000000001-0000000000000000100.trash"),
-            Some(SegmentFile::Moved { start: 1 })
+            classify_segment_name("edits_inprogress_11"),
+            Some(SegmentFile::InProgress { start: 11 })
         );
         assert!(classify_segment_name("VERSION").is_none());
+        assert!(classify_segment_name("edits_1-10.trash").is_none());
         assert!(classify_segment_name("edits_short").is_none());
     }
 

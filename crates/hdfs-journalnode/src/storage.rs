@@ -120,13 +120,9 @@ pub(crate) fn open_storage(
             current.display()
         )));
     } else {
-        dir.mkdir("paxos")?;
+        // Java `JNStorage.format` writes VERSION only. Epoch files appear on
+        // the first promise or writer update. `paxos` appears on recovery.
         write_version_in(&dir, format)?;
-        for name in ["last-promised-epoch", "last-writer-epoch"] {
-            if !dir.exists(name) {
-                store_long_in(&dir, name, 0)?;
-            }
-        }
         dir.sync()?;
         format.clone()
     };
@@ -245,12 +241,26 @@ pub(crate) fn load_committed_in(
     }
 }
 
+pub(crate) fn format_directory(
+    dir: &crate::dirfd::JournalDir<'_>,
+    format: &JournalFormat,
+) -> Result<(), HdfsError> {
+    dir.clear_contents()?;
+    write_version_in(dir, format)?;
+    dir.sync()
+}
+
+/// `BestEffortLongFile.set`. `0` is a stored watermark, not a missing file.
 pub(crate) fn store_committed_in(
     dir: &crate::dirfd::JournalDir<'_>,
     name: &str,
     value: u64,
 ) -> Result<(), HdfsError> {
-    positive_java_long(value, "committed txid")?;
+    if value > i64::MAX as u64 {
+        return Err(HdfsError::InvalidArgument(format!(
+            "committed txid {value} does not fit a Java long"
+        )));
+    }
     let bytes = (value as i64).to_be_bytes();
     dir.write_atomic(name, &bytes)
 }
@@ -366,6 +376,7 @@ fn lock_failure(path: &Path, err: rustix::io::Errno) -> HdfsError {
     }
 }
 
+#[cfg(test)]
 fn lock_storage(root: &Path) -> Result<LockGuard, HdfsError> {
     let dir = rustix::fs::open(root, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
         .map_err(|err| io_err(root, &std::io::Error::from(err)))?;
@@ -483,6 +494,7 @@ fn check_cluster_id(cluster_id: &str) -> Result<(), HdfsError> {
 /// Replace journal files without unlinking `in_use.lock` or anything that is
 /// not a JournalNode file. The lock is taken first, so a Java process that
 /// still holds it keeps the inode.
+#[cfg(test)]
 pub(crate) fn reformat_in_place(root: &Path) -> Result<(), HdfsError> {
     if !root.exists() {
         return Ok(());
@@ -512,6 +524,7 @@ pub(crate) fn reformat_in_place(root: &Path) -> Result<(), HdfsError> {
 }
 
 /// A directory that is not a symlink. `Path::is_dir` follows links.
+#[cfg(test)]
 fn is_real_dir(path: &Path) -> Result<bool, HdfsError> {
     let kind = fs::symlink_metadata(path)
         .map_err(|err| io_err(path, &err))?
@@ -519,6 +532,7 @@ fn is_real_dir(path: &Path) -> Result<bool, HdfsError> {
     Ok(kind.is_dir() && !kind.is_symlink())
 }
 
+#[cfg(test)]
 fn is_real_file(path: &Path) -> Result<bool, HdfsError> {
     let kind = fs::symlink_metadata(path)
         .map_err(|err| io_err(path, &err))?
@@ -526,6 +540,7 @@ fn is_real_file(path: &Path) -> Result<bool, HdfsError> {
     Ok(kind.is_file() && !kind.is_symlink())
 }
 
+#[cfg(test)]
 fn validate_journal_tree(root: &Path) -> Result<(), HdfsError> {
     for entry in fs::read_dir(root).map_err(|err| io_err(root, &err))? {
         let entry = entry.map_err(|err| io_err(root, &err))?;
@@ -581,6 +596,7 @@ fn validate_journal_tree(root: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn validate_paxos(dir: &Path) -> Result<(), HdfsError> {
     for entry in fs::read_dir(dir).map_err(|err| io_err(dir, &err))? {
         let entry = entry.map_err(|err| io_err(dir, &err))?;
@@ -596,6 +612,7 @@ fn validate_paxos(dir: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn is_journal_current_file(name: &str) -> bool {
     matches!(
         name,
@@ -608,6 +625,7 @@ fn is_journal_current_file(name: &str) -> bool {
     ) || is_edit_filename(name)
 }
 
+#[cfg(test)]
 fn is_edit_filename(name: &str) -> bool {
     let base = name
         .strip_suffix(".trash")
@@ -621,6 +639,7 @@ fn is_edit_filename(name: &str) -> bool {
 
 /// Delete only regular files whose names are journal files. Never follow a
 /// directory or a symlink, even when the name is `VERSION` or an edit log.
+#[cfg(test)]
 fn clear_current(current: &Path) -> Result<(), HdfsError> {
     let entries = fs::read_dir(current)
         .map_err(|err| io_err(current, &err))?
@@ -653,6 +672,7 @@ fn clear_current(current: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
+#[cfg(test)]
 fn clear_paxos_files(dir: &Path) -> Result<(), HdfsError> {
     let entries = fs::read_dir(dir)
         .map_err(|err| io_err(dir, &err))?
@@ -854,7 +874,14 @@ mod tests {
 
     #[test]
     fn reformat_of_a_journal_does_not_unlink_the_lock() {
-        let root = std::env::temp_dir().join(format!("hdfs-jn-reformat-ok-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "hdfs-jn-reformat-ok-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
         let _ = fs::remove_dir_all(&root);
         let _journal = crate::Journal::open(
             root.parent().unwrap(),
@@ -864,8 +891,8 @@ mod tests {
         .unwrap();
         drop(_journal);
         let inode = fs::metadata(root.join("in_use.lock")).unwrap().ino();
-        let segment = root.join("current").join("last-promised-epoch");
-        assert!(segment.is_file());
+        let version = root.join("current").join("VERSION");
+        assert!(version.is_file());
         reformat_in_place(&root).unwrap();
         assert!(!root.join("current").exists());
         assert_eq!(fs::metadata(root.join("in_use.lock")).unwrap().ino(), inode);

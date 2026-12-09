@@ -271,15 +271,9 @@ impl Node {
                 if !force {
                     return Err(RpcError::Io(format!("journal {id} is already formatted")));
                 }
-                drop(live);
-                let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-                if !release_idle_live(&mut map, id)? {
-                    return Err(RpcError::Io(format!("journal {id} is in use")));
-                }
-                let root = self.edits_root(name_service);
-                storage::reformat_in_place(&root.join(id)).map_err(map_err)?;
-                let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
-                remember_journal(&mut map, journal);
+                let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
+                guard.journal.force_format(&spec).map_err(map_err)?;
+                guard.ipc_serial = None;
                 Ok(encoded(&qj::FormatResponseProto {}))
             }
             Err(RpcError::NotFormatted(_)) => {
@@ -439,12 +433,10 @@ impl Node {
                 .journal
                 .with_current(|dir| list_logs(dir, since, in_progress_ok))
                 .map_err(map_err)?;
-            // `Journal.getCommittedTxnId`: a missing tracker is `INVALID_TXID`.
-            let committed = live.journal.committed_txid();
-            let committed_txn_id = if committed == 0 {
-                INVALID_TXID
-            } else {
-                committed
+            // `Journal.getEditLogManifest` / `BestEffortLongFile.get`.
+            let committed_txn_id = match live.journal.stored_committed() {
+                None => INVALID_TXID,
+                Some(value) => value,
             };
             Ok(encoded(&qj::GetEditLogManifestResponseProto {
                 manifest: RemoteEditLogManifestProto {
@@ -837,34 +829,6 @@ fn cached_live(
     fallback
 }
 
-fn release_idle_live(
-    map: &mut HashMap<JournalId, Arc<Mutex<Live>>>,
-    id: &str,
-) -> Result<bool, RpcError> {
-    let Some(live) = map.values().find_map(|live| {
-        let guard = live.lock().unwrap_or_else(|err| err.into_inner());
-        (guard.journal.state().journal_id == id).then(|| Arc::clone(live))
-    }) else {
-        return Ok(true);
-    };
-    let holders = map
-        .values()
-        .filter(|entry| Arc::ptr_eq(entry, &live))
-        .count();
-    // `live` is the Arc cloned above. It is not another caller.
-    if Arc::strong_count(&live) > holders + 1 {
-        return Ok(false);
-    }
-    let guard = live.lock().unwrap_or_else(|err| err.into_inner());
-    let directory_id = guard.journal.directory_id();
-    let current_id = guard.journal.current_id();
-    drop(guard);
-    map.remove(&directory_id);
-    map.remove(&current_id);
-    drop(live);
-    Ok(true)
-}
-
 /// Take the journal lock for every formatted journal before a listener exists.
 pub(crate) fn claim_formatted_journals(edits: &Path) -> Result<Vec<Arc<Journal>>, HdfsError> {
     let mut claimed = Vec::new();
@@ -1071,11 +1035,25 @@ fn list_logs(
                     is_in_progress: Some(true),
                 });
             }
-            Some(segment::SegmentFile::InProgress { .. } | segment::SegmentFile::Moved { .. })
-            | None => {}
+            Some(segment::SegmentFile::InProgress { .. }) | None => {}
         }
     }
     logs.sort_by_key(|log| log.start_tx_id);
+    // `Journal.getEditLogManifest`: the first in-progress log is removed and
+    // appended with `endTxId = highestWrittenTxId`. A second in-progress file
+    // then overlaps that range, and `checkState` throws IllegalStateException.
+    if in_progress_ok {
+        if let Some(index) = logs.iter().position(|log| log.is_in_progress == Some(true)) {
+            let start = logs[index].start_tx_id;
+            let highest = logs.iter().map(|log| log.end_tx_id).max().unwrap_or(0);
+            logs.remove(index);
+            logs.push(RemoteEditLogProto {
+                start_tx_id: start,
+                end_tx_id: highest,
+                is_in_progress: Some(true),
+            });
+        }
+    }
     check_manifest(&logs)?;
     Ok(logs)
 }
@@ -1316,6 +1294,8 @@ fn map_err(err: HdfsError) -> RpcError {
             let message = other.to_string();
             if message.contains("out of sync") || message.contains("different bytes") {
                 RpcError::OutOfSync(message)
+            } else if message.contains("Invalid log manifest") {
+                RpcError::IllegalState(message)
             } else if message.contains("not formatted") {
                 RpcError::NotFormatted(message)
             } else {
@@ -1677,7 +1657,7 @@ mod tests {
                 name_service_id: None,
             })
             .unwrap_err();
-        let RpcError::Io(message) = err else {
+        let RpcError::IllegalState(message) = err else {
             panic!("expected an overlap, got {err:?}");
         };
         assert!(message.contains("overlaps"), "{message}");
@@ -1784,13 +1764,20 @@ mod tests {
                 .logs
         };
         assert!(manifest(false).is_empty());
-        assert_eq!(
-            manifest(true)
-                .iter()
-                .map(|log| (log.start_tx_id, log.end_tx_id, log.is_in_progress))
-                .collect::<Vec<_>>(),
-            vec![(1, 10, Some(true)), (11, 11, Some(true))]
-        );
+        // Java rewrites the first in-progress end to the highest written txid
+        // and appends it, so the two open segments overlap and checkState throws.
+        let err = node
+            .manifest(&qj::GetEditLogManifestRequestProto {
+                jid: jid.clone(),
+                since_tx_id: 1,
+                in_progress_ok: Some(true),
+                name_service_id: None,
+            })
+            .unwrap_err();
+        let RpcError::IllegalState(message) = err else {
+            panic!("expected an overlap, got {err:?}");
+        };
+        assert!(message.contains("overlaps"), "{message}");
         let _ = fs::remove_dir_all(&edits);
     }
 
@@ -1830,6 +1817,119 @@ mod tests {
         })
         .unwrap();
         assert!(edits.join("ns1").join("current").join("VERSION").is_file());
+        let _ = fs::remove_dir_all(&edits);
+    }
+
+    #[test]
+    fn force_format_clears_the_journal_that_was_resolved() {
+        let root = scratch("force-ns");
+        let global = root.join("global");
+        let specific = root.join("ns1");
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(&specific).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("ns1".into(), specific.clone());
+        let node = Node::new(global.clone(), map, "127.0.0.1:9".parse().unwrap());
+        let jid = qj::JournalIdProto {
+            identifier: "j".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: Some("ns1".into()),
+            force: None,
+        })
+        .unwrap();
+        let current = specific.join("j").join("current");
+        fs::write(current.join(segment::in_progress_name(1)), b"edits-stay").unwrap();
+        let journal_root = specific.join("j");
+        let aside = specific.join("j.aside");
+        fs::rename(&journal_root, &aside).unwrap();
+        fs::create_dir_all(journal_root.join("current")).unwrap();
+        fs::write(journal_root.join("current").join("MARKER"), b"replacement").unwrap();
+        node.format_journal(&qj::FormatRequestProto {
+            jid,
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: Some(true),
+        })
+        .unwrap();
+        let cleared = aside.join("current");
+        assert!(cleared.join("VERSION").is_file());
+        assert!(!cleared.join(segment::in_progress_name(1)).exists());
+        assert_eq!(
+            fs::read(journal_root.join("current").join("MARKER")).unwrap(),
+            b"replacement"
+        );
+        assert!(!global.join("j").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stored_zero_commit_is_not_invalid() {
+        let edits = scratch("commit-zero");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        let manifest = || {
+            let response = node
+                .manifest(&qj::GetEditLogManifestRequestProto {
+                    jid: jid.clone(),
+                    since_tx_id: 1,
+                    in_progress_ok: Some(false),
+                    name_service_id: None,
+                })
+                .unwrap();
+            qj::GetEditLogManifestResponseProto::decode(response.as_slice())
+                .unwrap()
+                .manifest
+                .committed_txn_id
+        };
+        assert_eq!(manifest(), Some(INVALID_TXID));
+        node.discard(&qj::DiscardSegmentsRequestProto {
+            jid: jid.clone(),
+            start_tx_id: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        assert_eq!(manifest(), Some(0));
+        assert!(edits
+            .join("ns1")
+            .join("current")
+            .join("committed-txid")
+            .is_file());
+        fs::write(
+            edits.join("ns1").join("current").join("edits_1-10"),
+            b"unpadded",
+        )
+        .unwrap();
+        let response = node
+            .manifest(&qj::GetEditLogManifestRequestProto {
+                jid,
+                since_tx_id: 1,
+                in_progress_ok: Some(false),
+                name_service_id: None,
+            })
+            .unwrap();
+        let logs = qj::GetEditLogManifestResponseProto::decode(response.as_slice())
+            .unwrap()
+            .manifest
+            .logs;
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].start_tx_id, 1);
+        assert_eq!(logs[0].end_tx_id, 10);
         let _ = fs::remove_dir_all(&edits);
     }
 

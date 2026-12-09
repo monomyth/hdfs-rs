@@ -122,6 +122,65 @@ impl<'a> JournalDir<'a> {
             .map_err(|err| self.err(&std::io::Error::from(err)))
     }
 
+    pub(crate) fn unlink_dir(&self, name: &str) -> Result<(), HdfsError> {
+        unlinkat(self.file, name, AtFlags::REMOVEDIR)
+            .map_err(|err| self.err(&std::io::Error::from(err)))
+    }
+
+    /// `StorageDirectory.clearDirectory`: delete every child through this fd.
+    /// The directory itself stays. Listings use a fresh descriptor.
+    pub(crate) fn clear_contents(&self) -> Result<(), HdfsError> {
+        let names = self.entry_names()?;
+        for name in names {
+            self.remove_child(&name)?;
+        }
+        self.sync()
+    }
+
+    fn remove_child(&self, name: &str) -> Result<(), HdfsError> {
+        let stat = match self.stat(name) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(err) => return Err(self.err(&std::io::Error::from(err))),
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind.is_symlink() || !kind.is_dir() {
+            return self.unlink(name);
+        }
+        let sub = self.open_dir(name)?;
+        let child = JournalDir::new(&sub, name);
+        child.clear_contents()?;
+        self.unlink_dir(name)
+    }
+
+    fn entry_names(&self) -> Result<Vec<String>, HdfsError> {
+        let listing = openat(
+            self.file,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        .map_err(|err| self.err(&std::io::Error::from(err)))?;
+        let mut dir =
+            Dir::read_from(listing).map_err(|err| self.err(&std::io::Error::from(err)))?;
+        let mut names = Vec::new();
+        loop {
+            match dir.read() {
+                None => break,
+                Some(Err(err)) => return Err(self.err(&std::io::Error::from(err))),
+                Some(Ok(entry)) => {
+                    let name = entry.file_name().to_string_lossy();
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    names.push(name.into_owned());
+                }
+            }
+        }
+        Ok(names)
+    }
+
     pub(crate) fn open_dir(&self, name: &str) -> Result<File, HdfsError> {
         self.open(
             name,

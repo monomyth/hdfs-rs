@@ -320,6 +320,12 @@ impl Journal {
         self.lock().committed_txid()
     }
 
+    /// `BestEffortLongFile.get`. `None` is a missing file (`INVALID_TXID`).
+    /// `Some(0)` is a stored zero, which `discardSegments(1)` writes.
+    pub fn stored_committed(&self) -> Option<u64> {
+        self.lock().committed
+    }
+
     pub fn is_out_of_sync(&self) -> bool {
         self.lock().is_out_of_sync()
     }
@@ -475,6 +481,10 @@ impl Journal {
 
     pub(crate) fn reset_committed(&self, txid: u64) -> Result<(), HdfsError> {
         self.lock().reset_committed(txid)
+    }
+
+    pub(crate) fn force_format(&self, format: &JournalFormat) -> Result<(), HdfsError> {
+        self.lock().force_format(format)
     }
 
     pub(crate) fn already_finalized(
@@ -707,7 +717,7 @@ impl JournalCore {
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
-        self.open_segment(epoch, txid, self.format.layout_version, false)
+        self.open_segment(epoch, txid, self.format.layout_version, false, false)
     }
 
     /// QJournal `startLogSegment`. A later non-overlapping txid is allowed so a
@@ -724,19 +734,22 @@ impl JournalCore {
                 "layout {layout} is not a length-prefixed edit log"
             )));
         }
+        // `Journal.startLogSegment` aborts the open stream and leaves that
+        // file's name in place. It does not rename it to `.stale`.
+        self.segment.take();
         let name = segment::in_progress_name(txid);
         if self.dir().is_file(&name) {
             let mut file = self.dir().open_ro(&name)?;
             let scan = segment::scan_file(&mut file, true)?;
-            // `Journal.startLogSegment` refuses an in-progress file at this
-            // txid that already holds more than its start transaction.
+            // Refuses an in-progress file at this txid that already holds
+            // more than its start transaction.
             if scan.last_txid.is_some_and(|end| end != txid) {
                 return Err(HdfsError::Protocol(format!(
                     "log file {name} seems to contain valid transactions"
                 )));
             }
         }
-        self.open_segment(epoch, txid, layout, true)
+        self.open_segment(epoch, txid, layout, true, true)
     }
 
     fn open_segment(
@@ -745,6 +758,7 @@ impl JournalCore {
         txid: u64,
         layout: i32,
         allow_gap: bool,
+        fresh: bool,
     ) -> Result<(), HdfsError> {
         self.wait_stall();
         self.promise_matches_disk()?;
@@ -756,18 +770,20 @@ impl JournalCore {
             storage::store_long_in(&self.dir(), "last-writer-epoch", epoch.get())?;
             self.last_writer = epoch.get();
         }
-        if let Some(segment) = &self.segment {
-            if segment.start_txid() == txid {
-                return Ok(());
+        if !fresh {
+            if let Some(segment) = &self.segment {
+                if segment.start_txid() == txid {
+                    return Ok(());
+                }
+                return Err(HdfsError::InvalidArgument(format!(
+                    "journal is writing segment {}, not {txid}",
+                    segment.start_txid()
+                )));
             }
-            return Err(HdfsError::InvalidArgument(format!(
-                "journal is writing segment {}, not {txid}",
-                segment.start_txid()
-            )));
         }
         ensure_no_overlap(&self.dir(), txid, allow_gap)?;
         let name = segment::in_progress_name(txid);
-        let segment = if self.dir().is_file(&name) {
+        let segment = if !fresh && self.dir().is_file(&name) {
             let segment = OpenSegment::resume_in(&self.dir(), txid, layout)?;
             self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
             segment
@@ -881,14 +897,25 @@ impl JournalCore {
             return Ok(());
         }
         let in_progress = segment::in_progress_name(start_txid);
+        // A segment this process is not writing is renamed in place.
+        // `EditLogFileOutputStream.close` truncates padding only for the
+        // stream that was just writing. After a restart that stream is gone,
+        // and the preallocated tail stays in the finalized file.
         if self.segment.is_none() && self.dir().is_file(&in_progress) {
-            let mut file = self.dir().open_rw(&in_progress)?;
+            let mut file = self.dir().open_ro(&in_progress)?;
             let scan = segment::scan_file(&mut file, true)?;
-            self.segment = Some(OpenSegment::resume_in(
-                &self.dir(),
-                start_txid,
-                scan.layout,
-            )?);
+            drop(file);
+            if scan.last_txid != Some(end_txid) {
+                return Err(HdfsError::Protocol(format!(
+                    "in-progress segment {start_txid} contains txid {:?}, not {end_txid}",
+                    scan.last_txid
+                )));
+            }
+            let finalized = segment::finalized_name(start_txid, end_txid);
+            self.dir().rename(&in_progress, &finalized)?;
+            self.dir().sync()?;
+            self.highest = self.highest.max(end_txid);
+            return Ok(());
         }
         let Some(segment) = self.segment.as_ref() else {
             return Err(HdfsError::InvalidArgument(
@@ -959,17 +986,26 @@ impl JournalCore {
         Ok(())
     }
 
-    /// `discardSegments` resets the watermark, including back to "none".
+    /// `Journal.discardSegments` sets the tracker to `startTxId - 1`, including 0.
     pub(crate) fn reset_committed(&mut self, txid: u64) -> Result<(), HdfsError> {
-        if txid == 0 {
-            if self.dir().exists("committed-txid") {
-                self.dir().unlink("committed-txid")?;
-            }
-            self.committed = None;
-            return Ok(());
-        }
         storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
         self.committed = Some(txid);
+        Ok(())
+    }
+
+    /// `Journal.format(force)` / `StorageDirectory.clearDirectory` on the held
+    /// `current` fd. The directory inode does not change.
+    pub(crate) fn force_format(&mut self, format: &JournalFormat) -> Result<(), HdfsError> {
+        self.segment = None;
+        storage::format_directory(&self.dir(), format)?;
+        self.format = format.clone();
+        self.last_promised = 0;
+        self.last_writer = 0;
+        self.committed = None;
+        self.highest = 0;
+        self.accepting = true;
+        self.out_of_sync = false;
+        self.admitted_epoch = None;
         Ok(())
     }
 
