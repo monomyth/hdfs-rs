@@ -15,7 +15,7 @@ mod rpc;
 
 use hdfs_proto::{FileStatus, INodeKind};
 
-pub use admin::{admin_text, AdminAction, SafeMode};
+pub use admin::{admin_text, roll_edits_targets, AdminAction, RollTarget, SafeMode};
 pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
     cat, format_entry, get, list_status, mkdir, put, read_locations, remove, Entry, Listing,
@@ -129,6 +129,7 @@ mod tests {
             direct: None,
             peers: &mut [Peer {
                 id: "nn1".into(),
+                nameservice: String::new(),
                 rpc: &mut seq,
             }],
         };
@@ -144,6 +145,247 @@ mod tests {
     }
 
     #[test]
+    fn roll_edits_calls_the_active_roll_rpc_and_prints_the_txid() {
+        let mut standby = Seq::new(|_, _| {
+            Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.StandbyException".into(),
+                message: "standby".into(),
+            })
+        });
+        let mut active = Seq::new(|method, request| {
+            assert_eq!(method, "rollEdits");
+            let _request =
+                hdfs_proto::vendor::hadoop::hdfs::RollEditsRequestProto::decode(request).unwrap();
+            Ok(hdfs_proto::vendor::hadoop::hdfs::RollEditsResponseProto {
+                new_segment_tx_id: 9001,
+            }
+            .encode_to_vec())
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "chip-hdfs",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: String::new(),
+                    rpc: &mut standby,
+                },
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: String::new(),
+                    rpc: &mut active,
+                },
+            ],
+        };
+        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        assert_eq!(
+            text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
+        );
+        assert_eq!(standby.calls, vec!["rollEdits".to_string()]);
+        assert_eq!(active.calls, vec!["rollEdits".to_string()]);
+    }
+
+    #[test]
+    fn roll_edits_rolls_only_the_named_nameservice() {
+        let extra = two_nameservices();
+        let targets = roll_edits_targets("hdfs://green", "", &extra).unwrap();
+        assert!(targets.iter().all(|target| target.nameservice == "green"));
+        assert_eq!(
+            targets
+                .iter()
+                .map(|target| target.address.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10.0.0.2:8020", "10.0.0.3:8020"]
+        );
+        let targets = roll_edits_targets("hdfs://green/user", "", &extra).unwrap();
+        assert_eq!(targets[0].address, "10.0.0.2:8020");
+
+        let mut blue = Seq::new(|_, _| Ok(roll_response(111)));
+        let mut green_standby = Seq::new(|_, _| {
+            Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.StandbyException".into(),
+                message: "standby".into(),
+            })
+        });
+        let mut green_active = Seq::new(|method, _| {
+            assert_eq!(method, "rollEdits");
+            Ok(roll_response(9001))
+        });
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "green",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "blue".into(),
+                    rpc: &mut blue,
+                },
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "green".into(),
+                    rpc: &mut green_standby,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "green".into(),
+                    rpc: &mut green_active,
+                },
+            ],
+        };
+        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        assert_eq!(
+            text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
+        );
+        assert!(blue.calls.is_empty());
+        assert_eq!(green_standby.calls, vec!["rollEdits".to_string()]);
+        assert_eq!(green_active.calls, vec!["rollEdits".to_string()]);
+    }
+
+    #[test]
+    fn roll_edits_refuses_when_no_nameservice_is_named() {
+        let extra = two_nameservices();
+        for fs in ["file:///", "hdfs://other", "hdfs://green:8020"] {
+            let err = roll_edits_targets(fs, "", &extra).unwrap_err();
+            assert!(
+                err.to_string().contains("more than one nameservice"),
+                "{fs} {err}"
+            );
+        }
+        let mut one = extra;
+        one.insert("dfs.nameservices".into(), "green".into());
+        let targets = roll_edits_targets("file:///", "", &one).unwrap();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.iter().all(|target| target.nameservice == "green"));
+    }
+
+    #[test]
+    fn roll_edits_uses_a_host_in_fs_default_fs_when_no_nameservice_is_configured() {
+        let targets =
+            roll_edits_targets("hdfs://nn:9000", "", &std::collections::BTreeMap::new()).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].address, "nn:9000");
+        assert!(targets[0].nameservice.is_empty());
+    }
+
+    #[test]
+    fn roll_edits_fails_over_a_restarting_peer_and_rejects_a_missing_txid() {
+        let mut restarting = Seq::new(|_, _| {
+            Err(hdfs_proto::HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.RetriableException".into(),
+                message: "Namenode is in startup mode".into(),
+            })
+        });
+        let mut active = Seq::new(|_, _| Ok(roll_response(9001)));
+        let client = "hdfs-rs";
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "green",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "green".into(),
+                    rpc: &mut restarting,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "green".into(),
+                    rpc: &mut active,
+                },
+            ],
+        };
+        let text = admin_text(&mut names, AdminAction::RollEdits).unwrap();
+        assert_eq!(
+            text,
+            "Successfully rolled edit logs.\nNew segment starts at txid 9001\n"
+        );
+        assert_eq!(restarting.calls, vec!["rollEdits".to_string()]);
+        assert_eq!(active.calls, vec!["rollEdits".to_string()]);
+
+        let mut lost =
+            Seq::new(|_, _| Err(hdfs_proto::HdfsError::Protocol("connection reset".into())));
+        let mut other = Seq::new(|_, _| Ok(roll_response(42)));
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "green",
+            open_authority: None,
+            direct: None,
+            peers: &mut [
+                Peer {
+                    id: "nn1".into(),
+                    nameservice: "green".into(),
+                    rpc: &mut lost,
+                },
+                Peer {
+                    id: "nn2".into(),
+                    nameservice: "green".into(),
+                    rpc: &mut other,
+                },
+            ],
+        };
+        let err = admin_text(&mut names, AdminAction::RollEdits).unwrap_err();
+        assert!(err.to_string().contains("connection reset"), "{err}");
+        assert!(other.calls.is_empty());
+
+        let mut empty = Seq::new(|_, _| Ok(Vec::new()));
+        let mut names = Names {
+            client_name: client,
+            user: "hdfs",
+            nameservice: "green",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn1".into(),
+                nameservice: "green".into(),
+                rpc: &mut empty,
+            }],
+        };
+        let err = admin_text(&mut names, AdminAction::RollEdits).unwrap_err();
+        assert!(err.to_string().contains("segment txid"), "{err}");
+        assert!(!err.to_string().contains("txid 0"), "{err}");
+    }
+
+    fn roll_response(txid: u64) -> Vec<u8> {
+        hdfs_proto::vendor::hadoop::hdfs::RollEditsResponseProto {
+            new_segment_tx_id: txid,
+        }
+        .encode_to_vec()
+    }
+
+    fn two_nameservices() -> std::collections::BTreeMap<String, String> {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("dfs.nameservices".into(), "blue,green".into());
+        extra.insert("dfs.ha.namenodes.blue".into(), "nn1".into());
+        extra.insert(
+            "dfs.namenode.rpc-address.blue.nn1".into(),
+            "10.0.0.1:8020".into(),
+        );
+        extra.insert("dfs.ha.namenodes.green".into(), "nn1,nn2".into());
+        extra.insert(
+            "dfs.namenode.rpc-address.green.nn1".into(),
+            "10.0.0.2:8020".into(),
+        );
+        extra.insert(
+            "dfs.namenode.rpc-address.green.nn2".into(),
+            "10.0.0.3:8020".into(),
+        );
+        extra
+    }
+
+    #[test]
     fn fsck_status_follows_missing_and_corrupt_counts() {
         let mut healthy = stats_peer(0, 3, 0);
         let mut names = Names {
@@ -154,6 +396,7 @@ mod tests {
             direct: None,
             peers: &mut [Peer {
                 id: "nn1".into(),
+                nameservice: String::new(),
                 rpc: &mut healthy,
             }],
         };
@@ -183,6 +426,7 @@ mod tests {
             direct: None,
             peers: &mut [Peer {
                 id: "nn1".into(),
+                nameservice: String::new(),
                 rpc: &mut corrupt,
             }],
         };
@@ -263,10 +507,12 @@ mod tests {
             &mut [
                 Peer {
                     id: "nn1".into(),
+                    nameservice: String::new(),
                     rpc: &mut nn1,
                 },
                 Peer {
                     id: "nn2".into(),
+                    nameservice: String::new(),
                     rpc: &mut nn2,
                 },
             ],
@@ -278,6 +524,7 @@ mod tests {
         let one = ha_text(
             &mut [Peer {
                 id: "nn2".into(),
+                nameservice: String::new(),
                 rpc: &mut nn2,
             }],
             &HaAction::ServiceState {
@@ -313,10 +560,12 @@ mod tests {
                 peers: &mut [
                     Peer {
                         id: "nn2".into(),
+                        nameservice: String::new(),
                         rpc: &mut standby,
                     },
                     Peer {
                         id: "nn1".into(),
+                        nameservice: String::new(),
                         rpc: &mut active,
                     },
                 ],

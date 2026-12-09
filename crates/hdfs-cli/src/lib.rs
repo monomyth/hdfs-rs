@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use connect::{connect_peers, TcpBlocks};
 use hdfs_client::{
-    admin_text, fsck_text, ha_text, AuthorityDial, Names, Rpc, CLIENT_PROTOCOL,
-    CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION,
+    admin_text, fsck_text, ha_text, roll_edits_targets, AdminAction, AuthorityDial, Names, Rpc,
+    CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION,
 };
 use hdfs_config::{
     current_user_name, init_tracing, load_from_flags, report_warnings, to_json_pretty, ConfigFlags,
@@ -51,7 +51,7 @@ enum Command {
     Datanode(ServerArgs),
     /// Initialize a JournalNode and return. Does not accept journal writes.
     Journalnode(ServerArgs),
-    /// Administrator commands: -report, -safemode.
+    /// Administrator commands: -report, -safemode, -rollEdits.
     Dfsadmin {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
@@ -146,7 +146,10 @@ pub fn run() -> Result<(), CliError> {
         Command::Journalnode(args) => run_journalnode(&args),
         Command::Dfsadmin { args } => {
             let action = dfsadmin::parse_dfsadmin(&args).map_err(CliError::Usage)?;
-            let (nameservice, endpoints) = client_config()?;
+            let (nameservice, endpoints) = match action {
+                AdminAction::RollEdits => roll_edits_config()?,
+                AdminAction::Report | AdminAction::Safemode(_) => client_config()?,
+            };
             let user = current_user_name();
             let mut peers =
                 connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
@@ -203,6 +206,40 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+fn roll_edits_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    report_warnings(&loaded.warnings);
+    let targets = roll_edits_targets(
+        &loaded.settings.fs_default_fs,
+        &loaded.settings.dfs_namenode_rpc_address,
+        &loaded.extra,
+    )
+    .map_err(|err| match err {
+        HdfsError::InvalidArgument(message) => CliError::Usage(message),
+        other => CliError::Hdfs(other),
+    })?;
+    let nameservice = targets
+        .first()
+        .map(|target| target.nameservice.clone())
+        .ok_or_else(|| CliError::Usage("no namenode address".into()))?;
+    let endpoints = targets
+        .into_iter()
+        .map(|target| NamenodeEndpoint {
+            nameservice: target.nameservice,
+            namenode_id: target.namenode_id,
+            rpc_address: target.address,
+        })
+        .collect();
+    Ok((nameservice, endpoints))
 }
 
 fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {

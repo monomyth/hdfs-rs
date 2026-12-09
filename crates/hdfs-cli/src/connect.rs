@@ -64,7 +64,11 @@ pub fn connect_peers(
             endpoint.namenode_id.clone()
         };
         match dial(&endpoint.rpc_address, user, protocol, version) {
-            Ok(rpc) => attempts.push(Ok(Peer { id, rpc })),
+            Ok(rpc) => attempts.push(Ok(Peer {
+                id,
+                nameservice: endpoint.nameservice.clone(),
+                rpc,
+            })),
             Err(err) => {
                 eprintln!("hdfs: {}: {err}", endpoint.rpc_address);
                 attempts.push(Err(err));

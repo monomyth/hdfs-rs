@@ -929,6 +929,7 @@ mod tests {
                 direct: None,
                 peers: &mut [Peer {
                     id: "nn1".into(),
+                    nameservice: String::new(),
                     rpc: &mut seq,
                 }],
             };
@@ -949,6 +950,7 @@ mod tests {
                 direct: None,
                 peers: &mut [Peer {
                     id: "nn1".into(),
+                    nameservice: String::new(),
                     rpc: &mut seq,
                 }],
             };
@@ -1060,6 +1062,7 @@ mod tests {
                 direct: None,
                 peers: &mut [Peer {
                     id: "nn1".into(),
+                    nameservice: String::new(),
                     rpc: &mut seq,
                 }],
             },
@@ -1097,6 +1100,7 @@ mod tests {
         });
         let mut peers = [Peer {
             id: "nn1".into(),
+            nameservice: String::new(),
             rpc: &mut seq,
         }];
         remove(&mut names(&mut peers, "alice", None), "tmp", true).unwrap();
@@ -1127,6 +1131,7 @@ mod tests {
         });
         let mut peers = [Peer {
             id: "nn1".into(),
+            nameservice: String::new(),
             rpc: &mut configured,
         }];
         remove(
@@ -1149,6 +1154,7 @@ mod tests {
         };
         let mut peers = [Peer {
             id: "nn1".into(),
+            nameservice: String::new(),
             rpc: &mut home,
         }];
         remove(
@@ -1198,6 +1204,7 @@ mod tests {
         let mut blocks = MemoryBlocks::default();
         let mut peers = [Peer {
             id: "nn1".into(),
+            nameservice: String::new(),
             rpc: &mut seq,
         }];
         put(
@@ -1238,6 +1245,7 @@ mod tests {
         let mut blocks = MemoryBlocks::default();
         let mut peers = [Peer {
             id: "nn1".into(),
+            nameservice: String::new(),
             rpc: &mut seq,
         }];
         put(
