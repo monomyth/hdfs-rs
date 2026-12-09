@@ -87,4 +87,4 @@ The same two breaks fail `quorum_epoch_bounds` when made in the Rust functions: 
 
 ## Keeping it true
 
-The sync commit is `704d6c1dd1ce57e42d470e9ccd910879875c3aae`. Move it forward only after the model and this skill still describe the code at the new commit and both checks have been run there. Use `/maintain-formal-verification-skill` when the covered functions changed and this check was not re-run.
+The sync commit is `f41f906e995412344513eaaf876989227abd2c8b`. A member is admitted for an epoch only after its history matches or prefixes the reconciled majority, including a promise that arrives after the first majority returns. Move it forward only after the model and this skill still describe the code at the new commit and both checks have been run there. Use `/maintain-formal-verification-skill` when the covered functions changed and this check was not re-run.
