@@ -1,14 +1,13 @@
 //! ActiveStandbyElector, with the fence completed before the local service
 //! is allowed to become active.
 //!
-//! Hadoop 3.5.0 reads the breadcrumb, fences when those bytes are not ours,
-//! writes our bytes, then calls `becomeActive`. This controller also checks
-//! that this session still owns `ActiveStandbyElectorLock` after the fence.
-//! The session generation is sampled immediately after that read and the
-//! transition call is next, with no await between them. A session-loss
-//! watcher bumps the generation. If it changed when the call returns, the
-//! NameNode is demoted and the call is not success. A failed fence releases
-//! the lock and does not transition.
+//! Hadoop 3.5.0, after the ephemeral lock is created, reads
+//! `ActiveBreadCrumb`, fences when those bytes are not ours, writes our
+//! bytes, then calls `becomeActive`. This controller uses that order.
+//! The session generation is sampled immediately before `transitionToActive`.
+//! A session-loss watcher bumps it. If it changed when the call returns, the
+//! NameNode is demoted and the call is not success. A failed fence does not
+//! write the breadcrumb and does not transition.
 
 use crate::active_info::ActiveNodeInfo;
 use crate::coordination::{Coordination, ZkErr};
@@ -43,14 +42,13 @@ pub trait Fencer {
 }
 
 pub trait LocalNn {
-    /// Call `transitionToActive` only after `still_owner` returns held.
+    /// Call `transitionToActive` after the breadcrumb has been written.
     ///
-    /// `session_generation` is sampled immediately after that read, with no
-    /// await before the call. The session-loss watcher bumps the generation.
-    /// If it changed when the call returns, demote and do not report active.
+    /// `session_generation` is sampled immediately before that call. The
+    /// session-loss watcher bumps the generation. If it changed when the call
+    /// returns, demote and do not report active.
     fn transition_to_active(
         &mut self,
-        still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
         session_generation: &dyn Fn() -> u32,
         session_alive: &dyn Fn() -> bool,
     ) -> Result<(), ZkfcError>;
@@ -58,28 +56,19 @@ pub trait LocalNn {
     fn is_active(&self) -> bool;
 }
 
-/// Send `transitionToActive` only when `still_owner` returns held.
+/// Call `transitionToActive`, then demote if the session generation moved.
 ///
-/// The generation sample is the next step after that read, then the call.
-/// There is no await between the read and the call. If the session-loss
-/// watcher bumps the generation while the call is in flight, demotion runs
-/// before this returns and the result is not active.
+/// The sample is the step immediately before the call. Java's ZKFC does not
+/// re-read the lock between the breadcrumb write and `becomeActive`. If the
+/// session-loss watcher bumps the generation while the call is in flight,
+/// demotion runs before this returns and the result is not active.
 pub(crate) fn send_transition_to_active(
-    still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
     session_generation: &dyn Fn() -> u32,
     session_alive: &dyn Fn() -> bool,
     send: impl FnOnce() -> Result<(), ZkfcError>,
     demote: &mut dyn FnMut() -> Result<(), ZkfcError>,
     is_active: &mut dyn FnMut() -> bool,
 ) -> Result<(), ZkfcError> {
-    if !still_owner()? {
-        return Err(ZkfcError::msg("lost election lock before promotion"));
-    }
-    if !session_alive() {
-        return Err(ZkfcError::msg("lost election lock before promotion"));
-    }
-    // No await between the ownership read and the call. The sample is the
-    // last step before the call; the session-loss watcher bumps it.
     let generation_at_call = session_generation();
     send()?;
     if session_generation() == generation_at_call && session_alive() {
@@ -250,9 +239,9 @@ where
     }
 
     fn claim_active(&mut self) -> Result<(), ElectorError> {
-        if self.zk.lock_owner().map_err(map_zk)? != Some(self.session) {
-            return Err(ElectorError::LostLock);
-        }
+        // Java's ActiveStandbyElector, after the lock create succeeds: read
+        // ActiveBreadCrumb, fence when it names someone else, write our
+        // breadcrumb, then becomeActive.
         match self.zk.read_breadcrumb().map_err(map_zk)? {
             Some((version, bytes)) => {
                 if bytes != self.data {
@@ -270,14 +259,10 @@ where
                 self.zk.create_breadcrumb(&self.data).map_err(map_zk)?;
             }
         }
-        let session = self.session;
         let promoted = {
             let zk = &self.zk;
-            self.nn.transition_to_active(
-                &mut || lock_held(zk, session),
-                &|| zk.session_generation(),
-                &|| zk.session_alive(),
-            )
+            self.nn
+                .transition_to_active(&|| zk.session_generation(), &|| zk.session_alive())
         };
         match promoted {
             Ok(()) => {
@@ -353,18 +338,6 @@ pub(crate) struct ElectorSave {
     pub session: i64,
 }
 
-fn lock_held(zk: &impl Coordination, session: i64) -> Result<bool, ZkfcError> {
-    let held = match zk.lock_owner() {
-        Ok(Some(owner)) => owner == session,
-        Ok(None) => false,
-        Err(ZkErr::SessionExpired) => false,
-        Err(err) => return Err(ZkfcError::msg(err.to_string())),
-    };
-    // The read returned. If the session died before this function returns,
-    // do not tell the caller the lock is held, and do not send transitionToActive.
-    Ok(held && zk.session_alive())
-}
-
 fn map_zk(err: ZkErr) -> ElectorError {
     match err {
         ZkErr::SessionExpired => ElectorError::Session,
@@ -377,30 +350,10 @@ mod promotion_tests {
     use super::*;
 
     #[test]
-    fn a_lost_lock_before_commit_does_not_promote() {
-        let active = std::cell::Cell::new(false);
-        let err = send_transition_to_active(
-            &mut || Ok(false),
-            &|| 0,
-            &|| true,
-            || {
-                active.set(true);
-                Ok(())
-            },
-            &mut || Ok(()),
-            &mut || active.get(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("before promotion"), "{err}");
-        assert!(!active.get());
-    }
-
-    #[test]
     fn a_failed_demotion_is_returned() {
         let generation = std::cell::Cell::new(0_u32);
         let active = std::cell::Cell::new(false);
         let err = send_transition_to_active(
-            &mut || Ok(true),
             &|| generation.get(),
             &|| true,
             || {
@@ -421,7 +374,6 @@ mod promotion_tests {
         let generation = std::cell::Cell::new(0_u32);
         let active = std::cell::Cell::new(false);
         let err = send_transition_to_active(
-            &mut || Ok(true),
             &|| generation.get(),
             &|| generation.get() == 0,
             || {

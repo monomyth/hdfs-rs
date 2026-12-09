@@ -41,13 +41,11 @@ pub(crate) struct Local<N> {
 impl<N: NnOps> LocalNn for Local<N> {
     fn transition_to_active(
         &mut self,
-        still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
         session_generation: &dyn Fn() -> u32,
         session_alive: &dyn Fn() -> bool,
     ) -> Result<(), ZkfcError> {
         let nn = Rc::clone(&self.nn);
         crate::elector::send_transition_to_active(
-            still_owner,
             session_generation,
             session_alive,
             || nn.borrow_mut().transition(true),

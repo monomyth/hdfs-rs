@@ -106,7 +106,6 @@ struct SharedNn {
 impl LocalNn for SharedNn {
     fn transition_to_active(
         &mut self,
-        still_owner: &mut dyn FnMut() -> Result<bool, ZkfcError>,
         session_generation: &dyn Fn() -> u32,
         session_alive: &dyn Fn() -> bool,
     ) -> Result<(), ZkfcError> {
@@ -122,7 +121,6 @@ impl LocalNn for SharedNn {
         let demote_cluster = Rc::clone(&self.cluster);
         let active_cluster = Rc::clone(&self.cluster);
         crate::elector::send_transition_to_active(
-            still_owner,
             session_generation,
             session_alive,
             || {
