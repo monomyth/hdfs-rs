@@ -10,13 +10,13 @@
 //!
 //! File names are `edits_inprogress_%019d` and `edits_%019d-%019d`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hdfs_proto::HdfsError;
 
+use crate::dirfd::JournalDir;
 use crate::storage::io_err;
 
 /// `NameNodeLayoutVersion.Feature.NVDIMM_SUPPORT`, the 3.5.0 current layout.
@@ -96,8 +96,8 @@ pub(crate) struct OpenSegment {
 }
 
 impl OpenSegment {
-    pub(crate) fn create(
-        dir: &Path,
+    pub(crate) fn create_in(
+        dir: &JournalDir<'_>,
         start_txid: u64,
         layout_version: i32,
     ) -> Result<Self, HdfsError> {
@@ -106,48 +106,35 @@ impl OpenSegment {
                 "segment txid must be at least 1".into(),
             ));
         }
-        let path = dir.join(in_progress_name(start_txid));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|err| io_err(&path, &err))?;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let name = in_progress_name(start_txid);
+        let mut file = dir.write_new(&name)?;
         file.write_all(&header_bytes(layout_version))
-            .map_err(|err| io_err(&path, &err))?;
-        file.sync_all().map_err(|err| io_err(&path, &err))?;
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        file.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         Ok(Self {
             start_txid,
             next_txid: start_txid,
-            path,
+            path: PathBuf::from(&name),
             file,
             broken: false,
         })
     }
 
-    pub(crate) fn resume(
-        dir: &Path,
+    pub(crate) fn resume_in(
+        dir: &JournalDir<'_>,
         start_txid: u64,
         layout_version: i32,
     ) -> Result<Self, HdfsError> {
-        let path = dir.join(in_progress_name(start_txid));
-        let scan = scan_segment(&path, true)?;
+        let name = in_progress_name(start_txid);
+        let mut file = dir.open_rw(&name)?;
+        let scan = scan_reader(&mut file, Path::new(dir.label()), true)?;
         if scan.layout != layout_version {
             return Err(HdfsError::Protocol(format!(
-                "{} layout is {}, journal is {layout_version}",
-                path.display(),
+                "{} {name} layout is {}, journal is {layout_version}",
+                dir.label(),
                 scan.layout
             )));
-        }
-        if let Some(first) = scan.first_txid {
-            if first != start_txid {
-                return Err(HdfsError::Protocol(format!(
-                    "{} starts at txid {first}, file name says {start_txid}",
-                    path.display()
-                )));
-            }
         }
         let next_txid = match scan.last_txid {
             Some(txid) => txid.checked_add(1).ok_or_else(|| {
@@ -155,26 +142,27 @@ impl OpenSegment {
             })?,
             None => start_txid,
         };
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|err| io_err(&path, &err))?;
         file.set_len(scan.valid_len)
-            .map_err(|err| io_err(&path, &err))?;
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         file.seek(SeekFrom::Start(scan.valid_len))
-            .map_err(|err| io_err(&path, &err))?;
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         Ok(Self {
             start_txid,
             next_txid,
-            path,
+            path: PathBuf::from(name),
             file,
             broken: false,
         })
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+    pub(crate) fn saved_layout(&mut self) -> i32 {
+        let pos = self.file.stream_position().unwrap_or(0);
+        let _ = self.file.seek(SeekFrom::Start(0));
+        let layout = scan_file(&mut self.file, true)
+            .map(|scan| scan.layout)
+            .unwrap_or(LAYOUT_VERSION);
+        let _ = self.file.seek(SeekFrom::Start(pos));
+        layout
     }
 
     pub(crate) fn start_txid(&self) -> u64 {
@@ -280,7 +268,8 @@ impl OpenSegment {
         matched
     }
 
-    pub(crate) fn finalize(self, end_txid: u64) -> Result<(), HdfsError> {
+    /// Finalize through the held directory fd: renameat, then fsync that fd.
+    pub(crate) fn finalize_in(self, dir: &JournalDir<'_>, end_txid: u64) -> Result<(), HdfsError> {
         if self.next_txid
             != end_txid.checked_add(1).ok_or_else(|| {
                 HdfsError::InvalidArgument(format!("end txid {end_txid} has no successor"))
@@ -294,22 +283,15 @@ impl OpenSegment {
         }
         self.file
             .sync_all()
-            .map_err(|err| io_err(&self.path, &err))?;
+            .map_err(|err| HdfsError::Protocol(format!("{} segment: {err}", dir.label())))?;
         drop(self.file);
-        let dest = self
-            .path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join(finalized_name(self.start_txid, end_txid));
-        if dest.exists() {
-            return Err(HdfsError::AlreadyExists(dest.display().to_string()));
+        let from = in_progress_name(self.start_txid);
+        let to = finalized_name(self.start_txid, end_txid);
+        if dir.is_file(&to) {
+            return Err(HdfsError::AlreadyExists(to));
         }
-        fs::rename(&self.path, &dest).map_err(|err| io_err(&dest, &err))?;
-        if let Some(parent) = dest.parent() {
-            let dir = File::open(parent).map_err(|err| io_err(parent, &err))?;
-            dir.sync_all().map_err(|err| io_err(parent, &err))?;
-        }
-        Ok(())
+        dir.rename(&from, &to)?;
+        dir.sync()
     }
 }
 
@@ -378,35 +360,87 @@ pub(crate) fn scan_segment(path: &Path, allow_tail: bool) -> Result<SegmentScan,
     scan_reader(&mut file, path, allow_tail)
 }
 
-pub(crate) fn directory_history(dir: &Path) -> Result<(u64, u32), HdfsError> {
+pub(crate) fn scan_file(file: &mut File, allow_tail: bool) -> Result<SegmentScan, HdfsError> {
+    scan_reader(file, Path::new("current"), allow_tail)
+}
+
+pub(crate) fn directory_history_in(dir: &JournalDir<'_>) -> Result<(u64, u32), HdfsError> {
     let mut crc = Crc32::new();
     let mut total = 0u64;
-    for path in logical_files(dir)? {
-        let scan = scan_segment(&path, true)?;
-        hash_prefix(&path, scan.valid_len, &mut crc)?;
+    for name in logical_names(dir)? {
+        let mut file = dir.open_rw(&name)?;
+        let scan = scan_file(&mut file, true)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        hash_reader(&mut file, scan.valid_len, &mut crc, dir.label())?;
         total += scan.valid_len;
     }
     Ok((total, crc.finish()))
 }
 
-pub(crate) fn history_prefix_crc(dir: &Path, mut prefix: u64) -> Result<u32, HdfsError> {
+pub(crate) fn history_prefix_crc_in(
+    dir: &JournalDir<'_>,
+    mut prefix: u64,
+) -> Result<u32, HdfsError> {
     let mut crc = Crc32::new();
-    for path in logical_files(dir)? {
+    for name in logical_names(dir)? {
         if prefix == 0 {
             break;
         }
-        let scan = scan_segment(&path, true)?;
+        let mut file = dir.open_rw(&name)?;
+        let scan = scan_file(&mut file, true)?;
         let take = prefix.min(scan.valid_len);
-        hash_prefix(&path, take, &mut crc)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        hash_reader(&mut file, take, &mut crc, dir.label())?;
         prefix -= take;
     }
     if prefix != 0 {
         return Err(HdfsError::Protocol(format!(
             "{} is shorter than the requested prefix",
-            dir.display()
+            dir.label()
         )));
     }
     Ok(crc.finish())
+}
+
+fn logical_names(dir: &JournalDir<'_>) -> Result<Vec<String>, HdfsError> {
+    let mut names = Vec::new();
+    for name in dir.file_names()? {
+        if parse_finalized_name(&name).is_some() || parse_in_progress_name(&name).is_some() {
+            names.push(name);
+        }
+    }
+    names.sort_by_key(|name| {
+        parse_finalized_name(name)
+            .map(|(start, _)| start)
+            .or_else(|| parse_in_progress_name(name))
+            .unwrap_or(0)
+    });
+    Ok(names)
+}
+
+fn hash_reader(
+    file: &mut File,
+    mut left: u64,
+    crc: &mut Crc32,
+    label: &str,
+) -> Result<(), HdfsError> {
+    let mut buf = [0u8; 8192];
+    while left > 0 {
+        let n = usize::try_from(left.min(8192)).unwrap_or(0);
+        let got = file
+            .read(&mut buf[..n])
+            .map_err(|err| HdfsError::Protocol(format!("{label}: {err}")))?;
+        if got == 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{label} ended before its validated length"
+            )));
+        }
+        crc.update(&buf[..got]);
+        left -= u64::try_from(got).unwrap_or(0);
+    }
+    Ok(())
 }
 
 pub(crate) fn logical_files(dir: &Path) -> Result<Vec<PathBuf>, HdfsError> {
@@ -452,8 +486,8 @@ pub(crate) struct JournaledEdits {
 /// Aggregate cap for one `getJournaledEdits` response, header included.
 pub(crate) const JOURNALED_EDITS_BUDGET: usize = 8 * 1024 * 1024;
 
-pub(crate) fn copy_journaled_edits(
-    dir: &Path,
+pub(crate) fn copy_journaled_edits_in(
+    dir: &JournalDir<'_>,
     since: u64,
     max_txns: u32,
     max_bytes: usize,
@@ -468,11 +502,13 @@ pub(crate) fn copy_journaled_edits(
             bytes: out,
         });
     }
-    for path in logical_files(dir)? {
+    for name in logical_names(dir)? {
         if count >= max_txns {
             break;
         }
-        let scan = scan_segment(&path, true)?;
+        let label = Path::new(&name);
+        let mut file = dir.open_rw(&name)?;
+        let scan = scan_file(&mut file, true)?;
         if scan.last_txid.is_some_and(|last| last < since) {
             continue;
         }
@@ -481,7 +517,8 @@ pub(crate) fn copy_journaled_edits(
                 break;
             }
         }
-        let file = File::open(&path).map_err(|err| io_err(&path, &err))?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|err| io_err(label, &err))?;
         let mut limited = file.take(scan.valid_len);
         let mut header = vec![0u8; scan.header_len];
         if limited.read_exact(&mut header).is_err() {
@@ -491,7 +528,7 @@ pub(crate) fn copy_journaled_edits(
             if count >= max_txns {
                 break;
             }
-            let Some(frame) = read_one_frame(&mut limited, &path)? else {
+            let Some(frame) = read_one_frame(&mut limited, label)? else {
                 break;
             };
             let txid = frame_txid(&frame)?;
@@ -605,24 +642,6 @@ fn frame_txid(frame: &[u8]) -> Result<u64, HdfsError> {
     let mut txid = [0u8; 8];
     txid.copy_from_slice(&frame[5..13]);
     Ok(u64::from_be_bytes(txid))
-}
-
-fn hash_prefix(path: &Path, mut left: u64, crc: &mut Crc32) -> Result<(), HdfsError> {
-    let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
-    let mut buf = [0u8; 8192];
-    while left > 0 {
-        let n = usize::try_from(left.min(8192)).unwrap_or(0);
-        let got = read_some(&mut file, &mut buf[..n], path)?;
-        if got == 0 {
-            return Err(HdfsError::Protocol(format!(
-                "{} ended before its validated length",
-                path.display()
-            )));
-        }
-        crc.update(&buf[..got]);
-        left -= u64::try_from(got).unwrap_or(0);
-    }
-    Ok(())
 }
 
 pub(crate) fn parse_in_progress_name(name: &str) -> Option<u64> {
@@ -1342,8 +1361,6 @@ impl SegmentReader {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     #[test]
@@ -1391,7 +1408,9 @@ mod tests {
         let scan = scan_segment(&path, true).unwrap();
         assert_eq!(scan.last_txid, Some(2));
         assert_eq!(scan.valid_len, (bytes.len() - 3) as u64);
-        let segment = OpenSegment::resume(&dir, 1, LAYOUT_VERSION).unwrap();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let segment = OpenSegment::resume_in(&view, 1, LAYOUT_VERSION).unwrap();
         assert_eq!(segment.next_txid(), 3);
         assert_eq!(fs::metadata(&path).unwrap().len(), scan.valid_len);
         drop(segment);
@@ -1433,7 +1452,9 @@ mod tests {
         assert_eq!(scan.last_txid, Some(1));
         assert_eq!(scan.valid_len, prefix);
         assert!(scan_segment(&path, false).is_err());
-        let segment = OpenSegment::resume(&dir, 1, LAYOUT_VERSION).unwrap();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let segment = OpenSegment::resume_in(&view, 1, LAYOUT_VERSION).unwrap();
         assert_eq!(segment.next_txid(), 2);
         assert_eq!(fs::metadata(&path).unwrap().len(), prefix);
         drop(segment);
@@ -1451,7 +1472,9 @@ mod tests {
     #[test]
     fn journaled_edits_start_with_the_layout_header() {
         let dir = write_segment("header", 1);
-        let batch = copy_journaled_edits(&dir, 1, 10, JOURNALED_EDITS_BUDGET).unwrap();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let batch = copy_journaled_edits_in(&view, 1, 10, JOURNALED_EDITS_BUDGET).unwrap();
         assert!(batch.txn_count >= 1);
         assert_eq!(&batch.bytes[..4], &LAYOUT_VERSION.to_be_bytes());
         assert_ne!(&batch.bytes[..4], &0x1800_0000u32.to_be_bytes());
@@ -1461,7 +1484,9 @@ mod tests {
     fn journaled_edits_stop_at_the_byte_budget() {
         let dir = write_segment("budget", 1);
         let one = header_bytes(LAYOUT_VERSION).len() + 17;
-        let batch = copy_journaled_edits(&dir, 1, 10, one).unwrap();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let batch = copy_journaled_edits_in(&view, 1, 10, one).unwrap();
         assert_eq!(batch.txn_count, 1);
         assert!(batch.bytes.len() <= one);
     }
@@ -1469,7 +1494,9 @@ mod tests {
     #[test]
     fn journaled_edits_reject_a_request_that_starts_in_a_gap() {
         let dir = write_segment("gap-read", 101);
-        let err = copy_journaled_edits(&dir, 50, 10, JOURNALED_EDITS_BUDGET).unwrap_err();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let err = copy_journaled_edits_in(&view, 50, 10, JOURNALED_EDITS_BUDGET).unwrap_err();
         assert!(err.to_string().contains("cache miss"), "{err}");
     }
 

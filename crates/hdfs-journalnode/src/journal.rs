@@ -8,13 +8,13 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use rustix::fs::{fstat, mkdirat, open, openat, Mode, OFlags};
+use rustix::fs::{fstat, mkdirat, open, openat, statat, AtFlags, Mode, OFlags};
 
 use hdfs_proto::HdfsError;
 
@@ -121,16 +121,34 @@ fn retiring(map: &HashMap<JournalId, Weak<Journal>>, id: JournalId) -> bool {
     map.get(&id).is_some_and(|weak| weak.upgrade().is_none())
 }
 
+fn refuse_pending(dir: &OwnedFd, root: &Path) -> Result<(), HdfsError> {
+    for name in storage::PENDING_TRANSITIONS {
+        match statat(dir, *name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => {
+                return Err(HdfsError::Protocol(format!(
+                    "{} has unfinished Java storage {name}",
+                    root.display()
+                )))
+            }
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(err) => {
+                return Err(storage::io_err(
+                    &root.join(name),
+                    &std::io::Error::from(err),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_current(dir: &OwnedFd, root: &Path, create: bool) -> Result<OwnedFd, HdfsError> {
     let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(dir, "current", flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
-        Err(rustix::io::Errno::LOOP) | Err(rustix::io::Errno::NOTDIR) => {
-            Err(HdfsError::Protocol(format!(
-                "{} current is a symlink",
-                root.display()
-            )))
-        }
+        Err(rustix::io::Errno::LOOP) | Err(rustix::io::Errno::NOTDIR) => Err(HdfsError::Protocol(
+            format!("{} current is a symlink", root.display()),
+        )),
         Err(rustix::io::Errno::NOENT) if create => {
             mkdirat(dir, "current", Mode::from_raw_mode(0o700)).map_err(|err| {
                 storage::io_err(&root.join("current"), &std::io::Error::from(err))
@@ -149,24 +167,18 @@ fn open_current(dir: &OwnedFd, root: &Path, create: bool) -> Result<OwnedFd, Hdf
     }
 }
 
-fn fd_path(fd: &OwnedFd) -> Result<PathBuf, HdfsError> {
-    fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-        .map_err(|err| HdfsError::Protocol(format!("cannot resolve a journal directory fd: {err}")))
-}
-
-fn move_aside_other_in_progress(dir: &Path, keep: u64) -> Result<(), HdfsError> {
-    for path in segment::logical_files(dir)? {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(start) = segment::parse_in_progress_name(name) else {
+fn move_aside_other_in_progress(
+    dir: &crate::dirfd::JournalDir<'_>,
+    keep: u64,
+) -> Result<(), HdfsError> {
+    for name in dir.file_names()? {
+        let Some(start) = segment::parse_in_progress_name(&name) else {
             continue;
         };
         if start == keep {
             continue;
         }
-        let stale = path.with_file_name(format!("{name}.stale"));
-        fs::rename(&path, &stale).map_err(|err| storage::io_err(&path, &err))?;
+        dir.rename(&name, &format!("{name}.stale"))?;
     }
     Ok(())
 }
@@ -213,18 +225,13 @@ impl Journal {
         loop {
             let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
             let dir = open_journal_dir(&root, format.is_some())?;
+            refuse_pending(&dir, &root)?;
             let directory_id = id_of(&dir)?;
-            if retiring(&map, directory_id) {
-                drop(map);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-            if let Some(existing) = live(&mut map, directory_id) {
-                return accept_existing(&existing, format);
-            }
+            // Identify current before any cached handle is returned. A symlink
+            // fails closed here, including when this root is already open.
             let current_fd = open_current(&dir, &root, format.is_some())?;
             let current_id = id_of(&current_fd)?;
-            if retiring(&map, current_id) {
+            if retiring(&map, directory_id) || retiring(&map, current_id) {
                 drop(map);
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 continue;
@@ -232,21 +239,20 @@ impl Journal {
             if let Some(existing) = live(&mut map, current_id) {
                 return accept_existing(&existing, format);
             }
-            let current_path = fd_path(&current_fd)?;
-            let root_path = fd_path(&dir)?;
-            let lock = storage::lock_journal(&dir, File::from(current_fd), &root_path)?;
-            let parent = root_path.parent().ok_or_else(|| {
-                HdfsError::InvalidArgument(format!("{} has no parent", root_path.display()))
-            })?;
-            let id = root_path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(journal_id);
-            let mut data = match format {
-                Some(format) => JournalCore::open(parent, id, format, lock)?,
-                None => JournalCore::open_existing(parent, id, lock)?,
+            if let Some(existing) = live(&mut map, directory_id) {
+                if existing.current_id() != current_id {
+                    return Err(HdfsError::Protocol(format!(
+                        "{} current directory changed while the journal was open",
+                        root.display()
+                    )));
+                }
+                return accept_existing(&existing, format);
+            }
+            let lock = storage::lock_journal(&dir, File::from(current_fd), &root)?;
+            let data = match format {
+                Some(format) => JournalCore::open(edits_dir, journal_id, format, lock)?,
+                None => JournalCore::open_existing(edits_dir, journal_id, lock)?,
             };
-            data.paths.current = current_path;
             let journal = Arc::new(Self {
                 directory_id,
                 current_id,
@@ -274,7 +280,7 @@ impl Journal {
     pub(crate) fn publish_if_epoch(
         &self,
         epoch: u64,
-        publish: impl FnOnce() -> Result<(), HdfsError>,
+        publish: impl FnOnce(&crate::dirfd::JournalDir<'_>) -> Result<(), HdfsError>,
     ) -> Result<(), HdfsError> {
         let core = self.lock();
         core.promise_matches_disk()?;
@@ -284,7 +290,7 @@ impl Journal {
                 current: core.last_promised,
             });
         }
-        publish()
+        publish(&core.dir())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, JournalCore> {
@@ -326,6 +332,10 @@ impl Journal {
         self.lock().history()
     }
 
+    pub(crate) fn prefix_crc(&self, len: u64) -> Result<u32, HdfsError> {
+        self.lock().prefix_crc(len)
+    }
+
     pub(crate) fn mark_out_of_sync(&self) -> Result<(), HdfsError> {
         self.lock().mark_out_of_sync()
     }
@@ -346,6 +356,11 @@ impl Journal {
 
     pub fn current_dir(&self) -> PathBuf {
         self.lock().current_dir().to_path_buf()
+    }
+
+    pub(crate) fn with_current<T>(&self, f: impl FnOnce(&crate::dirfd::JournalDir<'_>) -> T) -> T {
+        let core = self.lock();
+        f(&core.dir())
     }
 
     #[cfg(test)]
@@ -387,8 +402,7 @@ impl Journal {
         core.ensure_writer(epoch)?;
         core.abort_segment();
         core.resume_sync()?;
-        let dir = core.paths.current.clone();
-        move_aside_other_in_progress(&dir, txid)?;
+        move_aside_other_in_progress(&core.dir(), txid)?;
         core.start_segment_for_rpc(epoch, txid, layout)
     }
 
@@ -505,15 +519,14 @@ impl JournalCore {
         lock: storage::LockGuard,
     ) -> Result<Self, HdfsError> {
         let (paths, format) = storage::open_storage(edits_dir, journal_id, format, lock)?;
-        let last_promised = storage::load_long(&paths.current.join("last-promised-epoch"))?;
-        let last_writer = storage::load_long(&paths.current.join("last-writer-epoch"))?;
-        let committed = storage::load_committed(&paths.current.join("committed-txid"))?;
-        let highest = highest_txid(&paths.current)?;
-        let out_of_sync = paths.current.join("out-of-sync").is_file();
+        let last_promised = storage::load_long_in(&paths.dir(), "last-promised-epoch")?;
+        let last_writer = storage::load_long_in(&paths.dir(), "last-writer-epoch")?;
+        let committed = storage::load_committed_in(&paths.dir(), "committed-txid")?;
+        let highest = highest_txid(&paths.dir())?;
+        let out_of_sync = paths.dir().is_file("out-of-sync");
         if last_writer > last_promised {
             return Err(HdfsError::Protocol(format!(
-                "{} last-writer-epoch {last_writer} is above last-promised-epoch {last_promised}",
-                paths.current.display()
+                "current last-writer-epoch {last_writer} is above last-promised-epoch {last_promised}"
             )));
         }
         Ok(Self {
@@ -542,13 +555,15 @@ impl JournalCore {
         journal_id: &str,
         lock: storage::LockGuard,
     ) -> Result<Self, HdfsError> {
-        let version = edits_dir.join(journal_id).join("current").join("VERSION");
-        if !version.is_file() {
-            return Err(HdfsError::Protocol(format!(
-                "journal {journal_id} is not formatted"
-            )));
-        }
-        let format = storage::read_version(&version)?;
+        let format = {
+            let dir = crate::dirfd::borrow_dir(lock.current_file(), "current");
+            if !dir.is_file("VERSION") {
+                return Err(HdfsError::Protocol(format!(
+                    "journal {journal_id} is not formatted"
+                )));
+            }
+            storage::version_from_text(&dir.read_string("VERSION")?)?
+        };
         Self::open(edits_dir, journal_id, &format, lock)
     }
 
@@ -590,13 +605,16 @@ impl JournalCore {
     }
 
     pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
-        segment::directory_history(&self.paths.current)
+        segment::directory_history_in(&self.dir())
+    }
+
+    pub(crate) fn prefix_crc(&self, len: u64) -> Result<u32, HdfsError> {
+        segment::history_prefix_crc_in(&self.dir(), len)
     }
 
     pub(crate) fn mark_out_of_sync(&mut self) -> Result<(), HdfsError> {
-        let path = self.paths.current.join("out-of-sync");
-        if !path.exists() {
-            storage::store_long(&path, 1)?;
+        if !self.dir().is_file("out-of-sync") {
+            storage::store_long_in(&self.dir(), "out-of-sync", 1)?;
         }
         self.out_of_sync = true;
         self.segment = None;
@@ -621,7 +639,11 @@ impl JournalCore {
 
     #[must_use]
     pub fn current_dir(&self) -> &Path {
-        &self.paths.current
+        &self.paths.log_path
+    }
+
+    fn dir(&self) -> crate::dirfd::JournalDir<'_> {
+        self.paths.dir()
     }
 
     /// Test hook. A journal that is not accepting fails every mutation and
@@ -643,8 +665,7 @@ impl JournalCore {
                 current: self.last_promised,
             });
         }
-        let path = self.paths.current.join("last-promised-epoch");
-        storage::store_long(&path, epoch.get())?;
+        storage::store_long_in(&self.dir(), "last-promised-epoch", epoch.get())?;
         self.last_promised = epoch.get();
         self.admitted_epoch = None;
         self.segment = None;
@@ -666,18 +687,12 @@ impl JournalCore {
         if self.segment.is_some() {
             return Ok(());
         }
-        let path = self
-            .paths
-            .current
-            .join(segment::in_progress_name(segment_txid));
-        if !path.is_file() {
+        let name = segment::in_progress_name(segment_txid);
+        if !self.dir().is_file(&name) {
             return Ok(());
         }
-        let segment = OpenSegment::resume(
-            &self.paths.current,
-            segment_txid,
-            self.format.layout_version,
-        )?;
+        let segment =
+            OpenSegment::resume_in(&self.dir(), segment_txid, self.format.layout_version)?;
         self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
         self.segment = Some(segment);
         Ok(())
@@ -729,8 +744,7 @@ impl JournalCore {
         self.ensure_writer(epoch)?;
         storage::positive_java_long(txid, "segment txid")?;
         if self.last_writer != epoch.get() {
-            let path = self.paths.current.join("last-writer-epoch");
-            storage::store_long(&path, epoch.get())?;
+            storage::store_long_in(&self.dir(), "last-writer-epoch", epoch.get())?;
             self.last_writer = epoch.get();
         }
         if let Some(segment) = &self.segment {
@@ -742,20 +756,19 @@ impl JournalCore {
                 segment.start_txid()
             )));
         }
-        if in_progress_conflict(&self.paths.current, txid)? {
-            return Err(HdfsError::InvalidArgument(format!(
-                "another in-progress segment is already in {}",
-                self.paths.current.display()
-            )));
+        if in_progress_conflict(&self.dir(), txid)? {
+            return Err(HdfsError::InvalidArgument(
+                "another in-progress segment is already in current".into(),
+            ));
         }
-        ensure_no_overlap(&self.paths.current, txid, allow_gap)?;
-        let in_progress = self.paths.current.join(segment::in_progress_name(txid));
-        let segment = if in_progress.is_file() {
-            let segment = OpenSegment::resume(&self.paths.current, txid, layout)?;
+        ensure_no_overlap(&self.dir(), txid, allow_gap)?;
+        let name = segment::in_progress_name(txid);
+        let segment = if self.dir().is_file(&name) {
+            let segment = OpenSegment::resume_in(&self.dir(), txid, layout)?;
             self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
             segment
         } else {
-            OpenSegment::create(&self.paths.current, txid, layout)?
+            OpenSegment::create_in(&self.dir(), txid, layout)?
         };
         self.segment = Some(segment);
         Ok(())
@@ -822,8 +835,7 @@ impl JournalCore {
                 self.highest
             )));
         }
-        let path = self.paths.current.join("committed-txid");
-        storage::store_committed(&path, txid)?;
+        storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
         self.committed = Some(txid);
         Ok(())
     }
@@ -860,24 +872,16 @@ impl JournalCore {
     }
 
     fn finalize_open(&mut self, start_txid: u64, end_txid: u64) -> Result<(), HdfsError> {
-        if finalized_matches(&self.paths.current, start_txid, end_txid)? {
+        if finalized_matches(&self.dir(), start_txid, end_txid)? {
             self.segment = None;
             return Ok(());
         }
-        if self.segment.is_none()
-            && self
-                .paths
-                .current
-                .join(segment::in_progress_name(start_txid))
-                .is_file()
-        {
-            let path = self
-                .paths
-                .current
-                .join(segment::in_progress_name(start_txid));
-            let scan = segment::scan_segment(&path, true)?;
-            self.segment = Some(OpenSegment::resume(
-                &self.paths.current,
+        let in_progress = segment::in_progress_name(start_txid);
+        if self.segment.is_none() && self.dir().is_file(&in_progress) {
+            let mut file = self.dir().open_rw(&in_progress)?;
+            let scan = segment::scan_file(&mut file, true)?;
+            self.segment = Some(OpenSegment::resume_in(
+                &self.dir(),
                 start_txid,
                 scan.layout,
             )?);
@@ -893,12 +897,12 @@ impl JournalCore {
                 segment.start_txid()
             )));
         }
-        let segment = self.segment.take().expect("segment was just checked");
-        let layout = segment_layout_of(&segment);
-        match segment.finalize(end_txid) {
+        let mut segment = self.segment.take().expect("segment was just checked");
+        let layout = segment_layout_of(&mut segment);
+        match segment.finalize_in(&self.dir(), end_txid) {
             Ok(()) => Ok(()),
             Err(err) => {
-                if let Ok(resumed) = OpenSegment::resume(&self.paths.current, start_txid, layout) {
+                if let Ok(resumed) = OpenSegment::resume_in(&self.dir(), start_txid, layout) {
                     self.segment = Some(resumed);
                 }
                 Err(err)
@@ -911,7 +915,7 @@ impl JournalCore {
     }
 
     pub(crate) fn refresh_highest(&mut self) -> Result<(), HdfsError> {
-        self.highest = highest_txid(&self.paths.current)?;
+        self.highest = highest_txid(&self.dir())?;
         Ok(())
     }
 
@@ -922,9 +926,8 @@ impl JournalCore {
 
     /// A new writer may start a segment after a divergent batch.
     pub(crate) fn resume_sync(&mut self) -> Result<(), HdfsError> {
-        let path = self.paths.current.join("out-of-sync");
-        if path.exists() {
-            fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+        if self.dir().exists("out-of-sync") {
+            self.dir().unlink("out-of-sync")?;
         }
         self.out_of_sync = false;
         Ok(())
@@ -947,23 +950,21 @@ impl JournalCore {
                 return Ok(());
             }
         }
-        let path = self.paths.current.join("committed-txid");
-        storage::store_committed(&path, txid)?;
+        storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
         self.committed = Some(txid);
         Ok(())
     }
 
     /// `discardSegments` resets the watermark, including back to "none".
     pub(crate) fn reset_committed(&mut self, txid: u64) -> Result<(), HdfsError> {
-        let path = self.paths.current.join("committed-txid");
         if txid == 0 {
-            if path.exists() {
-                fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+            if self.dir().exists("committed-txid") {
+                self.dir().unlink("committed-txid")?;
             }
             self.committed = None;
             return Ok(());
         }
-        storage::store_committed(&path, txid)?;
+        storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
         self.committed = Some(txid);
         Ok(())
     }
@@ -1005,8 +1006,7 @@ impl JournalCore {
     }
 
     fn promise_matches_disk(&self) -> Result<(), HdfsError> {
-        let path = self.paths.current.join("last-promised-epoch");
-        let disk = storage::load_long(&path)?;
+        let disk = storage::load_long_in(&self.dir(), "last-promised-epoch")?;
         if disk != self.last_promised {
             return Err(HdfsError::Protocol(format!(
                 "promised epoch in memory is {} and on disk is {disk}",
@@ -1043,14 +1043,15 @@ impl JournalCore {
         start_txid: u64,
         end_txid: u64,
     ) -> Result<bool, HdfsError> {
-        finalized_matches(&self.paths.current, start_txid, end_txid)
+        finalized_matches(&self.dir(), start_txid, end_txid)
     }
 }
 
-fn highest_txid(current: &Path) -> Result<u64, HdfsError> {
+fn highest_txid(current: &crate::dirfd::JournalDir<'_>) -> Result<u64, HdfsError> {
     let mut highest = 0u64;
-    for path in segment::logical_files(current)? {
-        let scan = segment::scan_segment(&path, true)?;
+    for name in edit_names(current)? {
+        let mut file = current.open_rw(&name)?;
+        let scan = segment::scan_file(&mut file, true)?;
         if let Some(txid) = scan.last_txid {
             highest = highest.max(txid);
         }
@@ -1058,12 +1059,24 @@ fn highest_txid(current: &Path) -> Result<u64, HdfsError> {
     Ok(highest)
 }
 
-fn in_progress_conflict(current: &Path, txid: u64) -> Result<bool, HdfsError> {
-    for path in segment::logical_files(current)? {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if let Some(start) = segment::parse_in_progress_name(name) {
+fn edit_names(current: &crate::dirfd::JournalDir<'_>) -> Result<Vec<String>, HdfsError> {
+    let mut names = Vec::new();
+    for name in current.file_names()? {
+        if segment::parse_finalized_name(&name).is_some()
+            || segment::parse_in_progress_name(&name).is_some()
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+fn in_progress_conflict(
+    current: &crate::dirfd::JournalDir<'_>,
+    txid: u64,
+) -> Result<bool, HdfsError> {
+    for name in current.file_names()? {
+        if let Some(start) = segment::parse_in_progress_name(&name) {
             if start != txid {
                 return Ok(true);
             }
@@ -1072,19 +1085,18 @@ fn in_progress_conflict(current: &Path, txid: u64) -> Result<bool, HdfsError> {
     Ok(false)
 }
 
-fn segment_layout_of(segment: &OpenSegment) -> i32 {
-    segment::scan_segment(segment.path(), true)
-        .map(|scan| scan.layout)
-        .unwrap_or(segment::LAYOUT_VERSION)
+fn segment_layout_of(segment: &mut OpenSegment) -> i32 {
+    segment.saved_layout()
 }
 
-fn ensure_no_overlap(current: &Path, txid: u64, allow_gap: bool) -> Result<(), HdfsError> {
+fn ensure_no_overlap(
+    current: &crate::dirfd::JournalDir<'_>,
+    txid: u64,
+    allow_gap: bool,
+) -> Result<(), HdfsError> {
     let mut max_end = None;
-    for path in segment::logical_files(current)? {
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some((start, end)) = segment::parse_finalized_name(name) else {
+    for name in current.file_names()? {
+        let Some((start, end)) = segment::parse_finalized_name(&name) else {
             continue;
         };
         if start <= txid && txid <= end {
@@ -1094,7 +1106,7 @@ fn ensure_no_overlap(current: &Path, txid: u64, allow_gap: bool) -> Result<(), H
         }
         max_end = Some(max_end.map_or(end, |current: u64| current.max(end)));
     }
-    let resuming = current.join(segment::in_progress_name(txid)).is_file();
+    let resuming = current.is_file(&segment::in_progress_name(txid));
     if let Some(end) = max_end {
         let next = end
             .checked_add(1)
@@ -1108,12 +1120,17 @@ fn ensure_no_overlap(current: &Path, txid: u64, allow_gap: bool) -> Result<(), H
     Ok(())
 }
 
-fn finalized_matches(current: &Path, start_txid: u64, end_txid: u64) -> Result<bool, HdfsError> {
-    let path = current.join(segment::finalized_name(start_txid, end_txid));
-    if !path.is_file() {
+fn finalized_matches(
+    current: &crate::dirfd::JournalDir<'_>,
+    start_txid: u64,
+    end_txid: u64,
+) -> Result<bool, HdfsError> {
+    let name = segment::finalized_name(start_txid, end_txid);
+    if !current.is_file(&name) {
         return Ok(false);
     }
-    let scan = segment::scan_segment(&path, false)?;
+    let mut file = current.open_rw(&name)?;
+    let scan = segment::scan_file(&mut file, false)?;
     Ok(scan.first_txid == Some(start_txid) && scan.last_txid == Some(end_txid))
 }
 
@@ -1134,6 +1151,33 @@ mod tests {
 
     fn open_ns(dir: &std::path::Path) -> Arc<Journal> {
         Journal::open(dir, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap()
+    }
+
+    #[test]
+    fn a_renamed_root_keeps_writes_on_the_locked_directory() {
+        let edits = scratch("rename-root");
+        let journal = open_ns(&edits);
+        let root = edits.join("ns1");
+        let aside = edits.join("ns1.aside");
+        fs::rename(&root, &aside).unwrap();
+        fs::create_dir_all(root.join("current")).unwrap();
+        journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+        journal.start_segment(Epoch::new(1), 1).unwrap();
+        let promised =
+            fs::read_to_string(aside.join("current").join("last-promised-epoch")).unwrap();
+        assert!(promised.starts_with('1'), "{promised}");
+        assert!(aside
+            .join("current")
+            .join(segment::in_progress_name(1))
+            .is_file());
+        let replacement = root.join("current");
+        assert!(!replacement.join("last-promised-epoch").exists());
+        assert!(!replacement.join("VERSION").exists());
+        assert!(!replacement.join(segment::in_progress_name(1)).exists());
+        let entries = fs::read_dir(&replacement).unwrap().count();
+        assert_eq!(entries, 0, "the replacement directory was written");
+        drop(journal);
+        let _ = fs::remove_dir_all(&edits);
     }
 
     #[test]

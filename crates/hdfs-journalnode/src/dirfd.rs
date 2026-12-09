@@ -1,0 +1,185 @@
+//! File operations relative to a journal `current` directory fd.
+//!
+//! The fd is the one `flock` holds. Names are looked up with `openat` and
+//! the other `*at` calls. Nothing here stores a path and opens it later.
+
+use std::fs::File;
+use std::io::{Read, Write};
+
+use hdfs_proto::HdfsError;
+use rustix::fs::{
+    fsync, mkdirat, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags,
+};
+
+use crate::storage::io_err;
+
+const FILE_MODE: u32 = 0o600;
+
+/// A borrowed view of the held `current` directory descriptor.
+pub(crate) struct JournalDir<'a> {
+    file: &'a File,
+    label: &'a str,
+}
+
+impl<'a> JournalDir<'a> {
+    pub(crate) fn new(file: &'a File, label: &'a str) -> Self {
+        Self { file, label }
+    }
+
+    pub(crate) fn label(&self) -> &str {
+        self.label
+    }
+
+    pub(crate) fn sync(&self) -> Result<(), HdfsError> {
+        fsync(self.file).map_err(|err| self.err(&std::io::Error::from(err)))
+    }
+
+    pub(crate) fn exists(&self, name: &str) -> bool {
+        self.stat(name).is_ok()
+    }
+
+    pub(crate) fn is_file(&self, name: &str) -> bool {
+        self.stat(name)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_file())
+    }
+
+    pub(crate) fn is_dir(&self, name: &str) -> bool {
+        self.stat(name)
+            .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_dir())
+    }
+
+    pub(crate) fn read(&self, name: &str) -> Result<Vec<u8>, HdfsError> {
+        let mut file = self.open(name, OFlags::RDONLY, Mode::empty())?;
+        let mut body = Vec::new();
+        file.read_to_end(&mut body)
+            .map_err(|err| self.named_err(name, &err))?;
+        Ok(body)
+    }
+
+    pub(crate) fn read_string(&self, name: &str) -> Result<String, HdfsError> {
+        let bytes = self.read(name)?;
+        String::from_utf8(bytes)
+            .map_err(|_| HdfsError::Protocol(format!("{} {name} is not utf-8", self.label)))
+    }
+
+    pub(crate) fn write_new(&self, name: &str) -> Result<File, HdfsError> {
+        self.open(
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(FILE_MODE),
+        )
+    }
+
+    pub(crate) fn open_ro(&self, name: &str) -> Result<File, HdfsError> {
+        self.open(
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+    }
+
+    pub(crate) fn open_rw(&self, name: &str) -> Result<File, HdfsError> {
+        self.open(
+            name,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+    }
+
+    /// Write `name` by creating a temp file, fsyncing it, renaming it into
+    /// place, then fsyncing this directory fd.
+    pub(crate) fn write_atomic(&self, name: &str, body: &[u8]) -> Result<(), HdfsError> {
+        let tmp = match name.rsplit_once('/') {
+            Some((parent, base)) => format!("{parent}/.{base}.tmp"),
+            None => format!(".{name}.tmp"),
+        };
+        {
+            let mut file = self.open(
+                &tmp,
+                OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::from_raw_mode(FILE_MODE),
+            )?;
+            file.write_all(body)
+                .map_err(|err| self.named_err(&tmp, &err))?;
+            file.sync_all().map_err(|err| self.named_err(&tmp, &err))?;
+        }
+        self.rename(&tmp, name)?;
+        self.sync()
+    }
+
+    pub(crate) fn rename(&self, from: &str, to: &str) -> Result<(), HdfsError> {
+        renameat(self.file, from, self.file, to).map_err(|err| {
+            HdfsError::Protocol(format!(
+                "cannot rename {from} to {to} in {}: {}",
+                self.label,
+                std::io::Error::from(err)
+            ))
+        })
+    }
+
+    pub(crate) fn unlink(&self, name: &str) -> Result<(), HdfsError> {
+        unlinkat(self.file, name, AtFlags::empty())
+            .map_err(|err| self.err(&std::io::Error::from(err)))
+    }
+
+    pub(crate) fn open_dir(&self, name: &str) -> Result<File, HdfsError> {
+        self.open(
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+    }
+
+    pub(crate) fn mkdir(&self, name: &str) -> Result<(), HdfsError> {
+        match mkdirat(self.file, name, Mode::from_raw_mode(0o700)) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => Ok(()),
+            Err(err) => Err(self.err(&std::io::Error::from(err))),
+        }
+    }
+
+    pub(crate) fn file_names(&self) -> Result<Vec<String>, HdfsError> {
+        let dup = self.file.try_clone().map_err(|err| self.err(&err))?;
+        let mut dir = Dir::read_from(dup).map_err(|err| self.err(&std::io::Error::from(err)))?;
+        let mut names = Vec::new();
+        loop {
+            match dir.read() {
+                None => break,
+                Some(Err(err)) => return Err(self.err(&std::io::Error::from(err))),
+                Some(Ok(entry)) => {
+                    let name = entry.file_name().to_string_lossy();
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if entry.file_type().is_file() {
+                        names.push(name.into_owned());
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    fn stat(&self, name: &str) -> Result<rustix::fs::Stat, rustix::io::Errno> {
+        statat(self.file, name, AtFlags::SYMLINK_NOFOLLOW)
+    }
+
+    fn open(&self, name: &str, flags: OFlags, mode: Mode) -> Result<File, HdfsError> {
+        openat(self.file, name, flags, mode)
+            .map(File::from)
+            .map_err(|err| self.named_err(name, &std::io::Error::from(err)))
+    }
+
+    fn err(&self, err: &std::io::Error) -> HdfsError {
+        io_err(std::path::Path::new(self.label), err)
+    }
+
+    fn named_err(&self, name: &str, err: &std::io::Error) -> HdfsError {
+        HdfsError::Protocol(format!("{} {name}: {err}", self.label))
+    }
+}
+
+/// `flock` is already held on `file`. This type only borrows it.
+pub(crate) fn borrow_dir<'a>(file: &'a File, label: &'a str) -> JournalDir<'a> {
+    JournalDir::new(file, label)
+}

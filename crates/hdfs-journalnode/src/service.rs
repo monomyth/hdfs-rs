@@ -16,6 +16,7 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 use tracing::info;
 
+use crate::dirfd::JournalDir;
 use crate::epoch::Epoch;
 use crate::http;
 use crate::journal::{Journal, JournalId};
@@ -165,21 +166,17 @@ impl Node {
         start: u64,
         in_progress_ok: bool,
         storage_info: Option<&str>,
-    ) -> Result<PathBuf, SegmentLookup> {
+    ) -> Result<File, SegmentLookup> {
         storage::check_name("journal id", id).map_err(SegmentLookup::Failed)?;
-        for current in self.current_dirs(id) {
-            let path = match http::segment_path(&current, start, in_progress_ok) {
-                Ok(path) => path,
-                Err(_) => continue,
-            };
-            if let Some(info) = storage_info {
-                match storage_matches(&current, info) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(SegmentLookup::Forbidden),
-                    Err(err) => return Err(SegmentLookup::Failed(err)),
-                }
+        let map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+        for live in map.values() {
+            let live = live.lock().unwrap_or_else(|err| err.into_inner());
+            if live.journal.state().journal_id != id {
+                continue;
             }
-            return Ok(path);
+            return live
+                .journal
+                .with_current(|dir| open_segment_file(dir, start, in_progress_ok, storage_info));
         }
         Err(SegmentLookup::NotFound)
     }
@@ -242,8 +239,11 @@ impl Node {
         request: &qj::GetJournalCTimeRequestProto,
     ) -> Result<Vec<u8>, RpcError> {
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
-            let version = live.journal.current_dir().join("VERSION");
-            let format = storage::read_version(&version).map_err(map_err)?;
+            let text = live
+                .journal
+                .with_current(|dir| dir.read_string("VERSION"))
+                .map_err(map_err)?;
+            let format = storage::version_from_text(&text).map_err(map_err)?;
             Ok(encoded(&qj::GetJournalCTimeResponseProto {
                 result_c_time: format.ctime,
             }))
@@ -280,8 +280,10 @@ impl Node {
                 .map_err(map_err)?;
             live.ipc_serial = None;
             live.journal.resume_sync().map_err(map_err)?;
-            let dir = live.journal.current_dir().to_path_buf();
-            let last = latest_segment_start(&dir).map_err(map_err)?;
+            let last = live
+                .journal
+                .with_current(latest_segment_start)
+                .map_err(map_err)?;
             Ok(encoded(&qj::NewEpochResponseProto {
                 last_segment_tx_id: last,
             }))
@@ -399,8 +401,9 @@ impl Node {
             ns(&request.req_info.name_service_id),
             |live| {
                 check_request(live, &request.req_info)?;
-                let dir = live.journal.current_dir().to_path_buf();
-                purge_files(&dir, request.min_tx_id_to_keep).map_err(map_err)?;
+                live.journal
+                    .with_current(|dir| purge_files(dir, request.min_tx_id_to_keep))
+                    .map_err(map_err)?;
                 Ok(encoded(&qj::PurgeLogsResponseProto {}))
             },
         )
@@ -408,9 +411,12 @@ impl Node {
 
     fn manifest(&self, request: &qj::GetEditLogManifestRequestProto) -> Result<Vec<u8>, RpcError> {
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
-            let dir = live.journal.current_dir().to_path_buf();
             let in_progress_ok = request.in_progress_ok.unwrap_or(false);
-            let logs = list_logs(&dir, request.since_tx_id, in_progress_ok).map_err(map_err)?;
+            let since = request.since_tx_id;
+            let logs = live
+                .journal
+                .with_current(|dir| list_logs(dir, since, in_progress_ok))
+                .map_err(map_err)?;
             let committed = live.journal.committed_txid();
             Ok(encoded(&qj::GetEditLogManifestResponseProto {
                 manifest: RemoteEditLogManifestProto {
@@ -442,14 +448,17 @@ impl Node {
                     "highest txn id in the journal is {highest}, requested txns starting at {since}"
                 )));
             }
-            let dir = live.journal.current_dir().to_path_buf();
-            let batch = segment::copy_journaled_edits(
-                &dir,
-                since,
-                request.max_txns,
-                segment::JOURNALED_EDITS_BUDGET,
-            )
-            .map_err(map_err)?;
+            let batch = live
+                .journal
+                .with_current(|dir| {
+                    segment::copy_journaled_edits_in(
+                        dir,
+                        since,
+                        request.max_txns,
+                        segment::JOURNALED_EDITS_BUDGET,
+                    )
+                })
+                .map_err(map_err)?;
             Ok(encoded(&qj::GetJournaledEditsResponseProto {
                 txn_count: batch.txn_count,
                 edit_log: if batch.bytes.is_empty() {
@@ -471,14 +480,24 @@ impl Node {
             |live| {
                 check_request(live, &request.req_info)?;
                 live.journal.abort_segment();
-                let dir = live.journal.current_dir().to_path_buf();
-                if let Some(paxos) = load_paxos(&dir, request.segment_tx_id)? {
-                    complete_half_done(&dir, &paxos).map_err(map_err)?;
+                let segment_tx_id = request.segment_tx_id;
+                if let Some(paxos) = live
+                    .journal
+                    .with_current(|dir| load_paxos(dir, segment_tx_id))?
+                {
+                    live.journal
+                        .with_current(|dir| complete_half_done(dir, &paxos))
+                        .map_err(map_err)?;
                     live.journal.note_highest(paxos.segment_state.end_tx_id);
                 }
-                let on_disk = segment_state(&dir, request.segment_tx_id).map_err(map_err)?;
+                let on_disk = live
+                    .journal
+                    .with_current(|dir| segment_state(dir, segment_tx_id))
+                    .map_err(map_err)?;
                 let finalized = on_disk.as_ref().is_some_and(|state| !state.is_in_progress);
-                let paxos = load_paxos(&dir, request.segment_tx_id)?;
+                let paxos = live
+                    .journal
+                    .with_current(|dir| load_paxos(dir, segment_tx_id))?;
                 let (segment_state, accepted_in_epoch) = match paxos {
                     Some(paxos) if !finalized => {
                         if let Some(disk) = &on_disk {
@@ -520,8 +539,10 @@ impl Node {
                     )));
                 }
                 live.journal.abort_segment();
-                let dir = live.journal.current_dir().to_path_buf();
-                let current = segment_state(&dir, state.start_tx_id).map_err(map_err)?;
+                let current = live
+                    .journal
+                    .with_current(|dir| segment_state(dir, state.start_tx_id))
+                    .map_err(map_err)?;
                 let matches = current.as_ref().is_some_and(|have| {
                     have.end_tx_id == state.end_tx_id && have.is_in_progress == state.is_in_progress
                 });
@@ -531,37 +552,27 @@ impl Node {
                             "cannot replace an already-finalized segment".into(),
                         ));
                     }
-                    let staged =
-                        staged_recovery_path(&dir, state.start_tx_id, request.req_info.epoch);
-                    http::fetch_segment(&request.from_url, &staged).map_err(map_err)?;
-                    let scan = segment::scan_segment(&staged, true).map_err(|err| {
-                        let _ = fs::remove_file(&staged);
-                        map_err(err)
-                    })?;
-                    if scan.last_txid != Some(state.end_tx_id) {
-                        let _ = fs::remove_file(&staged);
-                        return Err(RpcError::Io(format!(
-                            "recovered segment ends at {:?}, writer sent {}",
-                            scan.last_txid, state.end_tx_id
-                        )));
-                    }
+                    let staged = staged_recovery_name(state.start_tx_id, request.req_info.epoch);
+                    let url = request.from_url.clone();
+                    let end = state.end_tx_id;
+                    live.journal
+                        .with_current(|dir| fetch_recovered(dir, &url, &staged, end))
+                        .map_err(map_err)?;
                     let epoch = request.req_info.epoch;
-                    let dir_for_publish = dir.clone();
                     let state = *state;
                     live.journal
-                        .publish_if_epoch(epoch, || {
-                            commit_recovered_segment(&dir_for_publish, &state, epoch)
+                        .publish_if_epoch(epoch, |dir| {
+                            commit_recovered_segment(dir, &state, epoch)
                                 .map_err(|err| HdfsError::Protocol(err.message()))
                         })
                         .map_err(map_err)?;
                     live.journal.note_highest(state.end_tx_id);
                 } else {
                     let epoch = request.req_info.epoch;
-                    let dir_for_publish = dir.clone();
                     let state = *state;
                     live.journal
-                        .publish_if_epoch(epoch, || {
-                            persist_paxos(&dir_for_publish, &state, epoch)
+                        .publish_if_epoch(epoch, |dir| {
+                            persist_paxos(dir, &state, epoch)
                                 .map_err(|err| HdfsError::Protocol(err.message()))
                         })
                         .map_err(map_err)?;
@@ -575,8 +586,9 @@ impl Node {
     fn discard(&self, request: &qj::DiscardSegmentsRequestProto) -> Result<Vec<u8>, RpcError> {
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
             live.journal.abort_segment();
-            let dir = live.journal.current_dir().to_path_buf();
-            discard_files(&dir, request.start_tx_id).map_err(map_err)?;
+            live.journal
+                .with_current(|dir| discard_files(dir, request.start_tx_id))
+                .map_err(map_err)?;
             live.journal
                 .reset_committed(request.start_tx_id.saturating_sub(1))
                 .map_err(map_err)?;
@@ -637,21 +649,6 @@ impl Node {
             }
         }
         self.default_edits.clone()
-    }
-
-    fn current_dirs(&self, id: &str) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        let mut push = |root: &Path| {
-            let current = root.join(id).join("current");
-            if current.is_dir() {
-                dirs.push(current);
-            }
-        };
-        push(&self.default_edits);
-        for root in self.nameservice_edits.values() {
-            push(root);
-        }
-        dirs
     }
 }
 
@@ -876,8 +873,44 @@ fn nameservice_dirs(
     Ok(dirs)
 }
 
-fn storage_matches(current: &Path, storage_info: &str) -> Result<bool, HdfsError> {
-    let format = storage::read_version(&current.join("VERSION"))?;
+fn open_segment_file(
+    dir: &JournalDir<'_>,
+    start: u64,
+    in_progress_ok: bool,
+    storage_info: Option<&str>,
+) -> Result<File, SegmentLookup> {
+    if let Some(info) = storage_info {
+        let text = dir.read_string("VERSION").map_err(SegmentLookup::Failed)?;
+        let format = storage::version_from_text(&text).map_err(SegmentLookup::Failed)?;
+        match storage_matches(&format, info) {
+            Ok(true) => {}
+            Ok(false) => return Err(SegmentLookup::Forbidden),
+            Err(err) => return Err(SegmentLookup::Failed(err)),
+        }
+    }
+    let names = dir.file_names().map_err(SegmentLookup::Failed)?;
+    let mut in_progress = None;
+    let mut finalized = None;
+    for name in names {
+        if segment::parse_in_progress_name(&name) == Some(start) {
+            in_progress = Some(name);
+        } else if segment::parse_finalized_name(&name)
+            .is_some_and(|(file_start, _)| file_start == start)
+        {
+            finalized = Some(name);
+        }
+    }
+    let name = if let Some(name) = finalized {
+        name
+    } else if in_progress_ok {
+        in_progress.ok_or(SegmentLookup::NotFound)?
+    } else {
+        return Err(SegmentLookup::NotFound);
+    };
+    dir.open_ro(&name).map_err(SegmentLookup::Failed)
+}
+
+fn storage_matches(format: &JournalFormat, storage_info: &str) -> Result<bool, HdfsError> {
     let parts: Vec<&str> = storage_info.split(':').collect();
     if parts.len() < 4 {
         return Err(HdfsError::InvalidArgument(
@@ -890,10 +923,11 @@ fn storage_matches(current: &Path, storage_info: &str) -> Result<bool, HdfsError
     Ok(namespace_id == format.namespace_id && parts[3] == format.cluster_id)
 }
 
-fn latest_segment_start(dir: &Path) -> Result<Option<u64>, HdfsError> {
+fn latest_segment_start(dir: &JournalDir<'_>) -> Result<Option<u64>, HdfsError> {
     let mut latest = None;
-    for path in segment::logical_files(dir)? {
-        let start = segment_start(&path);
+    for name in dir.file_names()? {
+        let start = segment::parse_in_progress_name(&name)
+            .or_else(|| segment::parse_finalized_name(&name).map(|(start, _)| start));
         if let Some(start) = start {
             latest = Some(latest.map_or(start, |current: u64| current.max(start)));
         }
@@ -901,17 +935,14 @@ fn latest_segment_start(dir: &Path) -> Result<Option<u64>, HdfsError> {
     Ok(latest)
 }
 
-fn segment_start(path: &Path) -> Option<u64> {
-    let name = file_name(path);
-    segment::parse_in_progress_name(name)
-        .or_else(|| segment::parse_finalized_name(name).map(|(start, _)| start))
-}
-
-fn segment_state(dir: &Path, start: u64) -> Result<Option<qj::SegmentStateProto>, HdfsError> {
-    for path in segment::logical_files(dir)? {
-        let name = file_name(&path);
-        if segment::parse_in_progress_name(name) == Some(start) {
-            let scan = segment::scan_segment(&path, true)?;
+fn segment_state(
+    dir: &JournalDir<'_>,
+    start: u64,
+) -> Result<Option<qj::SegmentStateProto>, HdfsError> {
+    for name in dir.file_names()? {
+        if segment::parse_in_progress_name(&name) == Some(start) {
+            let mut file = dir.open_rw(&name)?;
+            let scan = segment::scan_file(&mut file, true)?;
             let Some(end) = scan.last_txid else {
                 return Ok(None);
             };
@@ -921,7 +952,7 @@ fn segment_state(dir: &Path, start: u64) -> Result<Option<qj::SegmentStateProto>
                 is_in_progress: true,
             }));
         }
-        if let Some((file_start, end)) = segment::parse_finalized_name(name) {
+        if let Some((file_start, end)) = segment::parse_finalized_name(&name) {
             if file_start == start {
                 return Ok(Some(qj::SegmentStateProto {
                     start_tx_id: start,
@@ -935,14 +966,13 @@ fn segment_state(dir: &Path, start: u64) -> Result<Option<qj::SegmentStateProto>
 }
 
 fn list_logs(
-    dir: &Path,
+    dir: &JournalDir<'_>,
     since: u64,
     in_progress_ok: bool,
 ) -> Result<Vec<RemoteEditLogProto>, HdfsError> {
     let mut logs = Vec::new();
-    for path in segment::logical_files(dir)? {
-        let name = file_name(&path);
-        if let Some((start, end)) = segment::parse_finalized_name(name) {
+    for name in dir.file_names()? {
+        if let Some((start, end)) = segment::parse_finalized_name(&name) {
             if end >= since {
                 logs.push(RemoteEditLogProto {
                     start_tx_id: start,
@@ -951,8 +981,9 @@ fn list_logs(
                 });
             }
         } else if in_progress_ok {
-            if let Some(start) = segment::parse_in_progress_name(name) {
-                let scan = segment::scan_segment(&path, true)?;
+            if let Some(start) = segment::parse_in_progress_name(&name) {
+                let mut file = dir.open_rw(&name)?;
+                let scan = segment::scan_file(&mut file, true)?;
                 if let Some(end) = scan.last_txid {
                     if end >= since {
                         logs.push(RemoteEditLogProto {
@@ -968,65 +999,55 @@ fn list_logs(
     Ok(logs)
 }
 
-fn purge_files(dir: &Path, min_tx_id: u64) -> Result<(), HdfsError> {
-    for path in segment::logical_files(dir)? {
-        let name = file_name(&path);
-        if let Some((_, end)) = segment::parse_finalized_name(name) {
+fn purge_files(dir: &JournalDir<'_>, min_tx_id: u64) -> Result<(), HdfsError> {
+    for name in dir.file_names()? {
+        if let Some((_, end)) = segment::parse_finalized_name(&name) {
             if end < min_tx_id {
-                fs::remove_file(&path).map_err(|err| storage::io_err(&path, &err))?;
+                dir.unlink(&name)?;
             }
         }
     }
     purge_paxos(dir, min_tx_id, false)
 }
 
-fn discard_files(dir: &Path, start_tx_id: u64) -> Result<(), HdfsError> {
+fn discard_files(dir: &JournalDir<'_>, start_tx_id: u64) -> Result<(), HdfsError> {
     let mut trash = Vec::new();
-    for path in segment::logical_files(dir)? {
-        let name = file_name(&path);
-        let Some(start) = segment_start(&path) else {
+    for name in dir.file_names()? {
+        let start = segment::parse_in_progress_name(&name)
+            .or_else(|| segment::parse_finalized_name(&name).map(|(start, _)| start));
+        let Some(start) = start else {
             continue;
         };
         if start >= start_tx_id {
-            trash.push(path);
+            trash.push(name);
             continue;
         }
-        let end = segment::parse_finalized_name(name)
-            .map(|(_, end)| end)
-            .or_else(|| {
-                segment::scan_segment(&path, true)
-                    .ok()
-                    .and_then(|scan| scan.last_txid)
-            });
+        let end = segment::parse_finalized_name(&name).map(|(_, end)| end);
         if end.is_some_and(|end| end >= start_tx_id) {
             return Err(HdfsError::InvalidArgument(format!(
                 "discard txid {start_tx_id} falls inside {name}"
             )));
         }
     }
-    for path in trash {
-        let name = file_name(&path).to_string();
-        let dest = path.with_file_name(format!("{name}.trash"));
-        if dest.exists() {
-            fs::remove_file(&dest).map_err(|err| storage::io_err(&dest, &err))?;
+    for name in trash {
+        let dest = format!("{name}.trash");
+        if dir.exists(&dest) {
+            dir.unlink(&dest)?;
         }
-        fs::rename(&path, &dest).map_err(|err| storage::io_err(&path, &err))?;
+        dir.rename(&name, &dest)?;
     }
     purge_paxos(dir, start_tx_id, true)
 }
 
-fn purge_paxos(dir: &Path, txid: u64, discard_from: bool) -> Result<(), HdfsError> {
-    let paxos = dir.join("paxos");
-    if !paxos.is_dir() {
+fn purge_paxos(dir: &JournalDir<'_>, txid: u64, discard_from: bool) -> Result<(), HdfsError> {
+    if !dir.is_dir("paxos") {
         return Ok(());
     }
-    for entry in fs::read_dir(&paxos).map_err(|err| storage::io_err(&paxos, &err))? {
-        let entry = entry.map_err(|err| storage::io_err(&paxos, &err))?;
-        let name = entry.file_name();
-        let Some(text) = name.to_str() else {
-            continue;
-        };
-        let Ok(file_txid) = text.parse::<u64>() else {
+    let sub = dir.open_dir("paxos")?;
+    let paxos = JournalDir::new(&sub, "paxos");
+    let names = paxos.file_names()?;
+    for name in names {
+        let Ok(file_txid) = name.parse::<u64>() else {
             continue;
         };
         let remove = if discard_from {
@@ -1035,23 +1056,51 @@ fn purge_paxos(dir: &Path, txid: u64, discard_from: bool) -> Result<(), HdfsErro
             file_txid < txid
         };
         if remove {
-            fs::remove_file(entry.path()).map_err(|err| storage::io_err(&entry.path(), &err))?;
+            paxos.unlink(&name)?;
         }
     }
     Ok(())
 }
 
-fn staged_recovery_path(dir: &Path, start: u64, epoch: u64) -> PathBuf {
-    dir.join(format!(
-        "{}.epoch={epoch}",
-        segment::in_progress_name(start)
-    ))
+fn fetch_recovered(
+    dir: &crate::dirfd::JournalDir<'_>,
+    url: &str,
+    name: &str,
+    end: u64,
+) -> Result<(), HdfsError> {
+    let label = Path::new(name);
+    let mut file = dir.write_new(name)?;
+    if let Err(err) = http::fetch_segment_file(url, &mut file, label) {
+        let _ = dir.unlink(name);
+        return Err(err);
+    }
+    drop(file);
+    let mut file = dir.open_rw(name)?;
+    let scan = match segment::scan_file(&mut file, true) {
+        Ok(scan) => scan,
+        Err(err) => {
+            let _ = dir.unlink(name);
+            return Err(err);
+        }
+    };
+    if scan.last_txid != Some(end) {
+        let _ = dir.unlink(name);
+        return Err(HdfsError::Protocol(format!(
+            "recovered segment ends at {:?}, writer sent {end}",
+            scan.last_txid
+        )));
+    }
+    Ok(())
+}
+
+fn staged_recovery_name(start: u64, epoch: u64) -> String {
+    format!("{}.epoch={epoch}", segment::in_progress_name(start))
 }
 
 /// Persist the decision, sync the directory that holds it, then replace the
 /// live segment. The sync result is checked before the rename.
 fn commit_recovered_segment(
-    dir: &Path,
+    dir: &JournalDir<'_>,
     state: &qj::SegmentStateProto,
     epoch: u64,
 ) -> Result<(), RpcError> {
@@ -1066,30 +1115,30 @@ fn commit_recovered_segment(
     .map_err(map_err)
 }
 
-fn complete_half_done(dir: &Path, paxos: &qj::PersistedRecoveryPaxosData) -> Result<(), HdfsError> {
+fn complete_half_done(
+    dir: &JournalDir<'_>,
+    paxos: &qj::PersistedRecoveryPaxosData,
+) -> Result<(), HdfsError> {
     let start = paxos.segment_state.start_tx_id;
-    let staged = staged_recovery_path(dir, start, paxos.accepted_in_epoch);
-    if !staged.is_file() {
+    let staged = staged_recovery_name(start, paxos.accepted_in_epoch);
+    if !dir.is_file(&staged) {
         return Ok(());
     }
     #[cfg(test)]
     note_recovery_step("rename-segment");
-    let dest = dir.join(segment::in_progress_name(start));
-    fs::rename(&staged, &dest).map_err(|err| storage::io_err(&dest, &err))?;
-    if let Some(parent) = dest.parent() {
-        let _ = File::open(parent).and_then(|file| file.sync_all());
-    }
-    Ok(())
+    let dest = segment::in_progress_name(start);
+    dir.rename(&staged, &dest)?;
+    dir.sync()
 }
 
-fn persist_paxos(dir: &Path, state: &qj::SegmentStateProto, epoch: u64) -> Result<(), RpcError> {
-    let paxos = dir.join("paxos");
-    fs::create_dir_all(&paxos).map_err(|err| map_err(storage::io_err(&paxos, &err)))?;
-    // prepareRecovery reads only `paxos/<txid>`. The temporary name is not
-    // that file. It stays invisible until the file and the directory are
-    // both synced, and only then is it renamed into the name prepare reads.
-    let published = paxos.join(state.start_tx_id.to_string());
-    let temporary = paxos.join(format!("{}.tmp", state.start_tx_id));
+fn persist_paxos(
+    dir: &JournalDir<'_>,
+    state: &qj::SegmentStateProto,
+    epoch: u64,
+) -> Result<(), RpcError> {
+    dir.mkdir("paxos").map_err(map_err)?;
+    let published = format!("paxos/{}", state.start_tx_id);
+    let temporary = format!("paxos/{}.tmp", state.start_tx_id);
     let data = qj::PersistedRecoveryPaxosData {
         segment_state: *state,
         accepted_in_epoch: epoch,
@@ -1100,17 +1149,20 @@ fn persist_paxos(dir: &Path, state: &qj::SegmentStateProto, epoch: u64) -> Resul
     body.push(b'\n');
     body.extend(format!("segment {} epoch {epoch}\n", state.start_tx_id).into_bytes());
     {
-        let mut file =
-            File::create(&temporary).map_err(|err| map_err(storage::io_err(&temporary, &err)))?;
+        let mut file = dir
+            .write_new(&temporary)
+            .or_else(|_| dir.open_rw(&temporary))
+            .map_err(map_err)?;
         file.write_all(&body)
-            .map_err(|err| map_err(storage::io_err(&temporary, &err)))?;
+            .map_err(|err| RpcError::Io(format!("paxos temp: {err}")))?;
         file.sync_all()
-            .map_err(|err| map_err(storage::io_err(&temporary, &err)))?;
+            .map_err(|err| RpcError::Io(format!("paxos temp: {err}")))?;
     }
-    sync_paxos_dir(&paxos)?;
+    sync_paxos_dir(dir)?;
     #[cfg(test)]
     note_recovery_step("publish-paxos");
-    fs::rename(&temporary, &published).map_err(|err| map_err(storage::io_err(&published, &err)))?;
+    dir.rename(&temporary, &published).map_err(map_err)?;
+    sync_paxos_dir(dir)?;
     Ok(())
 }
 
@@ -1125,7 +1177,7 @@ fn note_recovery_step(step: &'static str) {
     RECOVERY_STEPS.with(|steps| steps.borrow_mut().push(step));
 }
 
-fn sync_paxos_dir(dir: &Path) -> Result<(), RpcError> {
+fn sync_paxos_dir(dir: &JournalDir<'_>) -> Result<(), RpcError> {
     #[cfg(test)]
     {
         note_recovery_step("sync-paxos-dir");
@@ -1133,26 +1185,23 @@ fn sync_paxos_dir(dir: &Path) -> Result<(), RpcError> {
             return Err(RpcError::Io("paxos directory sync failed".into()));
         }
     }
-    let file = File::open(dir).map_err(|err| map_err(storage::io_err(dir, &err)))?;
+    let file = dir.open_dir("paxos").map_err(map_err)?;
     file.sync_all()
-        .map_err(|err| map_err(storage::io_err(dir, &err)))
+        .map_err(|err| RpcError::Io(format!("paxos directory sync: {err}")))
 }
 
-fn load_paxos(dir: &Path, start: u64) -> Result<Option<qj::PersistedRecoveryPaxosData>, RpcError> {
-    let path = dir.join("paxos").join(start.to_string());
-    if !path.is_file() {
+fn load_paxos(
+    dir: &JournalDir<'_>,
+    start: u64,
+) -> Result<Option<qj::PersistedRecoveryPaxosData>, RpcError> {
+    let name = format!("paxos/{start}");
+    if !dir.is_file(&name) {
         return Ok(None);
     }
-    let bytes = fs::read(&path).map_err(|err| map_err(storage::io_err(&path, &err)))?;
+    let bytes = dir.read(&name).map_err(map_err)?;
     qj::PersistedRecoveryPaxosData::decode_length_delimited(bytes.as_slice())
         .map_err(|err| RpcError::Io(format!("paxos data: {err}")))
         .map(Some)
-}
-
-fn file_name(path: &Path) -> &str {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
 }
 
 fn map_err(err: HdfsError) -> RpcError {
@@ -1387,7 +1436,8 @@ mod tests {
         let mut kept = header_bytes(LAYOUT_VERSION);
         kept.extend(encode_marker(SegmentMarker::Start, 1));
         fs::write(&live, &kept).unwrap();
-        let staged = staged_recovery_path(&current, 1, 4);
+        let staged_name = staged_recovery_name(1, 4);
+        let staged = current.join(&staged_name);
         let mut replacement = header_bytes(LAYOUT_VERSION);
         replacement.extend(encode_marker(SegmentMarker::End, 1));
         fs::write(&staged, &replacement).unwrap();
@@ -1405,7 +1455,9 @@ mod tests {
         let _reset = Reset;
         RECOVERY_STEPS.with(|steps| steps.borrow_mut().clear());
         FAIL_PAXOS_DIR_SYNC.with(|flag| flag.set(true));
-        let err = commit_recovered_segment(&current, &state, 4).unwrap_err();
+        let current_fd = File::open(&current).unwrap();
+        let current_dir = crate::dirfd::borrow_dir(&current_fd, "current");
+        let err = commit_recovered_segment(&current_dir, &state, 4).unwrap_err();
         let RpcError::Io(message) = err else {
             panic!("expected the directory sync to fail, got {err:?}");
         };
@@ -1422,7 +1474,7 @@ mod tests {
             !published.exists(),
             "the decision was published before the directory sync"
         );
-        assert!(load_paxos(&current, 1).unwrap().is_none());
+        assert!(load_paxos(&current_dir, 1).unwrap().is_none());
         // Cleanup of the published name would fail: nothing was published,
         // so a failed remove cannot be what keeps the old segment.
         let cleanup = fs::remove_file(&published).unwrap_err();
@@ -1464,7 +1516,9 @@ mod tests {
             end_tx_id: 3,
             is_in_progress: true,
         };
-        persist_paxos(&dir, &state, 2).unwrap();
+        let dir_fd = File::open(&dir).unwrap();
+        let held = crate::dirfd::borrow_dir(&dir_fd, "current");
+        persist_paxos(&held, &state, 2).unwrap();
         let path = dir.join("paxos").join("1");
         let bytes = fs::read(&path).unwrap();
         let bare = qj::PersistedRecoveryPaxosData {
@@ -1474,13 +1528,13 @@ mod tests {
         .encode_to_vec();
         assert_ne!(bytes, bare);
         assert!(bytes.windows(1).any(|window| window == b"\n"));
-        let loaded = load_paxos(&dir, 1).unwrap().unwrap();
+        let loaded = load_paxos(&held, 1).unwrap().unwrap();
         assert_eq!(loaded.accepted_in_epoch, 2);
         assert_eq!(loaded.segment_state.end_tx_id, 3);
         let mut with_suffix = bytes.clone();
         with_suffix.extend(b"more diagnostic text\n");
         fs::write(&path, &with_suffix).unwrap();
-        assert_eq!(load_paxos(&dir, 1).unwrap().unwrap().accepted_in_epoch, 2);
+        assert_eq!(load_paxos(&held, 1).unwrap().unwrap().accepted_in_epoch, 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1492,7 +1546,7 @@ mod tests {
         let mut bytes = header_bytes(LAYOUT_VERSION);
         bytes.extend(encode_marker(SegmentMarker::Start, 1));
         fs::write(&original, &bytes).unwrap();
-        let staged = staged_recovery_path(&dir, 1, 4);
+        let staged = dir.join(staged_recovery_name(1, 4));
         fs::write(&staged, &bytes).unwrap();
         assert_eq!(fs::read(&original).unwrap(), bytes);
         let state = qj::SegmentStateProto {
@@ -1500,7 +1554,9 @@ mod tests {
             end_tx_id: 1,
             is_in_progress: true,
         };
-        persist_paxos(&dir, &state, 4).unwrap();
+        let dir_fd = File::open(&dir).unwrap();
+        let held = crate::dirfd::borrow_dir(&dir_fd, "current");
+        persist_paxos(&held, &state, 4).unwrap();
         assert_eq!(
             fs::read(&original).unwrap(),
             bytes,
@@ -1508,7 +1564,7 @@ mod tests {
         );
         assert!(staged.is_file());
         complete_half_done(
-            &dir,
+            &held,
             &qj::PersistedRecoveryPaxosData {
                 segment_state: state,
                 accepted_in_epoch: 4,
@@ -1528,7 +1584,9 @@ mod tests {
         let later = dir.join(segment::finalized_name(101, 200));
         fs::write(&early, b"early").unwrap();
         fs::write(&later, b"later").unwrap();
-        let err = discard_files(&dir, 50).unwrap_err();
+        let dir_fd = File::open(&dir).unwrap();
+        let held = crate::dirfd::borrow_dir(&dir_fd, "current");
+        let err = discard_files(&held, 50).unwrap_err();
         assert!(err.to_string().contains("inside"), "{err}");
         assert_eq!(fs::read(&early).unwrap(), b"early");
         assert_eq!(fs::read(&later).unwrap(), b"later");
@@ -1538,7 +1596,7 @@ mod tests {
                 later.file_name().unwrap().to_str().unwrap()
             ))
             .exists());
-        discard_files(&dir, 101).unwrap();
+        discard_files(&held, 101).unwrap();
         assert!(early.is_file());
         assert!(!later.is_file());
         let trashed = dir.join(format!("{}.trash", segment::finalized_name(101, 200)));
@@ -1572,7 +1630,7 @@ mod tests {
         let right = node
             .journal_segment("ns1", 1, true, Some("-67:7:0:CID-test"))
             .unwrap();
-        assert!(right.is_file());
+        assert!(right.metadata().unwrap().is_file());
         let _ = fs::remove_dir_all(&root);
     }
 

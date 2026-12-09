@@ -3,17 +3,16 @@
 //! A Java NameNode streams a segment with `GET /getJournal`. Recovery copies
 //! that same URL. The response body is the edit file, header included.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hdfs_proto::HdfsError;
 use tracing::debug;
 
-use crate::segment;
 use crate::service::Node;
 use crate::storage::io_err;
 
@@ -79,8 +78,9 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
     };
     let in_progress_ok = query_param(query, "inProgressOk").as_deref() != Some("false");
     let storage_info = query_param(query, "storageInfo");
-    let file = match node.journal_segment(&jid, txid, in_progress_ok, storage_info.as_deref()) {
-        Ok(path) => path,
+    let mut input = match node.journal_segment(&jid, txid, in_progress_ok, storage_info.as_deref())
+    {
+        Ok(file) => file,
         Err(crate::service::SegmentLookup::NotFound) => {
             return write_status(&mut stream, 404, b"no such segment");
         }
@@ -95,9 +95,8 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
             return write_status(&mut stream, 400, err.to_string().as_bytes());
         }
     };
-    let meta = fs::metadata(&file).map_err(|err| io_err(&file, &err))?;
-    let len = meta.len();
-    let mut input = File::open(&file).map_err(|err| io_err(&file, &err))?;
+    let label = Path::new("current");
+    let len = input.metadata().map_err(|err| io_err(label, &err))?.len();
     let status = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
@@ -110,7 +109,7 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
         let n = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
         let got = input
             .read(&mut buf[..n])
-            .map_err(|err| io_err(&file, &err))?;
+            .map_err(|err| io_err(label, &err))?;
         if got == 0 {
             break;
         }
@@ -189,7 +188,16 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// Download one journal segment. `url` is the `fromURL` a NameNode sends.
-pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
+pub(crate) fn fetch_segment_file(
+    url: &str,
+    file: &mut File,
+    label: &Path,
+) -> Result<(), HdfsError> {
+    let (mut stream, pending) = recovery_response(url)?;
+    write_body(&mut stream, &pending, file, label)
+}
+
+fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| HdfsError::InvalidArgument("recovery URL is not http".into()))?;
@@ -231,12 +239,16 @@ pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
             "journal HTTP status is {status}"
         )));
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_err(parent, &err))?;
-    }
-    let mut file = File::create(dest).map_err(|err| io_err(dest, &err))?;
-    let mut written = 0u64;
-    written = write_limited(&mut file, dest, &pending, written)?;
+    Ok((stream, pending))
+}
+
+fn write_body(
+    stream: &mut TcpStream,
+    pending: &[u8],
+    file: &mut File,
+    dest: &Path,
+) -> Result<(), HdfsError> {
+    let mut written = write_limited(file, dest, pending, 0)?;
     let mut buf = [0u8; 8192];
     loop {
         let got = stream
@@ -245,7 +257,7 @@ pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
         if got == 0 {
             break;
         }
-        written = write_limited(&mut file, dest, &buf[..got], written)?;
+        written = write_limited(file, dest, &buf[..got], written)?;
     }
     file.sync_all().map_err(|err| io_err(dest, &err))?;
     Ok(())
@@ -294,38 +306,4 @@ fn write_limited(
     }
     file.write_all(bytes).map_err(|err| io_err(dest, &err))?;
     Ok(next)
-}
-
-pub(crate) fn segment_path(
-    dir: &Path,
-    start: u64,
-    in_progress_ok: bool,
-) -> Result<PathBuf, HdfsError> {
-    let mut in_progress = None;
-    let mut finalized = None;
-    if dir.is_dir() {
-        for path in segment::logical_files(dir)? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if segment::parse_in_progress_name(name) == Some(start) {
-                in_progress = Some(path);
-            } else if segment::parse_finalized_name(name)
-                .is_some_and(|(file_start, _)| file_start == start)
-            {
-                finalized = Some(path);
-            }
-        }
-    }
-    if let Some(path) = finalized {
-        return Ok(path);
-    }
-    if in_progress_ok {
-        if let Some(path) = in_progress {
-            return Ok(path);
-        }
-    }
-    Err(HdfsError::NotFound(format!(
-        "no edit log starting at txid {start}"
-    )))
 }

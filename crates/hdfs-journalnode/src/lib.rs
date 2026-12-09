@@ -13,6 +13,7 @@
 //! `GET /getJournal` on `dfs.journalnode.http-address` so a Java NameNode can
 //! read those segments.
 
+mod dirfd;
 mod epoch;
 mod http;
 mod journal;

@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -18,7 +18,6 @@ use hdfs_proto::{HdfsError, JournalRequest};
 
 use crate::epoch::Epoch;
 use crate::journal::Journal;
-use crate::segment;
 use crate::storage::{self, JournalFormat};
 
 struct Member {
@@ -32,7 +31,7 @@ pub struct Quorum {
     journals: Vec<Member>,
     /// Directory whose edit bytes are the history a member must match or prefix
     /// before it can resume, append, or finalize for the current epoch.
-    authority: Mutex<Option<PathBuf>>,
+    authority: Mutex<Option<usize>>,
     #[cfg(test)]
     wait_for_all: AtomicBool,
 }
@@ -156,7 +155,7 @@ impl Quorum {
     }
 
     pub fn start_segment(&self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
-        let authority = self.authority_dir();
+        let authority = self.authority_journal();
         let results = self.drive(move |journal| {
             gate(journal, authority.as_deref())?;
             journal.start_segment(epoch, txid)
@@ -174,7 +173,7 @@ impl Quorum {
         records: &[u8],
     ) -> Result<(), HdfsError> {
         let owned = records.to_vec();
-        let authority = self.authority_dir();
+        let authority = self.authority_journal();
         let results = self.drive(move |journal| {
             if journal.extends_segment(segment_txid, first_txid) {
                 gate(journal, authority.as_deref())?;
@@ -231,7 +230,7 @@ impl Quorum {
         start_txid: u64,
         end_txid: u64,
     ) -> Result<(), HdfsError> {
-        let authority = self.authority_dir();
+        let authority = self.authority_journal();
         let results = self.drive(move |journal| {
             if !journal.already_finalized(start_txid, end_txid)? {
                 gate(journal, authority.as_deref())?;
@@ -359,11 +358,16 @@ impl Quorum {
         }
     }
 
-    fn authority_dir(&self) -> Option<PathBuf> {
-        self.authority
+    fn authority_journal(&self) -> Option<Arc<Journal>> {
+        let index = self
+            .authority
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .clone()
+            .as_ref()
+            .copied()?;
+        self.journals
+            .get(index)
+            .map(|member| Arc::clone(&member.journal))
     }
 
     fn reconcile(&self, indexes: &[usize], epoch: u64) -> Result<(), HdfsError> {
@@ -386,8 +390,8 @@ impl Quorum {
             return Ok(());
         }
         let authority_index = authority.1[0];
-        let authority_dir = self.journals[authority_index].journal.current_dir();
-        *self.authority.lock().unwrap_or_else(|err| err.into_inner()) = Some(authority_dir.clone());
+        *self.authority.lock().unwrap_or_else(|err| err.into_inner()) = Some(authority_index);
+        let authority_journal = &self.journals[authority_index].journal;
         for index in &authority.1 {
             self.journals[*index].journal.admit(epoch);
         }
@@ -397,9 +401,8 @@ impl Quorum {
             }
             for index in members {
                 let prefix = {
-                    let (len, _) = segment::directory_history(&authority_dir)?;
-                    history.0 <= len
-                        && segment::history_prefix_crc(&authority_dir, history.0)? == history.1
+                    let (len, _) = authority_journal.history()?;
+                    history.0 <= len && authority_journal.prefix_crc(history.0)? == history.1
                 };
                 let journal = &self.journals[*index].journal;
                 if prefix {
@@ -428,7 +431,7 @@ impl Quorum {
     }
 }
 
-fn gate(journal: &Journal, authority: Option<&Path>) -> Result<(), HdfsError> {
+fn gate(journal: &Journal, authority: Option<&Journal>) -> Result<(), HdfsError> {
     let epoch = journal.last_promised_epoch();
     if journal.is_admitted(epoch) {
         return Ok(());
@@ -439,11 +442,11 @@ fn gate(journal: &Journal, authority: Option<&Path>) -> Result<(), HdfsError> {
         ));
     };
     let (mine_len, mine_crc) = journal.history()?;
-    let (auth_len, auth_crc) = segment::directory_history(dir)?;
+    let (auth_len, auth_crc) = dir.history()?;
     let matches = if mine_len == auth_len {
         mine_crc == auth_crc
     } else if mine_len < auth_len {
-        segment::history_prefix_crc(dir, mine_len)? == mine_crc
+        dir.prefix_crc(mine_len)? == mine_crc
     } else {
         false
     };
