@@ -1044,7 +1044,20 @@ fn persist_paxos(dir: &Path, state: &qj::SegmentStateProto, epoch: u64) -> Resul
     body.push(b'\n');
     body.extend(format!("segment {} epoch {epoch}\n", state.start_tx_id).into_bytes());
     write_atomic(&path, &body)?;
-    sync_paxos_dir(&paxos)
+    if let Err(err) = sync_paxos_dir(&paxos) {
+        // write_atomic already published the final name. prepareRecovery
+        // treats that name as a durable decision and renames the staged
+        // segment, without syncing this directory again. Hide the record
+        // unless the sync that makes it durable actually succeeded.
+        if let Err(remove_err) = fs::remove_file(&path) {
+            return Err(RpcError::Io(format!(
+                "paxos directory sync failed and {} is still visible: {remove_err}",
+                path.display()
+            )));
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1270,13 +1283,28 @@ mod tests {
 
     #[test]
     fn recovery_syncs_the_paxos_directory_before_replacing_the_segment() {
-        let dir = scratch("paxos-sync");
-        fs::create_dir_all(&dir).unwrap();
-        let original = dir.join(segment::in_progress_name(1));
+        let edits = scratch("paxos-sync");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "jn".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        let current = edits.join("jn").join("current");
+        let live = current.join(segment::in_progress_name(1));
         let mut kept = header_bytes(LAYOUT_VERSION);
         kept.extend(encode_marker(SegmentMarker::Start, 1));
-        fs::write(&original, &kept).unwrap();
-        let staged = staged_recovery_path(&dir, 1, 4);
+        fs::write(&live, &kept).unwrap();
+        let staged = staged_recovery_path(&current, 1, 4);
         let mut replacement = header_bytes(LAYOUT_VERSION);
         replacement.extend(encode_marker(SegmentMarker::End, 1));
         fs::write(&staged, &replacement).unwrap();
@@ -1294,16 +1322,44 @@ mod tests {
         let _reset = Reset;
         RECOVERY_STEPS.with(|steps| steps.borrow_mut().clear());
         FAIL_PAXOS_DIR_SYNC.with(|flag| flag.set(true));
-        let err = commit_recovered_segment(&dir, &state, 4).unwrap_err();
+        let err = commit_recovered_segment(&current, &state, 4).unwrap_err();
         let RpcError::Io(message) = err else {
             panic!("expected the directory sync to fail, got {err:?}");
         };
         assert!(message.contains("paxos directory sync failed"), "{message}");
         let steps = RECOVERY_STEPS.with(|steps| steps.borrow().clone());
         assert_eq!(steps, ["sync-paxos-dir"]);
-        assert_eq!(fs::read(&original).unwrap(), kept);
+        assert!(
+            !current.join("paxos").join("1").exists(),
+            "failed sync left a decision prepareRecovery can see"
+        );
+        assert_eq!(fs::read(&live).unwrap(), kept);
         assert_eq!(fs::read(&staged).unwrap(), replacement);
-        let _ = fs::remove_dir_all(&dir);
+
+        FAIL_PAXOS_DIR_SYNC.with(|flag| flag.set(false));
+        RECOVERY_STEPS.with(|steps| steps.borrow_mut().clear());
+        let response = node
+            .prepare_recovery(&qj::PrepareRecoveryRequestProto {
+                req_info: qj::RequestInfoProto {
+                    journal_id: jid,
+                    epoch: 4,
+                    ipc_serial_number: 1,
+                    committed_tx_id: None,
+                    name_service_id: None,
+                },
+                segment_tx_id: 1,
+            })
+            .unwrap();
+        let response = qj::PrepareRecoveryResponseProto::decode(response.as_slice()).unwrap();
+        assert!(response.accepted_in_epoch.is_none());
+        let steps = RECOVERY_STEPS.with(|steps| steps.borrow().clone());
+        assert!(
+            !steps.contains(&"rename-segment"),
+            "prepareRecovery replaced the segment after a failed sync: {steps:?}"
+        );
+        assert_eq!(fs::read(&live).unwrap(), kept);
+        assert_eq!(fs::read(&staged).unwrap(), replacement);
+        let _ = fs::remove_dir_all(&edits);
     }
 
     #[test]
