@@ -1,7 +1,7 @@
 //! QJM epoch. A writer must present an epoch strictly above the last promise.
 //!
 //! The files Hadoop uses are `last-promised-epoch` and `last-writer-epoch`.
-//! Persisting them is later; this comparison is the fencing rule.
+//! [`crate::Journal`] persists them. This comparison is the fencing rule.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Epoch(u64);

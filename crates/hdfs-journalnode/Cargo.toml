@@ -1,6 +1,6 @@
 [package]
 name = "hdfs-journalnode"
-description = "JournalNode stub for a later quorum journal"
+description = "JournalNode that stores a quorum edit log Java can read"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
