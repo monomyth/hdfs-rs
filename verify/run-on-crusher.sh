@@ -92,10 +92,82 @@ run_logged() {
   return "$status"
 }
 
+# off: nonzero, and the only failure is the paxos crash test.
+# armed: exit 0 and 32/32, including that test.
+qjm_pair_ok() {
+  local mode="$1"
+  local junit="$2"
+  local status="$3"
+  python3 - "$mode" "$junit" "$status" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+mode, junit, status = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])
+path = junit / "TEST-junit-jupiter.xml"
+want = "testCrashBetweenSyncLogAndPersistPaxosData"
+if not path.is_file():
+    print(f"qjm-{mode}: missing {path}", file=sys.stderr)
+    sys.exit(1)
+cases = list(ET.parse(path).getroot().iter("testcase"))
+bad = []
+skipped = 0
+for case in cases:
+    name = case.get("name") or ""
+    if case.find("skipped") is not None:
+        skipped += 1
+    if case.find("failure") is not None or case.find("error") is not None:
+        bad.append(name)
+if len(cases) != 32 or skipped:
+    print(f"qjm-{mode}: cases={len(cases)} skipped={skipped} bad={bad}", file=sys.stderr)
+    sys.exit(1)
+if mode == "off":
+    if status == 0 or len(bad) != 1 or want not in bad[0]:
+        print(f"qjm-off: status={status} bad={bad}", file=sys.stderr)
+        sys.exit(1)
+else:
+    if status != 0 or bad or not any(want in name for name in (case.get("name") or "" for case in cases)):
+        print(f"qjm-armed: status={status} bad={bad}", file=sys.stderr)
+        sys.exit(1)
+PY
+}
+
+run_qjm_pair() {
+  local root="$1"
+  local logs="$2"
+  local script="$root/crates/hdfs-journalnode/harness/run-qjm-tests.sh"
+  rm -rf "$logs/qjm-off" "$logs/qjm-armed"
+  local off=0
+  set +e
+  HDFS_RS_JN_FAILPOINT_MODE=off "$script" "$logs/qjm-off" >"$logs/qjm-off.log" 2>&1
+  off=$?
+  set -e
+  if ! qjm_pair_ok off "$logs/qjm-off/junit" "$off"; then
+    echo "qjm-off FAIL exit=$off log=$logs/qjm-off.log" >&2
+    return 1
+  fi
+  echo "qjm-off PASS only testCrashBetweenSyncLogAndPersistPaxosData exit=$off"
+  local armed=0
+  set +e
+  env -u HDFS_RS_JN_FAILPOINT_MODE "$script" "$logs/qjm-armed" >"$logs/qjm-armed.log" 2>&1
+  armed=$?
+  set -e
+  if ! qjm_pair_ok armed "$logs/qjm-armed/junit" "$armed"; then
+    echo "qjm-armed FAIL exit=$armed log=$logs/qjm-armed.log" >&2
+    return 1
+  fi
+  echo "qjm-armed PASS 32/32 exit=$armed"
+}
+
 inside_main() {
   local root="${REPO:-$PWD}"
   local logs="$root/logs"
   mkdir -p "$logs"
+  # The checkout is bind-mounted, so it is not owned by root. Git then
+  # refuses the repo as dubious ownership, and affected.sh reports
+  # "HEAD is not a commit".
+  git config --global --add safe.directory "$root"
+  git config --global --add safe.directory '*'
   reject_cluster
   local select_args=(--repo "$root")
   if [[ "$ALL" == "1" ]]; then
@@ -168,6 +240,28 @@ inside_main() {
     fi
   fi
 
+  if [[ "${gate_cross:-0}" == "1" ]]; then
+    local target cross_ok=1
+    : >"$logs/cross.log"
+    for target in \
+      x86_64-unknown-linux-gnu \
+      aarch64-unknown-linux-gnu \
+      armv7-unknown-linux-gnueabihf \
+      i686-unknown-linux-gnu
+    do
+      if ! cargo zigbuild --workspace --target "$target" >>"$logs/cross.log" 2>&1; then
+        cross_ok=0
+        break
+      fi
+    done
+    if [[ "$cross_ok" == "1" ]]; then
+      summary_line "cross PASS targets=4 log=$logs/cross.log"
+    else
+      summary_line "cross FAIL log=$logs/cross.log"
+      failed=1
+    fi
+  fi
+
   [[ "${gate_crash_images:-0}" == "1" ]] && slow+=(crash-images)
   [[ "${gate_differential:-0}" == "1" ]] && slow+=(differential)
   [[ "${gate_qjm:-0}" == "1" ]] && slow+=(qjm)
@@ -180,10 +274,11 @@ inside_main() {
           python3 "$root/crates/hdfs-journalnode/verify/crash-images.py" "$logs/crash-work" >"$logs/crash-images.log" 2>&1 &
           ;;
         differential)
+          rm -rf "$logs/diff-work"
           "$root/crates/hdfs-journalnode/harness/run-differential.sh" "$logs/diff-work" >"$logs/differential.log" 2>&1 &
           ;;
         qjm)
-          "$root/crates/hdfs-journalnode/harness/run-qjm-tests.sh" "$logs/qjm-work" >"$logs/qjm.log" 2>&1 &
+          run_qjm_pair "$root" "$logs" >"$logs/qjm.log" 2>&1 &
           ;;
         *)
           echo "run-on-crusher: unknown gate $name" >&2
@@ -266,9 +361,20 @@ ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
 ENV PATH=/usr/local/cargo/bin:$PATH
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | \
       sh -s -- -y --default-toolchain stable --profile minimal --component llvm-tools,rustfmt,clippy
+RUN rustup target add \
+      x86_64-unknown-linux-gnu \
+      aarch64-unknown-linux-gnu \
+      armv7-unknown-linux-gnueabihf \
+      i686-unknown-linux-gnu
+RUN arch="$(uname -m)" \
+    && curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/0.17.1/zig-${arch}-linux-0.17.1.tar.xz" \
+    && tar -C /usr/local -xJf /tmp/zig.tar.xz \
+    && ln -sf "/usr/local/zig-${arch}-linux-0.17.1/zig" /usr/local/bin/zig \
+    && rm /tmp/zig.tar.xz
 RUN cargo install cargo-nextest --locked \
     && cargo install cargo-llvm-cov --locked \
-    && cargo install jevtest --locked
+    && cargo install jevtest --locked \
+    && cargo install cargo-zigbuild --locked
 EOF
 docker build -t "$IMAGE" "$CTX"
 rm -rf "$CTX"
@@ -309,6 +415,6 @@ fi
 if [[ ! -x "\$HADOOP_HOME/bin/hadoop" ]]; then
   tar -C /var/cache/hdfs-rs/hadoop -xzf "\$tarball"
 fi
-exec /src/verify/run-on-crusher.sh --inside${extra}
+exec /src/verify/run-on-crusher.sh --inside${extra} "${COMMIT}"
 EOF
 )"

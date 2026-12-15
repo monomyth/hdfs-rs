@@ -110,14 +110,25 @@ def process_alive(pid: int) -> bool:
 
 
 def process_stopped(pid: int) -> bool:
+    # strace -f stops every thread. A thread can still be listed under
+    # /proc/<pid>/task after it has exited. status.exists() is then true, and
+    # the following open returns ESRCH. Python 3.10 raises that as
+    # ProcessLookupError [Errno 3], which used to abort the run before any
+    # image was checked. A thread that has already exited is not a stop.
+    # Threads that are still stopped are still read, and those stops are
+    # still snapshotted and opened by Java.
     task = Path(f"/proc/{pid}/task")
-    if not task.exists():
+    try:
+        entries = list(task.iterdir())
+    except (FileNotFoundError, ProcessLookupError):
         return False
-    for tid in task.iterdir():
+    for tid in entries:
         status = tid / "status"
-        if not status.exists():
+        try:
+            text = status.read_text()
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        for line in status.read_text().splitlines():
+        for line in text.splitlines():
             if line.startswith("State:") and ("stopped" in line or "tracing" in line):
                 return True
     return False
@@ -125,7 +136,10 @@ def process_stopped(pid: int) -> bool:
 
 def resume(pid: int) -> None:
     task = Path(f"/proc/{pid}/task")
-    tids = [int(tid.name) for tid in task.iterdir()] if task.exists() else [pid]
+    try:
+        tids = [int(tid.name) for tid in task.iterdir()]
+    except (FileNotFoundError, ProcessLookupError):
+        tids = [pid]
     for tid in tids:
         try:
             os.kill(tid, signal.SIGCONT)
