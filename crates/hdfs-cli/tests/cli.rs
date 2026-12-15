@@ -27,10 +27,23 @@ fn help_lists_server_commands() {
     assert!(text.contains("namenode"));
     assert!(text.contains("datanode"));
     assert!(text.contains("journalnode"));
+    assert!(text.contains("zkfc"));
     assert!(text.contains("dfsadmin"));
     assert!(text.contains("fsck"));
     assert!(text.contains("haadmin"));
     assert!(text.contains("config"));
+}
+
+#[test]
+fn zkfc_without_a_quorum_exits_before_connecting() {
+    let output = hdfs().arg("zkfc").output().unwrap();
+    assert!(!output.status.success());
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        err.contains("dfs.nameservices") || err.contains("ha.zookeeper.quorum"),
+        "{err}"
+    );
+    assert!(!err.contains("connect failed"), "{err}");
 }
 
 #[test]

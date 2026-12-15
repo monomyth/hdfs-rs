@@ -20,6 +20,7 @@ hdfs-datanode = { workspace = true }
 hdfs-journalnode = { workspace = true }
 hdfs-namenode = { workspace = true }
 hdfs-proto = { workspace = true }
+hdfs-zkfc = { workspace = true }
 
 [dev-dependencies]
 prost = { workspace = true }

@@ -67,6 +67,14 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// ZooKeeper failover controller. Does not format ZooKeeper.
+    Zkfc {
+        #[command(flatten)]
+        server: ServerArgs,
+        /// NameNode id of this host (`dfs.ha.namenode.id` when omitted).
+        #[arg(long = "namenode-id", value_name = "ID")]
+        namenode_id: Option<String>,
+    },
     /// Configuration tools.
     Config {
         #[command(subcommand)]
@@ -117,6 +125,8 @@ pub enum CliError {
     Config(#[from] hdfs_config::ConfigError),
     #[error(transparent)]
     Hdfs(#[from] hdfs_proto::HdfsError),
+    #[error(transparent)]
+    Zkfc(#[from] hdfs_zkfc::ZkfcError),
     #[error("{0}")]
     Io(String),
 }
@@ -172,6 +182,10 @@ pub fn run() -> Result<(), CliError> {
             let text = fsck_text(&mut names, &options)?;
             print_text(&text)
         }
+        Command::Zkfc {
+            server,
+            namenode_id,
+        } => run_zkfc(&server, namenode_id.as_deref()),
         Command::Haadmin { args } => {
             let action = haadmin::parse_haadmin(&args).map_err(CliError::Usage)?;
             let (_nameservice, endpoints) = client_config()?;
@@ -332,6 +346,20 @@ fn print_text(text: &str) -> Result<(), CliError> {
     io::stdout()
         .write_all(text.as_bytes())
         .map_err(|err| CliError::Io(err.to_string()))
+}
+
+fn run_zkfc(args: &ServerArgs, namenode_id: Option<&str>) -> Result<(), CliError> {
+    let loaded = load_from_flags(&ConfigFlags {
+        config: args.config.clone(),
+        core_site: args.core_site.clone(),
+        hdfs_site: args.hdfs_site.clone(),
+        extra_xml: Vec::new(),
+        drop_in: !args.no_drop_in,
+        allow_xml: args.allow_xml,
+    })?;
+    report_warnings(&loaded.warnings);
+    hdfs_zkfc::run(&loaded, namenode_id)?;
+    Ok(())
 }
 
 fn run_datanode(args: &ServerArgs) -> Result<(), CliError> {

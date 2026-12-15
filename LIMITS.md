@@ -50,9 +50,10 @@ them. PR 16 is open and is not deployed. Do not read this repository as
 
 ## ZKFC
 
-ZKFC is not in this tree. PR 10 is open. Java ZKFC stays in charge of
-failover. `hdfs haadmin -failover` is refused. This program does not fence
-a NameNode.
+`hdfs-zkfc` is in this tree and is not installed. Java ZKFC stays in charge
+of failover until that process is started. When it runs, it fences with
+`sshfence` or `shell`, then promises a higher journal epoch, so a demoted
+NameNode cannot keep appending. `hdfs haadmin -failover` is still refused.
 
 ## Client
 
