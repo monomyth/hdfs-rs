@@ -87,6 +87,7 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
             "configured fencing methods"
         );
     }
+    let version = crate::epoch::read_name_version(&config.name_dirs)?;
     let session = ZkSession::connect(config)?;
     let nn = Rc::new(RefCell::new(RpcNn::new(
         config.rpc_address.clone(),
@@ -101,6 +102,13 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
         config.data.clone(),
     );
     elector.set_promotion_token_path(config.promotion_token_path.clone());
+    let streams = config.shared_edits.clone();
+    let nameservice = config.nameservice.clone();
+    let user = config.user.clone();
+    let timeout = config.health_timeout;
+    elector.set_epoch_fence(move || {
+        crate::epoch::fence_streams(&streams, &nameservice, &version, &user, timeout)
+    });
     loop {
         let pause = match drive(&nn, &mut elector) {
             Drive::Healthy => config.check_interval,
@@ -172,6 +180,7 @@ fn fencer(config: &ZkfcConfig) -> HadoopFencer<ProcessRunner> {
             graceful_standby(&address, &user, timeout)
         }),
         ssh_user: config.ssh_user.clone(),
+        shell_env: config.shell_env.clone(),
     }
 }
 

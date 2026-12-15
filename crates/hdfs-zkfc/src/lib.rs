@@ -16,6 +16,7 @@ mod active_info;
 mod config;
 mod coordination;
 mod elector;
+mod epoch;
 mod fence;
 mod runtime;
 mod service;

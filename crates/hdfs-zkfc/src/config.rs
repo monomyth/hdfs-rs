@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::active_info::{working_dir, ActiveNodeInfo, DEFAULT_PARENT};
+use crate::epoch::{self, EditStream};
 use crate::extra;
 use crate::fence::{parse_fencing_methods, FenceMethod, PeerNn};
 use crate::ZkfcError;
@@ -26,6 +27,8 @@ pub const HEALTH_TIMEOUT: &str = "ha.health-monitor.rpc-timeout.ms";
 pub const HEALTH_RETRY: &str = "ha.health-monitor.sleep-after-disconnect.ms";
 pub const GRACEFUL_TIMEOUT: &str = "ha.failover-controller.graceful-fence.rpc-timeout.ms";
 pub const PROMOTION_TOKEN: &str = "dfs.ha.zkfc.promotion-token";
+pub const SHARED_EDITS: &str = "dfs.namenode.shared.edits.dir";
+pub const NAME_DIR: &str = "dfs.namenode.name.dir";
 
 const SESSION_TIMEOUT_DEFAULT_MS: u64 = 10_000;
 const ZKFC_PORT_DEFAULT: i32 = 8019;
@@ -56,6 +59,9 @@ pub struct ZkfcConfig {
     pub zk_acl: ZkAclSetting,
     pub zk_auth: Option<ZkAuth>,
     pub promotion_token_path: PathBuf,
+    pub shared_edits: Vec<EditStream>,
+    pub name_dirs: String,
+    pub shell_env: Vec<(String, String)>,
 }
 
 /// Absent `ha.zookeeper.acl` is Java's world default. An explicit empty list
@@ -118,6 +124,9 @@ impl ZkfcConfig {
         }
         let peers = peers(map, &nameservice)?;
         require_hard_fence(&peers, &namenode_id)?;
+        let shared_edits =
+            epoch::parse_shared_edits(required(map, SHARED_EDITS, &nameservice, &namenode_id)?)?;
+        let name_dirs = required(map, NAME_DIR, &nameservice, &namenode_id)?.to_string();
         let local = peers
             .iter()
             .find(|peer| peer.id == namenode_id)
@@ -208,6 +217,9 @@ impl ZkfcConfig {
             zk_acl: zk_acl_setting(map, &nameservice, &namenode_id),
             zk_auth: zk_auth(map, &nameservice, &namenode_id)?,
             promotion_token_path: promotion_token_path(map, &nameservice, &namenode_id),
+            shared_edits,
+            name_dirs,
+            shell_env: shell_environment(map),
         })
     }
 }
@@ -232,6 +244,12 @@ fn require_hard_fence(peers: &[PeerNn], local_id: &str) -> Result<(), ZkfcError>
         ));
     }
     Ok(())
+}
+
+fn shell_environment(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    map.iter()
+        .map(|(key, value)| (key.replace(['.', '-'], "_"), value.clone()))
+        .collect()
 }
 
 fn promotion_token_path(map: &BTreeMap<String, String>, nameservice: &str, id: &str) -> PathBuf {
@@ -472,6 +490,11 @@ mod tests {
         map.insert(AUTO_FAILOVER.into(), "true".into());
         map.insert(FENCING_METHODS.into(), "sshfence\nshell(/bin/true)".into());
         map.insert(NAMENODE_ID.into(), "nn1".into());
+        map.insert(
+            SHARED_EDITS.into(),
+            "qjournal://chip003:8485;chip004:8485;chip005:8485/chip-hdfs".into(),
+        );
+        map.insert(NAME_DIR.into(), "file:///var/lib/hadoop-hdfs/name".into());
         map
     }
 
@@ -512,6 +535,16 @@ mod tests {
             "{graceful_only}"
         );
         map.insert(FENCING_METHODS.into(), "sshfence".into());
+        map.remove(SHARED_EDITS);
+        let no_edits = ZkfcConfig::parse(&map, Some("nn1"), "hdfs").unwrap_err();
+        assert!(
+            no_edits.to_string().contains("shared.edits.dir"),
+            "{no_edits}"
+        );
+        map.insert(
+            SHARED_EDITS.into(),
+            "qjournal://chip003:8485;chip004:8485;chip005:8485/chip-hdfs".into(),
+        );
         map.remove(ZK_QUORUM);
         assert!(ZkfcConfig::parse(&map, Some("nn1"), "hdfs")
             .unwrap_err()

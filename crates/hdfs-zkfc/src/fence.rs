@@ -5,7 +5,10 @@
 //! later `transitionToActive`. The fence then escalates to a hard method,
 //! `sshfence` or `shell`. `sshfence` has to observe the NameNode RPC port die
 //! (`fuser -k`, then a check that nothing is listening). `shell` has to exit
-//! 0. If no hard method succeeds, the elector must not become active.
+//! 0. Two comma-separated shell commands are not a fence: Hadoop throws when
+//! the HA target state is unset, which is how `ZKFailoverController.doFence`
+//! calls the fencer. If no hard method succeeds, the elector must not become
+//! active.
 
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
@@ -128,6 +131,8 @@ pub struct HadoopFencer<R> {
     pub peers: Vec<PeerNn>,
     pub graceful: Box<dyn FnMut(&PeerNn) -> bool>,
     pub ssh_user: String,
+    /// Hadoop configuration, with `.` and `-` replaced by `_`, passed to `shell`.
+    pub shell_env: Vec<(String, String)>,
 }
 
 impl<R: CommandRunner> HadoopFencer<R> {
@@ -214,10 +219,26 @@ impl<R: CommandRunner> HadoopFencer<R> {
     fn try_method(&mut self, method: &FenceMethod, peer: &PeerNn) -> Result<bool, ZkfcError> {
         match method {
             FenceMethod::Unsupported(_) => Ok(false),
-            FenceMethod::Shell { active, standby: _ } => {
-                // The breadcrumb names the previous active, so Hadoop's
-                // active-target command is the one that has to isolate it.
-                let spec = shell_spec(active, peer, &self.nameservice, peer.ssh_timeout);
+            FenceMethod::Shell { active, standby } => {
+                // `ShellCommandFencer.parseArgs` throws when two commands are
+                // configured and `getTransitionTargetHAStatus` is null.
+                // `ZKFailoverController.doFence` does not set that state, so
+                // the method fails and a later method can still fence.
+                // Running the first command here would accept `shell(true, kill)`
+                // without isolating the peer.
+                if standby.is_some() {
+                    tracing::warn!(
+                        "shell fencing has two commands and no HA target state; not a fence"
+                    );
+                    return Ok(false);
+                }
+                let spec = shell_spec(
+                    active,
+                    peer,
+                    &self.nameservice,
+                    &self.shell_env,
+                    peer.ssh_timeout,
+                );
                 let code = self.runner.run(&spec).unwrap_or(1);
                 Ok(code == 0)
             }
@@ -387,20 +408,47 @@ fn parse_shell(arg: Option<&str>) -> Result<FenceMethod, ZkfcError> {
     })
 }
 
-fn shell_spec(command: &str, peer: &PeerNn, nameservice: &str, timeout: Duration) -> CommandSpec {
+fn overlay_target_keys(env: &mut Vec<(String, String)>, nameservice: &str, id: &str) {
+    let suffix = format!(
+        "_{}_{}",
+        nameservice.replace(['.', '-'], "_"),
+        id.replace(['.', '-'], "_")
+    );
+    let overrides: Vec<(String, String)> = env
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_suffix(&suffix)
+                .map(|name| (name.to_string(), value.clone()))
+        })
+        .collect();
+    env.extend(overrides);
+}
+
+fn shell_spec(
+    command: &str,
+    peer: &PeerNn,
+    nameservice: &str,
+    shell_env: &[(String, String)],
+    timeout: Duration,
+) -> CommandSpec {
+    let mut env = shell_env.to_vec();
+    // `NNHAServiceTarget` copies the target NameNode's suffixed keys onto the
+    // unsuffixed names before `ShellCommandFencer` exports them. Later
+    // entries win, so the peer's `dfs.namenode.rpc-address.ns.id` replaces a
+    // local `dfs.namenode.rpc-address`.
+    overlay_target_keys(&mut env, nameservice, &peer.id);
+    env.push(("dfs_ha_namenode_id".into(), peer.id.clone()));
+    env.push(("dfs_nameservices".into(), nameservice.to_string()));
+    let address = format!("{}:{}", peer.host, peer.port);
+    env.push(("target_host".to_string(), peer.host.clone()));
+    env.push(("target_port".to_string(), peer.port.to_string()));
+    env.push(("target_address".to_string(), address));
+    env.push(("target_nameserviceid".to_string(), nameservice.to_string()));
+    env.push(("target_namenodeid".to_string(), peer.id.clone()));
     CommandSpec {
         program: "bash".to_string(),
         args: vec!["-e".to_string(), "-c".to_string(), command.to_string()],
-        env: vec![
-            ("target_host".to_string(), peer.host.clone()),
-            ("target_port".to_string(), peer.port.to_string()),
-            (
-                "target_address".to_string(),
-                format!("{}:{}", peer.host, peer.port),
-            ),
-            ("target_nameserviceid".to_string(), nameservice.to_string()),
-            ("target_namenodeid".to_string(), peer.id.clone()),
-        ],
+        env,
         timeout,
     }
 }
@@ -542,6 +590,7 @@ mod tests {
             ],
             graceful: Box::new(move |_| graceful),
             ssh_user: "hdfs".to_string(),
+            shell_env: Vec::new(),
         }
     }
 
@@ -613,13 +662,58 @@ mod tests {
             )],
             graceful: Box::new(|_| false),
             ssh_user: "hdfs".to_string(),
+            shell_env: vec![("dfs_nameservices".into(), "chip-hdfs".into())],
         };
         assert!(real.fence(&info()).is_err());
         real.peers[0].methods = vec![FenceMethod::Shell {
             active: "true".into(),
             standby: Some("false".into()),
         }];
+        assert!(
+            real.fence(&info()).is_err(),
+            "two shell commands and a null HA state must not count as a fence"
+        );
+        real.peers[0].methods = vec![FenceMethod::Shell {
+            active: "true".into(),
+            standby: None,
+        }];
         assert!(real.fence(&info()).is_ok());
+    }
+
+    #[test]
+    fn shell_environment_names_the_fenced_namenode() {
+        let mut fence = fencer(
+            vec![FenceMethod::Shell {
+                active: "true".into(),
+                standby: None,
+            }],
+            Script {
+                codes: vec![0],
+                specs: Vec::new(),
+            },
+            false,
+        );
+        fence.shell_env = vec![
+            ("dfs_namenode_rpc_address".into(), "chip001:8020".into()),
+            (
+                "dfs_namenode_rpc_address_chip_hdfs_nn2".into(),
+                "chip002:8020".into(),
+            ),
+            ("dfs_ha_namenode_id".into(), "nn1".into()),
+        ];
+        assert!(fence.fence(&info()).is_ok());
+        let env = &fence.runner.specs[0].env;
+        let value = |key: &str| {
+            env.iter()
+                .rev()
+                .find(|(name, _)| name == key)
+                .map(|(_, item)| item.as_str())
+        };
+        assert_eq!(value("dfs_namenode_rpc_address"), Some("chip002:8020"));
+        assert_eq!(value("dfs_ha_namenode_id"), Some("nn2"));
+        assert_eq!(value("target_host"), Some("chip002"));
+        assert_eq!(value("target_port"), Some("8020"));
+        assert_eq!(value("target_namenodeid"), Some("nn2"));
     }
 
     #[test]

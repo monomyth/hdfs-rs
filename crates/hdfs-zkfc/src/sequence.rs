@@ -172,7 +172,11 @@ fn codex_epoch3_sequence_with_a_hard_fence_and_a_graceful_only_start() {
         &JournalFormat::hadoop_3_5(7, "CID-ns1"),
     )
     .unwrap();
-    let journal = Rc::new(RefCell::new(journal));
+    journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+    journal.start_segment(Epoch::new(1), 1).unwrap();
+    let highest = journal
+        .journal(Epoch::new(1), 1, 1, &writer_batch())
+        .unwrap();
     let mem = Rc::new(RefCell::new(MemInner::new()));
     let alive = Rc::new(Cell::new(true));
     let active = Rc::new(Cell::new(false));
@@ -194,7 +198,7 @@ fn codex_epoch3_sequence_with_a_hard_fence_and_a_graceful_only_start() {
     elector.set_promotion_token_path(token_path.clone());
     let hook_mem = Rc::clone(&mem);
     let hook_alive = Rc::clone(&alive);
-    let hook_journal = Rc::clone(&journal);
+    let hook_journal = std::sync::Arc::clone(&journal);
     let hook_info = a_info.clone();
     elector.pause_before_transition(move || {
         let owner = hook_mem
@@ -221,12 +225,13 @@ fn codex_epoch3_sequence_with_a_hard_fence_and_a_graceful_only_start() {
             }],
             graceful: Box::new(|_| false),
             ssh_user: "hdfs".to_string(),
+            shell_env: Vec::new(),
         };
         b.fence(&hook_info).unwrap();
-        hook_journal
-            .borrow_mut()
-            .new_epoch(Epoch::new(2), "ns1")
-            .unwrap();
+        let mut members = [crate::epoch::DiskJournal {
+            journal: std::sync::Arc::clone(&hook_journal),
+        }];
+        crate::epoch::fence_epoch(&mut members).unwrap();
     });
 
     let joined = elector.join();
@@ -249,22 +254,71 @@ fn codex_epoch3_sequence_with_a_hard_fence_and_a_graceful_only_start() {
     assert!(elector.allow_new_epoch().is_err());
     let took_epoch3 = take_epoch_if_allowed(alive.get(), allowed.is_ok(), &journal);
     assert!(!took_epoch3, "A took epoch 3");
-    assert_eq!(journal.borrow().last_promised_epoch(), 2);
+    assert_eq!(journal.last_promised_epoch(), 2);
+    let stale = journal.journal(Epoch::new(1), 1, highest + 1, &edit_body(highest + 1));
+    assert!(
+        matches!(
+            stale,
+            Err(hdfs_proto::HdfsError::StaleEpoch {
+                offered: 1,
+                current: 2
+            })
+        ),
+        "{stale:?}"
+    );
+    assert_eq!(journal.highest_txid(), highest);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
-fn take_epoch_if_allowed(alive: bool, allowed: bool, journal: &RefCell<Journal>) -> bool {
-    if !alive {
+fn take_epoch_if_allowed(alive: bool, allowed: bool, journal: &Journal) -> bool {
+    if !alive || !allowed {
         return false;
     }
-    if !allowed {
-        return false;
-    }
-    journal
-        .borrow_mut()
-        .new_epoch(Epoch::new(3), "ns1")
-        .unwrap();
+    journal.new_epoch(Epoch::new(3), "ns1").unwrap();
     true
+}
+
+fn edit_body(txid: u64) -> Vec<u8> {
+    let mut body = Vec::new();
+    let src = "/a";
+    body.extend(u16::try_from(src.len()).unwrap().to_be_bytes());
+    body.extend(src.as_bytes());
+    body.extend(0o755u16.to_be_bytes());
+    hdfs_journalnode::encode_edit(7, txid, &body).unwrap()
+}
+
+fn writer_batch() -> Vec<u8> {
+    let mut records = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1);
+    records.extend(edit_body(2));
+    records
+}
+
+#[test]
+fn epoch_fence_failure_does_not_become_active() {
+    let mem = Rc::new(RefCell::new(MemInner::new()));
+    let alive = Rc::new(Cell::new(true));
+    let active = Rc::new(Cell::new(false));
+    let info = ActiveNodeInfo::try_new("chip-hdfs", "nn1", "chip001", 8020, 8019).unwrap();
+    let mut elector = Elector::new(
+        MemCoord {
+            mem,
+            session: Cell::new(0),
+        },
+        NoFence,
+        SeqNn {
+            alive,
+            active: Rc::clone(&active),
+        },
+        info.encode(),
+    );
+    elector.set_epoch_fence(|| Err(ZkfcError::msg("journals did not promise a higher epoch")));
+    let joined = elector.join();
+    assert!(joined.is_err(), "{joined:?}");
+    assert_ne!(elector.role(), Role::Active);
+    assert!(
+        !active.get(),
+        "namenode became active without an epoch fence"
+    );
 }
 
 #[test]

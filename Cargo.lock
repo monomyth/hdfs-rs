@@ -770,7 +770,7 @@ dependencies = [
  "hdfs-proto",
  "hdfs-zkfc",
  "prost",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

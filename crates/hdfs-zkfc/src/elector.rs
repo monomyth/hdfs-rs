@@ -104,6 +104,7 @@ pub struct Elector<C, F, S> {
     session: i64,
     token_path: Option<PathBuf>,
     promotion: Option<PromotionToken>,
+    epoch_fence: Option<Box<dyn FnMut() -> Result<u64, ZkfcError>>>,
     #[cfg(test)]
     before_send: Option<Box<dyn FnOnce()>>,
 }
@@ -125,9 +126,16 @@ where
             session: 0,
             token_path: None,
             promotion: None,
+            epoch_fence: None,
             #[cfg(test)]
             before_send: None,
         }
+    }
+
+    /// QJM epoch fence. `Ok` is the epoch a quorum promised. The local
+    /// NameNode is not asked to become active when this returns an error.
+    pub fn set_epoch_fence(&mut self, fence: impl FnMut() -> Result<u64, ZkfcError> + 'static) {
+        self.epoch_fence = Some(Box::new(fence));
     }
 
     pub fn set_promotion_token_path(&mut self, path: PathBuf) {
@@ -312,6 +320,12 @@ where
         if let Some(hook) = self.before_send.take() {
             hook();
         }
+        if let Some(fence) = self.epoch_fence.as_mut() {
+            if let Err(err) = fence() {
+                tracing::warn!(error = %err, "journal epoch fence failed");
+                return Err(ElectorError::FenceFailed);
+            }
+        }
         let promoted = {
             let zk = &self.zk;
             self.nn
@@ -380,6 +394,7 @@ where
             session: save.session,
             token_path: None,
             promotion: None,
+            epoch_fence: None,
             #[cfg(test)]
             before_send: None,
         }
