@@ -241,6 +241,8 @@ pub(crate) fn format_directory(
 ) -> Result<(), HdfsError> {
     dir.clear_contents()?;
     write_version_in(dir, format)?;
+    // `JNStorage.format` (`JNStorage.java` 227-229) creates an empty `paxos`.
+    dir.mkdir("paxos")?;
     dir.sync()
 }
 

@@ -732,6 +732,9 @@ impl JournalCore {
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
+        // `Quorum::start_segment` lands here. A short in-progress name is not
+        // resumed; `open_segment` truncates it in `create_in` and deletes
+        // `paxos/<txid>` first (`Journal.startLogSegment`, `Journal.java` 618-620).
         self.open_segment(epoch, txid, self.format.layout_version, false, false)
     }
 
@@ -821,6 +824,12 @@ impl JournalCore {
             self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
             segment
         } else {
+            // `Journal.startLogSegment` (`Journal.java` 618-620) calls
+            // `purgePaxosDecision` before `EditLogFileOutputStream.create`
+            // truncates. The 19-digit resume above does not truncate. This
+            // branch does: `create_in` truncates the file `locate_segment`
+            // found, including `edits_inprogress_1`.
+            purge_paxos_file(&self.dir(), txid)?;
             OpenSegment::create_in(&self.dir(), txid, layout)?
         };
         self.segment = Some(segment);
@@ -1258,6 +1267,32 @@ mod tests {
 
     fn open_ns(dir: &std::path::Path) -> Arc<Journal> {
         Journal::open(dir, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap()
+    }
+
+    #[test]
+    fn a_zero_byte_segment_is_moved_aside_on_open() {
+        let edits = scratch("zero-byte");
+        drop(open_ns(&edits));
+        let current = edits.join("ns1").join("current");
+        let zero = current.join(segment::in_progress_name(1));
+        fs::write(&zero, b"").unwrap();
+        drop(Journal::open_existing(&edits, "ns1").unwrap());
+        let aside = current.join(format!("{}.empty", segment::in_progress_name(1)));
+        assert!(
+            aside.is_file(),
+            "scanStorageForLatestEdits did not move the zero-byte log aside"
+        );
+        assert!(!zero.exists());
+        fs::write(
+            current.join(segment::in_progress_name(2)),
+            [0xff, 0xff, 0xff, 0xff],
+        )
+        .unwrap();
+        drop(Journal::open_existing(&edits, "ns1").unwrap());
+        assert!(current
+            .join(format!("{}.empty", segment::in_progress_name(2)))
+            .is_file());
+        let _ = fs::remove_dir_all(&edits);
     }
 
     #[test]

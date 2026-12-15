@@ -1377,6 +1377,26 @@ mod tests {
     }
 
     #[test]
+    fn start_segment_on_a_short_name_deletes_the_paxos_decision_first() {
+        let scratch = Scratch::new("short-paxos");
+        let edits = scratch.0.join("edits");
+        let format = JournalFormat::hadoop_3_5(7, "CID-ns1");
+        let quorum = Quorum::open(std::slice::from_ref(&edits), "ns1", &format).unwrap();
+        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+        let current = quorum.with_journal(0, |journal| journal.current_dir());
+        let mut body = crate::segment::header_bytes(crate::segment::LAYOUT_VERSION);
+        body.extend(encode_marker(SegmentMarker::Start, 1));
+        fs::write(current.join("edits_inprogress_1"), &body).unwrap();
+        fs::create_dir_all(current.join("paxos")).unwrap();
+        fs::write(current.join("paxos").join("1"), b"decision").unwrap();
+        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        assert!(
+            !current.join("paxos").join("1").exists(),
+            "paxos/1 remained after the short in-progress file was truncated"
+        );
+    }
+
+    #[test]
     fn an_unreadable_identity_does_not_block_the_other_members() {
         let scratch = Scratch::new("identity");
         let hidden = scratch.0.join("hidden");

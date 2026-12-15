@@ -16,8 +16,6 @@ use tracing::debug;
 use crate::service::Node;
 use crate::storage::io_err;
 
-const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
-
 pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else {
@@ -316,11 +314,24 @@ fn write_limited(
     let next = written
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| HdfsError::Protocol("recovered segment length overflows".into()))?;
-    if next > MAX_SEGMENT_BYTES {
-        return Err(HdfsError::Protocol(
-            "recovered segment is larger than 1 GiB".into(),
-        ));
-    }
+    // `Util.receiveFile` (`Util.java` 266-277) reads until EOF. It checks
+    // `Content-Length` and has no maximum segment size. `Journal.syncLog`
+    // uses that path.
     file.write_all(bytes).map_err(|err| io_err(dest, &err))?;
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_limited;
+
+    #[test]
+    fn recovery_accepts_a_segment_larger_than_one_gib() {
+        let path = std::env::temp_dir().join(format!("hdfs-jn-gib-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let next = write_limited(&mut file, &path, &[0x11], 1024 * 1024 * 1024).unwrap();
+        assert_eq!(next, 1024 * 1024 * 1024 + 1);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
 }

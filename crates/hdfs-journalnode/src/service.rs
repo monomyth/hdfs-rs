@@ -245,7 +245,20 @@ impl Node {
             }
             "doRollback" => {
                 let request: qj::DoRollbackRequestProto = decode(body)?;
-                self.refuse_open(jid(&request.jid), ns(&request.nameservice_id))
+                let live = self.get_or_open(jid(&request.jid), ns(&request.nameservice_id))?;
+                let guard = live.lock().unwrap_or_else(|err| err.into_inner());
+                let previous = guard
+                    .journal
+                    .current_dir()
+                    .parent()
+                    .map(|root| root.join("previous"));
+                if previous.as_ref().is_some_and(|path| path.exists()) {
+                    return Err(RpcError::Io("journal storage is not being upgraded".into()));
+                }
+                // A formatted journal with no `previous/` has nothing to roll
+                // back. The 3.5.0 JournalNode returns success and leaves
+                // `current/` in place.
+                Ok(encoded(&qj::DoRollbackResponseProto {}))
             }
             "discardSegments" => self.discard(&decode(body)?),
             "getJournalState" => self.journal_state(&decode(body)?),

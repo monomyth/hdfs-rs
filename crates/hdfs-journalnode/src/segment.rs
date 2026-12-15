@@ -421,7 +421,30 @@ pub(crate) fn scan_segment(path: &Path, allow_tail: bool) -> Result<SegmentScan,
 }
 
 pub(crate) fn scan_file(file: &mut File, allow_tail: bool) -> Result<SegmentScan, HdfsError> {
-    scan_reader(file, Path::new("current"), allow_tail)
+    match scan_reader(file, Path::new("current"), allow_tail) {
+        Ok(scan) => Ok(scan),
+        // `EditLogFileInputStream.scanEditLog` (`EditLogFileInputStream.java`
+        // 356-359) returns `INVALID_TXID` when the header is missing.
+        // `Journal.scanStorageForLatestEdits` then moves the file aside.
+        Err(err) if short_header(&err) => Ok(empty_scan()),
+        Err(err) => Err(err),
+    }
+}
+
+fn short_header(err: &HdfsError) -> bool {
+    err.to_string().contains("shorter than an edit-log header")
+}
+
+fn empty_scan() -> SegmentScan {
+    SegmentScan {
+        layout: 0,
+        header_len: 0,
+        first_txid: None,
+        last_txid: None,
+        next_txid: 0,
+        valid_len: 0,
+        crc: 0,
+    }
 }
 
 pub(crate) fn directory_history_in(dir: &JournalDir<'_>) -> Result<(u64, u32), HdfsError> {
@@ -963,6 +986,11 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
     let mut header = [0u8; 4];
     read_exact_some(file, &mut header, path)?;
     let layout = i32::from_be_bytes(header);
+    // `EditLogFileInputStream.init` (`EditLogFileInputStream.java` 166-174).
+    // A preallocation of `0xff` with no header is layout -1: no transactions.
+    if layout == -1 {
+        return Ok(empty_scan());
+    }
     if !layout_is_supported(layout) {
         return Err(HdfsError::Protocol(format!(
             "{} layout {layout} is not a length-prefixed edit log",
