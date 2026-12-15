@@ -1,0 +1,11 @@
+# Keyless. Do not set TYPESAFE_API_KEY or AI_GATEWAY_API_KEY.
+# Bare `cargo jevtest` stays on crate reach. verify/affected.sh also asks
+# jevtest for syn static must-runs (`--without-jev evidence`) and intersects
+# a cargo-llvm-cov map when one is present.
+
+[select]
+without_jev = "reach"
+static_evidence = "must"
+
+[changes]
+default_branch = "main"

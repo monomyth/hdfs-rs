@@ -1,22 +1,20 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 //! JournalNode.
 //!
-//! A [`Journal`] owns one on-disk epoch and one edit segment. A [`Quorum`]
-//! acknowledges a write only after a majority of those journals have stored
-//! it. Three journals need two. One journal can be down. The segment bytes
-//! are the Hadoop 3.5.0 edit log (`layoutVersion` -67), so a Java process can
-//! read them on rollback.
+//! A [`Journal`] owns one on-disk epoch and one edit segment. The segment
+//! bytes are the Hadoop 3.5.0 edit log (`layoutVersion` -67), so a Java
+//! process can read them on rollback.
 //!
 //! [`run`] binds `dfs.journalnode.rpc-address` and serves Hadoop
 //! `QJournalProtocol` until the process is stopped. It also serves
 //! `GET /getJournal` on `dfs.journalnode.http-address` so a Java NameNode can
 //! read those segments.
 
+mod dirfd;
 mod epoch;
 mod http;
 mod journal;
-mod quorum;
 mod rpc;
 mod segment;
 mod service;
@@ -30,7 +28,6 @@ use hdfs_proto::HdfsError;
 
 pub use epoch::Epoch;
 pub use journal::{Journal, JournalState};
-pub use quorum::Quorum;
 pub use segment::{
     encode_edit, encode_marker, SegmentMarker, LAYOUT_VERSION, OP_END_LOG_SEGMENT,
     OP_START_LOG_SEGMENT,
@@ -42,7 +39,11 @@ pub use tail::{inspect_journal, EditCursor, EditFrame, FrameMeta, JournalTail};
 ///
 /// Returns only when a listener cannot be created. The accept loop does not
 /// return, so a successful start is not a process exit.
+// java: JournalNode.start
+// java: JournalNode.run
+// java: JournalNode.main
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
+    journal::install_registry();
     run_with(settings, &BTreeMap::new())
 }
 

@@ -11,6 +11,7 @@ rust-version.workspace = true
 clap = { workspace = true }
 hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
+libc = "0.2"
 prost = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 tracing = { workspace = true }

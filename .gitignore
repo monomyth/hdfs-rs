@@ -1,3 +1,6 @@
 /target
+crates/hdfs-journalnode/harness/out/
 **/*.rs.bk
 .DS_Store
+__pycache__/
+internal/test-map/

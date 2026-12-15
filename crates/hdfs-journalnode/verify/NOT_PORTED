@@ -1,0 +1,92 @@
+# Java methods with no Rust body. One row: Class.method<TAB>reason.
+
+JournalFaultInjector.get	static accessor; the daemon reads HDFS_RS_JN_FAILPOINT instead of a process-local injector
+
+EditLogFileOutputStream.getFile	Java assertion or toString helper with no disk effect
+EditLogFileOutputStream.getFileChannelForTesting	test-only setter
+EditLogFileOutputStream.isOpen	Java assertion or toString helper with no disk effect
+EditLogFileOutputStream.setFileChannelForTesting	test-only setter
+EditLogFileOutputStream.setReadyToFlush	the double-buffer flush flag is inside the output stream the segment writer does not expose
+EditLogFileOutputStream.setShouldSkipFsyncForTesting	test-only setter
+EditLogFileOutputStream.shouldForceSync	the double-buffer flush flag is inside the output stream the segment writer does not expose
+EditLogFileOutputStream.toString	Java assertion or toString helper with no disk effect
+FileJournalManager.addStreamsToCollectionFromFiles	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.canRollBack	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.close	Java assertion or toString helper with no disk effect
+FileJournalManager.compare	Java assertion or toString helper with no disk effect
+FileJournalManager.doFinalize	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.doPreUpgrade	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.doUpgrade	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.format	FileJournalManager.format and hasSomeData throw UnsupportedOperationException
+FileJournalManager.getFile	Java assertion or toString helper with no disk effect
+FileJournalManager.getLastReadableTxId	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.getStorageDirectory	returns the in-process JournalManager or storage root; Rust has no such object
+FileJournalManager.hasSomeData	FileJournalManager.format and hasSomeData throw UnsupportedOperationException
+FileJournalManager.recoverUnfinalizedSegments	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.setLastReadableTxId	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.setOutputBufferCapacity	the double-buffer flush flag is inside the output stream the segment writer does not expose
+FileJournalManager.toString	Java assertion or toString helper with no disk effect
+JNStorage.getEditsSyncDir	edits.sync is the syncer scratch directory, which this port does not create
+JNStorage.getJournalManager	returns the in-process JournalManager or storage root; Rust has no such object
+JNStorage.getRoot	returns the in-process JournalManager or storage root; Rust has no such object
+JNStorage.getTemporaryEditsFile	edits.sync is the syncer scratch directory, which this port does not create
+JNStorage.isPreUpgradableLayout	layout upgrade renames are refused; there is no previous/ migration
+JNStorage.refreshStorage	layout upgrade renames are refused; there is no previous/ migration
+JNStorage.setLayoutVersion	layout version is stored in VERSION; a newer layout is not rejected on open
+Journal.alwaysAssert	Java assertion or toString helper with no disk effect
+Journal.createCache	JournaledEditsCache is not on the JournalNode recovery path
+Journal.doFinalize	layout upgrade renames are refused; there is no previous/ migration
+Journal.doPreUpgrade	layout upgrade renames are refused; there is no previous/ migration
+Journal.doUpgrade	layout upgrade renames are refused; there is no previous/ migration
+Journal.getCurrentLagTxns	lag and timestamp metrics are not served
+Journal.getJournaledEditsCache	JournaledEditsCache is not on the JournalNode recovery path
+Journal.getLastJournalTimestamp	lag and timestamp metrics are not served
+Journal.getMetrics	lag and timestamp metrics are not served
+Journal.getStorage	returns the in-process JournalManager or storage root; Rust has no such object
+Journal.getTriedJournalSyncerStartedwithnsId	the JournalNode syncer thread is not part of this port
+Journal.moveTmpSegmentToCurrent	the JournalNode syncer thread is not part of this port
+Journal.refreshCachedData	JournaledEditsCache is not on the JournalNode recovery path
+Journal.run	the JournalNode syncer thread is not part of this port
+Journal.setTriedJournalSyncerStartedwithnsId	the JournalNode syncer thread is not part of this port
+JournalNode.accept	returns an in-process server object or bind helper; Rust has no such object
+JournalNode.doFinalize	layout upgrade renames are refused; there is no previous/ migration
+JournalNode.doPreUpgrade	layout upgrade renames are refused; there is no previous/ migration
+JournalNode.doUpgrade	layout upgrade renames are refused; there is no previous/ migration
+JournalNode.getBoundHttpAddress	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNode.getBoundIpcAddress	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNode.getClusterIds	JMX and status strings are not served
+JournalNode.getConf	process stop and configuration live on the binary, not a second journal body
+JournalNode.getHostAndPort	JMX and status strings are not served
+JournalNode.getHttpAddress	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNode.getHttpServerBindAddress	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNode.getHttpServerURI	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNode.getHttpsAddress	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNode.getJNStartedTimeInMillis	JMX and status strings are not served
+JournalNode.getJournal	returns an in-process server object or bind helper; Rust has no such object
+JournalNode.getJournalSyncer	the JournalNode syncer thread is not part of this port
+JournalNode.getJournalSyncerStatus	the JournalNode syncer thread is not part of this port
+JournalNode.getJournalsStatus	JMX and status strings are not served
+JournalNode.getLogDir	returns an in-process server object or bind helper; Rust has no such object
+JournalNode.getRpcServer	returns an in-process server object or bind helper; Rust has no such object
+JournalNode.getStorageInfos	JMX and status strings are not served
+JournalNode.getVersion	JMX and status strings are not served
+JournalNode.isStarted	process stop and configuration live on the binary, not a second journal body
+JournalNode.join	process stop and configuration live on the binary, not a second journal body
+JournalNode.registerJNMXBean	JMX and status strings are not served
+JournalNode.reportErrorOnFile	returns an in-process server object or bind helper; Rust has no such object
+JournalNode.setConf	process stop and configuration live on the binary, not a second journal body
+JournalNode.startSyncer	the JournalNode syncer thread is not part of this port
+JournalNode.stop	process stop and configuration live on the binary, not a second journal body
+JournalNode.stopAndJoin	process stop and configuration live on the binary, not a second journal body
+JournalNode.validateAndCreateJournalDir	returns an in-process server object or bind helper; Rust has no such object
+JournalNodeRpcServer.doFinalize	layout upgrade renames are refused; there is no previous/ migration
+JournalNodeRpcServer.doPreUpgrade	layout upgrade renames are refused; there is no previous/ migration
+JournalNodeRpcServer.doUpgrade	layout upgrade renames are refused; there is no previous/ migration
+JournalNodeRpcServer.getAddress	HTTP and IPC bind addresses are configuration, not a journal method
+JournalNodeRpcServer.getEditLogManifestFromJournal	no separate RPC; storage info and the from-journal manifest are the existing manifest path
+JournalNodeRpcServer.getHandlerCount	returns an in-process server object or bind helper; Rust has no such object
+JournalNodeRpcServer.getRpcServer	returns an in-process server object or bind helper; Rust has no such object
+JournalNodeRpcServer.getStorageInfo	no separate RPC; storage info and the from-journal manifest are the existing manifest path
+JournalNodeRpcServer.join	process stop and configuration live on the binary, not a second journal body
+JournalNodeRpcServer.start	returns an in-process server object or bind helper; Rust has no such object
+JournalNodeRpcServer.stop	process stop and configuration live on the binary, not a second journal body

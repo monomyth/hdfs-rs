@@ -3,22 +3,20 @@
 //! A Java NameNode streams a segment with `GET /getJournal`. Recovery copies
 //! that same URL. The response body is the edit file, header included.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use hdfs_proto::HdfsError;
 use tracing::debug;
 
-use crate::segment;
 use crate::service::Node;
 use crate::storage::io_err;
 
-const MAX_SEGMENT_BYTES: u64 = 1024 * 1024 * 1024;
-
+// java: Journal.syncLog
 pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else {
@@ -79,8 +77,9 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
     };
     let in_progress_ok = query_param(query, "inProgressOk").as_deref() != Some("false");
     let storage_info = query_param(query, "storageInfo");
-    let file = match node.journal_segment(&jid, txid, in_progress_ok, storage_info.as_deref()) {
-        Ok(path) => path,
+    let mut input = match node.journal_segment(&jid, txid, in_progress_ok, storage_info.as_deref())
+    {
+        Ok(file) => file,
         Err(crate::service::SegmentLookup::NotFound) => {
             return write_status(&mut stream, 404, b"no such segment");
         }
@@ -95,9 +94,8 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
             return write_status(&mut stream, 400, err.to_string().as_bytes());
         }
     };
-    let meta = fs::metadata(&file).map_err(|err| io_err(&file, &err))?;
-    let len = meta.len();
-    let mut input = File::open(&file).map_err(|err| io_err(&file, &err))?;
+    let label = Path::new("current");
+    let len = input.metadata().map_err(|err| io_err(label, &err))?.len();
     let status = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
     );
@@ -110,7 +108,7 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
         let n = usize::try_from(left.min(buf.len() as u64)).unwrap_or(buf.len());
         let got = input
             .read(&mut buf[..n])
-            .map_err(|err| io_err(&file, &err))?;
+            .map_err(|err| io_err(label, &err))?;
         if got == 0 {
             break;
         }
@@ -189,7 +187,16 @@ fn percent_decode(value: &str) -> String {
 }
 
 /// Download one journal segment. `url` is the `fromURL` a NameNode sends.
-pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
+pub(crate) fn fetch_segment_file(
+    url: &str,
+    file: &mut File,
+    label: &Path,
+) -> Result<(), HdfsError> {
+    let (mut stream, pending) = recovery_response(url)?;
+    write_body(&mut stream, &pending, file, label)
+}
+
+fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| HdfsError::InvalidArgument("recovery URL is not http".into()))?;
@@ -211,14 +218,31 @@ pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
             "recovery URL needs a host and port".into(),
         ));
     }
-    let mut addrs = authority
+    // Java builds this URL from the journal hostname
+    // (IPCLoggerChannel.buildURLToFetchLogs). That name can resolve to an
+    // IPv6 address before the IPv4 address the JournalNode bound. Try each.
+    let mut addrs: Vec<SocketAddr> = authority
         .to_socket_addrs()
-        .map_err(|err| HdfsError::Protocol(format!("cannot resolve {authority}: {err}")))?;
-    let Some(addr) = addrs.next() else {
+        .map_err(|err| HdfsError::Protocol(format!("cannot resolve {authority}: {err}")))?
+        .collect();
+    if addrs.is_empty() {
         return Err(HdfsError::Protocol(format!("cannot resolve {authority}")));
-    };
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
-        .map_err(|err| HdfsError::Protocol(format!("cannot fetch journal: {err}")))?;
+    }
+    addrs.sort_by_key(|addr| !addr.is_ipv4());
+    let mut last_err = String::from("no address");
+    let mut stream = None;
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+            Ok(connected) => {
+                stream = Some(connected);
+                break;
+            }
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or_else(|| {
+        HdfsError::Protocol(format!("cannot fetch journal from {authority}: {last_err}"))
+    })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
@@ -231,12 +255,16 @@ pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
             "journal HTTP status is {status}"
         )));
     }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_err(parent, &err))?;
-    }
-    let mut file = File::create(dest).map_err(|err| io_err(dest, &err))?;
-    let mut written = 0u64;
-    written = write_limited(&mut file, dest, &pending, written)?;
+    Ok((stream, pending))
+}
+
+fn write_body(
+    stream: &mut TcpStream,
+    pending: &[u8],
+    file: &mut File,
+    dest: &Path,
+) -> Result<(), HdfsError> {
+    let mut written = write_limited(file, dest, pending, 0)?;
     let mut buf = [0u8; 8192];
     loop {
         let got = stream
@@ -245,7 +273,7 @@ pub(crate) fn fetch_segment(url: &str, dest: &Path) -> Result<(), HdfsError> {
         if got == 0 {
             break;
         }
-        written = write_limited(&mut file, dest, &buf[..got], written)?;
+        written = write_limited(file, dest, &buf[..got], written)?;
     }
     file.sync_all().map_err(|err| io_err(dest, &err))?;
     Ok(())
@@ -287,45 +315,24 @@ fn write_limited(
     let next = written
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| HdfsError::Protocol("recovered segment length overflows".into()))?;
-    if next > MAX_SEGMENT_BYTES {
-        return Err(HdfsError::Protocol(
-            "recovered segment is larger than 1 GiB".into(),
-        ));
-    }
+    // `Util.receiveFile` (`Util.java` 266-277) reads until EOF. It checks
+    // `Content-Length` and has no maximum segment size. `Journal.syncLog`
+    // uses that path.
     file.write_all(bytes).map_err(|err| io_err(dest, &err))?;
     Ok(next)
 }
 
-pub(crate) fn segment_path(
-    dir: &Path,
-    start: u64,
-    in_progress_ok: bool,
-) -> Result<PathBuf, HdfsError> {
-    let mut in_progress = None;
-    let mut finalized = None;
-    if dir.is_dir() {
-        for path in segment::logical_files(dir)? {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if segment::parse_in_progress_name(name) == Some(start) {
-                in_progress = Some(path);
-            } else if segment::parse_finalized_name(name)
-                .is_some_and(|(file_start, _)| file_start == start)
-            {
-                finalized = Some(path);
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::write_limited;
+
+    #[test]
+    fn recovery_accepts_a_segment_larger_than_one_gib() {
+        let path = std::env::temp_dir().join(format!("hdfs-jn-gib-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        let next = write_limited(&mut file, &path, &[0x11], 1024 * 1024 * 1024).unwrap();
+        assert_eq!(next, 1024 * 1024 * 1024 + 1);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
-    if let Some(path) = finalized {
-        return Ok(path);
-    }
-    if in_progress_ok {
-        if let Some(path) = in_progress {
-            return Ok(path);
-        }
-    }
-    Err(HdfsError::NotFound(format!(
-        "no edit log starting at txid {start}"
-    )))
 }

@@ -1,0 +1,13 @@
+Differential PASS against Hadoop 3.5.0.
+Full log: /cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate/differential.log
+random seed 0x3510 (300 iterations, every returning response)
+wide seed 0xc0de3510
+corrupt tails: 0xff gap, bad checksum, short frame, 0x00 gap
+100MB download. The log line is: staged epoch file absent edits_inprogress_0000000000000000001.epoch=1
+three restarts of the same journals
+Crash images PASS. rust images 42. No FAIL line.
+Log: /cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate/crash-images.txt
+TestQuorumJournalManager: 32 tests, 32 passed, 0 failures, failpoint armed.
+JUnit: /cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate/TEST-junit-jupiter.xml
+Failpoint off (HDFS_RS_JN_FAILPOINT unset): testCrashBetweenSyncLogAndPersistPaxosData fails with "Expected to fail recovery".
+The harness exits with JUnit's status. One failure is a failed gate.

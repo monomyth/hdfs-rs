@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Plant one failing count per gate and require a nonzero exit.
+# Nothing here is committed. run-on-crusher.sh --all runs this.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CHECK="$ROOT/verify/gate-check.py"
+GATES="$ROOT/GATES.md"
+fail=0
+
+expect_fail() {
+  local name="$1"
+  shift
+  if python3 "$CHECK" "$@" >/tmp/gate-selftest-out 2>&1; then
+    echo "selftest $name FAIL planted command exited 0"
+    fail=1
+  else
+    echo "selftest $name PASS"
+  fi
+}
+
+for token in \
+  "fmt files 71" \
+  "clippy crates 7" \
+  "build packages 7" \
+  "unit tests 200" \
+  "cross targets 4" \
+  "portcheck methods 199" \
+  "portcheck mutations 31" \
+  "java images 36" \
+  "rust images 42" \
+  "kill-at-2 images 7" \
+  "kill-at-5 images 13" \
+  "kill-at-8 images 19" \
+  "differential checks 7" \
+  "differential bytes 104857600" \
+  "qjm tests 32" \
+  "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
+do
+  if ! grep -q -F "$token" "$GATES"; then
+    echo "selftest gates-md FAIL missing $token"
+    fail=1
+  fi
+done
+
+expect_fail fmt fmt --files 0
+expect_fail clippy clippy --crates 0
+expect_fail build build --packages 0
+expect_fail unit unit --tests 0 --full
+expect_fail cross cross --targets 3
+expect_fail portcheck portcheck --methods 0 --mutations 0
+
+zero="$(mktemp)"
+unequal="$(mktemp)"
+good="$(mktemp)"
+kills='
+java kill9-at-2 images 7
+java kill9-at-5 images 13
+java kill9-at-8 images 19
+rust kill9-at-2 images 7
+rust kill9-at-5 images 13
+rust kill9-at-8 images 19'
+printf 'java images 36\nrust images 0\n%s\n' "$kills" >"$zero"
+printf 'java images 36\nrust images 44\n%s\n' "$kills" >"$unequal"
+printf 'java images 36\nrust images 42\n%s\nstop-count-diff reason=last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories\n' "$kills" >"$good"
+crash_bad=0
+for line in \
+  'mkdirat(9, "current", 0700) = 0' \
+  '[pid 157] mkdirat(9, "current", 0700) = 0' \
+  '[pid   157] mkdirat(9, "current", 0700) = 0' \
+  '157 mkdirat(9, "current", 0700) = 0' \
+  '157   mkdirat(9, "current", 0700) = 0'
+do
+  if ! python3 "$CHECK" classify --line "$line" >/tmp/gate-selftest-out 2>&1; then
+    echo "selftest crash-images FAIL parser missed: $line"
+    crash_bad=1
+  fi
+done
+if python3 "$CHECK" crash --report "$zero" >/tmp/gate-selftest-out 2>&1; then
+  echo "selftest crash-images FAIL zero rust images was accepted"
+  crash_bad=1
+fi
+if python3 "$CHECK" crash --report "$unequal" >/tmp/gate-selftest-out 2>&1; then
+  echo "selftest crash-images FAIL unequal stops without a reason were accepted"
+  crash_bad=1
+fi
+if ! python3 "$CHECK" crash --report "$good" >/tmp/gate-selftest-out 2>&1; then
+  echo "selftest crash-images FAIL a report at the floor was rejected"
+  crash_bad=1
+fi
+if [[ "$crash_bad" == "0" ]]; then
+  echo "selftest crash-images PASS"
+else
+  fail=1
+fi
+rm -f "$zero" "$unequal" "$good"
+
+expect_fail differential differential --checks 7 --bytes 0 --epoch-absent 0
+expect_fail qjm qjm --mode armed --tests 31 --failed 0 --status 0
+
+exit "$fail"

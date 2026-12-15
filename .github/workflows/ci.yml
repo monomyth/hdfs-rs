@@ -3,25 +3,108 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: "Pre-review: run every PR 16 gate"
+        type: boolean
+        default: false
 
 jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      selection: ${{ steps.s.outputs.selection }}
+      fmt: ${{ steps.s.outputs.fmt }}
+      unit: ${{ steps.s.outputs.unit }}
+      cross: ${{ steps.s.outputs.cross }}
+      portcheck: ${{ steps.s.outputs.portcheck }}
+      build: ${{ steps.s.outputs.build }}
+      journal: ${{ steps.s.outputs.journal }}
+      filter: ${{ steps.s.outputs.filter }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: s
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          FULL: ${{ inputs.full }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FULL" == "true" ]]; then
+            args+=(--all)
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            args+=(--base "$PR_BASE" --head "$PR_HEAD")
+          elif [[ -z "$BEFORE" || "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            args+=(--all)
+          else
+            args+=(--base "$BEFORE" --head "$SHA")
+          fi
+          verify/affected.sh "${args[@]}" > affected.env
+          # shellcheck disable=SC1091
+          source affected.env
+          journal=0
+          if [[ "$gate_crash_images" == 1 || "$gate_differential" == 1 || "$gate_qjm" == 1 ]]; then
+            journal=1
+          fi
+          {
+            echo "selection=$selection"
+            echo "fmt=$gate_fmt"
+            echo "unit=$gate_unit"
+            echo "cross=$gate_cross"
+            echo "portcheck=$gate_portcheck"
+            echo "build=$gate_build"
+            echo "journal=$journal"
+            echo "filter<<AFFECTED_FILTER"
+            echo "$filter"
+            echo "AFFECTED_FILTER"
+          } >> "$GITHUB_OUTPUT"
+
   rust:
+    needs: select
+    if: needs.select.outputs.fmt == '1' || needs.select.outputs.unit == '1' || needs.select.outputs.portcheck == '1' || needs.select.outputs.build == '1'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: fmt
+        if: needs.select.outputs.fmt == '1'
         run: cargo fmt --all -- --check
       - name: clippy
+        if: needs.select.outputs.fmt == '1'
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - uses: taiki-e/install-action@cargo-nextest
+        if: needs.select.outputs.unit == '1'
       - name: test
-        run: cargo test --workspace
+        if: needs.select.outputs.unit == '1'
+        env:
+          FILTER: ${{ needs.select.outputs.filter }}
+        run: cargo nextest run --locked --workspace -E "$FILTER"
       - name: build
-        run: cargo build --workspace
+        if: needs.select.outputs.build == '1'
+        run: cargo build --locked --workspace
+      - name: portcheck
+        if: needs.select.outputs.portcheck == '1' && needs.select.outputs.journal != '1'
+        run: python3 crates/hdfs-journalnode/verify/portcheck.py --check
 
   targets:
+    needs: select
+    if: needs.select.outputs.cross == '1'
     name: ${{ matrix.target }}
     runs-on: ubuntu-latest
     strategy:
@@ -39,5 +122,74 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: mlugg/setup-zig@v2
       - uses: taiki-e/install-action@cargo-zigbuild
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-cross-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: build
         run: cargo zigbuild --workspace --target ${{ matrix.target }}
+
+  journal-gate:
+    needs: select
+    if: needs.select.outputs.journal == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-journal-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/hdfs-rs/hadoop
+            ~/.cache/hdfs-rs/junit
+            ~/.m2/repository
+          key: hadoop-${{ hashFiles('crates/hdfs-journalnode/verify/hadoop-3.5.0/tarball.sha256', 'crates/hdfs-journalnode/verify/hadoop-3.5.0/PIN') }}
+      - name: pin
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq strace gcc
+          mkdir -p "$HOME/.cache/hdfs-rs/hadoop" "$HOME/.cache/hdfs-rs/junit"
+          tarball="$HOME/.cache/hdfs-rs/hadoop/hadoop-3.5.0.tar.gz"
+          if [[ ! -f "$tarball" ]]; then
+            curl -fsSL -o "$tarball" https://dlcdn.apache.org/hadoop/common/hadoop-3.5.0/hadoop-3.5.0.tar.gz
+          fi
+          (cd "$HOME/.cache/hdfs-rs/hadoop" && sha256sum -c "$GITHUB_WORKSPACE/crates/hdfs-journalnode/verify/hadoop-3.5.0/tarball.sha256")
+          if [[ ! -x "$HOME/.cache/hdfs-rs/hadoop/hadoop-3.5.0/bin/hadoop" ]]; then
+            tar -C "$HOME/.cache/hdfs-rs/hadoop" -xzf "$tarball"
+          fi
+          echo "HADOOP_HOME=$HOME/.cache/hdfs-rs/hadoop/hadoop-3.5.0" >> "$GITHUB_ENV"
+          echo "JUNIT_LIB=$HOME/.cache/hdfs-rs/junit" >> "$GITHUB_ENV"
+      - name: portcheck
+        if: needs.select.outputs.portcheck == '1'
+        run: python3 crates/hdfs-journalnode/verify/portcheck.py --check | tee "$RUNNER_TEMP/portcheck.txt"
+      - name: crash images
+        run: python3 crates/hdfs-journalnode/verify/crash-images.py "$RUNNER_TEMP/jn-crash"
+      - name: differential
+        run: crates/hdfs-journalnode/harness/run-differential.sh "$RUNNER_TEMP/jn-diff"
+      - name: quorum journal manager
+        run: crates/hdfs-journalnode/harness/run-qjm-tests.sh "$RUNNER_TEMP/jn-qjm"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: journal-gate
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/portcheck.txt
+            ${{ runner.temp }}/jn-crash/report.txt
+            ${{ runner.temp }}/jn-diff/differential.log
+            ${{ runner.temp }}/jn-diff/seeds.log
+            ${{ runner.temp }}/jn-qjm/junit/
