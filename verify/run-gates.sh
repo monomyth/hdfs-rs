@@ -288,7 +288,12 @@ inside_main() {
         failed=1
       fi
     else
-      summary_line "unit FAIL tests=0 filter=$filter log=$logs/unit.log"
+      local snippet
+      snippet="$(grep -E 'FAIL \[' "$logs/unit.log" | head -8 | tr '\n' '; ' || true)"
+      if [[ -z "$snippet" ]]; then
+        snippet="$(tail -n 12 "$logs/unit.log" | tr '\n' '; ' || true)"
+      fi
+      summary_line "unit FAIL tests=0 filter=$filter ${snippet} log=$logs/unit.log"
       failed=1
     fi
   fi

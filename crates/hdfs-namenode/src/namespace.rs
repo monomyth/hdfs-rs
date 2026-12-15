@@ -63,6 +63,13 @@ pub(crate) struct Node {
     pub ds_quota: i64,
     pub target: String,
     pub child_ids: Vec<u64>,
+    /// Access and default ACL entries from `OP_SET_ACL`. Empty means no ACL feature.
+    pub acls: Vec<AclRecord>,
+    /// XAttrs other than the directory storage-policy xattr, which stays on `storage_policy`.
+    pub xattrs: Vec<XAttrRecord>,
+    pub snapshottable: bool,
+    /// Snapshots of this directory, oldest first. The image writes them newest first.
+    pub snapshots: Vec<TakenSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -77,11 +84,79 @@ pub struct Namespace {
     pub(crate) last_inode_id: u64,
     pub(crate) snapshot_counter: u32,
     pub(crate) rolling_upgrade_start: Option<u64>,
-    /// Built-in and persisted erasure-coding policies from the base image.
-    /// Policy-changing edits are still refused.
+    /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
     children: BTreeMap<(u64, String), u64>,
+    /// `DelegationTokenSecretManager.currentId`.
+    pub(crate) delegation_key_id: u32,
+    /// Next delegation sequence number (`delegationTokenSequenceNumber`).
+    pub(crate) delegation_sequence: u32,
+    pub(crate) delegation_keys: Vec<DelegKey>,
+    pub(crate) delegation_tokens: Vec<DelegToken>,
+    /// `STRING_TABLE` entries in file order, including serials no inode uses.
+    /// Java's `SerialNumberManager` never drops a string. Empty means this
+    /// namespace was not loaded from an image, so the writer assigns ids.
+    pub(crate) string_table: Vec<(u32, String)>,
+    /// `SNAPSHOT_DIFF` headers in file order: inode id, diff type, count.
+    /// A count of 0 is a directory that has the snapshot feature and no diffs.
+    pub(crate) snapshot_diff_headers: Vec<(u64, i32, u32)>,
+    pub(crate) snapshot_diff_loaded: bool,
+}
+
+/// One ACL entry. Ordinals match `AclEntryType`, `AclEntryScope`, and `FsAction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AclRecord {
+    pub scope: u8,
+    pub kind: u8,
+    pub perm: u8,
+    pub name: String,
+}
+
+/// One xattr other than the directory storage-policy marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct XAttrRecord {
+    pub namespace: u8,
+    pub name: String,
+    pub value: Vec<u8>,
+}
+
+/// A snapshot as `Snapshot(id, name, dir)` records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TakenSnapshot {
+    pub id: u32,
+    pub name: String,
+    pub mtime: u64,
+    pub mode: u16,
+    pub user: String,
+    pub group: String,
+    pub ns_quota: i64,
+    pub ds_quota: i64,
+    pub children: u32,
+    pub storage_policy: u32,
+    pub acls: Vec<AclRecord>,
+    pub xattrs: Vec<XAttrRecord>,
+}
+
+/// `DelegationKey.write`, then stored in `SecretManagerSection.DelegationKey`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DelegKey {
+    pub id: u32,
+    pub expiry: u64,
+    pub key: Vec<u8>,
+}
+
+/// `PersistToken` built from a delegation-token edit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DelegToken {
+    pub owner: String,
+    pub renewer: String,
+    pub real_user: String,
+    pub issue_date: u64,
+    pub max_date: u64,
+    pub sequence: u32,
+    pub master_key_id: u32,
+    pub expiry: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -142,6 +217,13 @@ impl Namespace {
             erasure_policies: Vec::new(),
             nodes,
             children: BTreeMap::new(),
+            delegation_key_id: 0,
+            delegation_sequence: 0,
+            delegation_keys: Vec::new(),
+            delegation_tokens: Vec::new(),
+            string_table: Vec::new(),
+            snapshot_diff_headers: Vec::new(),
+            snapshot_diff_loaded: false,
         }
     }
 
@@ -175,6 +257,7 @@ impl Namespace {
             return Ok(());
         }
         let (parent, name) = self.parent_of(path)?;
+        self.touch(parent, timestamp)?;
         self.note_inode(inode_id)?;
         self.insert(
             parent,
@@ -198,6 +281,10 @@ impl Namespace {
                 ds_quota: -1,
                 target: String::new(),
                 child_ids: Vec::new(),
+                acls: Vec::new(),
+                xattrs: Vec::new(),
+                snapshottable: false,
+                snapshots: Vec::new(),
             },
         )
     }
@@ -227,6 +314,7 @@ impl Namespace {
             self.unlink(existing)?;
         }
         let (parent, name) = self.parent_of(&file.path)?;
+        self.touch(parent, file.mtime)?;
         self.note_inode(file.inode_id)?;
         let client = if file.under_construction {
             (Some(file.client_name), Some(file.client_machine))
@@ -255,6 +343,10 @@ impl Namespace {
                 ds_quota: -1,
                 target: String::new(),
                 child_ids: Vec::new(),
+                acls: Vec::new(),
+                xattrs: Vec::new(),
+                snapshottable: false,
+                snapshots: Vec::new(),
             },
         )
     }
@@ -352,20 +444,26 @@ impl Namespace {
         Ok(())
     }
 
-    pub(crate) fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
+    pub(crate) fn delete(&mut self, path: &str, timestamp: u64) -> Result<(), HdfsError> {
         if path == "/" {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
         }
         let id = self
             .find(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
-        self.unlink(id)
+        let parent = self.node(id)?.parent;
+        self.unlink(id)?;
+        if let Some(parent) = parent {
+            self.touch(parent, timestamp)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn rename(
         &mut self,
         src: &str,
         dst: &str,
+        timestamp: u64,
         overwrite: bool,
     ) -> Result<(), HdfsError> {
         if src == "/" || dst == "/" {
@@ -383,12 +481,22 @@ impl Namespace {
             }
             self.unlink(dest)?;
         }
+        let src_parent = self.node(id)?.parent;
         let (parent, name) = self.parent_of(dst)?;
         self.detach(id)?;
         let node = self.node_mut(id)?;
         node.parent = Some(parent);
         node.name = name;
-        self.attach(parent, id)
+        self.attach(parent, id)?;
+        if let Some(src_parent) = src_parent {
+            self.touch(src_parent, timestamp)?;
+        }
+        self.touch(parent, timestamp)
+    }
+
+    fn touch(&mut self, id: u64, mtime: u64) -> Result<(), HdfsError> {
+        self.node_mut(id)?.mtime = mtime;
+        Ok(())
     }
 
     pub(crate) fn set_permission(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -488,6 +596,7 @@ impl Namespace {
             return Err(HdfsError::AlreadyExists(link.path));
         }
         let (parent, name) = self.parent_of(&link.path)?;
+        self.touch(parent, link.mtime)?;
         self.note_inode(link.inode_id)?;
         self.insert(
             parent,
@@ -511,6 +620,10 @@ impl Namespace {
                 ds_quota: -1,
                 target: link.target,
                 child_ids: Vec::new(),
+                acls: Vec::new(),
+                xattrs: Vec::new(),
+                snapshottable: false,
+                snapshots: Vec::new(),
             },
         )
     }
@@ -621,7 +734,12 @@ impl Namespace {
     }
 
     pub(crate) fn set_storage_policy(&mut self, path: &str, policy: u32) -> Result<(), HdfsError> {
-        let id = self.file_id(path)?;
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        if self.node(id)?.kind == Kind::Symlink {
+            return Err(HdfsError::NotAFile(path.to_string()));
+        }
         self.node_mut(id)?.storage_policy = policy;
         Ok(())
     }
@@ -840,6 +958,10 @@ fn root_node() -> Node {
         ds_quota: -1,
         target: String::new(),
         child_ids: Vec::new(),
+        acls: Vec::new(),
+        xattrs: Vec::new(),
+        snapshottable: false,
+        snapshots: Vec::new(),
     }
 }
 
@@ -912,7 +1034,7 @@ mod tests {
         for (id, name) in [(16_387, "/d/a"), (16_388, "/d/b"), (16_389, "/d/c")] {
             namespace.add_file(file(id, name, Vec::new())).unwrap();
         }
-        namespace.delete("/d").unwrap();
+        namespace.delete("/d", 1).unwrap();
         assert_eq!(namespace.nodes.len(), 1);
     }
 

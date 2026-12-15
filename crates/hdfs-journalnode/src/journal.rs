@@ -50,6 +50,7 @@ struct JournalCore {
     out_of_sync: bool,
     admitted_epoch: Option<u64>,
     stalled: Arc<AtomicBool>,
+    history_stalled: Arc<AtomicBool>,
     fail_commits: u32,
     /// Txids written by this process. `getJournaledEdits` serves only this
     /// cache. A restart starts empty, which is Java's `JournaledEditsCache`.
@@ -199,7 +200,7 @@ impl Journal {
         journal_id: &str,
         format: &JournalFormat,
     ) -> Result<Arc<Self>, HdfsError> {
-        Self::claim(edits_dir, journal_id, Some(format))
+        Self::claim(edits_dir, journal_id, Some(format), true)
     }
 
     /// Registry claim for a journal that already has `current/VERSION`.
@@ -208,16 +209,36 @@ impl Journal {
         edits_dir: &Path,
         journal_id: &str,
     ) -> Result<Arc<Self>, HdfsError> {
-        Self::claim(edits_dir, journal_id, None)
+        Self::claim(edits_dir, journal_id, None, true)
+    }
+
+    /// Open an existing journal for a NameNode. Does not take `in_use.lock`.
+    pub(crate) fn open_without_lock(
+        storage_root: &Path,
+        format: &JournalFormat,
+    ) -> Result<Arc<Self>, HdfsError> {
+        let journal_id = storage_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                HdfsError::InvalidArgument(format!("{} has no journal id", storage_root.display()))
+            })?;
+        let edits_dir = storage_root.parent().ok_or_else(|| {
+            HdfsError::InvalidArgument(format!("{} has no parent", storage_root.display()))
+        })?;
+        Self::claim(edits_dir, journal_id, Some(format), false)
     }
 
     /// The only constructor. Lookup, both locks, and insert happen under the
     /// registry mutex. The registry key is the `current` directory inode.
     /// `format` is checked before an existing handle is returned.
+    /// `take_lock` is false only for a NameNode read that must not block on a
+    /// live JournalNode's `in_use.lock`.
     fn claim(
         edits_dir: &Path,
         journal_id: &str,
         format: Option<&JournalFormat>,
+        take_lock: bool,
     ) -> Result<Arc<Self>, HdfsError> {
         let root = edits_dir.join(journal_id);
         if let Some(format) = format.as_ref() {
@@ -254,10 +275,18 @@ impl Journal {
                 }
                 return accept_existing(&existing, format);
             }
-            let lock = storage::lock_journal(&dir, File::from(current_fd), &root)?;
-            let data = match format {
-                Some(format) => JournalCore::open(edits_dir, journal_id, format, lock)?,
-                None => JournalCore::open_existing(edits_dir, journal_id, lock)?,
+            let current = File::from(current_fd);
+            let data = if take_lock {
+                let lock = storage::lock_journal(&dir, current, &root)?;
+                match format {
+                    Some(format) => JournalCore::open(edits_dir, journal_id, format, lock)?,
+                    None => JournalCore::open_existing(edits_dir, journal_id, lock)?,
+                }
+            } else {
+                let format = format.ok_or_else(|| {
+                    HdfsError::InvalidArgument("an unlocked open needs a format".into())
+                })?;
+                JournalCore::open_without_lock(edits_dir, journal_id, format, current)?
             };
             let journal = Arc::new(Self {
                 directory_id,
@@ -303,12 +332,10 @@ impl Journal {
         self.core.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    #[cfg(test)]
     pub fn set_yield_before_fsync(&self, pause: bool) {
         self.yield_before_fsync.store(pause, Ordering::SeqCst);
     }
 
-    #[cfg(test)]
     #[must_use]
     pub fn yields_before_fsync(&self) -> usize {
         self.yield_entered.load(Ordering::SeqCst)
@@ -352,6 +379,11 @@ impl Journal {
     #[allow(dead_code)]
     pub(crate) fn prefix_crc(&self, len: u64) -> Result<u32, HdfsError> {
         self.lock().prefix_crc(len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_flag(&self) -> Arc<AtomicBool> {
+        self.lock().history_flag()
     }
 
     #[allow(dead_code)]
@@ -547,6 +579,51 @@ impl Journal {
     ) -> Result<bool, HdfsError> {
         self.lock().already_finalized(start_txid, end_txid)
     }
+
+    pub(crate) fn latest_segment_start(&self) -> Result<Option<u64>, HdfsError> {
+        self.lock().latest_segment_start()
+    }
+
+    pub(crate) fn last_finalized_txid(&self) -> Result<u64, HdfsError> {
+        self.lock().last_finalized_txid()
+    }
+
+    pub(crate) fn prepare_recovery(
+        &self,
+        epoch: Epoch,
+        segment_txid: u64,
+    ) -> Result<crate::recover::Prepared, HdfsError> {
+        self.lock().prepare_recovery(epoch, segment_txid)
+    }
+
+    pub(crate) fn accept_recovery(
+        &self,
+        epoch: Epoch,
+        segment: crate::recover::SegmentState,
+        source: &Journal,
+    ) -> Result<(), HdfsError> {
+        if std::ptr::eq(self, source) {
+            return self.lock().accept_local(epoch, segment);
+        }
+        if (self as *const Journal) < (source as *const Journal) {
+            let mut core = self.lock();
+            source.with_current(|src| core.accept_recovery(epoch, segment, src))
+        } else {
+            source.with_current(|src| {
+                let mut core = self.lock();
+                core.accept_recovery(epoch, segment, src)
+            })
+        }
+    }
+
+    pub(crate) fn finalize_recovered(
+        &self,
+        epoch: Epoch,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
+        self.lock().finalize_recovered(epoch, start_txid, end_txid)
+    }
 }
 
 impl Drop for Journal {
@@ -608,6 +685,7 @@ impl JournalCore {
             out_of_sync,
             admitted_epoch: None,
             stalled: Arc::new(AtomicBool::new(false)),
+            history_stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
             cached_from: None,
             cached_through: 0,
@@ -633,6 +711,44 @@ impl JournalCore {
             storage::version_from_text(&dir.read_string("VERSION")?)?
         };
         Self::open(edits_dir, journal_id, &format, lock)
+    }
+
+    fn open_without_lock(
+        edits_dir: &Path,
+        journal_id: &str,
+        format: &JournalFormat,
+        current: File,
+    ) -> Result<Self, HdfsError> {
+        let (paths, format) = storage::hold_current(edits_dir, journal_id, format, current)?;
+        let last_promised = storage::load_long_in(&paths.dir(), "last-promised-epoch")?;
+        let last_writer = storage::load_long_in(&paths.dir(), "last-writer-epoch")?;
+        let committed = storage::load_committed_in(&paths.dir(), "committed-txid")?;
+        let highest = highest_txid(&paths.dir())?;
+        let out_of_sync = paths.dir().is_file("out-of-sync");
+        if last_writer > last_promised {
+            return Err(HdfsError::Protocol(format!(
+                "current last-writer-epoch {last_writer} is above last-promised-epoch {last_promised}"
+            )));
+        }
+        Ok(Self {
+            journal_id: journal_id.to_string(),
+            paths,
+            format,
+            last_promised,
+            last_writer,
+            committed,
+            highest,
+            segment: None,
+            current_in_progress: None,
+            accepting: true,
+            out_of_sync,
+            admitted_epoch: None,
+            stalled: Arc::new(AtomicBool::new(false)),
+            history_stalled: Arc::new(AtomicBool::new(false)),
+            fail_commits: 0,
+            cached_from: None,
+            cached_through: 0,
+        })
     }
 
     #[must_use]
@@ -674,12 +790,23 @@ impl JournalCore {
 
     #[allow(dead_code)]
     pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
+        while self.history_stalled.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         segment::directory_history_in(&self.dir())
     }
 
     #[allow(dead_code)]
     pub(crate) fn prefix_crc(&self, len: u64) -> Result<u32, HdfsError> {
+        while self.history_stalled.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         segment::history_prefix_crc_in(&self.dir(), len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.history_stalled)
     }
 
     pub(crate) fn mark_out_of_sync(&mut self) -> Result<(), HdfsError> {
@@ -898,7 +1025,7 @@ impl JournalCore {
         records: &[u8],
     ) -> Result<u64, HdfsError> {
         self.wait_stall();
-        self.promise_matches_disk()?;
+        self.check_request(epoch)?;
         self.ensure_accepting()?;
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
@@ -1252,6 +1379,102 @@ impl JournalCore {
         end_txid: u64,
     ) -> Result<bool, HdfsError> {
         finalized_matches(&self.dir(), start_txid, end_txid)
+    }
+
+    pub(crate) fn latest_segment_start(&self) -> Result<Option<u64>, HdfsError> {
+        crate::recover::latest_segment_start(&self.dir())
+    }
+
+    pub(crate) fn last_finalized_txid(&self) -> Result<u64, HdfsError> {
+        crate::recover::last_finalized_txid(&self.dir())
+    }
+
+    pub(crate) fn prepare_recovery(
+        &mut self,
+        epoch: Epoch,
+        segment_txid: u64,
+    ) -> Result<crate::recover::Prepared, HdfsError> {
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_writer(epoch)?;
+        if !self.is_admitted(epoch.get()) {
+            return Err(HdfsError::Protocol(
+                "journal was not admitted for this epoch".into(),
+            ));
+        }
+        self.segment = None;
+        crate::recover::prepare(
+            &self.dir(),
+            segment_txid,
+            self.last_writer,
+            self.committed_txid(),
+        )
+    }
+
+    pub(crate) fn accept_recovery(
+        &mut self,
+        epoch: Epoch,
+        segment: crate::recover::SegmentState,
+        source: &crate::dirfd::JournalDir<'_>,
+    ) -> Result<(), HdfsError> {
+        self.check_request(epoch)?;
+        self.ensure_accepting()?;
+        self.ensure_writer(epoch)?;
+        self.segment = None;
+        let committed = self.committed_txid();
+        let highest = {
+            let dir = self.dir();
+            crate::recover::accept(&dir, epoch.get(), segment, source, committed)?
+        };
+        self.highest = highest;
+        Ok(())
+    }
+
+    fn accept_local(
+        &mut self,
+        epoch: Epoch,
+        segment: crate::recover::SegmentState,
+    ) -> Result<(), HdfsError> {
+        self.check_request(epoch)?;
+        self.ensure_accepting()?;
+        self.ensure_writer(epoch)?;
+        self.segment = None;
+        let committed = self.committed_txid();
+        let highest = {
+            let dir = self.dir();
+            crate::recover::accept(&dir, epoch.get(), segment, &dir, committed)?
+        };
+        self.highest = highest;
+        Ok(())
+    }
+
+    pub(crate) fn finalize_recovered(
+        &mut self,
+        epoch: Epoch,
+        start_txid: u64,
+        end_txid: u64,
+    ) -> Result<(), HdfsError> {
+        self.ensure_accepting()?;
+        self.ensure_writer(epoch)?;
+        self.segment = None;
+        crate::recover::finalize(&self.dir(), start_txid, end_txid)
+    }
+
+    fn check_request(&mut self, epoch: Epoch) -> Result<(), HdfsError> {
+        self.promise_matches_disk()?;
+        storage::positive_java_long(epoch.get(), "epoch")?;
+        if epoch.get() < self.last_promised {
+            return Err(HdfsError::StaleEpoch {
+                offered: epoch.get(),
+                current: self.last_promised,
+            });
+        }
+        if epoch.get() > self.last_promised {
+            storage::store_long_in(&self.dir(), "last-promised-epoch", epoch.get())?;
+            self.last_promised = epoch.get();
+            self.admitted_epoch = None;
+        }
+        Ok(())
     }
 }
 

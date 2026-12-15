@@ -410,7 +410,9 @@ pub fn parse_ops(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn read_segment(path: &Path) -> Result<(i32, Vec<ParsedOp>), HdfsError> {
-    let scan = scan_segment(path, false)?;
+    // In-progress files keep Java's 1MiB `OP_INVALID` tail. The ops are the
+    // valid prefix; the tail is not part of the record.
+    let scan = scan_segment(path, true)?;
     let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
     let mut header = vec![0u8; scan.header_len];
     file.read_exact(&mut header)
@@ -1493,14 +1495,18 @@ pub(crate) struct SegmentReader {
 
 impl SegmentReader {
     pub(crate) fn open(path: &Path) -> Result<Self, HdfsError> {
-        let scan = scan_segment(path, true)?;
-        let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
+        let file = File::open(path).map_err(|err| io_err(path, &err))?;
+        Self::from_file(file, &path.display().to_string())
+    }
+
+    pub(crate) fn from_file(mut file: File, label: &str) -> Result<Self, HdfsError> {
+        let scan = scan_file(&mut file, true)?;
         let header = u64::try_from(scan.header_len).unwrap_or(0);
         file.seek(SeekFrom::Start(header))
-            .map_err(|err| io_err(path, &err))?;
+            .map_err(|err| HdfsError::Protocol(format!("{label}: {err}")))?;
         Ok(Self {
             file,
-            path: path.to_path_buf(),
+            path: PathBuf::from(label),
             valid_end: scan.valid_len,
         })
     }

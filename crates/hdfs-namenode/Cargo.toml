@@ -1,6 +1,6 @@
 [package]
 name = "hdfs-namenode"
-description = "Standby NameNode. Tails a journal quorum and writes a Hadoop 3.5.0 fsimage. Does not fail over."
+description = "NameNode. Standby checkpoint, and edit-log takeover while the failover lock is still held. The process does not fail over."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 clap = { workspace = true }
 hdfs-config = { workspace = true }
+hdfs-datanode = { workspace = true }
 hdfs-journalnode = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }

@@ -1,0 +1,6 @@
+# Allowed fsimage differences between the Java 3.5.0 standby and the Rust standby.
+# A line is a key compare.py may ignore. Comments and blank lines are not keys.
+#
+# Section bytes are compared. A Java 3.5.0 image rewrites to the same bytes:
+# the empty root name, contiguous block type, snapshot ACL and xattr, an empty
+# snapshot-diff entry, and string-table serials that no inode still names.
