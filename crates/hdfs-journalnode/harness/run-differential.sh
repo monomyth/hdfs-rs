@@ -110,6 +110,12 @@ for n in 1 2 3; do
   java -cp "$ROOT:$CP" -Ddiff.java.http=11031 -Ddiff.rust.http=12031 \
     Differential resume 127.0.0.1:11030 127.0.0.1:12030 "$JAVA_EDITS" "$RUST_EDITS"
 done
+bytes="$(grep -E 'big download bytes [0-9]+' "$ROOT/differential.log" | tail -1 | awk '{print $NF}')"
+bytes="${bytes:-0}"
+checks="$(grep -cE '^PASS (plant|rpc|empty|gaps|resume)$' "$ROOT/differential.log" || true)"
+epoch="$(grep -c 'staged epoch file absent' "$ROOT/differential.log" || true)"
+echo "differential checks=$checks bytes=$bytes epoch_absent=$epoch"
+python3 "$REPO/verify/gate-check.py" differential --checks "$checks" --bytes "$bytes" --epoch-absent "$epoch"
 echo "PASS differential"
 STORE="/cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate"
 if mkdir -p "$STORE" 2>/dev/null; then

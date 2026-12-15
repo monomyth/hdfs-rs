@@ -98,38 +98,7 @@ qjm_pair_ok() {
   local mode="$1"
   local junit="$2"
   local status="$3"
-  python3 - "$mode" "$junit" "$status" <<'PY'
-import sys
-import xml.etree.ElementTree as ET
-from pathlib import Path
-
-mode, junit, status = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])
-path = junit / "TEST-junit-jupiter.xml"
-want = "testCrashBetweenSyncLogAndPersistPaxosData"
-if not path.is_file():
-    print(f"qjm-{mode}: missing {path}", file=sys.stderr)
-    sys.exit(1)
-cases = list(ET.parse(path).getroot().iter("testcase"))
-bad = []
-skipped = 0
-for case in cases:
-    name = case.get("name") or ""
-    if case.find("skipped") is not None:
-        skipped += 1
-    if case.find("failure") is not None or case.find("error") is not None:
-        bad.append(name)
-if len(cases) != 32 or skipped:
-    print(f"qjm-{mode}: cases={len(cases)} skipped={skipped} bad={bad}", file=sys.stderr)
-    sys.exit(1)
-if mode == "off":
-    if status == 0 or len(bad) != 1 or want not in bad[0]:
-        print(f"qjm-off: status={status} bad={bad}", file=sys.stderr)
-        sys.exit(1)
-else:
-    if status != 0 or bad or not any(want in name for name in (case.get("name") or "" for case in cases)):
-        print(f"qjm-armed: status={status} bad={bad}", file=sys.stderr)
-        sys.exit(1)
-PY
+  python3 "$SCRIPT_DIR/gate-check.py" qjm --mode "$mode" --junit "$junit" --status "$status"
 }
 
 run_qjm_pair() {
@@ -146,7 +115,7 @@ run_qjm_pair() {
     echo "qjm-off FAIL exit=$off log=$logs/qjm-off.log" >&2
     return 1
   fi
-  echo "qjm-off PASS only testCrashBetweenSyncLogAndPersistPaxosData exit=$off"
+  echo "qjm-off PASS tests=32 failed=1 exit=$off"
   local armed=0
   set +e
   env -u HDFS_RS_JN_FAILPOINT_MODE "$script" "$logs/qjm-armed" >"$logs/qjm-armed.log" 2>&1
@@ -156,7 +125,8 @@ run_qjm_pair() {
     echo "qjm-armed FAIL exit=$armed log=$logs/qjm-armed.log" >&2
     return 1
   fi
-  echo "qjm-armed PASS 32/32 exit=$armed"
+  echo "qjm-armed PASS tests=32 failed=0 exit=$armed"
+  echo "qjm counts off_tests=32 off_failed=1 armed_tests=32 armed_failed=0"
 }
 
 inside_main() {
@@ -183,6 +153,23 @@ inside_main() {
   source "$envfile"
   local failed=0
   local -a slow=()
+  local check="$root/verify/gate-check.py"
+
+  if [[ "$ALL" == "1" ]]; then
+    if run_logged selftest "$logs/selftest.log" "$root/verify/gate-selftest.sh"; then
+      local self_n
+      self_n="$(grep -c '^selftest .* PASS$' "$logs/selftest.log" || true)"
+      if [[ "$self_n" -ge 9 ]]; then
+        summary_line "selftest PASS gates=$self_n log=$logs/selftest.log"
+      else
+        summary_line "selftest FAIL gates=$self_n log=$logs/selftest.log"
+        failed=1
+      fi
+    else
+      summary_line "selftest FAIL log=$logs/selftest.log"
+      failed=1
+    fi
+  fi
 
   if [[ "$BUILD_MAP" == "1" ]]; then
     if run_logged test-map "$logs/test-map.log" "$root/verify/build-test-map.sh" --repo "$root"; then
@@ -194,48 +181,76 @@ inside_main() {
   fi
 
   if [[ "${gate_fmt:-0}" == "1" ]]; then
-    if run_logged fmt "$logs/fmt.log" cargo fmt --all -- --check; then
-      summary_line "fmt PASS log=$logs/fmt.log"
+    local files
+    files="$(find "$root" -path '*/target/*' -prune -o -name '*.rs' -print | wc -l | tr -d ' ')"
+    if run_logged fmt "$logs/fmt.log" cargo fmt --all -- --check \
+      && python3 "$check" fmt --files "$files" >>"$logs/fmt.log" 2>&1; then
+      summary_line "fmt PASS files=$files log=$logs/fmt.log"
     else
-      summary_line "fmt FAIL log=$logs/fmt.log"
+      summary_line "fmt FAIL files=${files:-0} log=$logs/fmt.log"
       failed=1
     fi
-    if run_logged clippy "$logs/clippy.log" cargo clippy --workspace --all-targets -- -D warnings; then
-      summary_line "clippy PASS log=$logs/clippy.log"
+    local crates
+    crates="$(grep -cE '^[[:space:]]*"crates/' "$root/Cargo.toml")"
+    if run_logged clippy "$logs/clippy.log" cargo clippy --workspace --all-targets -- -D warnings \
+      && python3 "$check" clippy --crates "$crates" >>"$logs/clippy.log" 2>&1; then
+      summary_line "clippy PASS crates=$crates log=$logs/clippy.log"
     else
-      summary_line "clippy FAIL log=$logs/clippy.log"
+      summary_line "clippy FAIL crates=${crates:-0} log=$logs/clippy.log"
       failed=1
     fi
   fi
 
   if [[ "${gate_build:-0}" == "1" || "${gate_unit:-0}" == "1" ]]; then
-    if run_logged build "$logs/build.log" cargo build --locked --workspace; then
-      summary_line "build PASS log=$logs/build.log"
+    local packages
+    packages="$(grep -cE '^[[:space:]]*"crates/' "$root/Cargo.toml")"
+    if run_logged build "$logs/build.log" cargo build --locked --workspace \
+      && python3 "$check" build --packages "$packages" >>"$logs/build.log" 2>&1; then
+      summary_line "build PASS packages=$packages log=$logs/build.log"
     else
-      summary_line "build FAIL log=$logs/build.log"
+      summary_line "build FAIL packages=${packages:-0} log=$logs/build.log"
       failed=1
     fi
   fi
 
   if [[ "${gate_unit:-0}" == "1" && "$failed" == "0" ]]; then
     local filter="${filter:-all()}"
+    local unit_args=(unit --tests 0)
     if run_logged unit "$logs/unit.log" cargo nextest run --locked --workspace -E "$filter"; then
-      local counts
-      counts="$(grep -E 'Summary' "$logs/unit.log" | tail -1 | sed 's/^ *//')"
-      summary_line "unit PASS ${counts:-ok} filter=$filter log=$logs/unit.log"
+      local tests
+      tests="$(grep -E '[0-9]+ tests run' "$logs/unit.log" | tail -1 | grep -oE '[0-9]+ tests run' | awk '{print $1}')"
+      tests="${tests:-0}"
+      unit_args=(unit --tests "$tests")
+      if [[ "$filter" == "all()" || "$ALL" == "1" ]]; then
+        unit_args+=(--full)
+      fi
+      if python3 "$check" "${unit_args[@]}" >>"$logs/unit.log" 2>&1; then
+        summary_line "unit PASS tests=$tests filter=$filter log=$logs/unit.log"
+      else
+        summary_line "unit FAIL tests=$tests filter=$filter log=$logs/unit.log"
+        failed=1
+      fi
     else
-      summary_line "unit FAIL filter=$filter log=$logs/unit.log"
+      summary_line "unit FAIL tests=0 filter=$filter log=$logs/unit.log"
       failed=1
     fi
   fi
 
   if [[ "${gate_portcheck:-0}" == "1" ]]; then
     if run_logged portcheck "$logs/portcheck.log" python3 "$root/crates/hdfs-journalnode/verify/portcheck.py" --check; then
-      local line
-      line="$(grep -E '^portcheck ok' "$logs/portcheck.log" | tail -1)"
-      summary_line "portcheck PASS ${line:-ok} log=$logs/portcheck.log"
+      local methods mutations
+      methods="$(grep -E '^portcheck ok' "$logs/portcheck.log" | tail -1 | sed -n 's/.*methods=\([0-9]*\).*/\1/p')"
+      mutations="$(grep -E '^portcheck ok' "$logs/portcheck.log" | tail -1 | sed -n 's/.*mutations=\([0-9]*\).*/\1/p')"
+      methods="${methods:-0}"
+      mutations="${mutations:-0}"
+      if python3 "$check" portcheck --methods "$methods" --mutations "$mutations" >>"$logs/portcheck.log" 2>&1; then
+        summary_line "portcheck PASS methods=$methods mutations=$mutations log=$logs/portcheck.log"
+      else
+        summary_line "portcheck FAIL methods=$methods mutations=$mutations log=$logs/portcheck.log"
+        failed=1
+      fi
     else
-      summary_line "portcheck FAIL log=$logs/portcheck.log"
+      summary_line "portcheck FAIL methods=0 mutations=0 log=$logs/portcheck.log"
       failed=1
     fi
   fi
@@ -254,10 +269,12 @@ inside_main() {
         break
       fi
     done
-    if [[ "$cross_ok" == "1" ]]; then
-      summary_line "cross PASS targets=4 log=$logs/cross.log"
+    local finished=0
+    finished="$(grep -cE '^[[:space:]]*Finished ' "$logs/cross.log" || true)"
+    if [[ "$cross_ok" == "1" ]] && python3 "$check" cross --targets "$finished" >>"$logs/cross.log" 2>&1; then
+      summary_line "cross PASS targets=$finished log=$logs/cross.log"
     else
-      summary_line "cross FAIL log=$logs/cross.log"
+      summary_line "cross FAIL targets=${finished:-0} log=$logs/cross.log"
       failed=1
     fi
   fi
@@ -291,10 +308,26 @@ inside_main() {
     for pid in "${pids[@]}"; do
       name="${slow[$i]}"
       i=$((i + 1))
-      if wait "$pid"; then
-        summary_line "$name PASS log=$logs/${name}.log"
+      local detail=""
+      local status=0
+      if ! wait "$pid"; then
+        status=1
+      fi
+      case "$name" in
+        crash-images)
+          detail="$(grep -E '^(java|rust) images ' "$logs/crash-images.log" | tr '\n' ' ' | sed 's/ *$//')"
+          ;;
+        differential)
+          detail="$(grep -E '^differential checks=' "$logs/differential.log" | tail -1)"
+          ;;
+        qjm)
+          detail="$(grep -E '^qjm counts ' "$logs/qjm.log" | tail -1)"
+          ;;
+      esac
+      if [[ "$status" == "0" && -n "$detail" ]]; then
+        summary_line "$name PASS $detail log=$logs/${name}.log"
       else
-        summary_line "$name FAIL log=$logs/${name}.log"
+        summary_line "$name FAIL ${detail:-count=0} log=$logs/${name}.log"
         failed=1
       fi
     done

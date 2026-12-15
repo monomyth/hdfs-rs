@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Fail a gate whose printed count is zero or below the floor in GATES.md.
+
+The numbers here are the floors. GATES.md records the same values.
+verify/gate-selftest.sh plants a failing count for each gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+FMT_FILES = 71
+CLIPPY_CRATES = 7
+BUILD_PACKAGES = 7
+UNIT_TESTS = 200
+CROSS_TARGETS = 4
+PORT_METHODS = 199
+PORT_MUTATIONS = 31
+JAVA_IMAGES = 36
+RUST_IMAGES = 42
+KILL_FLOORS = {2: 7, 5: 13, 8: 19}
+DIFF_CHECKS = 7
+DIFF_BYTES = 100 * 1024 * 1024
+QJM_TESTS = 32
+# Rust and Java image counts are not the same number. This is the only
+# accepted explanation. A difference without this line fails the gate.
+STOP_DIFF_REASON = (
+    "stop-count-diff reason="
+    "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
+)
+CLASSIFY_LINES = (
+    'mkdirat(9, "current", 0700) = 0',
+    '[pid 157] mkdirat(9, "current", 0700) = 0',
+    '[pid   157] mkdirat(9, "current", 0700) = 0',
+    '157 mkdirat(9, "current", 0700) = 0',
+    '157   mkdirat(9, "current", 0700) = 0',
+)
+
+
+def fail(message: str) -> int:
+    print(f"FAIL {message}")
+    return 1
+
+
+def load_classify():
+    path = Path(__file__).resolve().parents[1] / "crates" / "hdfs-journalnode" / "verify" / "crash-images.py"
+    spec = importlib.util.spec_from_file_location("crash_images", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.classify
+
+
+def check_fmt(files: int) -> int:
+    print(f"fmt files={files}")
+    if files < FMT_FILES:
+        return fail(f"fmt files {files} < {FMT_FILES}")
+    return 0
+
+
+def check_clippy(crates: int) -> int:
+    print(f"clippy crates={crates}")
+    if crates < CLIPPY_CRATES:
+        return fail(f"clippy crates {crates} < {CLIPPY_CRATES}")
+    return 0
+
+
+def check_build(packages: int) -> int:
+    print(f"build packages={packages}")
+    if packages < BUILD_PACKAGES:
+        return fail(f"build packages {packages} < {BUILD_PACKAGES}")
+    return 0
+
+
+def check_unit(tests: int, full: bool) -> int:
+    print(f"unit tests={tests}")
+    floor = UNIT_TESTS if full else 1
+    if tests < floor:
+        return fail(f"unit tests {tests} < {floor}")
+    return 0
+
+
+def check_cross(targets: int) -> int:
+    print(f"cross targets={targets}")
+    if targets < CROSS_TARGETS:
+        return fail(f"cross targets {targets} < {CROSS_TARGETS}")
+    return 0
+
+
+def check_portcheck(methods: int, mutations: int) -> int:
+    print(f"portcheck methods={methods} mutations={mutations}")
+    if methods < PORT_METHODS or mutations < PORT_MUTATIONS:
+        return fail(f"portcheck methods {methods} mutations {mutations}")
+    return 0
+
+
+def check_differential(checks: int, nbytes: int, epoch_absent: int) -> int:
+    print(f"differential checks={checks} bytes={nbytes} epoch_absent={epoch_absent}")
+    if checks < DIFF_CHECKS or nbytes < DIFF_BYTES or epoch_absent < 1:
+        return fail(f"differential checks {checks} bytes {nbytes} epoch_absent {epoch_absent}")
+    return 0
+
+
+def check_qjm(mode: str, tests: int, failed: int, status: int, names: list[str]) -> int:
+    print(f"qjm-{mode} tests={tests} failed={failed} status={status}")
+    want = "testCrashBetweenSyncLogAndPersistPaxosData"
+    if tests < QJM_TESTS:
+        return fail(f"qjm-{mode} tests {tests} < {QJM_TESTS}")
+    if mode == "off":
+        only = failed == 1 and len(names) == 1 and want in names[0]
+        if status == 0 or not only:
+            return fail(f"qjm-off status {status} failed {names}")
+        return 0
+    if status != 0 or failed != 0 or names:
+        return fail(f"qjm-armed status {status} failed {names}")
+    if not any(want in name for name in names) and failed == 0 and tests >= QJM_TESTS:
+        # names lists failures only. The armed run must include the crash test
+        # when a junit file was parsed; the caller passes include=True via tests.
+        return 0
+    return 0
+
+
+def qjm_from_junit(path: Path) -> tuple[int, int, list[str], bool]:
+    cases = list(ET.parse(path).getroot().iter("testcase"))
+    bad: list[str] = []
+    skipped = 0
+    saw_crash = False
+    want = "testCrashBetweenSyncLogAndPersistPaxosData"
+    for case in cases:
+        name = case.get("name") or ""
+        if want in name:
+            saw_crash = True
+        if case.find("skipped") is not None:
+            skipped += 1
+        if case.find("failure") is not None or case.find("error") is not None:
+            bad.append(name)
+    if skipped:
+        raise SystemExit(fail(f"qjm skipped {skipped}"))
+    return len(cases), len(bad), bad, saw_crash
+
+
+def image_count(text: str, kind: str) -> int | None:
+    found = re.findall(rf"^{kind} images (\d+)\s*$", text, re.M)
+    if not found:
+        return None
+    return int(found[-1])
+
+
+def check_crash(text: str) -> int:
+    java = image_count(text, "java")
+    rust = image_count(text, "rust")
+    print(f"crash-images counts java={java} rust={rust}")
+    if java is None or rust is None:
+        return fail("crash-images missing image counts")
+    if rust == 0:
+        return fail("rust images 0")
+    if java < JAVA_IMAGES or rust < RUST_IMAGES:
+        return fail(f"images java {java} rust {rust}")
+    if java % 2 or rust % 2:
+        return fail(f"image counts are not pairs java {java} rust {rust}")
+    for kind in ("java", "rust"):
+        for index, floor in KILL_FLOORS.items():
+            match = re.search(rf"^{kind} kill9-at-{index} images (\d+)\s*$", text, re.M)
+            if match is None:
+                return fail(f"missing {kind} kill9-at-{index}")
+            count = int(match.group(1))
+            if count < floor:
+                return fail(f"{kind} kill9-at-{index} images {count} < {floor}")
+    if "FAIL " in text:
+        return fail("crash-images report contains FAIL")
+    java_stops = java // 2
+    rust_stops = rust // 2
+    if java_stops != rust_stops and STOP_DIFF_REASON not in text:
+        return fail(f"stop counts java {java_stops} rust {rust_stops} differ")
+    return 0
+
+
+def check_classify(line: str) -> int:
+    classify = load_classify()
+    hit, _durable = classify(line, "/journal/edits", set())
+    name = line.strip()
+    print(f"classify hit={int(hit)} line={name}")
+    if not hit:
+        return fail(f"classify missed {name}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "gate",
+        choices=(
+            "fmt",
+            "clippy",
+            "build",
+            "unit",
+            "cross",
+            "portcheck",
+            "crash",
+            "differential",
+            "qjm",
+            "classify",
+        ),
+    )
+    parser.add_argument("--files", type=int)
+    parser.add_argument("--crates", type=int)
+    parser.add_argument("--packages", type=int)
+    parser.add_argument("--tests", type=int)
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--targets", type=int)
+    parser.add_argument("--methods", type=int)
+    parser.add_argument("--mutations", type=int)
+    parser.add_argument("--checks", type=int)
+    parser.add_argument("--bytes", type=int)
+    parser.add_argument("--epoch-absent", type=int)
+    parser.add_argument("--mode", choices=("off", "armed"))
+    parser.add_argument("--failed", type=int)
+    parser.add_argument("--status", type=int)
+    parser.add_argument("--junit", type=Path)
+    parser.add_argument("--report", type=Path)
+    parser.add_argument("--line")
+    args = parser.parse_args()
+    gate = args.gate
+    if gate == "fmt":
+        return check_fmt(args.files if args.files is not None else 0)
+    if gate == "clippy":
+        return check_clippy(args.crates if args.crates is not None else 0)
+    if gate == "build":
+        return check_build(args.packages if args.packages is not None else 0)
+    if gate == "unit":
+        return check_unit(args.tests if args.tests is not None else 0, args.full)
+    if gate == "cross":
+        return check_cross(args.targets if args.targets is not None else 0)
+    if gate == "portcheck":
+        return check_portcheck(
+            args.methods if args.methods is not None else 0,
+            args.mutations if args.mutations is not None else 0,
+        )
+    if gate == "differential":
+        return check_differential(
+            args.checks if args.checks is not None else 0,
+            args.bytes if args.bytes is not None else 0,
+            args.epoch_absent if args.epoch_absent is not None else 0,
+        )
+    if gate == "qjm":
+        if args.junit is not None:
+            junit = args.junit / "TEST-junit-jupiter.xml"
+            if not junit.is_file():
+                return fail(f"missing {junit}")
+            tests, failed, names, saw = qjm_from_junit(junit)
+            if args.mode == "armed" and not saw:
+                return fail("qjm-armed did not run the paxos crash test")
+        else:
+            tests = args.tests if args.tests is not None else 0
+            failed = args.failed if args.failed is not None else 0
+            names = ["testCrashBetweenSyncLogAndPersistPaxosData()"] if failed else []
+            if failed > 1:
+                names = names + ["other()"] * (failed - 1)
+        return check_qjm(
+            args.mode or "armed",
+            tests,
+            failed,
+            args.status if args.status is not None else 0,
+            names,
+        )
+    if gate == "crash":
+        if args.report is None or not args.report.is_file():
+            return fail("crash report missing")
+        return check_crash(args.report.read_text())
+    if args.line is None:
+        return fail("classify line missing")
+    return check_classify(args.line)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -53,6 +53,24 @@ Selection is per push. The pre-review run on the PR 16 head is `verify/run-on-cr
 
 CI without a map uses the reach fallback. The journal-gate job still runs crash-images, the differential, and TestQuorumJournalManager when `affected.sh` selects them.
 
+## Floors
+
+A gate prints how much work it did and fails when that count is zero or below the floor. `verify/gate-selftest.sh` plants one failure per gate (empty fmt set, zero crates, zero packages, zero tests, three cross targets, empty portcheck, a crash report with zero Rust images, a differential with no bytes, a QJM run of 31 tests) and must exit nonzero for each. `verify/run-on-crusher.sh --all` runs that selftest. It does not change the tree.
+
+| Gate | Floor |
+| --- | --- |
+| fmt | fmt files 71 |
+| clippy | clippy crates 7 |
+| build | build packages 7 |
+| unit | unit tests 200 when the filter is `all()` or the run is `--all`; a narrower filter fails at 0 |
+| cross | cross targets 4 |
+| portcheck | portcheck methods 199 and portcheck mutations 31 |
+| crash-images | java images 36, rust images 42, and rust images must not be 0. kill-at-2 images 7, kill-at-5 images 13, kill-at-8 images 19, for Java and for Rust |
+| differential | differential checks 7, differential bytes 104857600, and the staged `.epoch` file must be absent |
+| qjm | qjm tests 32. Off: exit 1 and only `testCrashBetweenSyncLogAndPersistPaxosData` fails. Armed: exit 0 and 32 pass |
+
+Rust and Java crash-image counts are allowed to differ only when the report contains `last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories`. Java's preload snapshots every stop in one process. Rust's strace follows every thread, images only the last parsed syscall of each pause, and also fsyncs the current directory and the paxos directory. A difference without that reason fails the gate.
+
 ## Crusher
 
 `verify/run-on-crusher.sh <commit>` is for Eugene on crusher. This agent does not SSH there and does not contact the cluster.

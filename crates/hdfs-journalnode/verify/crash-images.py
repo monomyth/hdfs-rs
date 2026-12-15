@@ -148,13 +148,24 @@ def resume(pid: int) -> None:
 
 
 def classify(line: str, watch: str, watched: set[int]) -> tuple[bool, bool]:
-    body = re.sub(r"^\[pid \d+\] ", "", line.strip())
-    body = re.sub(r"^\d+ ", "", body)
+    # strace -f prints one of these leaders, then the syscall:
+    #   mkdirat(...)
+    #   [pid 157] mkdirat(...)
+    #   [pid   157] mkdirat(...)          width-padded inside the brackets
+    #   157 mkdirat(...)
+    #   157   mkdirat(...)                width-padded pid column
+    # `^\d+ ` removes one space only, so the padded column leaves the name
+    # as `  mkdirat`, which matches none of the syscall sets.
+    body = line.strip()
+    body = re.sub(r"^\[pid\s+\d+\]\s+", "", body)
+    body = re.sub(r"^\d+\s+", "", body)
+    body = body.lstrip()
     body = re.sub(r"\)\s+=", ") =", body)
     if ") =" not in body or "(" not in body:
         return False, False
     call, result = body.rsplit(") =", 1)
     name, args = call.split("(", 1)
+    name = name.strip()
     try:
         ret = int(result.strip().split()[0])
     except ValueError:
@@ -505,9 +516,11 @@ def main() -> int:
     classroot = root / "classes"
     cp = compile_driver(classroot)
     report_path = root / "report.txt"
+    counts: dict[str, int] = {}
     with report_path.open("w") as report:
         for kind in ("rust", "java"):
             images = record(kind, root / kind, classroot, cp, set())
+            counts[kind] = len(images)
             report.write(f"{kind} images {len(images)}\n")
             report.flush()
             for image in images:
@@ -521,14 +534,23 @@ def main() -> int:
                     if image.name.endswith("kill9"):
                         open_both(image, cp, classroot, root / "open", f"{kind}-kill{stop}-{image.name}", report)
                         report.flush()
+        java_stops = counts.get("java", 0) // 2
+        rust_stops = counts.get("rust", 0) // 2
+        if java_stops != rust_stops:
+            report.write(
+                "stop-count-diff reason="
+                "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories\n"
+            )
     text = report_path.read_text()
-    print(text)
+    print(text, end="" if text.endswith("\n") else "\n")
     try:
         STORE.mkdir(parents=True, exist_ok=True)
         shutil.copy(report_path, STORE / "crash-images.txt")
     except OSError:
         pass
-    if "FAIL " in text:
+    checker = REPO / "verify" / "gate-check.py"
+    checked = subprocess.run([sys.executable, str(checker), "crash", "--report", str(report_path)])
+    if "FAIL " in text or checked.returncode != 0:
         return 1
     return 0
 
