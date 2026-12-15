@@ -627,7 +627,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use hdfs_journalnode::{
-        encode_edit, encode_marker, Epoch, JournalFormat, Quorum, SegmentMarker,
+        encode_edit, encode_marker, Epoch, Journal, JournalFormat, SegmentMarker,
         OP_END_LOG_SEGMENT, OP_START_LOG_SEGMENT,
     };
 
@@ -948,13 +948,19 @@ mod tests {
             scratch.0.join("b"),
             scratch.0.join("c"),
         ];
-        let quorum = Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
-        quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
-        quorum.start_segment(Epoch::new(1), 1).unwrap();
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
         let mut records = encode_marker(SegmentMarker::Start, 1);
         records.extend(encode_marker(SegmentMarker::End, 2));
-        quorum.journal(Epoch::new(1), 1, 1, &records).unwrap();
-        quorum.finalize_segment(Epoch::new(1), 1, 2).unwrap();
+        let mut held = Vec::new();
+        for dir in &dirs {
+            let journal = Journal::open(dir, "ns1", &format).unwrap();
+            journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+            journal.start_segment(Epoch::new(1), 1).unwrap();
+            journal.journal(Epoch::new(1), 1, 1, &records).unwrap();
+            journal.note_committed(Epoch::new(1), 2).unwrap();
+            journal.finalize_segment(Epoch::new(1), 1, 2).unwrap();
+            held.push(journal);
+        }
         let members: Vec<PathBuf> = dirs.iter().map(|dir| dir.join("ns1")).collect();
         let name = scratch.0.join("name");
         seed_base(&name);
@@ -963,6 +969,7 @@ mod tests {
         assert!(checkpoint.wrote);
         let loaded = read_image(checkpoint.image.as_ref().unwrap()).unwrap();
         assert_eq!(loaded.nodes.len(), 1);
+        drop(held);
     }
 
     #[test]

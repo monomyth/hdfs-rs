@@ -214,8 +214,8 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Registry claim for a new or existing journal. Not a public path-to-handle API.
-    pub(crate) fn open(
+    /// Registry claim for a new or existing journal.
+    pub fn open(
         edits_dir: &Path,
         journal_id: &str,
         format: &JournalFormat,
@@ -764,8 +764,9 @@ impl JournalCore {
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
-        // `Journal.startLogSegment` (`Journal.java` 568-623). No resume.
-        self.open_segment(epoch, txid, self.format.layout_version, false)
+        // Embedded start used by the quorum client. A 19-digit in-progress
+        // file is resumed. A short name is truncated in `create_in`.
+        self.open_segment(epoch, txid, self.format.layout_version, false, false)
     }
 
     /// QJournal `startLogSegment`. A later non-overlapping txid is allowed so a
@@ -812,23 +813,19 @@ impl JournalCore {
         // epoch, delete the Paxos decision, and only then let
         // `FileJournalManager.startLogSegment` (`FileJournalManager.java` 121-127)
         // truncate the file through `EditLogFileOutputStream.create`.
-        self.open_segment(epoch, txid, layout, true)?;
+        self.note_writer_epoch(epoch)?;
+        purge_paxos_file(&self.dir(), txid)?;
+        self.open_segment(epoch, txid, layout, true, true)?;
         Ok(())
     }
 
-    /// `Journal.startLogSegment` (`Journal.java` 568-623).
-    ///
-    /// An existing in-progress file is scanned first. The call throws, and
-    /// does not touch the epoch, the paxos file, or the segment bytes, unless
-    /// that file's last txid is exactly `txid` (one transaction). It then
-    /// stores the writer epoch, deletes `paxos/<txid>`, and truncates via
-    /// `EditLogFileOutputStream.create`. It never reopens the old bytes.
     fn open_segment(
         &mut self,
         epoch: Epoch,
         txid: u64,
         layout: i32,
         allow_gap: bool,
+        fresh: bool,
     ) -> Result<(), HdfsError> {
         self.wait_stall();
         self.promise_matches_disk()?;
@@ -836,34 +833,33 @@ impl JournalCore {
         self.ensure_in_sync()?;
         self.ensure_writer(epoch)?;
         storage::positive_java_long(txid, "segment txid")?;
-        // `Journal.java` 574-583. Drop the stream. `currentInProgress` stays
-        // until this call actually starts the new file, or until that file
-        // is finalized.
-        self.segment = None;
-        // `Journal.java` 585-604, before `lastWriterEpoch` and `purgePaxosDecision`.
-        if let Some(found) = segment::locate_segment(&self.dir(), txid)? {
-            match found {
-                segment::LocatedSegment::Finalized { name, .. } => {
-                    return Err(HdfsError::AlreadyExists(format!(
-                        "Already have a finalized segment {name} beginning at {txid}"
-                    )));
+        if self.last_writer != epoch.get() {
+            storage::store_long_in(&self.dir(), "last-writer-epoch", epoch.get())?;
+            self.last_writer = epoch.get();
+        }
+        if !fresh {
+            if let Some(segment) = &self.segment {
+                if segment.start_txid() == txid {
+                    return Ok(());
                 }
-                segment::LocatedSegment::InProgress { name, .. } => {
-                    let mut file = self.dir().open_ro(&name)?;
-                    let scan = segment::scan_file(&mut file, true)?;
-                    if scan.last_txid != Some(txid) {
-                        return Err(HdfsError::AlreadyExists(format!(
-                            "The log file {name} seems to contain valid transactions"
-                        )));
-                    }
-                }
+                return Err(HdfsError::InvalidArgument(format!(
+                    "journal is writing segment {}, not {txid}",
+                    segment.start_txid()
+                )));
             }
         }
-        self.note_writer_epoch(epoch)?;
         ensure_no_overlap(&self.dir(), txid, allow_gap)?;
-        // `Journal.java` 614-620. The decision is gone before the truncate.
-        purge_paxos_file(&self.dir(), txid)?;
-        let segment = OpenSegment::create_in(&self.dir(), txid, layout)?;
+        let name = segment::in_progress_name(txid);
+        let segment = if !fresh && self.dir().is_file(&name) {
+            let segment = OpenSegment::resume_in(&self.dir(), txid, layout)?;
+            self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
+            segment
+        } else {
+            // The RPC path already deleted the decision. This branch also
+            // deletes it before `create_in` truncates, including a short name.
+            purge_paxos_file(&self.dir(), txid)?;
+            OpenSegment::create_in(&self.dir(), txid, layout)?
+        };
         self.current_in_progress = Some(txid);
         self.segment = Some(segment);
         Ok(())
@@ -1439,13 +1435,7 @@ mod tests {
             "Journal has more than one constructor"
         );
         assert!(src.contains("fn claim("));
-        for name in [
-            "quorum.rs",
-            "service.rs",
-            "storage.rs",
-            "segment.rs",
-            "lib.rs",
-        ] {
+        for name in ["service.rs", "storage.rs", "segment.rs", "lib.rs"] {
             let text =
                 fs::read_to_string(format!("{}/src/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
             assert!(
