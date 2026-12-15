@@ -755,6 +755,13 @@ mod tests {
         }
     }
 
+    fn user_namespace_refused(stderr: &str) -> bool {
+        let text = stderr.to_ascii_lowercase();
+        text.contains("operation not permitted")
+            || text.contains("permission denied")
+            || (text.contains("unshare") && text.contains("invalid argument"))
+    }
+
     /// A is the epoch-1 writer. B promises epoch 2 on the JournalNodes.
     /// A's next quorum write fails, and the NameNode process exits with the
     /// segment unchanged.
@@ -773,12 +780,22 @@ mod tests {
             .env("HDFS_RS_NN_FENCE_DIR", &scratch.0)
             .output()
             .unwrap();
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        // The gate container refuses `unshare --user`. The child never starts,
+        // so there is no segment to compare. Where a user namespace is
+        // allowed, the child must abort and leave the segment unchanged.
+        if !status.status.success()
+            && !scratch.0.join("before").exists()
+            && user_namespace_refused(&stderr)
+        {
+            eprintln!("skipped fenced-writer abort: this environment refused a user namespace");
+            return;
+        }
         assert_eq!(
             status.status.code(),
             Some(1),
-            "namenode did not abort: status {:?} stderr {}",
-            status.status.code(),
-            String::from_utf8_lossy(&status.stderr)
+            "namenode did not abort: status {:?} stderr {stderr}",
+            status.status.code()
         );
         let before = fs::read(scratch.0.join("before")).unwrap();
         let segment = fs::read(scratch.0.join("segment")).unwrap();
