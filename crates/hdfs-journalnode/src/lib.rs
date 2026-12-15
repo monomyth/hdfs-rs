@@ -35,8 +35,8 @@ pub use journal::{Journal, JournalState};
 pub use quorum::Quorum;
 pub use recover::{choose_recovery, ChosenSegment, RecoveryOffer};
 pub use segment::{
-    encode_edit, encode_marker, SegmentMarker, LAYOUT_VERSION, OP_END_LOG_SEGMENT,
-    OP_START_LOG_SEGMENT,
+    encode_edit, encode_marker, read_frames, EditRecord, SegmentMarker, LAYOUT_VERSION,
+    OP_END_LOG_SEGMENT, OP_START_LOG_SEGMENT,
 };
 
 /// How many edit ops `records` contains. `journal` sends this as `numTxns`.

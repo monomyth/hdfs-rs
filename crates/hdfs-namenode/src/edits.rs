@@ -445,3 +445,110 @@ fn set_storage_policy(namespace: &mut Namespace, body: &[u8]) -> Result<(), Hdfs
     cursor.finish()?;
     namespace.set_storage_policy(&path, policy)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIVE_OPS: &[u8] = include_bytes!("../fixtures/live-ops.edits");
+    const START_ONLY: &[u8] = include_bytes!("../fixtures/start-only.edits");
+    const MARKERS_42: &[u8] = include_bytes!("../fixtures/markers-42.edits");
+    const PADDED_1MB: &[u8] = include_bytes!("../fixtures/padded-1mb.edits");
+    const LIVE_OEV: &str = include_str!("../fixtures/live-ops.xml");
+
+    /// Hadoop 3.5.0 `FSEditLogOp.Writer` bytes for the 13 opcodes in the live journal.
+    #[test]
+    fn java_bytes_for_the_live_opcodes_replay() {
+        let frames = hdfs_journalnode::read_frames(LIVE_OPS).unwrap();
+        let codes: Vec<u8> = frames.iter().map(|frame| frame.code).collect();
+        assert_eq!(codes, vec![24, 3, 0, 32, 31, 33, 25, 9, 1, 4, 13, 2, 23]);
+        let oev_codes = oev_opcodes(LIVE_OEV);
+        assert_eq!(
+            oev_codes,
+            vec![
+                "OP_START_LOG_SEGMENT",
+                "OP_MKDIR",
+                "OP_ADD",
+                "OP_ALLOCATE_BLOCK_ID",
+                "OP_SET_GENSTAMP_V2",
+                "OP_ADD_BLOCK",
+                "OP_UPDATE_BLOCKS",
+                "OP_CLOSE",
+                "OP_RENAME_OLD",
+                "OP_SET_REPLICATION",
+                "OP_TIMES",
+                "OP_DELETE",
+                "OP_END_LOG_SEGMENT",
+            ]
+        );
+        assert_eq!(frames.len(), oev_codes.len());
+        let mut namespace = Namespace::new();
+        for frame in &frames {
+            apply(&mut namespace, frame.code, &frame.body).unwrap();
+        }
+        assert_eq!(namespace.full_path(16386).unwrap(), "/data");
+    }
+
+    #[test]
+    fn replay_accepts_the_live_segment_shapes() {
+        assert_eq!(START_ONLY.len(), 25);
+        let start = hdfs_journalnode::read_frames(START_ONLY).unwrap();
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].code, OP_START_LOG_SEGMENT);
+        assert_eq!(start[0].txid, 430);
+
+        assert_eq!(MARKERS_42.len(), 42);
+        let markers = hdfs_journalnode::read_frames(MARKERS_42).unwrap();
+        assert_eq!(
+            markers
+                .iter()
+                .map(|frame| (frame.code, frame.txid))
+                .collect::<Vec<_>>(),
+            vec![(OP_START_LOG_SEGMENT, 430), (OP_END_LOG_SEGMENT, 431)]
+        );
+
+        assert_eq!(PADDED_1MB.len(), 1024 * 1024);
+        assert!(PADDED_1MB.ends_with(&[0xff]));
+        let padded = hdfs_journalnode::read_frames(PADDED_1MB).unwrap();
+        assert_eq!(padded.len(), 2);
+        assert_eq!(padded[0].code, OP_START_LOG_SEGMENT);
+        assert_eq!(padded[1].code, OP_END_LOG_SEGMENT);
+    }
+
+    #[test]
+    fn acl_xattr_snapshot_token_and_ec_edits_still_refuse() {
+        let refused = [
+            (18, "OP_GET_DELEGATION_TOKEN"),
+            (19, "OP_RENEW_DELEGATION_TOKEN"),
+            (20, "OP_CANCEL_DELEGATION_TOKEN"),
+            (21, "OP_UPDATE_MASTER_KEY"),
+            (26, "OP_CREATE_SNAPSHOT"),
+            (27, "OP_DELETE_SNAPSHOT"),
+            (28, "OP_RENAME_SNAPSHOT"),
+            (29, "OP_ALLOW_SNAPSHOT"),
+            (30, "OP_DISALLOW_SNAPSHOT"),
+            (40, "OP_SET_ACL"),
+            (43, "OP_SET_XATTR"),
+            (44, "OP_REMOVE_XATTR"),
+            (49, "OP_ADD_ERASURE_CODING_POLICY"),
+            (50, "OP_ENABLE_ERASURE_CODING_POLICY"),
+            (51, "OP_DISABLE_ERASURE_CODING_POLICY"),
+            (52, "OP_REMOVE_ERASURE_CODING_POLICY"),
+        ];
+        let mut namespace = Namespace::new();
+        for (code, name) in refused {
+            let err = apply(&mut namespace, code, &[]).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("opcode {code}")),
+                "{name}: {err}"
+            );
+        }
+    }
+
+    fn oev_opcodes(xml: &str) -> Vec<&str> {
+        xml.split("<OPCODE>")
+            .skip(1)
+            .filter_map(|part| part.split("</OPCODE>").next())
+            .collect()
+    }
+}

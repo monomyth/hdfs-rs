@@ -388,6 +388,67 @@ pub(crate) fn encode_framed(code: u8, txid: u64) -> Vec<u8> {
     frame
 }
 
+/// One edit from a segment, body only (the bytes `writeFields` wrote).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditRecord {
+    pub code: u8,
+    pub txid: u64,
+    pub body: Vec<u8>,
+}
+
+/// Read a layout -67 segment, including a finalized file whose tail is
+/// `0xff` padding and a segment that has no `OP_END_LOG_SEGMENT`.
+pub fn read_frames(bytes: &[u8]) -> Result<Vec<EditRecord>, HdfsError> {
+    if bytes.len() < 4 {
+        return Err(HdfsError::Protocol("edit segment has no header".into()));
+    }
+    let layout = i32::from_be_bytes(bytes[0..4].try_into().expect("layout int"));
+    if !layout_is_supported(layout) && layout != -1 {
+        return Err(HdfsError::Protocol(format!(
+            "edit segment layout {layout} is not a length-prefixed edit log"
+        )));
+    }
+    let mut offset = 4usize;
+    if layout <= ADD_LAYOUT_FLAGS {
+        if bytes.len() < 8 {
+            return Err(HdfsError::Protocol("edit segment header is short".into()));
+        }
+        let flags = i32::from_be_bytes(bytes[4..8].try_into().expect("flags int"));
+        if flags != 0 {
+            return Err(HdfsError::Protocol(format!(
+                "edit segment has layout flags {flags}"
+            )));
+        }
+        offset = 8;
+    }
+    let mut records = Vec::new();
+    while offset < bytes.len() {
+        match take_frame(&bytes[offset..])? {
+            Frame::Padding => break,
+            Frame::Torn => {
+                return Err(HdfsError::Protocol(format!(
+                    "edit segment stopped at byte {offset}"
+                )));
+            }
+            Frame::Op(op, total) => {
+                let length = usize::try_from(i32::from_be_bytes(
+                    bytes[offset + 1..offset + 5].try_into().expect("length"),
+                ))
+                .unwrap_or(0);
+                let body_end = offset + 1 + length;
+                let body = bytes[offset + 13..body_end].to_vec();
+                records.push(EditRecord {
+                    code: op.code,
+                    txid: op.txid,
+                    body,
+                });
+                offset += total;
+            }
+        }
+    }
+    Ok(records)
+}
+
 pub fn parse_ops(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
     let mut offset = 0;
     let mut ops = Vec::new();
