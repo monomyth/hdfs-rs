@@ -15,10 +15,12 @@ tarball name hadoop-3.5.0.tar.gz
 
 | Source | Line | Method | Call |
 |---|---|---|---|
+| `Journal.java` | 238 | `scanStorageForLatestEdits` | `latestLog.moveAsideEmptyFile();` |
 | `Journal.java` | 371 | `updateLastPromisedEpoch` | `lastPromisedEpoch.set(newEpoch);` |
 | `Journal.java` | 510 | `checkRequest` | `committedTxnId.set(reqInfo.getCommittedTxId());` |
 | `Journal.java` | 611 | `startLogSegment` | `lastWriterEpoch.set(reqInfo.getEpoch());` |
 | `Journal.java` | 707 | `purgePaxosDecision` | `if (!paxosFile.delete()) {` |
+| `Journal.java` | 811 | `getSegmentInfo` | `elf.moveAsideEmptyFile();` |
 | `Journal.java` | 980 | `acceptRecovery` | `FileUtil.replaceFile(syncedFile,` |
 | `Journal.java` | 1025 | `run` | `if (!tmpFile.delete()) {` |
 | `Journal.java` | 1066 | `completeHalfDoneAcceptRecovery` | `FileUtil.replaceFile(tmp, dst);` |
@@ -31,7 +33,10 @@ tarball name hadoop-3.5.0.tar.gz
 | `JNStorage.java` | 202 | `purgeMatching` | `if (!f.delete()) {` |
 | `JNStorage.java` | 228 | `format` | `writeProperties(sd);` |
 | `FileJournalManager.java` | 152 | `finalizeLogSegment` | `NativeIO.renameTo(inprogressFile, dstFile);` |
+| `FileJournalManager.java` | 290 | `discardEditLogSegments` | `elf.moveAsideTrashFile(startTxId);` |
 | `FileJournalManager.java` | 440 | `recoverUnfinalizedSegments` | `if (!elf.getFile().delete()) {` |
+| `FileJournalManager.java` | 449 | `recoverUnfinalizedSegments` | `elf.moveAsideCorruptFile();` |
+| `FileJournalManager.java` | 460 | `recoverUnfinalizedSegments` | `elf.moveAsideEmptyFile();` |
 | `FileJournalManager.java` | 642 | `renameSelf` | `if (!dst.delete()) {` |
 | `FileJournalManager.java` | 646 | `renameSelf` | `NativeIO.renameTo(src, dst);` |
 | `EditLogFileOutputStream.java` | 87 | `EditLogFileOutputStream` | `rp = new RandomAccessFile(name, "rwd");` |

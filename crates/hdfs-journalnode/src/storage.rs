@@ -12,19 +12,6 @@
 //! `current` are not separated by Java either: Java locks only `root/in_use.lock`.
 //! The file contains `pid@hostname`, the same text Java's `Storage.tryLock` writes.
 
-// java: JNStorage.format
-// java: JNStorage.getOrCreatePaxosDir
-// java: JNStorage.getPaxosFile
-// java: JNStorage.getInProgressEditLog
-// java: JNStorage.getFinalizedEditsFile
-// java: JNStorage.getSyncLogTemporaryFile
-// java: JNStorage.findFinalizedEditsFile
-// java: JNStorage.isFormatted
-// java: JNStorage.close
-// java: JNStorage.analyzeStorage
-// java: JNStorage.analyzeAndRecoverStorage
-// java: JNStorage.checkConsistentNamespace
-
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::fd::{AsFd, AsRawFd};
@@ -100,6 +87,10 @@ impl JournalFormat {
     }
 }
 
+// java: JNStorage.getOrCreatePaxosDir
+// java: JNStorage.analyzeStorage
+// java: JNStorage.analyzeAndRecoverStorage
+// java: JNStorage.checkConsistentNamespace
 pub(crate) fn open_storage(
     edits_dir: &Path,
     journal_id: &str,
@@ -130,6 +121,8 @@ pub(crate) fn open_storage(
         // rejected before this runs.
         dir.clear_contents()?;
         write_version_in(&dir, format)?;
+        // `JNStorage.format` (`JNStorage.java` 227-229) creates an empty `paxos`.
+        dir.mkdir("paxos")?;
         dir.sync()?;
         format.clone()
     };
@@ -143,6 +136,12 @@ pub(crate) fn open_storage(
     ))
 }
 
+// java: JNStorage.getPaxosFile
+// java: JNStorage.getInProgressEditLog
+// java: JNStorage.getFinalizedEditsFile
+// java: JNStorage.getSyncLogTemporaryFile
+// java: JNStorage.findFinalizedEditsFile
+#[allow(dead_code)]
 pub(crate) fn canonical_member(edits_dir: &Path, journal_id: &str) -> Result<PathBuf, HdfsError> {
     let root = edits_dir.join(journal_id);
     if root.exists() {
@@ -248,6 +247,7 @@ pub(crate) fn load_committed_in(
     }
 }
 
+// java: JNStorage.format
 pub(crate) fn format_directory(
     dir: &crate::dirfd::JournalDir<'_>,
     format: &JournalFormat,

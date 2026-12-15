@@ -3,8 +3,6 @@
 //! A Java NameNode streams a segment with `GET /getJournal`. Recovery copies
 //! that same URL. The response body is the edit file, header included.
 
-// java: Journal.syncLog
-
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -18,6 +16,7 @@ use tracing::debug;
 use crate::service::Node;
 use crate::storage::io_err;
 
+// java: Journal.syncLog
 pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else {

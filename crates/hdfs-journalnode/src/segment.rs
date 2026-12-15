@@ -10,33 +10,6 @@
 //!
 //! File names are `edits_inprogress_%019d` and `edits_%019d-%019d`.
 
-// java: FileJournalManager.startLogSegment
-// java: FileJournalManager.finalizeLogSegment
-// java: FileJournalManager.getLogFile
-// java: FileJournalManager.getLogFiles
-// java: FileJournalManager.matchEditLogs
-// java: FileJournalManager.scanLog
-// java: FileJournalManager.moveAsideEmptyFile
-// java: FileJournalManager.moveAsideCorruptFile
-// java: FileJournalManager.moveAsideTrashFile
-// java: FileJournalManager.moveAsideStaleInprogressFile
-// java: FileJournalManager.renameSelf
-// java: FileJournalManager.isInProgress
-// java: FileJournalManager.getFirstTxId
-// java: FileJournalManager.getLastTxId
-// java: FileJournalManager.hasCorruptHeader
-// java: FileJournalManager.containsTxId
-// java: FileJournalManager.getRemoteEditLogs
-// java: FileJournalManager.selectInputStreams
-// java: EditLogFileOutputStream.create
-// java: EditLogFileOutputStream.writeHeader
-// java: EditLogFileOutputStream.write
-// java: EditLogFileOutputStream.writeRaw
-// java: EditLogFileOutputStream.close
-// java: EditLogFileOutputStream.abort
-// java: EditLogFileOutputStream.flushAndSync
-// java: EditLogFileOutputStream.preallocate
-
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -123,6 +96,8 @@ pub(crate) struct OpenSegment {
 }
 
 impl OpenSegment {
+    // java: FileJournalManager.startLogSegment
+    // java: EditLogFileOutputStream.create
     pub(crate) fn create_in(
         dir: &JournalDir<'_>,
         start_txid: u64,
@@ -180,6 +155,8 @@ impl OpenSegment {
         })
     }
 
+    // java: EditLogFileOutputStream.close
+    // java: EditLogFileOutputStream.abort
     pub(crate) fn resume_in(
         dir: &JournalDir<'_>,
         start_txid: u64,
@@ -335,6 +312,7 @@ impl OpenSegment {
     }
 
     /// Finalize through the held directory fd: renameat, then fsync that fd.
+    // java: FileJournalManager.finalizeLogSegment
     pub(crate) fn finalize_in(
         mut self,
         dir: &JournalDir<'_>,
@@ -430,6 +408,7 @@ pub fn parse_ops(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn read_segment(path: &Path) -> Result<(i32, Vec<ParsedOp>), HdfsError> {
     let scan = scan_segment(path, false)?;
     let mut file = File::open(path).map_err(|err| io_err(path, &err))?;
@@ -449,6 +428,7 @@ pub(crate) fn scan_segment(path: &Path, allow_tail: bool) -> Result<SegmentScan,
     scan_reader(&mut file, path, allow_tail)
 }
 
+// java: FileJournalManager.scanLog
 pub(crate) fn scan_file(file: &mut File, allow_tail: bool) -> Result<SegmentScan, HdfsError> {
     match scan_reader(file, Path::new("current"), allow_tail) {
         Ok(scan) => Ok(scan),
@@ -476,6 +456,7 @@ fn empty_scan() -> SegmentScan {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn directory_history_in(dir: &JournalDir<'_>) -> Result<(u64, u32), HdfsError> {
     let mut crc = Crc32::new();
     let mut total = 0u64;
@@ -490,6 +471,7 @@ pub(crate) fn directory_history_in(dir: &JournalDir<'_>) -> Result<(u64, u32), H
     Ok((total, crc.finish()))
 }
 
+#[allow(dead_code)]
 pub(crate) fn history_prefix_crc_in(
     dir: &JournalDir<'_>,
     mut prefix: u64,
@@ -532,6 +514,7 @@ fn logical_names(dir: &JournalDir<'_>) -> Result<Vec<String>, HdfsError> {
     Ok(names)
 }
 
+#[allow(dead_code)]
 fn hash_reader(
     file: &mut File,
     mut left: u64,
@@ -555,6 +538,7 @@ fn hash_reader(
     Ok(())
 }
 
+// java: FileJournalManager.getLogFiles
 pub(crate) fn logical_files(dir: &Path) -> Result<Vec<PathBuf>, HdfsError> {
     let mut finalized = Vec::new();
     let mut in_progress = Vec::new();
@@ -598,6 +582,8 @@ pub(crate) struct JournaledEdits {
 /// Aggregate cap for one `getJournaledEdits` response, header included.
 pub(crate) const JOURNALED_EDITS_BUDGET: usize = 8 * 1024 * 1024;
 
+// java: FileJournalManager.getRemoteEditLogs
+// java: FileJournalManager.selectInputStreams
 pub(crate) fn copy_journaled_edits_in(
     dir: &JournalDir<'_>,
     since: u64,
@@ -756,11 +742,14 @@ fn frame_txid(frame: &[u8]) -> Result<u64, HdfsError> {
     Ok(u64::from_be_bytes(txid))
 }
 
+// java: FileJournalManager.isInProgress
 pub(crate) fn parse_in_progress_name(name: &str) -> Option<u64> {
     let rest = name.strip_prefix("edits_inprogress_")?;
     parse_fixed_txid(rest)
 }
 
+// java: FileJournalManager.getFirstTxId
+// java: FileJournalManager.getLastTxId
 pub(crate) fn parse_finalized_name(name: &str) -> Option<(u64, u64)> {
     let rest = name.strip_prefix("edits_")?;
     let (start, end) = rest.split_once('-')?;
@@ -786,6 +775,7 @@ pub(crate) enum LocatedSegment {
 
 /// `FileJournalManager.getLogFile` (`FileJournalManager.java` 499-519).
 /// Any digit width. More than one match is an error.
+// java: FileJournalManager.getLogFile
 pub(crate) fn locate_segment(
     dir: &JournalDir<'_>,
     start: u64,
@@ -821,6 +811,8 @@ pub(crate) fn locate_segment(
 /// `Journal.scanStorageForLatestEdits` (`Journal.java` 221-243).
 /// Walks newest start first, renames a header-only file to `.empty`, and
 /// returns the latest file that contains a transaction.
+// java: Journal.scanStorageForLatestEdits
+// java: FileJournalManager.moveAsideEmptyFile
 pub(crate) fn retire_empty_logs(dir: &JournalDir<'_>) -> Result<Option<(u64, u64)>, HdfsError> {
     let mut files = Vec::new();
     for name in dir.file_names()? {
@@ -856,6 +848,7 @@ pub(crate) fn retire_empty_logs(dir: &JournalDir<'_>) -> Result<Option<(u64, u64
     Ok(None)
 }
 
+// java: FileJournalManager.matchEditLogs
 pub(crate) fn classify_segment_name(name: &str) -> Option<SegmentFile> {
     if let Some((start, end)) = parse_finalized_name(name) {
         return Some(SegmentFile::Finalized { start, end });
@@ -886,6 +879,8 @@ const PREALLOC_LEN: u64 = 1024 * 1024;
 /// Extend the file with 1MiB `0xff` chunks until `incoming` bytes fit after
 /// the current position. The position is unchanged, matching
 /// `EditLogFileOutputStream.preallocate`.
+// java: EditLogFileOutputStream.preallocate
+// java: EditLogFileOutputStream.flushAndSync
 fn preallocate(file: &mut File, label: &Path, incoming: u64) -> Result<(), HdfsError> {
     let position = file.stream_position().map_err(|err| io_err(label, &err))?;
     let mut size = file.metadata().map_err(|err| io_err(label, &err))?.len();
@@ -906,6 +901,7 @@ fn preallocate(file: &mut File, label: &Path, incoming: u64) -> Result<(), HdfsE
     Ok(())
 }
 
+// java: EditLogFileOutputStream.writeHeader
 pub(crate) fn header_bytes(layout_version: i32) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(8);
     bytes.extend_from_slice(&layout_version.to_be_bytes());
@@ -1011,6 +1007,12 @@ fn validated_batch(records: &[u8]) -> Result<Vec<ParsedOp>, HdfsError> {
     Ok(ops)
 }
 
+// java: FileJournalManager.hasCorruptHeader
+// java: FileJournalManager.containsTxId
+// java: FileJournalManager.moveAsideCorruptFile
+// java: FileJournalManager.moveAsideTrashFile
+// java: FileJournalManager.moveAsideStaleInprogressFile
+// java: FileJournalManager.renameSelf
 fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<SegmentScan, HdfsError> {
     let mut header = [0u8; 4];
     read_exact_some(file, &mut header, path)?;
@@ -1078,9 +1080,21 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
                 }
             }
         }
-        match read_op(file, path, probe[0], allow_tail, &mut crc)? {
-            None => break,
-            Some((op, _frame_len)) => {
+        let opcode_at = file.stream_position().map_err(|err| io_err(path, &err))? - 1;
+        // `FSEditLogLoader.scanEditLog` catches a bad frame, calls `resync`,
+        // and keeps a later intact op. A finalized file still reports the error.
+        match read_op(file, path, probe[0], allow_tail, &mut crc) {
+            Err(ref err) if allow_tail && err.to_string().contains("checksum") => {
+                let Some(next) = resync_frame(file, path, opcode_at + 1)? else {
+                    break;
+                };
+                file.seek(SeekFrom::Start(next))
+                    .map_err(|err| io_err(path, &err))?;
+                continue;
+            }
+            Err(err) => return Err(err),
+            Ok(None) => break,
+            Ok(Some((op, _frame_len))) => {
                 if let Some(prev) = previous {
                     if op.txid != prev + 1 {
                         return Err(HdfsError::Protocol(format!(
@@ -1218,6 +1232,11 @@ fn read_op(
             HdfsError::Protocol(format!("{} edit op length overflows", path.display()))
         })?;
     if total > MAX_OP_BYTES {
+        // An in-progress scan stops at an impossible length and keeps the
+        // prefix. A `0x00` byte is not a gap Java skips to find a later op.
+        if allow_tail {
+            return Ok(None);
+        }
         return Err(HdfsError::Protocol(format!(
             "{} edit op is {total} bytes; max is {MAX_OP_BYTES}",
             path.display()
@@ -1405,6 +1424,8 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 ///
 /// `body` is the bytes after the txid and before the checksum. Length counts
 /// the txid and the body, which is the rule in `FSEditLogOp.Writer.writeOp`.
+// java: EditLogFileOutputStream.write
+// java: EditLogFileOutputStream.writeRaw
 pub fn encode_edit(code: u8, txid: u64, body: &[u8]) -> Result<Vec<u8>, HdfsError> {
     if code == 0xff {
         return Err(HdfsError::InvalidArgument(

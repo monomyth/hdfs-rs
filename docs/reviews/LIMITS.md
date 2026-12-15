@@ -20,7 +20,7 @@ These are not fixes. Rust is not weaker on these paths.
 
 ## Storage rollback when `previous/` was never created
 
-`NNUpgradeUtil.doRollBack` on a journal that was only formatted has no `previous/` directory to restore. The 3.5.0 JournalNode RPC still returns success for that call and leaves `current/` in place. Rust does the same. When `previous/` exists, both refuse and leave the disk unchanged. Rust does not implement the upgrade rename itself.
+`NNUpgradeUtil.doRollBack` on a journal that was only formatted has no `previous/` directory to restore. The 3.5.0 JournalNode RPC still returns success for that call and leaves `current/` in place. Rust does the same. When `previous/` exists, Java `NNUpgradeUtil.doRollBack` renames that directory back to `current/`. Rust does not implement that rollback. The RPC returns an error and leaves the disk unchanged. That is a missing feature, not a shared refusal.
 
 ## `.stale` rename
 

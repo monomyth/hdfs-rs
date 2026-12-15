@@ -39,6 +39,9 @@ pub use tail::{inspect_journal, EditCursor, EditFrame, FrameMeta, JournalTail};
 ///
 /// Returns only when a listener cannot be created. The accept loop does not
 /// return, so a successful start is not a process exit.
+// java: JournalNode.start
+// java: JournalNode.run
+// java: JournalNode.main
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
     journal::install_registry();
     run_with(settings, &BTreeMap::new())

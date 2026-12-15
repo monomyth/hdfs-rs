@@ -2,8 +2,10 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -73,6 +75,13 @@ public final class Differential {
                 }
             } else if ("probe".equals(mode)) {
                 probe(java, rust, args.length > 5 ? args[5] : "crash", failures);
+            } else if ("resume".equals(mode)) {
+                bothRet(failures, "resume-state",
+                        () -> java.getJournalState("script", null),
+                        () -> rust.getJournalState("script", null));
+                bothRet(failures, "resume-manifest",
+                        () -> java.getEditLogManifest("script", null, 1L, true),
+                        () -> rust.getEditLogManifest("script", null, 1L, true));
             } else if ("solo".equals(mode)) {
                 solo(java, failures);
             } else if ("gaps-java".equals(mode)) {
@@ -81,6 +90,8 @@ public final class Differential {
                 scripted(java, rust, javaEdits, rustEdits, failures);
                 random(java, rust, javaEdits, rustEdits, failures);
                 wide(java, rust, javaEdits, rustEdits, failures);
+                corruptTails(java, rust, javaEdits, rustEdits, failures);
+                bigDownload(java, rust, javaEdits, rustEdits, failures);
             }
         } finally {
             RPC.stopProxy(java);
@@ -97,9 +108,37 @@ public final class Differential {
     }
 
     private static void probe(QJournalProtocol java, QJournalProtocol rust, String id, List<String> failures) {
-        bothRet(failures, "probe-state",
-                () -> java.getJournalState(id, null),
-                () -> rust.getJournalState(id, null));
+        Throwable javaErr = null;
+        Throwable rustErr = null;
+        Object javaVal = null;
+        Object rustVal = null;
+        try {
+            javaVal = java.getJournalState(id, null);
+        } catch (Throwable err) {
+            javaErr = err;
+        }
+        try {
+            rustVal = rust.getJournalState(id, null);
+        } catch (Throwable err) {
+            rustErr = err;
+        }
+        if (!errClass(javaErr).equals(errClass(rustErr))) {
+            failures.add("probe-state java=" + shown(javaErr) + " rust=" + shown(rustErr));
+            return;
+        }
+        if (javaErr != null) {
+            // The journal did not open. Later calls in the same Java process
+            // then fail on the lock that open left behind.
+            System.out.println("probe-state " + errClass(javaErr));
+            return;
+        }
+        String left = canon(javaVal);
+        String right = canon(rustVal);
+        if (!left.equals(right)) {
+            failures.add("probe-state response java=" + clip(left) + " rust=" + clip(right));
+        } else {
+            System.out.println("probe-state ok");
+        }
         bothRet(failures, "probe-manifest",
                 () -> java.getEditLogManifest(id, null, 1L, true),
                 () -> rust.getEditLogManifest(id, null, 1L, true));
@@ -155,7 +194,7 @@ public final class Differential {
         both(failures, "epoch-repeat",
                 () -> java.newEpoch(id, null, ns, 1L),
                 () -> rust.newEpoch(id, null, ns, 1L));
-        both(failures, "newEpoch2", () -> java.newEpoch(id, null, ns, 2L), () -> rust.newEpoch(id, null, ns, 2L));
+        bothRet(failures, "newEpoch2", () -> java.newEpoch(id, null, ns, 2L), () -> rust.newEpoch(id, null, ns, 2L));
         RequestInfo prep = info(id, 2L, 1L);
         bothRet(failures, "prepare",
                 () -> java.prepareRecovery(prep, 1L),
@@ -195,7 +234,7 @@ public final class Differential {
             both(failures, id + ":format",
                     () -> java.format(id, null, ns, false),
                     () -> rust.format(id, null, ns, false));
-            both(failures, id + ":epoch",
+            bothRet(failures, id + ":epoch",
                     () -> java.newEpoch(id, null, ns, 1L),
                     () -> rust.newEpoch(id, null, ns, 1L));
             int count = 1 + rng.nextInt(3);
@@ -217,7 +256,7 @@ public final class Differential {
                         () -> rust.finalizeLogSegment(fin, 1L, end));
             }
             if (rng.nextBoolean()) {
-                both(failures, id + ":epoch2",
+                bothRet(failures, id + ":epoch2",
                         () -> java.newEpoch(id, null, ns, 2L),
                         () -> rust.newEpoch(id, null, ns, 2L));
                 RequestInfo prep = info(id, 2L, serial++);
@@ -261,7 +300,7 @@ public final class Differential {
         String id = "stale";
         NamespaceInfo ns = ns();
         both(failures, "stale-format", () -> java.format(id, null, ns, false), () -> rust.format(id, null, ns, false));
-        both(failures, "stale-epoch", () -> java.newEpoch(id, null, ns, 1L), () -> rust.newEpoch(id, null, ns, 1L));
+        bothRet(failures, "stale-epoch", () -> java.newEpoch(id, null, ns, 1L), () -> rust.newEpoch(id, null, ns, 1L));
         RequestInfo start = info(id, 1L, 1L);
         both(failures, "stale-start1",
                 () -> java.startLogSegment(start, 1L, LAYOUT),
@@ -308,7 +347,7 @@ public final class Differential {
         String id = "ff";
         NamespaceInfo ns = ns();
         both(failures, "ff-format", () -> java.format(id, null, ns, false), () -> rust.format(id, null, ns, false));
-        both(failures, "ff-epoch", () -> java.newEpoch(id, null, ns, 1L), () -> rust.newEpoch(id, null, ns, 1L));
+        bothRet(failures, "ff-epoch", () -> java.newEpoch(id, null, ns, 1L), () -> rust.newEpoch(id, null, ns, 1L));
         byte[] body = damaged();
         Files.write(javaEdits.resolve(id).resolve("current").resolve(String.format("edits_inprogress_%019d", 1L)), body);
         Files.write(rustEdits.resolve(id).resolve("current").resolve(String.format("edits_inprogress_%019d", 1L)), body);
@@ -368,7 +407,11 @@ public final class Differential {
         Throwable javaErr = call(javaCall);
         Throwable rustErr = call(rustCall);
         if (!errClass(javaErr).equals(errClass(rustErr))) {
-            failures.add(name + " java=" + shown(javaErr) + " rust=" + shown(rustErr));
+            String diff = name + " java=" + shown(javaErr) + " rust=" + shown(rustErr);
+            failures.add(diff);
+            System.out.println("DIFF " + diff);
+        } else {
+            System.out.println(name + " " + (javaErr == null ? "ok" : errClass(javaErr)));
         }
     }
 
@@ -389,17 +432,24 @@ public final class Differential {
             rustErr = err;
         }
         if (!errClass(javaErr).equals(errClass(rustErr))) {
-            failures.add(name + " java=" + shown(javaErr) + " rust=" + shown(rustErr));
+            String diff = name + " java=" + shown(javaErr) + " rust=" + shown(rustErr);
+            failures.add(diff);
+            System.out.println("DIFF " + diff);
             return;
         }
         if (javaErr != null) {
+            System.out.println(name + " " + errClass(javaErr));
             return;
         }
         String left = canon(javaVal);
         String right = canon(rustVal);
         if (!left.equals(right)) {
-            failures.add(name + " response java=" + clip(left) + " rust=" + clip(right));
+            String diff = name + " response java=" + clip(left) + " rust=" + clip(right);
+            failures.add(diff);
+            System.out.println("DIFF " + diff);
+            return;
         }
+        System.out.println(name + " ok");
     }
 
     private static String errClass(Throwable err) {
@@ -747,6 +797,115 @@ public final class Differential {
                 () -> java.acceptRecovery(acceptJ, state, URI.create(rustUrl).toURL()),
                 () -> rust.acceptRecovery(acceptR, state, URI.create(javaUrl).toURL()));
         compare(id, javaEdits, rustEdits, failures, "download");
+    }
+
+    private static void corruptTails(
+            QJournalProtocol java, QJournalProtocol rust, Path javaEdits, Path rustEdits, List<String> failures)
+            throws Exception {
+        NamespaceInfo ns = ns();
+        String[] shapes = {"ffgap", "badcrc", "shortframe", "zerogap"};
+        for (String id : shapes) {
+            both(failures, id + "-format",
+                    () -> java.format(id, null, ns, false),
+                    () -> rust.format(id, null, ns, false));
+            bothRet(failures, id + "-epoch",
+                    () -> java.newEpoch(id, null, ns, 1L),
+                    () -> rust.newEpoch(id, null, ns, 1L));
+            byte[] body = corruptBody(id);
+            String name = String.format("edits_inprogress_%019d", 1L);
+            Files.write(javaEdits.resolve(id).resolve("current").resolve(name), body);
+            Files.write(rustEdits.resolve(id).resolve("current").resolve(name), body);
+            RequestInfo prep = info(id, 1L, 1L);
+            bothRet(failures, id + "-prepare",
+                    () -> java.prepareRecovery(prep, 1L),
+                    () -> rust.prepareRecovery(prep, 1L));
+        }
+    }
+
+    private static byte[] corruptBody(String shape) {
+        byte[] header = ByteBuffer.allocate(8).putInt(LAYOUT).putInt(0).array();
+        byte[] first = edits(1, 1);
+        byte[] second = edits(2, 1);
+        byte[] gap;
+        if ("badcrc".equals(shape)) {
+            byte[] bad = edits(1, 1);
+            bad[bad.length - 1] ^= 0x01;
+            gap = bad;
+            first = new byte[0];
+        } else if ("shortframe".equals(shape)) {
+            gap = new byte[] {24, 0, 0, 0};
+        } else if ("zerogap".equals(shape)) {
+            gap = new byte[] {0};
+        } else {
+            gap = new byte[] {(byte) 0xff};
+        }
+        byte[] out = new byte[header.length + first.length + gap.length + second.length];
+        int at = 0;
+        System.arraycopy(header, 0, out, at, header.length);
+        at += header.length;
+        System.arraycopy(first, 0, out, at, first.length);
+        at += first.length;
+        System.arraycopy(gap, 0, out, at, gap.length);
+        at += gap.length;
+        System.arraycopy(second, 0, out, at, second.length);
+        return out;
+    }
+
+    private static void bigDownload(
+            QJournalProtocol java, QJournalProtocol rust, Path javaEdits, Path rustEdits, List<String> failures)
+            throws Exception {
+        String id = "big";
+        NamespaceInfo ns = ns();
+        both(failures, "big-format",
+                () -> java.format(id, null, ns, false),
+                () -> rust.format(id, null, ns, false));
+        bothRet(failures, "big-epoch",
+                () -> java.newEpoch(id, null, ns, 1L),
+                () -> rust.newEpoch(id, null, ns, 1L));
+        String name = String.format("edits_inprogress_%019d", 1L);
+        Path source = javaEdits.resolve(id).resolve("current").resolve(name);
+        long size = 100L * 1024L * 1024L + 64;
+        try (var channel = FileChannel.open(source,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING)) {
+            ByteBuffer header = ByteBuffer.allocate(8 + 17);
+            header.putInt(LAYOUT);
+            header.putInt(0);
+            header.put(edits(1, 1));
+            header.flip();
+            channel.write(header);
+            ByteBuffer pad = ByteBuffer.allocate(1024 * 1024);
+            while (pad.hasRemaining()) {
+                pad.put((byte) 0xff);
+            }
+            while (channel.size() < size) {
+                pad.flip();
+                channel.write(pad);
+            }
+        }
+        int javaHttp = Integer.getInteger("diff.java.http", 11031);
+        String url = "http://127.0.0.1:" + javaHttp + "/getJournal?jid=" + id + "&segmentTxId=1";
+        SegmentStateProto state = SegmentStateProto.newBuilder()
+                .setStartTxId(1L).setEndTxId(1L).setIsInProgress(true).build();
+        RequestInfo accept = info(id, 1L, 1L);
+        try {
+            rust.acceptRecovery(accept, state, URI.create(url).toURL());
+        } catch (Throwable err) {
+            failures.add("big download " + shown(err));
+            return;
+        }
+        Path current = rustEdits.resolve(id).resolve("current");
+        Path staged = current.resolve(name + ".epoch=1");
+        Path live = current.resolve(name);
+        if (Files.exists(staged)) {
+            failures.add("staged epoch file still present " + staged);
+        }
+        long got = Files.exists(live) ? Files.size(live) : -1L;
+        if (got < 100L * 1024L * 1024L) {
+            failures.add("downloaded segment is " + got + " bytes");
+        }
+        System.out.println("big download bytes " + got);
     }
 
     private static void logSeed(String name, long seed) {

@@ -27,6 +27,8 @@ CLASSES = (
     "JNStorage.java",
     "FileJournalManager.java",
     "EditLogFileOutputStream.java",
+    "JournalNode.java",
+    "JournalNodeRpcServer.java",
 )
 
 METHOD_RE = re.compile(
@@ -41,7 +43,7 @@ MUT_RE = re.compile(
     r"\.mkdir\(|mkdirs\(|createNewFile|writeProperties|new FileOutputStream|"
     r"new RandomAccessFile|\.force\(|setLength|IOUtils\.write|Files\.move|"
     r"\.rename\(|fc\.truncate\(|lastPromisedEpoch\.set\(|lastWriterEpoch\.set\(|"
-    r"committedTxnId\.set\()"
+    r"committedTxnId\.set\(|\.moveAside\w+\()"
 )
 TAG_RE = re.compile(r"// java: ([A-Za-z0-9_]+)\.([A-Za-z0-9_]+)")
 SKIP_NAMES = {"if", "for", "while", "switch", "catch", "return", "synchronized"}
@@ -65,14 +67,37 @@ def methods_in(path: Path) -> list[tuple[str, int, str]]:
     return found
 
 
-def rust_tags() -> dict[str, list[str]]:
+FN_RE = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+")
+
+
+def tag_sits_on_function(lines: list[str], index: int) -> bool:
+    """A // java: tag sits on the next function, allowing blank lines, comments, and attributes."""
+    cursor = index + 1
+    while cursor < len(lines):
+        stripped = lines[cursor].strip()
+        if stripped == "" or stripped.startswith("//") or stripped.startswith("#["):
+            cursor += 1
+            continue
+        return FN_RE.match(stripped) is not None
+    return False
+
+
+def rust_tags() -> tuple[dict[str, list[str]], list[str]]:
     found: dict[str, list[str]] = {}
+    misplaced: list[str] = []
     for path in SRC.rglob("*.rs"):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        for match in TAG_RE.finditer(text):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        rel = str(path.relative_to(ROOT))
+        for index, line in enumerate(lines):
+            match = TAG_RE.search(line)
+            if not match:
+                continue
             key = f"{match.group(1)}.{match.group(2)}"
-            found.setdefault(key, []).append(str(path.relative_to(ROOT)))
-    return found
+            if not tag_sits_on_function(lines, index):
+                misplaced.append(f"{rel}:{index + 1} {key}")
+                continue
+            found.setdefault(key, []).append(f"{rel}:{index + 1}")
+    return found, misplaced
 
 
 def not_ported() -> dict[str, str]:
@@ -177,7 +202,7 @@ def main() -> int:
             java_methods.setdefault(key, []).append(line)
         for line, method, snippet in mutations(path):
             mut_rows.append((name, line, method, snippet))
-    tags = rust_tags()
+    tags, misplaced = rust_tags()
     skipped = not_ported()
     missing = []
     both = []
@@ -192,12 +217,14 @@ def main() -> int:
     crash_text = crash_table(mut_rows)
     if args.check:
         ok = True
-        if missing or both:
+        if missing or both or misplaced:
             ok = False
             for key in missing:
                 print(f"unaccounted {key}")
             for key in both:
                 print(f"tagged and NOT_PORTED {key}")
+            for item in misplaced:
+                print(f"tag is not on a function {item}")
         if METHOD_MAP.read_text() != map_text if METHOD_MAP.exists() else True:
             if not METHOD_MAP.exists() or METHOD_MAP.read_text() != map_text:
                 print("method map drifted")
@@ -213,7 +240,9 @@ def main() -> int:
     CRASH.write_text(crash_text)
     print(f"wrote {METHOD_MAP}")
     print(f"wrote {CRASH}")
-    print(f"methods={len(java_methods)} mutations={len(mut_rows)} missing={len(missing)}")
+    print(f"methods={len(java_methods)} mutations={len(mut_rows)} missing={len(missing)} misplaced={len(misplaced)}")
+    for item in misplaced:
+        print(f"MISPLACED {item}")
     for key in missing:
         print(f"MISSING {key}")
     return 0 if not missing and not both else 1

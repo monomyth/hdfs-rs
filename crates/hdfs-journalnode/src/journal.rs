@@ -6,31 +6,6 @@
 //! `fsync`s them. It does not move `committed-txid`; the quorum does that
 //! after a majority has the bytes.
 
-// java: Journal.scanStorageForLatestEdits
-// java: Journal.close
-// java: Journal.getJournalId
-// java: Journal.getLastPromisedEpoch
-// java: Journal.getLastWriterEpoch
-// java: Journal.getCommittedTxnId
-// java: Journal.getHighestWrittenTxId
-// java: Journal.updateHighestWrittenTxId
-// java: Journal.newEpoch
-// java: Journal.updateLastPromisedEpoch
-// java: Journal.abortCurSegment
-// java: Journal.journal
-// java: Journal.checkRequest
-// java: Journal.checkWriteRequest
-// java: Journal.checkSync
-// java: Journal.isFormatted
-// java: Journal.checkFormatted
-// java: Journal.format
-// java: Journal.startLogSegment
-// java: Journal.finalizeLogSegment
-// java: Journal.purgePaxosDecision
-// java: Journal.getPersistedPaxosData
-// java: Journal.persistPaxosData
-// java: Journal.txnRange
-
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::fd::OwnedFd;
@@ -76,6 +51,10 @@ struct JournalCore {
     admitted_epoch: Option<u64>,
     stalled: Arc<AtomicBool>,
     fail_commits: u32,
+    /// Txids written by this process. `getJournaledEdits` serves only this
+    /// cache. A restart starts empty, which is Java's `JournaledEditsCache`.
+    cached_from: Option<u64>,
+    cached_through: u64,
 }
 
 /// One journal directory in this process, keyed by `(st_dev, st_ino)`.
@@ -224,6 +203,7 @@ impl Journal {
     }
 
     /// Registry claim for a journal that already has `current/VERSION`.
+    // java: Journal.checkFormatted
     pub(crate) fn open_existing(
         edits_dir: &Path,
         journal_id: &str,
@@ -334,14 +314,17 @@ impl Journal {
         self.yield_entered.load(Ordering::SeqCst)
     }
 
+    // java: Journal.getJournalId
     pub fn state(&self) -> JournalState {
         self.lock().state()
     }
 
+    // java: Journal.getLastPromisedEpoch
     pub fn last_promised_epoch(&self) -> u64 {
         self.lock().last_promised_epoch()
     }
 
+    // java: Journal.getLastWriterEpoch
     pub fn last_writer_epoch(&self) -> u64 {
         self.lock().last_writer_epoch()
     }
@@ -352,6 +335,7 @@ impl Journal {
 
     /// `BestEffortLongFile.get`. `None` is a missing file (`INVALID_TXID`).
     /// `Some(0)` is a stored zero, which `discardSegments(1)` writes.
+    // java: Journal.getCommittedTxnId
     pub fn stored_committed(&self) -> Option<u64> {
         self.lock().committed
     }
@@ -360,28 +344,34 @@ impl Journal {
         self.lock().is_out_of_sync()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
         self.lock().history()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prefix_crc(&self, len: u64) -> Result<u32, HdfsError> {
         self.lock().prefix_crc(len)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn mark_out_of_sync(&self) -> Result<(), HdfsError> {
         self.lock().mark_out_of_sync()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn stall_flag(&self) -> Arc<AtomicBool> {
         self.lock().stall_flag()
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn fail_next_commits(&self, count: u32) {
         self.lock().fail_next_commits(count);
     }
 
+    // java: Journal.getHighestWrittenTxId
     pub fn highest_txid(&self) -> u64 {
         self.lock().highest_txid()
     }
@@ -396,22 +386,28 @@ impl Journal {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_accepting(&self, accepting: bool) {
         self.lock().set_accepting(accepting);
     }
 
+    // java: Journal.newEpoch
+    // java: Journal.updateLastPromisedEpoch
     pub fn new_epoch(&self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {
         self.lock().new_epoch(epoch, namespace)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_admitted(&self, epoch: u64) -> bool {
         self.lock().is_admitted(epoch)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn admit(&self, epoch: u64) {
         self.lock().admit(epoch);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn extends_segment(&self, segment_txid: u64, first_txid: u64) -> bool {
         self.lock().extends_segment(segment_txid, first_txid)
     }
@@ -420,6 +416,7 @@ impl Journal {
         self.lock().start_segment(epoch, txid)
     }
 
+    // java: Journal.startLogSegment
     pub(crate) fn start_segment_for_rpc(
         &self,
         epoch: Epoch,
@@ -439,6 +436,16 @@ impl Journal {
         core.start_segment_for_rpc(epoch, txid, layout)
     }
 
+    /// True when this process has written `since` and still has it cached.
+    pub fn cache_covers(&self, since: u64) -> bool {
+        let core = self.lock();
+        match core.cached_from {
+            Some(from) => from <= since && since <= core.cached_through,
+            None => false,
+        }
+    }
+
+    // java: Journal.journal
     pub fn journal(
         &self,
         epoch: Epoch,
@@ -471,6 +478,7 @@ impl Journal {
         self.lock().note_committed(epoch, txid)
     }
 
+    // java: Journal.finalizeLogSegment
     pub fn finalize_segment(
         &self,
         epoch: Epoch,
@@ -495,6 +503,7 @@ impl Journal {
 
     /// `Journal.updateHighestWrittenTxId` (`Journal.java` 320-321) assigns the
     /// value. It does not keep a larger mark from the segment just replaced.
+    // java: Journal.updateHighestWrittenTxId
     pub(crate) fn assign_highest(&self, txid: u64) {
         self.lock().assign_highest(txid);
     }
@@ -503,6 +512,7 @@ impl Journal {
         self.lock().refresh_highest()
     }
 
+    // java: Journal.abortCurSegment
     pub(crate) fn abort_segment(&self) {
         self.lock().abort_segment();
     }
@@ -515,6 +525,7 @@ impl Journal {
         self.lock().resume_sync()
     }
 
+    // java: Journal.checkRequest
     pub(crate) fn record_committed_watermark(&self, txid: u64) -> Result<(), HdfsError> {
         self.lock().record_committed_watermark(txid)
     }
@@ -523,10 +534,12 @@ impl Journal {
         self.lock().reset_committed(txid)
     }
 
+    // java: Journal.format
     pub(crate) fn force_format(&self, format: &JournalFormat) -> Result<(), HdfsError> {
         self.lock().force_format(format)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn already_finalized(
         &self,
         start_txid: u64,
@@ -537,6 +550,8 @@ impl Journal {
 }
 
 impl Drop for Journal {
+    // java: Journal.close
+    // java: JNStorage.close
     fn drop(&mut self) {
         let mut map = registry().lock().unwrap_or_else(|err| err.into_inner());
         let core = match self.core.get_mut() {
@@ -594,6 +609,8 @@ impl JournalCore {
             admitted_epoch: None,
             stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
+            cached_from: None,
+            cached_through: 0,
         })
     }
 
@@ -655,10 +672,12 @@ impl JournalCore {
         self.out_of_sync
     }
 
+    #[allow(dead_code)]
     pub(crate) fn history(&self) -> Result<(u64, u32), HdfsError> {
         segment::directory_history_in(&self.dir())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prefix_crc(&self, len: u64) -> Result<u32, HdfsError> {
         segment::history_prefix_crc_in(&self.dir(), len)
     }
@@ -673,12 +692,14 @@ impl JournalCore {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn stall_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stalled)
     }
 
     /// Test hook. The next `count` commit writes fail after the bytes are stored.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn fail_next_commits(&mut self, count: u32) {
         self.fail_commits = count;
     }
@@ -700,6 +721,7 @@ impl JournalCore {
     /// Test hook. A journal that is not accepting fails every mutation and
     /// leaves the disk alone, which is how a quorum test takes one node down.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_accepting(&mut self, accepting: bool) {
         self.accepting = accepting;
     }
@@ -727,10 +749,12 @@ impl JournalCore {
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn is_admitted(&self, epoch: u64) -> bool {
         self.admitted_epoch == Some(epoch)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn admit(&mut self, epoch: u64) {
         self.admitted_epoch = Some(epoch);
     }
@@ -754,6 +778,7 @@ impl JournalCore {
 
     /// True when this batch would append bytes that are not already stored.
     #[must_use]
+    #[allow(dead_code)]
     pub(crate) fn extends_segment(&self, segment_txid: u64, first_txid: u64) -> bool {
         match &self.segment {
             Some(segment) if segment.start_txid() == segment_txid => {
@@ -878,19 +903,27 @@ impl JournalCore {
         self.ensure_in_sync()?;
         self.ensure_current_writer(epoch)?;
         self.reopen_in_progress(segment_txid)?;
-        let segment = self
+        let open = self
             .segment
-            .as_mut()
+            .as_ref()
+            .map(|segment| segment.start_txid())
             .ok_or_else(|| HdfsError::InvalidArgument("journal has no open segment".into()))?;
-        if segment.start_txid() != segment_txid {
+        if open != segment_txid {
+            // `Journal.journal` (`Journal.java` 408-420) aborts the segment.
+            self.abort_segment();
             return Err(HdfsError::InvalidArgument(format!(
-                "open segment is {}, writer sent {segment_txid}",
-                segment.start_txid()
+                "Writer out of sync: it thinks it is writing segment {segment_txid} but current segment is {open} ; journal id: {}",
+                self.journal_id
             )));
         }
+        let segment = self.segment.as_mut().expect("segment checked above");
         match segment.append(records, first_txid)? {
             AppendFate::Written(last) | AppendFate::Replay(last) => {
                 self.highest = self.highest.max(last);
+                if self.cached_from.is_none() || last < self.cached_from.unwrap_or(last) {
+                    self.cached_from = Some(first_txid);
+                }
+                self.cached_through = self.cached_through.max(last);
                 Ok(last)
             }
             AppendFate::Conflict => {
@@ -1160,6 +1193,7 @@ impl JournalCore {
         }
     }
 
+    // java: Journal.checkSync
     fn ensure_in_sync(&self) -> Result<(), HdfsError> {
         if self.out_of_sync {
             Err(HdfsError::Protocol(format!(
@@ -1199,6 +1233,7 @@ impl JournalCore {
         Ok(())
     }
 
+    // java: Journal.checkWriteRequest
     fn ensure_current_writer(&self, epoch: Epoch) -> Result<(), HdfsError> {
         self.ensure_writer(epoch)?;
         if epoch.get() != self.last_writer {
@@ -1210,6 +1245,7 @@ impl JournalCore {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn already_finalized(
         &self,
         start_txid: u64,
@@ -1293,6 +1329,7 @@ fn finalized_matches(
 }
 
 /// `Journal.purgePaxosDecision` (`Journal.java` 704-711).
+// java: Journal.purgePaxosDecision
 fn purge_paxos_file(dir: &crate::dirfd::JournalDir<'_>, txid: u64) -> Result<(), HdfsError> {
     let name = format!("paxos/{txid}");
     if dir.is_file(&name) {
