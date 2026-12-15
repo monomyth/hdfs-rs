@@ -79,12 +79,44 @@ struct Live {
     ipc_serial: Option<u64>,
 }
 
+/// `JournalNode.journalsById` (`JournalNode.java` 80, 98-109). One journal id
+/// has one live journal. `reserved` is the directory chosen on first access,
+/// including `isFormatted` of a journal that has not been formatted yet.
+struct JournalTable {
+    by_inode: HashMap<JournalId, Arc<Mutex<Live>>>,
+    by_name: HashMap<String, Arc<Mutex<Live>>>,
+    reserved: HashMap<String, PathBuf>,
+}
+
+impl JournalTable {
+    fn new() -> Self {
+        Self {
+            by_inode: HashMap::new(),
+            by_name: HashMap::new(),
+            reserved: HashMap::new(),
+        }
+    }
+
+    fn live(&self, id: &str) -> Option<Arc<Mutex<Live>>> {
+        self.by_name.get(id).cloned()
+    }
+
+    /// First directory wins. A later nameservice does not move the binding.
+    fn reserve(&mut self, id: &str, root: PathBuf) -> PathBuf {
+        if let Some(root) = self.reserved.get(id) {
+            return root.clone();
+        }
+        self.reserved.insert(id.to_string(), root.clone());
+        root
+    }
+}
+
 pub(crate) struct Node {
     default_edits: PathBuf,
     nameservice_edits: BTreeMap<String, PathBuf>,
     http_port: u32,
     from_url: Option<String>,
-    journals: Mutex<HashMap<JournalId, Arc<Mutex<Live>>>>,
+    journals: Mutex<JournalTable>,
     edits_locks: Mutex<Vec<File>>,
 }
 
@@ -167,7 +199,7 @@ impl Node {
             nameservice_edits,
             http_port: u32::from(http_addr.port()),
             from_url,
-            journals: Mutex::new(HashMap::new()),
+            journals: Mutex::new(JournalTable::new()),
             edits_locks: Mutex::new(Vec::new()),
         }
     }
@@ -233,7 +265,18 @@ impl Node {
     }
 
     fn is_formatted(&self, request: &qj::IsFormattedRequestProto) -> Result<Vec<u8>, RpcError> {
-        let formatted = match self.get_or_open(jid(&request.jid), ns(&request.name_service_id)) {
+        let id = jid(&request.jid);
+        let name_service = ns(&request.name_service_id);
+        // `JournalNode.getOrCreateJournal` (`JournalNode.java` 98-109) runs
+        // before `Journal.isFormatted`. The id is reserved even when the
+        // answer is false, so a later format cannot pick another directory.
+        {
+            let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+            if map.live(id).is_none() {
+                map.reserve(id, self.edits_root(name_service));
+            }
+        }
+        let formatted = match self.get_or_open(id, name_service) {
             Ok(_) => true,
             Err(RpcError::NotFormatted(_)) => false,
             Err(err) => return Err(err),
@@ -278,28 +321,32 @@ impl Node {
         let spec = format_from_ns(&request.ns_info)?;
         let force = request.force.unwrap_or(false);
         let name_service = ns(&request.name_service_id);
-        match self.get_or_open(id, name_service) {
-            Ok(live) => {
-                if !force {
-                    return Err(RpcError::Io(format!("journal {id} is already formatted")));
-                }
-                let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
-                guard.journal.force_format(&spec).map_err(map_err)?;
-                guard.ipc_serial = None;
-                Ok(encoded(&qj::FormatResponseProto {}))
+        // `JournalNode.getOrCreateJournal` (`JournalNode.java` 98-109) is
+        // synchronized. The id is bound to one directory before `Journal.format`
+        // (`Journal.java` 251-257) runs, and a second caller waits.
+        let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(live) = map.live(id) {
+            drop(map);
+            if !force {
+                return Err(RpcError::Io(format!("journal {id} is already formatted")));
             }
-            Err(RpcError::NotFormatted(_)) => {
-                let root = self.edits_root(name_service);
-                if !force && current_has_entries(&root.join(id).join("current")) {
-                    return Err(RpcError::Io(format!("journal {id} directory is not empty")));
-                }
-                let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
-                let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-                remember_journal(&mut map, journal);
-                Ok(encoded(&qj::FormatResponseProto {}))
-            }
-            Err(err) => Err(err),
+            let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
+            guard.journal.force_format(&spec).map_err(map_err)?;
+            guard.ipc_serial = None;
+            return Ok(encoded(&qj::FormatResponseProto {}));
         }
+        let root = map.reserve(id, self.edits_root(name_service));
+        if !force && current_has_entries(&root.join(id).join("current")) {
+            return Err(RpcError::Io(format!("journal {id} directory is not empty")));
+        }
+        #[cfg(test)]
+        if SLOW_FIRST_FORMAT.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
+        remember_journal(&mut map, journal);
+        map.reserved.remove(id);
+        Ok(encoded(&qj::FormatResponseProto {}))
     }
 
     fn new_epoch(&self, request: &qj::NewEpochRequestProto) -> Result<Vec<u8>, RpcError> {
@@ -621,8 +668,8 @@ impl Node {
                         }
                     }
                 }
-                // `Journal.java` 907-908 compares the end txid, not the
-                // in-progress flag.
+                // `Journal.acceptRecovery` (`Journal.java` 907-908) compares the
+                // end txid, not the in-progress flag.
                 let matches = current
                     .as_ref()
                     .is_some_and(|have| have.end_tx_id == state.end_tx_id);
@@ -633,12 +680,28 @@ impl Node {
                             "Should never be asked to synchronize a different log on top of an already-finalized segment".into(),
                         ));
                     }
+                    // `Journal.acceptRecovery` (`Journal.java` 909-946), before
+                    // `syncLog`. A missing segment raises the high-water mark.
+                    // A shorter replacement assigns it when the old mark fell
+                    // inside the segment being replaced.
+                    if current.is_none() {
+                        live.journal.note_highest(state.end_tx_id);
+                    } else if let Some(have) = &current {
+                        let highest = live.journal.highest_txid();
+                        if have.start_tx_id <= highest && highest <= have.end_tx_id {
+                            live.journal.assign_highest(state.end_tx_id);
+                        }
+                    }
                     let staged = staged_recovery_name(state.start_tx_id, request.req_info.epoch);
                     let url = request.from_url.clone();
                     let end = state.end_tx_id;
+                    // `Journal.syncLog` (`Journal.java` 1001-1033).
                     live.journal
                         .with_current(|dir| fetch_recovered(dir, &url, &staged, end))
                         .map_err(map_err)?;
+                    // `JournalFaultInjector.beforePersistPaxosData` (`Journal.java` 975).
+                    #[cfg(test)]
+                    recovery_fault("before-persist-paxos")?;
                     let epoch = request.req_info.epoch;
                     let state = *state;
                     live.journal
@@ -647,14 +710,23 @@ impl Node {
                                 .map_err(|err| HdfsError::Protocol(err.message()))
                         })
                         .map_err(map_err)?;
-                    live.journal.note_highest(state.end_tx_id);
                 } else {
+                    // `JournalFaultInjector.beforePersistPaxosData` (`Journal.java` 975).
+                    #[cfg(test)]
+                    recovery_fault("before-persist-paxos")?;
                     let epoch = request.req_info.epoch;
                     let state = *state;
                     live.journal
                         .publish_if_epoch(epoch, |dir| {
                             persist_paxos(dir, &state, epoch)
-                                .map_err(|err| HdfsError::Protocol(err.message()))
+                                .map_err(|err| HdfsError::Protocol(err.message()))?;
+                            // `JournalFaultInjector.afterPersistPaxosData`
+                            // (`Journal.java` 977). There is no downloaded file
+                            // to rename when the local end already matches.
+                            #[cfg(test)]
+                            recovery_fault("after-persist-paxos")
+                                .map_err(|err| HdfsError::Protocol(err.message()))?;
+                            Ok(())
                         })
                         .map_err(map_err)?;
                 }
@@ -702,19 +774,22 @@ impl Node {
         name_service: Option<&str>,
     ) -> Result<Arc<Mutex<Live>>, RpcError> {
         storage::check_name("journal id", id).map_err(map_err)?;
-        let root = self.edits_root(name_service);
-        {
-            let map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(live) = cached_live(&map, id, &root) {
+        let root = {
+            let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(live) = map.live(id) {
                 return Ok(live);
             }
-        }
+            // `JournalNode.getOrCreateJournal` (`JournalNode.java` 104-109).
+            map.reserve(id, self.edits_root(name_service))
+        };
         let journal = Journal::open_existing(&root, id).map_err(map_err)?;
         let mut map = self.journals.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(live) = cached_live(&map, id, &root) {
+        if let Some(live) = map.live(id) {
             return Ok(live);
         }
-        Ok(remember_journal(&mut map, journal))
+        let live = remember_journal(&mut map, journal);
+        map.reserved.remove(id);
+        Ok(live)
     }
 
     fn remember(&self, journals: Vec<Arc<Journal>>) {
@@ -843,46 +918,31 @@ fn ns(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|text| !text.is_empty())
 }
 
-fn remember_journal(
-    map: &mut HashMap<JournalId, Arc<Mutex<Live>>>,
-    journal: Arc<Journal>,
-) -> Arc<Mutex<Live>> {
-    if let Some(live) = map.get(&journal.directory_id()) {
+fn remember_journal(map: &mut JournalTable, journal: Arc<Journal>) -> Arc<Mutex<Live>> {
+    let name = journal.state().journal_id.clone();
+    // `JournalNode.journalsById` (`JournalNode.java` 104-109). A second
+    // directory for the same id is not inserted.
+    if let Some(live) = map.by_name.get(&name) {
         return Arc::clone(live);
     }
-    if let Some(live) = map.get(&journal.current_id()) {
-        return Arc::clone(live);
+    if let Some(live) = map
+        .by_inode
+        .get(&journal.directory_id())
+        .or_else(|| map.by_inode.get(&journal.current_id()))
+    {
+        let live = Arc::clone(live);
+        map.by_name.insert(name, Arc::clone(&live));
+        return live;
     }
     let live = Arc::new(Mutex::new(Live {
         journal: Arc::clone(&journal),
         ipc_serial: None,
     }));
-    map.insert(journal.directory_id(), Arc::clone(&live));
-    map.insert(journal.current_id(), Arc::clone(&live));
+    map.by_inode
+        .insert(journal.directory_id(), Arc::clone(&live));
+    map.by_inode.insert(journal.current_id(), Arc::clone(&live));
+    map.by_name.insert(name, Arc::clone(&live));
     live
-}
-
-/// Remove a `Live` only when this map is its only owner. `Ok(false)` means a
-/// caller still holds it, so the serial fence stays where it is.
-fn cached_live(
-    map: &HashMap<JournalId, Arc<Mutex<Live>>>,
-    id: &str,
-    _root: &Path,
-) -> Option<Arc<Mutex<Live>>> {
-    // `JournalNode.java` 104: the map is keyed by journal id. The first
-    // binding is the only one.
-    let mut seen = Vec::new();
-    for live in map.values() {
-        if seen.iter().any(|prior| Arc::ptr_eq(prior, live)) {
-            continue;
-        }
-        seen.push(Arc::clone(live));
-        let guard = live.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.journal.state().journal_id == id {
-            return Some(Arc::clone(live));
-        }
-    }
-    None
 }
 
 /// One exclusive flock per directory inode. A nameservice edits dir that is
@@ -1022,6 +1082,14 @@ fn segment_state(
             let mut file = dir.open_ro(&name)?;
             let scan = segment::scan_file(&mut file, true)?;
             let Some(end) = scan.last_txid else {
+                // `Journal.getSegmentInfo` (`Journal.java` 808-812) calls
+                // `EditLogFile.moveAsideEmptyFile`.
+                drop(file);
+                let dest = format!("{name}.empty");
+                if dir.is_file(&dest) {
+                    let _ = dir.unlink(&dest);
+                }
+                dir.rename(&name, &dest)?;
                 return Ok(None);
             };
             Ok(Some(qj::SegmentStateProto {
@@ -1269,7 +1337,15 @@ fn commit_recovered_segment(
     state: &qj::SegmentStateProto,
     epoch: u64,
 ) -> Result<(), RpcError> {
+    // `Journal.persistPaxosData` (`Journal.java` 976, 1097-1122).
     persist_paxos(dir, state, epoch)?;
+    // `JournalFaultInjector.afterPersistPaxosData` (`Journal.java` 977).
+    // The rename below has not run, so a crash here leaves the old name in
+    // place and `prepareRecovery` rolls the staged file forward.
+    #[cfg(test)]
+    recovery_fault("after-persist-paxos")?;
+    // `Journal.acceptRecovery` (`Journal.java` 979-982) then
+    // `FileUtil.replaceFile` (`FileUtil.java` 1567-1586).
     complete_half_done(
         dir,
         &qj::PersistedRecoveryPaxosData {
@@ -1289,19 +1365,30 @@ fn complete_half_done(
     if !dir.is_file(&staged) {
         return Ok(());
     }
+    // `JNStorage.getInProgressEditLog` (`JNStorage.java` 108-110) is the
+    // canonical padded name. `FileUtil.replaceFile` (`FileUtil.java` 1567-1586)
+    // renames onto that name in one call. On Linux the rename replaces an
+    // existing file, so the live name is not unlinked first.
+    let dest = segment::in_progress_name(start);
     #[cfg(test)]
     note_recovery_step("rename-segment");
-    let dest = match segment::locate_segment(dir, start)? {
-        Some(segment::LocatedSegment::InProgress { name, .. }) => name,
-        _ => segment::in_progress_name(start),
-    };
-    if dir.is_file(&dest) {
-        dir.unlink(&dest)?;
+    #[cfg(test)]
+    if FAIL_BEFORE_REPLACE.with(std::cell::Cell::get) {
+        return Err(HdfsError::Protocol(
+            "injected fault before replaceFile".into(),
+        ));
     }
     dir.rename(&staged, &dest)?;
+    // Java does not fsync the directory after `renameTo`. This fsync makes
+    // the directory entry durable across power loss. It is not a weaker window.
     dir.sync()
 }
 
+/// `Journal.persistPaxosData` (`Journal.java` 1097-1122) writes through
+/// `AtomicFileOutputStream` (`AtomicFileOutputStream.java` 65-93): fsync the
+/// temporary file, then rename it over `paxos/<txid>`. Rust also fsyncs the
+/// paxos directory around that rename. Java does not. The extra directory
+/// sync is a stronger crash point, not a weaker one.
 fn persist_paxos(
     dir: &JournalDir<'_>,
     state: &qj::SegmentStateProto,
@@ -1341,11 +1428,31 @@ fn persist_paxos(
 thread_local! {
     static RECOVERY_STEPS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static FAIL_PAXOS_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_BEFORE_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static RECOVERY_FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
+
+#[cfg(test)]
+static SLOW_FIRST_FORMAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 fn note_recovery_step(step: &'static str) {
     RECOVERY_STEPS.with(|steps| steps.borrow_mut().push(step));
+}
+
+/// `JournalFaultInjector` (`Journal.java` 975-977). One armed point fails the
+/// next recovery step and then stays armed until the test clears it.
+#[cfg(test)]
+fn recovery_fault(point: &'static str) -> Result<(), RpcError> {
+    if RECOVERY_FAULT.with(std::cell::Cell::get) == Some(point) {
+        return Err(RpcError::Io(format!("Injected - {point}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn arm_recovery_fault(point: Option<&'static str>) {
+    RECOVERY_FAULT.with(|flag| flag.set(point));
 }
 
 fn sync_paxos_dir(dir: &JournalDir<'_>) -> Result<(), RpcError> {
@@ -2293,5 +2400,486 @@ mod tests {
             &LAYOUT_VERSION.to_be_bytes()
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round-8 critical finding: two directories bound to one journal id.
+    /// `JournalNode.getOrCreateJournal` (`JournalNode.java` 98-109) reserves
+    /// the id on first access, including an unformatted journal.
+    #[test]
+    fn two_directories_cannot_bind_one_journal_id() {
+        let root = scratch("two-bind");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("a".into(), dir_a.clone());
+        map.insert("b".into(), dir_b.clone());
+        let node = std::sync::Arc::new(Node::new(
+            dir_a.clone(),
+            map,
+            "127.0.0.1:9".parse().unwrap(),
+        ));
+        let formatted = node
+            .is_formatted(&qj::IsFormattedRequestProto {
+                jid: qj::JournalIdProto {
+                    identifier: "shared".into(),
+                },
+                name_service_id: Some("a".into()),
+            })
+            .unwrap();
+        let formatted = qj::IsFormattedResponseProto::decode(formatted.as_slice()).unwrap();
+        assert!(!formatted.is_formatted);
+        node.format_journal(&qj::FormatRequestProto {
+            jid: qj::JournalIdProto {
+                identifier: "shared".into(),
+            },
+            ns_info: ns_info(),
+            name_service_id: Some("b".into()),
+            force: None,
+        })
+        .unwrap();
+        let version_a = dir_a.join("shared").join("current").join("VERSION");
+        let version_b = dir_b.join("shared").join("current").join("VERSION");
+        assert!(
+            version_a.is_file(),
+            "isFormatted did not reserve nameservice a"
+        );
+        assert!(
+            !version_b.is_file(),
+            "a second nameservice formatted the same journal id"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_first_formats_bind_one_directory() {
+        let root = scratch("two-race");
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("a".into(), dir_a.clone());
+        map.insert("b".into(), dir_b.clone());
+        let node = std::sync::Arc::new(Node::new(
+            dir_a.clone(),
+            map,
+            "127.0.0.1:9".parse().unwrap(),
+        ));
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        SLOW_FIRST_FORMAT.store(true, std::sync::atomic::Ordering::SeqCst);
+        let spawn =
+            |node: std::sync::Arc<Node>, ns: String, gate: std::sync::Arc<std::sync::Barrier>| {
+                std::thread::spawn(move || {
+                    gate.wait();
+                    node.format_journal(&qj::FormatRequestProto {
+                        jid: qj::JournalIdProto {
+                            identifier: "race".into(),
+                        },
+                        ns_info: ns_info(),
+                        name_service_id: Some(ns),
+                        force: None,
+                    })
+                })
+            };
+        let left = spawn(
+            std::sync::Arc::clone(&node),
+            "a".into(),
+            std::sync::Arc::clone(&gate),
+        );
+        let right = spawn(node, "b".into(), gate);
+        let left = left.join().unwrap();
+        let right = right.join().unwrap();
+        SLOW_FIRST_FORMAT.store(false, std::sync::atomic::Ordering::SeqCst);
+        let race_a = dir_a.join("race").join("current").join("VERSION").is_file();
+        let race_b = dir_b.join("race").join("current").join("VERSION").is_file();
+        assert!(
+            race_a ^ race_b,
+            "concurrent first formats bound both directories (a={race_a} b={race_b}) left={left:?} right={right:?}"
+        );
+        let successes = [&left, &right]
+            .iter()
+            .filter(|result| result.is_ok())
+            .count();
+        assert_eq!(successes, 1, "left={left:?} right={right:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round-8 critical finding: restarting an accepted one-edit segment
+    /// must delete the Paxos decision before truncating the header.
+    /// `Journal.startLogSegment` (`Journal.java` 614-620).
+    #[test]
+    fn accepted_one_edit_restart_deletes_the_decision_before_truncating() {
+        let edits = scratch("paxos-before-trunc");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "jn".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        node.new_epoch(&qj::NewEpochRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            epoch: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let info = |serial| qj::RequestInfoProto {
+            journal_id: jid.clone(),
+            epoch: 1,
+            ipc_serial_number: serial,
+            committed_tx_id: None,
+            name_service_id: None,
+        };
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: info(1),
+            txid: 1,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        node.journal(&qj::JournalRequestProto {
+            req_info: info(2),
+            first_txn_id: 1,
+            num_txns: 1,
+            records: encode_marker(SegmentMarker::Start, 1),
+            segment_txn_id: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let state = qj::SegmentStateProto {
+            start_tx_id: 1,
+            end_tx_id: 1,
+            is_in_progress: true,
+        };
+        node.accept_recovery(&qj::AcceptRecoveryRequestProto {
+            req_info: info(3),
+            state_to_accept: state,
+            from_url: "http://127.0.0.1:9/unused".into(),
+        })
+        .unwrap();
+        let decision = edits.join("jn").join("current").join("paxos").join("1");
+        assert!(
+            decision.is_file(),
+            "acceptRecovery did not record the decision"
+        );
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                segment::arm_header_sync_fault(false);
+            }
+        }
+        let _reset = Reset;
+        segment::arm_header_sync_fault(true);
+        let err = node
+            .start_segment(&qj::StartLogSegmentRequestProto {
+                req_info: info(4),
+                txid: 1,
+                layout_version: Some(-67),
+            })
+            .unwrap_err();
+        assert!(
+            err.message().contains("injected fault after header sync"),
+            "{err:?}"
+        );
+        assert!(
+            !decision.exists(),
+            "the Paxos decision was still on disk after the replacement header was synced"
+        );
+        let _ = fs::remove_dir_all(&edits);
+    }
+
+    /// Round-8 critical finding: recovery must not unlink the live segment
+    /// before its replacement is durable. `FileUtil.replaceFile`
+    /// (`FileUtil.java` 1567-1586) is one rename.
+    #[test]
+    fn recovery_does_not_unlink_the_live_segment_before_replace() {
+        let dir = scratch("replace-live");
+        fs::create_dir_all(&dir).unwrap();
+        let live = dir.join(segment::in_progress_name(1));
+        let mut original = header_bytes(LAYOUT_VERSION);
+        original.extend(encode_marker(SegmentMarker::Start, 1));
+        fs::write(&live, &original).unwrap();
+        let staged_name = staged_recovery_name(1, 4);
+        let staged = dir.join(&staged_name);
+        let mut replacement = header_bytes(LAYOUT_VERSION);
+        replacement.extend(encode_marker(SegmentMarker::End, 1));
+        fs::write(&staged, &replacement).unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_BEFORE_REPLACE.with(|flag| flag.set(false));
+            }
+        }
+        let _reset = Reset;
+        FAIL_BEFORE_REPLACE.with(|flag| flag.set(true));
+        let dir_fd = File::open(&dir).unwrap();
+        let held = crate::dirfd::borrow_dir(&dir_fd, "current");
+        let err = complete_half_done(
+            &held,
+            &qj::PersistedRecoveryPaxosData {
+                segment_state: qj::SegmentStateProto {
+                    start_tx_id: 1,
+                    end_tx_id: 1,
+                    is_in_progress: true,
+                },
+                accepted_in_epoch: 4,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected fault before replaceFile"),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read(&live).unwrap(),
+            original,
+            "the live segment was unlinked before the staged file was renamed into place"
+        );
+        assert_eq!(fs::read(&staged).unwrap(), replacement);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `TestQJMWithFaults.testRandomized`: faults at
+    /// `JournalFaultInjector.beforePersistPaxosData` and
+    /// `afterPersistPaxosData` (`Journal.java` 975-977). A failed attempt is
+    /// retried. The segment that remains covers every transaction the
+    /// successful attempt accepted, and a Paxos decision never outlives the
+    /// bytes it names.
+    #[test]
+    fn randomized_recovery_faults_match_the_java_injector() {
+        const ITERATIONS: u64 = 300;
+        let root = scratch("qjm-faults");
+        let mut rng = 0x3510_f365_u64;
+        let mut next = || {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            rng
+        };
+        for iteration in 0..ITERATIONS {
+            let local_end = 1 + next() % 4;
+            let proposal_end = 1 + next() % 4;
+            let fault = next() % 3;
+            let reject = proposal_end < local_end && next() % 2 == 0;
+            let edits = root.join(format!("n{iteration}"));
+            fs::create_dir_all(&edits).unwrap();
+            let node = Node::new(
+                edits.clone(),
+                BTreeMap::new(),
+                "127.0.0.1:9".parse().unwrap(),
+            );
+            let jid = qj::JournalIdProto {
+                identifier: "jn".into(),
+            };
+            node.format_journal(&qj::FormatRequestProto {
+                jid: jid.clone(),
+                ns_info: ns_info(),
+                name_service_id: None,
+                force: None,
+            })
+            .unwrap_or_else(|err| panic!("iter {iteration} format: {err:?}"));
+            node.new_epoch(&qj::NewEpochRequestProto {
+                jid: jid.clone(),
+                ns_info: ns_info(),
+                epoch: 1,
+                name_service_id: None,
+            })
+            .unwrap_or_else(|err| panic!("iter {iteration} epoch: {err:?}"));
+            let mut serial = 1u64;
+            let info = |serial| qj::RequestInfoProto {
+                journal_id: jid.clone(),
+                epoch: 1,
+                ipc_serial_number: serial,
+                committed_tx_id: None,
+                name_service_id: None,
+            };
+            node.start_segment(&qj::StartLogSegmentRequestProto {
+                req_info: info(serial),
+                txid: 1,
+                layout_version: Some(LAYOUT_VERSION),
+            })
+            .unwrap_or_else(|err| panic!("iter {iteration} start: {err:?}"));
+            serial += 1;
+            let mut records = Vec::new();
+            for txid in 1..=local_end {
+                records.extend(encode_marker(SegmentMarker::Start, txid));
+            }
+            node.journal(&qj::JournalRequestProto {
+                req_info: info(serial),
+                first_txn_id: 1,
+                num_txns: u32::try_from(local_end).unwrap(),
+                records,
+                segment_txn_id: 1,
+                name_service_id: None,
+            })
+            .unwrap_or_else(|err| panic!("iter {iteration} journal: {err:?}"));
+            serial += 1;
+            if reject {
+                let mut committed = info(serial);
+                committed.committed_tx_id = Some(local_end);
+                node.heartbeat(&qj::HeartbeatRequestProto {
+                    req_info: committed,
+                })
+                .unwrap_or_else(|err| panic!("iter {iteration} heartbeat: {err:?}"));
+                serial += 1;
+            }
+            let current = edits.join("jn").join("current");
+            let live = current.join(segment::in_progress_name(1));
+            let original = fs::read(&live).unwrap();
+            let proposal = segment_bytes(proposal_end);
+            let url = if proposal_end == local_end {
+                "http://127.0.0.1:9/unused".to_string()
+            } else {
+                serve_segment(proposal.clone(), if fault == 1 { 2 } else { 1 })
+            };
+            let state = qj::SegmentStateProto {
+                start_tx_id: 1,
+                end_tx_id: proposal_end,
+                is_in_progress: true,
+            };
+            struct Clear;
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    arm_recovery_fault(None);
+                }
+            }
+            let _clear = Clear;
+            if !reject {
+                let point = match fault {
+                    1 => Some("before-persist-paxos"),
+                    2 => Some("after-persist-paxos"),
+                    _ => None,
+                };
+                arm_recovery_fault(point);
+            }
+            let first = node.accept_recovery(&qj::AcceptRecoveryRequestProto {
+                req_info: info(serial),
+                state_to_accept: state,
+                from_url: url.clone(),
+            });
+            serial += 1;
+            arm_recovery_fault(None);
+            if reject {
+                let err = first.expect_err("a shorter committed segment must be refused");
+                assert!(
+                    matches!(err, RpcError::Assertion(_)),
+                    "iter {iteration} expected Assertion, got {err:?}"
+                );
+                assert_eq!(fs::read(&live).unwrap(), original, "iter {iteration}");
+                assert!(
+                    !current.join("paxos").join("1").exists(),
+                    "iter {iteration}"
+                );
+                continue;
+            }
+            match fault {
+                0 => {
+                    first.unwrap_or_else(|err| panic!("iter {iteration} accept: {err:?}"));
+                }
+                1 => {
+                    let err = first.expect_err("before-persist fault");
+                    assert!(
+                        err.message().contains("before-persist-paxos"),
+                        "iter {iteration} {err:?}"
+                    );
+                    assert_eq!(fs::read(&live).unwrap(), original, "iter {iteration}");
+                    assert!(
+                        !current.join("paxos").join("1").exists(),
+                        "iter {iteration}"
+                    );
+                    node.accept_recovery(&qj::AcceptRecoveryRequestProto {
+                        req_info: info(serial),
+                        state_to_accept: qj::SegmentStateProto {
+                            start_tx_id: 1,
+                            end_tx_id: proposal_end,
+                            is_in_progress: true,
+                        },
+                        from_url: url,
+                    })
+                    .unwrap_or_else(|err| panic!("iter {iteration} retry: {err:?}"));
+                }
+                2 => {
+                    let err = first.expect_err("after-persist fault");
+                    assert!(
+                        err.message().contains("after-persist-paxos"),
+                        "iter {iteration} {err:?}"
+                    );
+                    assert!(
+                        current.join("paxos").join("1").is_file(),
+                        "iter {iteration}"
+                    );
+                    if proposal_end != local_end {
+                        assert_eq!(fs::read(&live).unwrap(), original, "iter {iteration}");
+                    }
+                    node.prepare_recovery(&qj::PrepareRecoveryRequestProto {
+                        req_info: info(serial),
+                        segment_tx_id: 1,
+                    })
+                    .unwrap_or_else(|err| panic!("iter {iteration} roll forward: {err:?}"));
+                }
+                _ => unreachable!(),
+            }
+            let scan = segment::scan_segment(&live, true)
+                .unwrap_or_else(|err| panic!("iter {iteration} scan: {err}"));
+            assert_eq!(scan.last_txid, Some(proposal_end), "iter {iteration}");
+            let dir_fd = File::open(&current).unwrap();
+            let held = crate::dirfd::borrow_dir(&dir_fd, "current");
+            let decision = load_paxos(&held, 1).unwrap().expect("decision");
+            assert_eq!(
+                decision.segment_state.end_tx_id, proposal_end,
+                "iter {iteration}"
+            );
+            let highest = node
+                .get_or_open("jn", None)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .journal
+                .highest_txid();
+            assert_eq!(highest, proposal_end, "iter {iteration} highest");
+            assert!(
+                live.is_file(),
+                "iter {iteration} canonical segment name is missing"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn segment_bytes(end: u64) -> Vec<u8> {
+        let mut bytes = header_bytes(LAYOUT_VERSION);
+        for txid in 1..=end {
+            bytes.extend(encode_marker(SegmentMarker::Start, txid));
+        }
+        bytes
+    }
+
+    fn serve_segment(body: Vec<u8>, accepts: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..accepts {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = std::io::Read::read(&mut sock, &mut buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = std::io::Write::write_all(&mut sock, header.as_bytes());
+                let _ = std::io::Write::write_all(&mut sock, &body);
+            }
+        });
+        format!("http://127.0.0.1:{port}/getJournal")
     }
 }

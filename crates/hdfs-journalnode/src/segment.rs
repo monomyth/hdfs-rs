@@ -135,6 +135,16 @@ impl OpenSegment {
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         file.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
+        // `EditLogFileOutputStream.flushAndSync` has returned. A fault here is
+        // after the replacement header is durable and before the caller deletes
+        // a Paxos decision. `Journal.startLogSegment` deletes that decision
+        // first (`Journal.java` 614-620).
+        #[cfg(test)]
+        if FAIL_AFTER_HEADER_SYNC.with(std::cell::Cell::get) {
+            return Err(HdfsError::Protocol(
+                "injected fault after header sync".into(),
+            ));
+        }
         Ok(Self {
             start_txid,
             next_txid: start_txid,
@@ -332,6 +342,17 @@ impl OpenSegment {
         dir.rename(&from, &to)?;
         dir.sync()
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AFTER_HEADER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Stop `EditLogFileOutputStream.create` after the header fsync.
+#[cfg(test)]
+pub(crate) fn arm_header_sync_fault(on: bool) {
+    FAIL_AFTER_HEADER_SYNC.with(|flag| flag.set(on));
 }
 
 #[must_use]

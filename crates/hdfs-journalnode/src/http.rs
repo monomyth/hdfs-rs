@@ -242,9 +242,7 @@ fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
         }
     }
     let mut stream = stream.ok_or_else(|| {
-        HdfsError::Protocol(format!(
-            "cannot fetch journal from {authority}: {last_err}"
-        ))
+        HdfsError::Protocol(format!("cannot fetch journal from {authority}: {last_err}"))
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));

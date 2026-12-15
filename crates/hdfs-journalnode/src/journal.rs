@@ -465,6 +465,12 @@ impl Journal {
         self.lock().note_highest(txid);
     }
 
+    /// `Journal.updateHighestWrittenTxId` (`Journal.java` 320-321) assigns the
+    /// value. It does not keep a larger mark from the segment just replaced.
+    pub(crate) fn assign_highest(&self, txid: u64) {
+        self.lock().assign_highest(txid);
+    }
+
     pub(crate) fn refresh_highest(&self) -> Result<(), HdfsError> {
         self.lock().refresh_highest()
     }
@@ -769,9 +775,13 @@ impl JournalCore {
                 }
             }
         }
-        self.open_segment(epoch, txid, layout, true, true)?;
-        // `Journal.java` 614-618: starting this txid aborts an older decision.
+        // `Journal.startLogSegment` (`Journal.java` 606-620). Store the writer
+        // epoch, delete the Paxos decision, and only then let
+        // `FileJournalManager.startLogSegment` (`FileJournalManager.java` 121-127)
+        // truncate the file through `EditLogFileOutputStream.create`.
+        self.note_writer_epoch(epoch)?;
         purge_paxos_file(&self.dir(), txid)?;
+        self.open_segment(epoch, txid, layout, true, true)?;
         Ok(())
     }
 
@@ -976,6 +986,25 @@ impl JournalCore {
 
     pub(crate) fn note_highest(&mut self, txid: u64) {
         self.highest = self.highest.max(txid);
+    }
+
+    pub(crate) fn assign_highest(&mut self, txid: u64) {
+        self.highest = txid;
+    }
+
+    /// `Journal.startLogSegment` (`Journal.java` 606-611). This runs before
+    /// `purgePaxosDecision` and before the segment file is truncated.
+    fn note_writer_epoch(&mut self, epoch: Epoch) -> Result<(), HdfsError> {
+        self.wait_stall();
+        self.promise_matches_disk()?;
+        self.ensure_accepting()?;
+        self.ensure_in_sync()?;
+        self.ensure_writer(epoch)?;
+        if self.last_writer != epoch.get() {
+            storage::store_long_in(&self.dir(), "last-writer-epoch", epoch.get())?;
+            self.last_writer = epoch.get();
+        }
+        Ok(())
     }
 
     pub(crate) fn refresh_highest(&mut self) -> Result<(), HdfsError> {
