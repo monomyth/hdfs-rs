@@ -15,24 +15,24 @@ tarball name hadoop-3.5.0.tar.gz
 | `EditLogFileOutputStream.abort` | 179 | crates/hdfs-journalnode/src/segment.rs:159 |
 | `EditLogFileOutputStream.close` | 147 | crates/hdfs-journalnode/src/segment.rs:158 |
 | `EditLogFileOutputStream.create` | 122 | crates/hdfs-journalnode/src/segment.rs:100 |
-| `EditLogFileOutputStream.flushAndSync` | 201 | crates/hdfs-journalnode/src/segment.rs:948 |
+| `EditLogFileOutputStream.flushAndSync` | 201 | crates/hdfs-journalnode/src/segment.rs:946 |
 | `EditLogFileOutputStream.getFile` | 252 | NOT_PORTED: Java assertion or toString helper with no disk effect |
 | `EditLogFileOutputStream.getFileChannelForTesting` | 273 | NOT_PORTED: test-only setter |
 | `EditLogFileOutputStream.isOpen` | 264 | NOT_PORTED: Java assertion or toString helper with no disk effect |
-| `EditLogFileOutputStream.preallocate` | 225 | crates/hdfs-journalnode/src/segment.rs:947 |
+| `EditLogFileOutputStream.preallocate` | 225 | crates/hdfs-journalnode/src/segment.rs:945 |
 | `EditLogFileOutputStream.setFileChannelForTesting` | 268 | NOT_PORTED: test-only setter |
 | `EditLogFileOutputStream.setReadyToFlush` | 192 | NOT_PORTED: the double-buffer flush flag is inside the output stream the segment writer does not expose |
 | `EditLogFileOutputStream.setShouldSkipFsyncForTesting` | 284 | NOT_PORTED: test-only setter |
 | `EditLogFileOutputStream.shouldForceSync` | 220 | NOT_PORTED: the double-buffer flush flag is inside the output stream the segment writer does not expose |
 | `EditLogFileOutputStream.toString` | 256 | NOT_PORTED: Java assertion or toString helper with no disk effect |
-| `EditLogFileOutputStream.write` | 101 | crates/hdfs-journalnode/src/segment.rs:1492 |
-| `EditLogFileOutputStream.writeHeader` | 140 | crates/hdfs-journalnode/src/segment.rs:969 |
-| `EditLogFileOutputStream.writeRaw` | 114 | crates/hdfs-journalnode/src/segment.rs:1493 |
+| `EditLogFileOutputStream.write` | 101 | crates/hdfs-journalnode/src/segment.rs:1490 |
+| `EditLogFileOutputStream.writeHeader` | 140 | crates/hdfs-journalnode/src/segment.rs:967 |
+| `EditLogFileOutputStream.writeRaw` | 114 | crates/hdfs-journalnode/src/segment.rs:1491 |
 | `FileJournalManager.addStreamsToCollectionFromFiles` | 389 | NOT_PORTED: NameNode recovery of unfinalized segments, not the JournalNode |
 | `FileJournalManager.canRollBack` | 689 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `FileJournalManager.close` | 101 | NOT_PORTED: Java assertion or toString helper with no disk effect |
 | `FileJournalManager.compare` | 542 | NOT_PORTED: Java assertion or toString helper with no disk effect |
-| `FileJournalManager.containsTxId` | 582 | crates/hdfs-journalnode/src/segment.rs:1076 |
+| `FileJournalManager.containsTxId` | 582 | crates/hdfs-journalnode/src/segment.rs:1074 |
 | `FileJournalManager.discardEditLogSegments` | 273 | crates/hdfs-journalnode/src/service.rs:858 |
 | `FileJournalManager.discardSegments` | 701 | crates/hdfs-journalnode/src/service.rs:857 |
 | `FileJournalManager.doFinalize` | 684 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
@@ -42,28 +42,28 @@ tarball name hadoop-3.5.0.tar.gz
 | `FileJournalManager.finalizeLogSegment` | 138 | crates/hdfs-journalnode/src/segment.rs:315 |
 | `FileJournalManager.format` | 104 | NOT_PORTED: FileJournalManager.format and hasSomeData throw UnsupportedOperationException |
 | `FileJournalManager.getFile` | 608 | NOT_PORTED: Java assertion or toString helper with no disk effect |
-| `FileJournalManager.getFirstTxId` | 574 | crates/hdfs-journalnode/src/segment.rs:816 |
+| `FileJournalManager.getFirstTxId` | 574 | crates/hdfs-journalnode/src/segment.rs:814 |
 | `FileJournalManager.getJournalCTime` | 706 | crates/hdfs-journalnode/src/service.rs:386 |
 | `FileJournalManager.getLastReadableTxId` | 174 | NOT_PORTED: NameNode recovery of unfinalized segments, not the JournalNode |
-| `FileJournalManager.getLastTxId` | 578 | crates/hdfs-journalnode/src/segment.rs:817 |
-| `FileJournalManager.getLogFile` | 485, 486, 489, 491, 494, 496, 499 | crates/hdfs-journalnode/src/segment.rs:843 |
-| `FileJournalManager.getLogFiles` | 468 | crates/hdfs-journalnode/src/segment.rs:606 |
-| `FileJournalManager.getRemoteEditLogs` | 234 | crates/hdfs-journalnode/src/segment.rs:650 |
+| `FileJournalManager.getLastTxId` | 578 | crates/hdfs-journalnode/src/segment.rs:815 |
+| `FileJournalManager.getLogFile` | 485, 486, 489, 491, 494, 496, 499 | crates/hdfs-journalnode/src/segment.rs:841 |
+| `FileJournalManager.getLogFiles` | 468 | crates/hdfs-journalnode/src/segment.rs:604 |
+| `FileJournalManager.getRemoteEditLogs` | 234 | crates/hdfs-journalnode/src/segment.rs:648 |
 | `FileJournalManager.getStorageDirectory` | 163 | NOT_PORTED: returns the in-process JournalManager or storage root; Rust has no such object |
-| `FileJournalManager.hasCorruptHeader` | 612 | crates/hdfs-journalnode/src/segment.rs:1075 |
+| `FileJournalManager.hasCorruptHeader` | 612 | crates/hdfs-journalnode/src/segment.rs:1073 |
 | `FileJournalManager.hasSomeData` | 112 | NOT_PORTED: FileJournalManager.format and hasSomeData throw UnsupportedOperationException |
-| `FileJournalManager.isInProgress` | 604 | crates/hdfs-journalnode/src/segment.rs:810 |
+| `FileJournalManager.isInProgress` | 604 | crates/hdfs-journalnode/src/segment.rs:808 |
 | `FileJournalManager.isStaleInProgressLog` | 216 | crates/hdfs-journalnode/src/service.rs:577 |
-| `FileJournalManager.matchEditLogs` | 305, 306, 309, 310, 313 | crates/hdfs-journalnode/src/segment.rs:916 |
-| `FileJournalManager.moveAsideCorruptFile` | 616 | crates/hdfs-journalnode/src/segment.rs:1077 |
-| `FileJournalManager.moveAsideEmptyFile` | 626 | crates/hdfs-journalnode/src/segment.rs:880 |
-| `FileJournalManager.moveAsideStaleInprogressFile` | 631 | crates/hdfs-journalnode/src/segment.rs:1079 |
-| `FileJournalManager.moveAsideTrashFile` | 621 | crates/hdfs-journalnode/src/segment.rs:1078 |
+| `FileJournalManager.matchEditLogs` | 305, 306, 309, 310, 313 | crates/hdfs-journalnode/src/segment.rs:914 |
+| `FileJournalManager.moveAsideCorruptFile` | 616 | crates/hdfs-journalnode/src/segment.rs:1075 |
+| `FileJournalManager.moveAsideEmptyFile` | 626 | crates/hdfs-journalnode/src/segment.rs:878 |
+| `FileJournalManager.moveAsideStaleInprogressFile` | 631 | crates/hdfs-journalnode/src/segment.rs:1077 |
+| `FileJournalManager.moveAsideTrashFile` | 621 | crates/hdfs-journalnode/src/segment.rs:1076 |
 | `FileJournalManager.purgeLogsOlderThan` | 198 | crates/hdfs-journalnode/src/service.rs:575 |
 | `FileJournalManager.recoverUnfinalizedSegments` | 425 | NOT_PORTED: NameNode recovery of unfinalized segments, not the JournalNode |
-| `FileJournalManager.renameSelf` | 636 | crates/hdfs-journalnode/src/segment.rs:1080 |
-| `FileJournalManager.scanLog` | 596 | crates/hdfs-journalnode/src/segment.rs:496 |
-| `FileJournalManager.selectInputStreams` | 368, 374 | crates/hdfs-journalnode/src/segment.rs:651 |
+| `FileJournalManager.renameSelf` | 636 | crates/hdfs-journalnode/src/segment.rs:1078 |
+| `FileJournalManager.scanLog` | 596 | crates/hdfs-journalnode/src/segment.rs:494 |
+| `FileJournalManager.selectInputStreams` | 368, 374 | crates/hdfs-journalnode/src/segment.rs:649 |
 | `FileJournalManager.setLastReadableTxId` | 178 | NOT_PORTED: NameNode recovery of unfinalized segments, not the JournalNode |
 | `FileJournalManager.setOutputBufferCapacity` | 168 | NOT_PORTED: the double-buffer flush flag is inside the output stream the segment writer does not expose |
 | `FileJournalManager.startLogSegment` | 120 | crates/hdfs-journalnode/src/segment.rs:99 |
@@ -134,7 +134,7 @@ tarball name hadoop-3.5.0.tar.gz
 | `Journal.purgePaxosDecision` | 704 | crates/hdfs-journalnode/src/journal.rs:1555 |
 | `Journal.refreshCachedData` | 202 | NOT_PORTED: JournaledEditsCache is not on the JournalNode recovery path |
 | `Journal.run` | 1011 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
-| `Journal.scanStorageForLatestEdits` | 221 | crates/hdfs-journalnode/src/segment.rs:879 |
+| `Journal.scanStorageForLatestEdits` | 221 | crates/hdfs-journalnode/src/segment.rs:877 |
 | `Journal.setTriedJournalSyncerStartedwithnsId` | 189 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
 | `Journal.startLogSegment` | 568 | crates/hdfs-journalnode/src/journal.rs:451 |
 | `Journal.syncLog` | 1001 | crates/hdfs-journalnode/src/http.rs:19 |
