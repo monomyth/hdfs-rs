@@ -64,14 +64,27 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     report_warnings(&loaded.warnings);
     if args.standby {
         let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
-        let checkpoint = hdfs_namenode::checkpoint_with(
-            &args.journal,
-            &name_dir,
-            &hdfs_namenode::CheckpointOptions {
-                dump_tail: args.dump_tail,
-                upload_to: args.upload_to.clone(),
-            },
-        )?;
+        let opts = hdfs_namenode::CheckpointOptions {
+            dump_tail: args.dump_tail,
+            upload_to: args.upload_to.clone(),
+        };
+        let shared = loaded
+            .extra
+            .get("dfs.namenode.shared.edits.dir")
+            .map(String::as_str)
+            .unwrap_or("");
+        let checkpoint = if args.journal.is_empty() && shared.starts_with("qjournal://") {
+            // chip007 has the journal URI and no local journal disks. Java's
+            // standby tails that URI. Local --journal directories remain for a
+            // process that can read the journal disks.
+            let in_progress = loaded
+                .extra
+                .get("dfs.ha.tail-edits.in-progress")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+            hdfs_namenode::checkpoint_qjournal(shared, &name_dir, in_progress, &opts)?
+        } else {
+            hdfs_namenode::checkpoint_with(&args.journal, &name_dir, &opts)?
+        };
         tracing::info!(
             txid = checkpoint.txid,
             wrote = checkpoint.wrote,

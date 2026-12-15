@@ -1,6 +1,7 @@
 //! Standby checkpoint.
 //!
-//! Read committed edits from a quorum of journal directories and write
+//! Read committed edits from a quorum of journal directories, or from
+//! `qjournal://` over the network, and write
 //! `fsimage_<txid>` beside any image already in the name directory. Journal
 //! directories are not locked. The name directory's `in_use.lock` is held
 //! while the image is chosen and published, so a Java NameNode or a second
@@ -16,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hdfs_journalnode::{inspect_journal, EditCursor, FrameMeta, JournalTail, LAYOUT_VERSION};
+
+use crate::qtail::{self, JournalRead, QuorumUri, Tail, TcpQuorum};
 use hdfs_proto::HdfsError;
 use rustix::fs::{fcntl_lock, FlockOperation};
 
@@ -53,6 +56,132 @@ pub struct CheckpointOptions {
 /// only when that majority agrees on the bytes.
 pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, HdfsError> {
     checkpoint_with(journals, name_dir, &CheckpointOptions::default())
+}
+
+/// [`checkpoint`] for `dfs.namenode.shared.edits.dir` when it is `qjournal://`.
+///
+/// The journals are read over the network. No write RPC is sent.
+pub fn checkpoint_qjournal(
+    shared_edits: &str,
+    name_dir: &Path,
+    in_progress: bool,
+    opts: &CheckpointOptions,
+) -> Result<Checkpoint, HdfsError> {
+    let uri = qtail::parse_quorum(shared_edits)?;
+    let mut io = TcpQuorum::new(&uri);
+    checkpoint_qjournal_io(&uri, name_dir, in_progress, opts, &mut io)
+}
+
+fn checkpoint_qjournal_io<R: JournalRead>(
+    uri: &QuorumUri,
+    name_dir: &Path,
+    in_progress: bool,
+    opts: &CheckpointOptions,
+    io: &mut R,
+) -> Result<Checkpoint, HdfsError> {
+    let current = name_dir.join("current");
+    let version = fs::read_to_string(current.join("VERSION"))
+        .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    let namespace_id = property(&version, "namespaceID")
+        .unwrap_or("")
+        .parse::<i32>()
+        .map_err(|_| HdfsError::Protocol("VERSION namespaceID is not an int".into()))?;
+    let cluster_id = property(&version, "clusterID").unwrap_or("").to_string();
+    let identity = Identity {
+        namespace_id,
+        cluster_id,
+    };
+    let _lock = NameLock::acquire(name_dir)?;
+    require_version(&current, &identity)?;
+    let storage = storage_info_string(&version)?;
+    let existing = newest_image(&current, namespace_id)?;
+    let since = existing
+        .txid
+        .checked_add(1)
+        .ok_or_else(|| HdfsError::Protocol("image txid has no successor".into()))?;
+    let tail = qtail::select_input_streams(uri, since, &storage, in_progress, io)?;
+    if tail.limit <= existing.txid || tail.segments.is_empty() {
+        if opts.dump_tail {
+            println!("checkpoint txid={} wrote=0", existing.txid);
+        }
+        return Ok(Checkpoint {
+            txid: existing.txid,
+            image: Some(existing.path),
+            wrote: false,
+        });
+    }
+    let mut namespace = existing.namespace;
+    apply_remote(&tail, existing.txid, &mut namespace, opts.dump_tail)?;
+    namespace.txid = tail.limit;
+    let image = publish(&current, &namespace, tail.limit)?;
+    if let Some(target) = &opts.upload_to {
+        upload_image(target, &current, &image, tail.limit)?;
+    }
+    if opts.dump_tail {
+        println!("checkpoint txid={} wrote=1", tail.limit);
+    }
+    Ok(Checkpoint {
+        txid: tail.limit,
+        image: Some(image),
+        wrote: true,
+    })
+}
+
+fn apply_remote(
+    tail: &Tail,
+    from: u64,
+    namespace: &mut Namespace,
+    dump_tail: bool,
+) -> Result<(), HdfsError> {
+    let tmp = std::env::temp_dir().join(format!("hdfs-qtail-{}-{}", std::process::id(), from));
+    let _ = fs::remove_dir_all(&tmp);
+    let current = tmp.join("current");
+    fs::create_dir_all(&current).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    for segment in &tail.segments {
+        let file_name = format!("edits_{:019}-{:019}", segment.start, segment.end);
+        fs::write(current.join(file_name), &segment.bytes)
+            .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    }
+    let result = apply_remote_cursor(&current, from, tail.limit, namespace, dump_tail);
+    let _ = fs::remove_dir_all(&tmp);
+    result
+}
+
+fn apply_remote_cursor(
+    current: &Path,
+    from: u64,
+    limit: u64,
+    namespace: &mut Namespace,
+    dump_tail: bool,
+) -> Result<(), HdfsError> {
+    let mut cursor = EditCursor::open(current)?;
+    let mut expect = from
+        .checked_add(1)
+        .ok_or_else(|| HdfsError::Protocol("image txid has no successor".into()))?;
+    while expect <= limit {
+        let Some(meta) = cursor.next_meta()? else {
+            return Err(HdfsError::Protocol(format!(
+                "journal ended before txid {expect}"
+            )));
+        };
+        if meta.txid <= from {
+            continue;
+        }
+        if meta.txid != expect {
+            return Err(HdfsError::Protocol(format!(
+                "journal txid {} does not follow {}",
+                meta.txid,
+                expect.saturating_sub(1)
+            )));
+        }
+        let frame = cursor.load_at(meta)?;
+        edits::apply(namespace, frame.code, &frame.body)?;
+        if dump_tail {
+            println!("txid={expect} op={}", frame.code);
+        }
+        expect += 1;
+    }
+    Ok(())
 }
 
 /// [`checkpoint`] with a tail dump and an upload to the active.

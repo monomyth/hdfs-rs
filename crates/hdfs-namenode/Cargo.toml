@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 clap = { workspace = true }
 hdfs-config = { workspace = true }
+hdfs-datanode = { workspace = true }
 hdfs-journalnode = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
