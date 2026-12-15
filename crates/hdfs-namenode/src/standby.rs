@@ -791,7 +791,7 @@ mod tests {
              namespaceID=7\n\
              clusterID=CID-test\n\
              cTime=9\n\
-             blockpoolID=BP-123-10.0.0.1-1\n",
+             blockpoolID=BP-123-192.0.2.10-1\n",
         )
         .unwrap();
     }
@@ -848,7 +848,7 @@ mod tests {
         );
         assert!(!name.join("current").join("in_use.lock").exists());
         let version = fs::read_to_string(name.join("current").join("VERSION")).unwrap();
-        assert!(version.contains("blockpoolID=BP-123-10.0.0.1-1"));
+        assert!(version.contains("blockpoolID=BP-123-192.0.2.10-1"));
         assert!(!version.contains("standby"));
         let root = loaded.nodes.get(&ROOT_INODE_ID).unwrap();
         assert_eq!(root.user, "hadoop");

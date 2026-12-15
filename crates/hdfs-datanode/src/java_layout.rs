@@ -1191,10 +1191,10 @@ pub(crate) struct SampleVolume {
 
 #[cfg(test)]
 pub(crate) fn write_sample_volume(root: &Path) -> SampleVolume {
-    let uuid = "e0118dff-3e6a-4c9a-982d-3f14a50ef9c9".to_string();
-    let storage_id = "DS-8a7b6c5d-4e3f-4a2b-9c1d-0e1f2a3b4c5d".to_string();
-    let cluster_id = "CID-4154b77c-772b-4409-857d-17c63c02e43c".to_string();
-    let pool_id = "BP-1301908658-192.168.1.41-1796600000000".to_string();
+    let uuid = "11111111-1111-4111-8111-111111111111".to_string();
+    let storage_id = "DS-example".to_string();
+    let cluster_id = "CID-example".to_string();
+    let pool_id = "BP-200-192.0.2.20-2000".to_string();
     let existing_id = 76_288u64;
     let existing_generation = 1_239u64;
     let rbw_id = 42u64;
@@ -1220,7 +1220,7 @@ pub(crate) fn write_sample_volume(root: &Path) -> SampleVolume {
         current.join("VERSION"),
         format!(
             "# block pool\n\
-             namespaceID=1301908658\n\
+             namespaceID=200\n\
              cTime=0\n\
              layoutVersion=-58\n\
              blockpoolID={pool_id}\n"
@@ -1365,7 +1365,7 @@ mod tests {
         assert_eq!(identity.block_pools.len(), 1);
         assert_eq!(identity.block_pools[0].block_pool_id, sample.pool_id);
         assert_eq!(identity.block_pools[0].layout_version, -58);
-        assert_eq!(identity.block_pools[0].namespace_id, Some(1_301_908_658));
+        assert_eq!(identity.block_pools[0].namespace_id, Some(200));
 
         let listed = volume.replicas();
         assert!(listed.iter().all(|replica| replica.block_id != 99));

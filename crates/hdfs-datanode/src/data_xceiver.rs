@@ -1480,7 +1480,7 @@ mod tests {
     fn write_pipeline_includes_every_datanode_after_the_first() {
         let nodes = [
             TransferNode {
-                ip: "10.0.0.1".into(),
+                ip: "192.0.2.10".into(),
                 host: "a".into(),
                 uuid: "a".into(),
                 xfer_port: 1,
@@ -1488,7 +1488,7 @@ mod tests {
                 ipc_port: 3,
             },
             TransferNode {
-                ip: "10.0.0.2".into(),
+                ip: "192.0.2.2".into(),
                 host: "b".into(),
                 uuid: "b".into(),
                 xfer_port: 4,
@@ -1499,7 +1499,7 @@ mod tests {
         let op = write_request("hdfs-rs", "BP", 1, 7, 4, 512, &nodes);
         assert_eq!(op.pipeline_size, 2);
         assert_eq!(op.targets.len(), 1);
-        assert_eq!(op.targets[0].id.ip_addr, "10.0.0.2");
+        assert_eq!(op.targets[0].id.ip_addr, "192.0.2.2");
         assert_eq!(op.header.base_header.block.num_bytes, Some(4));
     }
 

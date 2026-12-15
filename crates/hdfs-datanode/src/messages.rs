@@ -417,8 +417,8 @@ mod tests {
 
     fn registration() -> Registration {
         Registration {
-            ip_addr: "192.168.1.50".into(),
-            hostname: "chip010.local".into(),
+            ip_addr: "192.0.2.50".into(),
+            hostname: "nodea.example".into(),
             uuid: "dn".into(),
             xfer_port: 9866,
             info_port: 9864,

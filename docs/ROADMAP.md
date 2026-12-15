@@ -7,11 +7,13 @@ The drop-in goal has three parts, and they are not the same phase:
 - **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
 - **NameNode, edit log, and QJM** come after that.
 
-The standby NameNode tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over. ZKFC, automatic failover, and router-based federation stay out of scope.
+The standby checkpoint on main tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over, and it has not been started. It fails closed on ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits. Java applies those. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Takeover is unmerged (PR 13). ZKFC is unmerged (PR 10); Java ZKFC stays in charge. Router-based federation is out of scope.
+
+Where the pieces stand is in the [README](../README.md). This file is the original phase list, not a claim that every later phase is running.
 
 ## Phase 1 — DataNode on one node of a live Java cluster
 
-Target node: chip010. The nodes are likely 32-bit ARM. The Hadoop version is unknown and may be older than 3.5.0.
+The reference release is Hadoop 3.5.0. A DataNode board may be 32-bit ARM.
 
 Done when all of the following are true:
 
@@ -23,7 +25,7 @@ Done when all of the following are true:
 - Commands in the heartbeat response are dispatched. While the disk is empty, transfer and invalidate can no-op, but they must not break the heartbeat.
 - A Java client can read a block stored here, and a pipeline write from a Java client or Java DataNode completes, with checksums.
 - Packet bodies are streamed. Offsets and lengths are `u64`.
-- Deployed as the DataNode on chip010. The Java NameNode shows the node live, and the cluster re-replicates blocks onto the empty directory.
+- Deployed as a DataNode the Java NameNode shows as live. Commit `23a675b` was deployed on the boards that answered. One board never answered.
 - If the cluster is HA, the DataNode uses the active NameNode address from the site XML (those keys are preserved today and not interpreted yet).
 
 ## Phase 2 — DataNode on-disk layout
@@ -44,7 +46,7 @@ Done when a NameNode restart restores the namespace from an fsimage plus later e
 
 ## Phase 5 — Quorum journal
 
-Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. Automatic failover, ZKFC, and a standby NameNode are still out of scope.
+Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. The serve loop for that protocol is on main. The journals that are in service were rolled back to Java, so main is not what they are running. PR 16 is open and is not deployed. Automatic failover and ZKFC are not in this tree.
 
 ## Phase 6 — Client wire, CLI, and image compatibility
 

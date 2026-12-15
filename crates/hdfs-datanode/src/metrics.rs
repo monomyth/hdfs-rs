@@ -1,20 +1,19 @@
-//! DataNode metrics for the scrapers already aimed at port 9864.
+//! DataNode metrics in the shape Hadoop exposes on its HTTP port.
 //!
-//! crusher's json-exporter job `hdfs-datanode` reads Hadoop `/jmx` and
-//! lowercases DataNodeActivity attributes (`BlocksRemoved` becomes
-//! `hadoop_datanode_blocksremoved`). Those attributes live on
+//! A json-exporter job that reads Hadoop `/jmx` lowercases DataNodeActivity
+//! attributes (`BlocksRemoved` becomes `hadoop_datanode_blocksremoved`).
+//! Those attributes live on
 //! `Hadoop:service=DataNode,name=DataNodeActivity-<host>-<xferPort>`.
-//! On chip010 that bean is `DataNodeActivity-chip010.local-9866`.
+//! With hostname `nodea.example` and port 9866 the bean is
+//! `DataNodeActivity-nodea.example-9866`.
 //!
 //! Per-NameNode block-report counters use Hadoop's suffix
-//! `BlockReportsFor` + `{nameservice}-{nnid}` (`BlockReportsForchip-hdfs-nn1NumOps`).
-//! They are on the same bean. They are not graphed today.
+//! `BlockReportsFor` + `{nameservice}-{nnid}` (`BlockReportsForns1-nn1NumOps`).
+//! They are on the same bean.
 //!
-//! JVM panels on crusher are filled by `chip-runtime-metrics.py` from the
-//! Java process, not from this HTTP server. `JvmMetrics.MemHeapUsedM` here is
-//! resident set in megabytes, and `java.lang:type=OperatingSystem`
-//! `ProcessCpuTime` is CPU nanoseconds, so that script could be pointed here
-//! later. This process does not write the node_exporter textfile.
+//! `JvmMetrics.MemHeapUsedM` here is resident set in megabytes, and
+//! `java.lang:type=OperatingSystem` `ProcessCpuTime` is CPU nanoseconds.
+//! This process does not write a node_exporter textfile.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -535,7 +534,7 @@ fn object_name_matches(name: &str, qry: &str) -> bool {
     rest.is_empty() || qry.ends_with('*')
 }
 
-/// Process counters a later chip-runtime-metrics change could read from `/jmx`.
+/// Process counters a later runtime-metrics change could read from `/jmx`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessSample {
     pub rss_bytes: u64,
@@ -612,8 +611,8 @@ mod tests {
             "jvm_metrics_mem_heap_used_m"
         );
         assert_eq!(
-            prometheus_name("DataNodeActivity-chip010-9866", "BytesRead"),
-            "data_node_activity_chip010_9866_bytes_read"
+            prometheus_name("DataNodeActivity-nodea-9866", "BytesRead"),
+            "data_node_activity_nodea_9866_bytes_read"
         );
     }
 
@@ -628,22 +627,22 @@ mod tests {
             cpu_nanos: 2_000_000_000,
             mem_total_bytes: 483 * 1024 * 1024,
         });
-        metrics.incr_block_report("chip-hdfs-nn1");
-        metrics.incr_incremental_block_report("chip-hdfs-nn2");
-        let prom = metrics.prometheus("chip010.local", 9866);
+        metrics.incr_block_report("ns1-nn1");
+        metrics.incr_incremental_block_report("ns1-nn2");
+        let prom = metrics.prometheus("nodea.example", 9866);
         assert!(prom.contains("data_node_activity_bytes_written"));
         assert!(prom.contains("fs_dataset_state_capacity"));
         assert!(prom.contains("jvm_metrics_mem_heap_used_m"));
         assert!(prom.contains("} 40\n") || prom.contains(" 40\n"));
-        let jmx = metrics.jmx("chip010.local", 9866, "dn-1", None);
-        assert!(jmx.contains("name=DataNodeActivity-chip010.local-9866"));
+        let jmx = metrics.jmx("nodea.example", 9866, "dn-1", None);
+        assert!(jmx.contains("name=DataNodeActivity-nodea.example-9866"));
         assert!(jmx.contains("\"RamDiskBlocksEvictedWithoutRead\":0"));
         assert!(jmx.contains("\"BlocksRemoved\":0"));
         assert!(jmx.contains("\"VolumeFailures\":0"));
         assert!(jmx.contains("\"BlockReportsNumOps\":1"));
         assert!(jmx.contains("\"IncrementalBlockReportsNumOps\":1"));
-        assert!(jmx.contains("\"BlockReportsForchip-hdfs-nn1NumOps\":1"));
-        assert!(jmx.contains("\"IncrementalBlockReportsForchip-hdfs-nn2NumOps\":1"));
+        assert!(jmx.contains("\"BlockReportsForns1-nn1NumOps\":1"));
+        assert!(jmx.contains("\"IncrementalBlockReportsForns1-nn2NumOps\":1"));
         assert!(jmx.contains("name=FSDatasetState-dn-1"));
         assert!(jmx.contains("name=JvmMetrics"));
         assert!(jmx.contains("\"MemHeapUsedM\":3"));
@@ -651,7 +650,7 @@ mod tests {
         assert!(jmx.contains("\"GcCount\":0"));
         assert!(jmx.contains("\"ProcessCpuTime\":2000000000"));
         let filtered = metrics.jmx(
-            "chip010.local",
+            "nodea.example",
             9866,
             "dn-1",
             Some("Hadoop:service=DataNode,name=DataNodeActivity*"),

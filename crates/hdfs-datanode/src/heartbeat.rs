@@ -1,6 +1,7 @@
-//! One `BPServiceActor` per NameNode.
+//! One `BPServiceActor` per NameNode address.
 //!
-//! chip-hdfs is HA with manual failover. Each actor registers, sends an empty
+//! An HA nameservice may list more than one NameNode and use manual failover.
+//! Each actor registers, sends an empty
 //! block report, heartbeats, and sends incremental reports to its own
 //! NameNode. The heartbeat response's `haStatus` is Active, Standby, or
 //! Observer. Reports go out either way. Commands are dispatched after the
@@ -448,11 +449,11 @@ mod tests {
                     info: NamespaceInfoProto {
                         build_version: "3.5.0".into(),
                         unused: 1,
-                        block_pool_id: "BP-chip".into(),
+                        block_pool_id: "BP-example".into(),
                         storage_info: StorageInfoProto {
                             layout_version: 0xffff_ff80,
                             namespce_id: 42,
-                            cluster_id: "CID-chip".into(),
+                            cluster_id: "CID-example".into(),
                             c_time: 9,
                         },
                         software_version: "3.5.0".into(),
@@ -501,14 +502,14 @@ mod tests {
         cmds: Vec<DatanodeCommandProto>,
     ) -> BpServiceActor<FakeNn> {
         let endpoint = NamenodeEndpoint {
-            nameservice: "chip-hdfs".into(),
+            nameservice: "ns1".into(),
             namenode_id: id.into(),
             rpc_address: addr.into(),
         };
         let registration = Registration {
-            ip_addr: "192.168.1.50".into(),
-            hostname: "chip010.local".into(),
-            uuid: "dn-chip010".into(),
+            ip_addr: "192.0.2.50".into(),
+            hostname: "nodea.example".into(),
+            uuid: "dn-nodea".into(),
             xfer_port: 9866,
             info_port: 9864,
             ipc_port: 9867,
@@ -537,7 +538,7 @@ mod tests {
             balancer_cmd: None,
             blk_cmd: Some(BlockCommandProto {
                 action: block_command_proto::Action::Invalidate as i32,
-                block_pool_id: "BP-chip".into(),
+                block_pool_id: "BP-example".into(),
                 blocks: Vec::new(),
                 targets: Vec::new(),
                 target_storage_uuids: Vec::new(),
@@ -557,13 +558,13 @@ mod tests {
         let mut offer = BpOfferService::new(vec![
             actor(
                 "nn1",
-                "192.168.1.41:8020",
+                "192.0.2.41:8020",
                 nnha_status_heartbeat_proto::State::Active as i32,
                 Vec::new(),
             ),
             actor(
                 "nn2",
-                "192.168.1.42:8020",
+                "192.0.2.42:8020",
                 nnha_status_heartbeat_proto::State::Standby as i32,
                 vec![invalidate()],
             ),
@@ -583,11 +584,11 @@ mod tests {
             generation: 1001,
             num_bytes: 4,
             change: BlockChange::Received,
-            block_pool_id: "BP-chip".into(),
+            block_pool_id: "BP-example".into(),
         };
         let beats = offer.heartbeat_round(&stats, &[event]).unwrap();
         assert_eq!(beats[0].role, HaRole::Active);
-        assert_eq!(beats[0].rpc_address, "192.168.1.41:8020");
+        assert_eq!(beats[0].rpc_address, "192.0.2.41:8020");
         assert_eq!(beats[0].txid, 100);
         assert!(beats[0].effects.is_empty());
         assert_eq!(beats[1].role, HaRole::Standby);
@@ -615,7 +616,7 @@ mod tests {
                     actor.rpc.calls[2].1.as_slice(),
                 )
                 .unwrap();
-            assert_eq!(report.block_pool_id, "BP-chip");
+            assert_eq!(report.block_pool_id, "BP-example");
             assert!(report.reports[0].blocks.is_empty());
             assert_eq!(report.context.as_ref().unwrap().cur_rpc, 0);
             let heartbeat =
@@ -639,7 +640,7 @@ mod tests {
     fn incremental_report_is_not_sent_to_another_pool() {
         let mut actor = actor(
             "nn1",
-            "192.168.1.41:8020",
+            "192.0.2.41:8020",
             nnha_status_heartbeat_proto::State::Active as i32,
             Vec::new(),
         );
@@ -663,7 +664,7 @@ mod tests {
             generation: 3,
             num_bytes: 4,
             change: BlockChange::Received,
-            block_pool_id: "BP-chip".into(),
+            block_pool_id: "BP-example".into(),
         };
         actor.heartbeat(&stats, &[owned]).unwrap();
         let incremental = actor
@@ -676,7 +677,7 @@ mod tests {
             incremental.1.as_slice(),
         )
         .unwrap();
-        assert_eq!(decoded.block_pool_id, "BP-chip");
+        assert_eq!(decoded.block_pool_id, "BP-example");
         assert_eq!(decoded.blocks[0].blocks[0].block.block_id, 9);
     }
 
@@ -707,7 +708,7 @@ mod tests {
         crate::nn_blocks::LISTING_WALKS.store(0, Ordering::Relaxed);
         let mut actor = actor(
             "nn1",
-            "192.168.1.41:8020",
+            "192.0.2.41:8020",
             nnha_status_heartbeat_proto::State::Active as i32,
             Vec::new(),
         );
@@ -734,14 +735,14 @@ mod tests {
     fn a_copied_uuid_that_is_live_elsewhere_is_not_registered() {
         let mut actor = actor(
             "nn1",
-            "192.168.1.42:9866",
+            "192.0.2.42:9866",
             nnha_status_heartbeat_proto::State::Active as i32,
             Vec::new(),
         );
         actor.guard_copied_uuid();
         actor.stub_live_nodes(vec![crate::nn_blocks::LiveNode {
-            uuid: "dn-chip010".into(),
-            ip: "192.168.1.43".into(),
+            uuid: "dn-nodea".into(),
+            ip: "192.0.2.43".into(),
             xfer_port: 9866,
         }]);
         let err = actor.startup().unwrap_err();

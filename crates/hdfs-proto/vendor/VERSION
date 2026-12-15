@@ -1,5 +1,5 @@
 # Hadoop proto bundle to compile. "unset" means no Hadoop .proto files
 # are vendored yet. Set this or pass HDFS_HADOOP_VERSION=x.y.z and place
 # the matching files in vendor/hadoop/<version>/.
-# chip010 reported Hadoop 3.5.0 on 2026-12-07.
+# Vendored Hadoop proto bundle. Checked against the 3.5.0 tag.
 3.5.0

@@ -2,9 +2,7 @@
 
 ## Decision
 
-The DataNode speaks Hadoop's wire protocols from the first deployment. The NameNode client protocol and the quorum journal stay a small native protocol until a NameNode exists.
-
-A replacement for one Java DataNode has to register, heartbeat, send block reports, and serve block reads and pipeline writes to the Java processes already in the cluster. Those conversations are `DatanodeProtocol` (Hadoop RPC, protobuf) and `DataTransferProtocol` (a length-prefixed packet stream with protobuf headers). Inventing a private protocol and translating later would not let the process join the cluster.
+The DataNode speaks Hadoop's wire protocols. A replacement for one Java DataNode has to register, heartbeat, send block reports, and serve block reads and pipeline writes to the Java processes already in the cluster. Those conversations are `DatanodeProtocol` (Hadoop RPC, protobuf) and `DataTransferProtocol` (a length-prefixed packet stream with protobuf headers).
 
 `ClientProtocol` (`ClientNamenodeProtocol`) and `QJournalProtocol` are different. `hdfs dfs`, `dfsadmin`, and `fsck` call `ClientProtocol`. `hdfs haadmin` calls `HAServiceProtocol`. `hdfs-journalnode` speaks `QJournalProtocol` (Hadoop RPC) on `dfs.journalnode.rpc-address`. The messages in `hdfs-proto::protocol` are a native JSON framing (a big-endian `u32` length and a JSON body) used by the in-process quorum helper. They are not Hadoop IPC.
 
@@ -12,7 +10,7 @@ Authentication for the DataNode is Hadoop `SIMPLE` first. Kerberos is later.
 
 ## Pluggable Hadoop version
 
-chip010 runs Hadoop 3.5.0. Proto sources are still chosen at build time. `vendor/VERSION` is `3.5.0` for this cluster.
+The vendored proto bundle is Hadoop 3.5.0. Proto sources are still chosen at build time. `vendor/VERSION` is the release `prost` compiles.
 
 1. Set `HDFS_HADOOP_VERSION` or write the version as the first non-comment line of `crates/hdfs-proto/vendor/VERSION`. The default is `unset`.
 2. Put that release's `.proto` files in `crates/hdfs-proto/vendor/hadoop/<version>/`.

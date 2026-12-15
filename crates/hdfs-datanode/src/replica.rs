@@ -1112,7 +1112,7 @@ fn established_pool(root: &Path, handshake_pool: &str) -> Option<String> {
             return None;
         }
     };
-    // chip010 has no VERSION and one sidecar already set to its pool.
+    // nodea has no VERSION and one sidecar already set to its pool.
     // Untagged sidecars are adopted only when the handshake is that pool.
     // Any other handshake leaves them unchanged.
     if handshake_pool.is_empty() || handshake_pool != pool {
@@ -1819,7 +1819,7 @@ mod tests {
     fn volume_adoption(pool: &str) -> super::NativeAdoption {
         super::NativeAdoption {
             handshake_pool: pool.into(),
-            cluster_id: "CID-chip".into(),
+            cluster_id: "CID-example".into(),
             namespace_id: 1,
             ctime: 9,
         }
@@ -2174,8 +2174,8 @@ mod tests {
         let orphan = dir.join("rbw").join("1073742510");
         fs_create(&orphan, b"no-sidecar");
         let data_before = std::fs::read(&data).unwrap();
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        let pool = "BP-100-192.0.2.10-1000";
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         write_native(&dir, "blocks", 99, 1, b"known-pool", pool);
 
         let started = start_datanode(&dir);
@@ -2185,13 +2185,13 @@ mod tests {
             .all(|block| block.block_id != 1_073_742_032));
         let adoption = super::NativeAdoption {
             handshake_pool: pool.into(),
-            cluster_id: "CID-chip".into(),
+            cluster_id: "CID-example".into(),
             namespace_id: 1,
             ctime: 9,
         };
         let wrong = super::NativeAdoption {
             handshake_pool: "BP-other".into(),
-            cluster_id: "CID-chip".into(),
+            cluster_id: "CID-example".into(),
             namespace_id: 1,
             ctime: 9,
         };
@@ -2320,7 +2320,7 @@ mod tests {
     #[test]
     fn a_second_pool_id_adopts_nothing() {
         let dir = scratch("two-pools");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"pool-a", pool);
         write_native(&dir, "blocks", 2, 1, b"pool-b", "BP-other");
         write_untagged(&dir, "blocks", 3, 5, b"untagged");
@@ -2342,7 +2342,7 @@ mod tests {
     #[test]
     fn a_handshake_mismatch_adopts_nothing() {
         let dir = scratch("pool-mismatch");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, b"untagged");
         let before = file_bytes(&dir);
@@ -2370,10 +2370,10 @@ mod tests {
     #[test]
     fn an_unknown_namenode_block_stays_hidden() {
         let dir = scratch("nn-unknown");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, b"untagged");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let untagged = std::fs::read(dir.join("blocks").join("3.chk")).unwrap();
         let data = std::fs::read(dir.join("blocks").join("3")).unwrap();
         let started = start_datanode(&dir);
@@ -2397,7 +2397,7 @@ mod tests {
     #[test]
     fn a_generation_mismatch_stays_hidden() {
         let dir = scratch("gen-mismatch");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         let bytes = b"metrics";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, bytes);
@@ -2423,7 +2423,7 @@ mod tests {
     #[test]
     fn a_length_mismatch_stays_hidden() {
         let dir = scratch("len-mismatch");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         let bytes = b"metrics";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, bytes);
@@ -2449,7 +2449,7 @@ mod tests {
     #[test]
     fn a_checksum_mismatch_stays_hidden_and_a_proven_replica_is_adopted() {
         let dir = scratch("checksum-mismatch");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         let bad = b"metrics";
         write_untagged(&dir, "blocks", 3, 5, bad);
@@ -2457,7 +2457,7 @@ mod tests {
         std::fs::write(dir.join("blocks").join("3"), flipped).unwrap();
         let good = b"proven-replica";
         write_untagged(&dir, "blocks", 4, 8, good);
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let bad_meta = std::fs::read(dir.join("blocks").join("3.chk")).unwrap();
         let started = start_datanode(&dir);
         let mut known = nn_lookup(&[(3, 5, bad.len() as u64), (4, 8, good.len() as u64)]);
@@ -2493,11 +2493,11 @@ mod tests {
     #[test]
     fn an_invalidate_of_a_freshly_adopted_replica_waits_for_the_next_report() {
         let dir = scratch("defer-invalidate");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         let bytes = b"adopted-bytes";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, bytes);
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         let mut known = nn_lookup(&[(3, 5, bytes.len() as u64)]);
         assert_eq!(
@@ -2517,11 +2517,11 @@ mod tests {
 
     #[test]
     fn a_copied_dnid_does_not_hide_the_live_replica() {
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         let mut remote = serve_block(1_073_742_825, 1001, pool, b"BBBB");
         remote.uuid = "copied-from-43".into();
         let me = SelfDataNode {
-            ip: "192.168.1.42".into(),
+            ip: "192.0.2.42".into(),
             xfer_port: 9866,
             uuid: "copied-from-43".into(),
         };
@@ -2587,11 +2587,11 @@ mod tests {
     #[test]
     fn low_memory_stops_the_pass_without_stopping_the_datanode() {
         let dir = scratch("low-mem");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, b"one");
         write_untagged(&dir, "blocks", 4, 5, b"two");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         let mut sights = BTreeMap::new();
         for id in [3u64, 4] {
@@ -2632,10 +2632,10 @@ mod tests {
     #[test]
     fn a_tagged_replica_without_a_java_link_is_adopted() {
         let dir = scratch("tagged-no-link");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_native(&dir, "blocks", 8, 4, b"linked-later", pool);
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         assert!(started
             .namenode_block_report()
@@ -2668,10 +2668,10 @@ mod tests {
     #[test]
     fn adoption_bumps_the_cache_so_a_reconnect_still_reports_it() {
         let dir = scratch("epoch-bump");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 6, 3, b"fresh");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         let _ = started.block_report();
         let mut known = nn_lookup(&[(6, 3, 5)]);
@@ -2686,10 +2686,10 @@ mod tests {
     #[test]
     fn an_adopted_rbw_replica_is_published_as_receiving() {
         let dir = scratch("rbw-receiving");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "rbw", 12, 9, b"open");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         let _rx = started.register_actor("nn");
         let mut known = nn_lookup(&[(12, 9, 4)]);
@@ -2704,11 +2704,11 @@ mod tests {
     #[test]
     fn a_newer_untagged_rbw_is_chosen_over_an_older_finalized_pair() {
         let dir = scratch("newer-rbw");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_native(&dir, "blocks", 15, 2, b"old", pool);
         write_untagged(&dir, "rbw", 15, 20, b"newer");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         let mut known = nn_lookup(&[(15, 20, 5)]);
         assert!(started.adopt_one(&volume_adoption(pool), 15, &mut known));
@@ -2724,10 +2724,10 @@ mod tests {
     #[test]
     fn a_peer_match_is_discarded_when_the_file_changes() {
         let dir = scratch("inode-changed");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 16, 4, b"AAAA");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let started = start_datanode(&dir);
         let before = std::fs::read(dir.join("blocks").join("16.chk")).unwrap();
         let mut known = BTreeMap::new();
@@ -2757,11 +2757,11 @@ mod tests {
     #[test]
     fn a_partial_version_still_adopts_the_remaining_native_replica() {
         let dir = scratch("partial-version");
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         write_native(&dir, "blocks", 1, 1, b"known", pool);
         write_untagged(&dir, "blocks", 3, 5, b"one");
         write_untagged(&dir, "blocks", 4, 5, b"two");
-        std::fs::write(dir.join("dnid"), "dn-chip010\nds-chip010\n").unwrap();
+        std::fs::write(dir.join("dnid"), "dn-nodea\nds-nodea\n").unwrap();
         let first = start_datanode(&dir);
         let mut first_sights = BTreeMap::new();
         first_sights.insert(
@@ -2820,14 +2820,7 @@ mod tests {
     #[test]
     fn a_second_adoption_worker_waits_until_the_first_finishes() {
         let dir = scratch("one-worker");
-        write_native(
-            &dir,
-            "blocks",
-            1,
-            1,
-            b"known",
-            "BP-149889848-192.168.1.41-1795321045047",
-        );
+        write_native(&dir, "blocks", 1, 1, b"known", "BP-100-192.0.2.10-1000");
         let started = start_datanode(&dir);
         assert!(started.try_begin_adoption());
         assert!(!started.try_begin_adoption());
@@ -2839,7 +2832,7 @@ mod tests {
 
     #[test]
     fn aaaa_is_not_adopted_when_the_other_replica_is_bbbb() {
-        let pool = "BP-149889848-192.168.1.41-1795321045047";
+        let pool = "BP-100-192.0.2.10-1000";
         let remote = serve_block(1_073_742_825, 1001, pool, b"BBBB");
 
         let dir = scratch("aaaa-bbbb");

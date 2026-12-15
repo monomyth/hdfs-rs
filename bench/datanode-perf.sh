@@ -1,7 +1,7 @@
 #!/bin/sh
-# Compare a DataNode on chip010. Run this on chip010 (or over ssh from
-# WayStation). It writes temporary files into HDFS and deletes them.
-# It does not edit unit files or /var/lib/hadoop-hdfs/data.
+# Compare a Java DataNode and hdfs-rs on one host.
+# It writes temporary files into HDFS and deletes them.
+# It does not edit unit files or the data directory.
 set -eu
 
 confirm=""
@@ -10,12 +10,12 @@ out=""
 time_startup=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --confirm-chip010) confirm=1 ;;
+    --confirm) confirm=1 ;;
     --impl) impl="$2"; shift ;;
     --out) out="$2"; shift ;;
     --time-startup) time_startup=1 ;;
     -h|--help)
-      echo "usage: datanode-perf.sh --confirm-chip010 --impl java|rust --out FILE [--time-startup]"
+      echo "usage: datanode-perf.sh --confirm --impl java|rust --out FILE [--time-startup]"
       exit 0
       ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ -z "$confirm" ] || [ -z "$impl" ] || [ -z "$out" ]; then
-  echo "refusing to run without --confirm-chip010 --impl java|rust --out FILE" >&2
+  echo "refusing to run without --confirm --impl java|rust --out FILE" >&2
   exit 2
 fi
 
@@ -76,10 +76,10 @@ sample_proc() {
 }
 
 metrics_note() {
-  if [ -n "${CHIP_RUNTIME_METRICS_URL:-}" ]; then
-    curl -fsS --max-time 3 "$CHIP_RUNTIME_METRICS_URL" | head -c 4000 || true
+  if [ -n "${RUNTIME_METRICS_URL:-}" ]; then
+    curl -fsS --max-time 3 "$RUNTIME_METRICS_URL" | head -c 4000 || true
   else
-    echo "chip-runtime-metrics not queried (set CHIP_RUNTIME_METRICS_URL to include it)"
+    echo "runtime-metrics not queried (set RUNTIME_METRICS_URL to include it)"
   fi
 }
 
@@ -238,7 +238,7 @@ echo "load_cpu_note=see idle_cpu_pct for the idle window; load RSS is the max du
 
 {
   echo "metrics_http_prom=$(curl -fsS --max-time 3 "http://127.0.0.1:9864/prom" 2>/dev/null | wc -c || echo 0)"
-  echo "--- chip-runtime-metrics ---"
+  echo "--- runtime-metrics ---"
   metrics_note
 } >> "$out"
 

@@ -505,8 +505,8 @@ mod tests {
                 "getListing" => {
                     let req = GetListingRequestProto::decode(request).unwrap();
                     if req.src == "/" {
-                        Ok(listing(vec![directory("chip-data"), file_with_block()]))
-                    } else if req.src == "/chip-data" {
+                        Ok(listing(vec![directory("example-data"), file_with_block()]))
+                    } else if req.src == "/example-data" {
                         Ok(listing(vec![file_without_locations()]))
                     } else {
                         Ok(listing(Vec::new()))
@@ -514,7 +514,7 @@ mod tests {
                 }
                 "getBlockLocations" => {
                     let req = GetBlockLocationsRequestProto::decode(request).unwrap();
-                    assert_eq!(req.src, "/chip-data/later");
+                    assert_eq!(req.src, "/example-data/later");
                     Ok(GetBlockLocationsResponseProto {
                         locations: Some(locations(1073742510, 4, 11)),
                     }
@@ -564,12 +564,12 @@ mod tests {
     #[test]
     fn a_copied_uuid_at_the_same_address_is_self_and_nowhere_else_is_local_only() {
         let me = SelfDataNode {
-            ip: "192.168.1.42".into(),
+            ip: "192.0.2.42".into(),
             xfer_port: 9866,
             uuid: "copied-from-43".into(),
         };
         let here = TransferNode {
-            ip: "192.168.1.42".into(),
+            ip: "192.0.2.42".into(),
             host: "dn42".into(),
             uuid: "copied-from-43".into(),
             xfer_port: 9866,
@@ -641,7 +641,7 @@ mod tests {
             file_length: length,
             blocks: vec![LocatedBlockProto {
                 b: ExtendedBlockProto {
-                    pool_id: "BP-149889848-192.168.1.41-1795321045047".into(),
+                    pool_id: "BP-100-192.0.2.10-1000".into(),
                     block_id,
                     generation_stamp: generation,
                     num_bytes: Some(length),

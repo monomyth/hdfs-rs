@@ -7,15 +7,15 @@
 
 ## Verdict: HOLD SWAP
 
-Do not run the chip010 swap or the bench as written. Two problems make the swap unsafe on a cluster with replication 2 and chip005 and chip008 offline:
+Do not run the nodea swap or the bench as written. Two problems make the swap unsafe on a cluster with replication 2 and nodec and noded offline:
 
-1. **chip010 takes writes but never tells the NameNode it has them.** The process advertises free space, reports zero load, accepts `WRITE_BLOCK`, and acks SUCCESS. It never sends an incremental block report (IBR), and its full block report is always empty. Every replica the NameNode places on chip010 is invisible to it. Each such block counts one live replica, so the NameNode re-replicates it. Re-replication can pick chip010 again, where the data is dropped again, so it never converges. Because chip010 reports zero load, the NameNode picks it more often than other nodes. If a pipeline loses its other node, the client keeps going with chip010 alone (the replace-datanode policy does not replace a node at replication 2). `complete()` then never sees a replica, and lease recovery cannot finish because chip010 ignores recovery commands and does not serve IPC on 9867. That loses acked data. (Finding C1.)
-2. **The swap drops every chip010 replica from the NameNode right away, and the PR body does not say so.** The Rust process registers a new DataNode UUID at the Java DataNode's transfer address (`192.168.1.50:9866`). `DatanodeManager.registerDatanode` handles a known transfer address with a different UUID by calling `removeDatanode` and `wipeDatanode` on the old descriptor. All of chip010's replicas leave the block map at that moment. The usual 10.5-minute dead-node grace period does not apply. Every chip010 block drops to one live replica, or zero if its partner was on chip005 or chip008 and has not been re-replicated yet. A re-replication storm then runs across the 483 MB boards. The PR body says only the bench puts are affected. (Finding C2.)
+1. **nodea takes writes but never tells the NameNode it has them.** The process advertises free space, reports zero load, accepts `WRITE_BLOCK`, and acks SUCCESS. It never sends an incremental block report (IBR), and its full block report is always empty. Every replica the NameNode places on nodea is invisible to it. Each such block counts one live replica, so the NameNode re-replicates it. Re-replication can pick nodea again, where the data is dropped again, so it never converges. Because nodea reports zero load, the NameNode picks it more often than other nodes. If a pipeline loses its other node, the client keeps going with nodea alone (the replace-datanode policy does not replace a node at replication 2). `complete()` then never sees a replica, and lease recovery cannot finish because nodea ignores recovery commands and does not serve IPC on 9867. That loses acked data. (Finding C1.)
+2. **The swap drops every nodea replica from the NameNode right away, and the PR body does not say so.** The Rust process registers a new DataNode UUID at the Java DataNode's transfer address (`192.0.2.50:9866`). `DatanodeManager.registerDatanode` handles a known transfer address with a different UUID by calling `removeDatanode` and `wipeDatanode` on the old descriptor. All of nodea's replicas leave the block map at that moment. The usual 10.5-minute dead-node grace period does not apply. Every nodea block drops to one live replica, or zero if its partner was on nodec or noded and has not been re-replicated yet. A re-replication storm then runs across the 483 MB boards. The PR body says only the bench puts are affected. (Finding C2.)
 
 Also: the code has never talked to a real Hadoop 3.5.0 NameNode or Java client. Its first contact would be the live, degraded cluster.
 
 **What would unblock a heartbeat-only first swap:**
-- Report `remaining=0` so the NameNode never chooses chip010 for a write or WebHDFS target.
+- Report `remaining=0` so the NameNode never chooses nodea for a write or WebHDFS target.
 - Return `ERROR` for every `WRITE_BLOCK`.
 - Before the swap, `hdfs fsck /` must be HEALTHY, and `hdfs dfsadmin -report` must show 0 under-replicated and 0 missing blocks.
 - Keep the window short. Roll back on any missing block.
@@ -31,8 +31,8 @@ A full swap needs C1 fixed: real IBRs and full reports, INVALIDATE handling, and
 `crates/hdfs-datanode/src/runtime.rs:101` always calls `actor.heartbeat(&stats, &[])`. Nothing anywhere pushes a `BlockEvent`; `BlockReports` (`block_report.rs`) is unused outside `run()`. `messages.rs:138-143` hard-codes `blocks: Vec::new()` in every full report. Meanwhile `data_xceiver.rs:103` acks the connect and `data_xceiver.rs:133` acks every packet. `messages.rs:116-117` reports `xmits_in_progress=0` and `xceiver_count=0`, and `block_pool_used` is never set. `commands.rs:52-58` turns INVALIDATE and TRANSFER into no-ops.
 
 Consequences on the live cluster:
-- Blocks written to chip010 are under-replicated as soon as they close. Re-replication to chip010 gets swallowed, and the NameNode retries every `pending.timeout` (5 min).
-- Pipeline recovery that leaves chip010 as the only survivor makes `complete()` fail, and the file cannot be recovered.
+- Blocks written to nodea are under-replicated as soon as they close. Re-replication to nodea gets swallowed, and the NameNode retries every `pending.timeout` (5 min).
+- Pipeline recovery that leaves nodea as the only survivor makes `complete()` fail, and the file cannot be recovered.
 - `hdfs dfs -get` in the Rust bench run reads from the *other* node, so `read_*_mbs` does not measure Rust at all.
 - Deleted blocks are never removed from `blocks/`, so the bench leaves about 512 MiB of orphans on the USB disk on every run.
 
@@ -43,13 +43,13 @@ Fix:
 - Report the real active-xceiver count and `block_pool_used = dfs_used`.
 - Until all of that is in, report `remaining=0` and refuse `WRITE_BLOCK`.
 
-**C2. The deploy plan drops all chip010 replicas immediately, and the PR body does not disclose it.**
-`runtime.rs:346-360` creates a fresh `hdfs-rs-<hex>` DataNode UUID. `endpoints.rs:87` advertises the same `ip:9866` as the Java DataNode. On Hadoop 3.5.0, `DatanodeManager.registerDatanode` finds `nodeN` (same transfer address) different from `nodeS` (same UUID, which is null here), then calls `removeDatanode(nodeN)` and `wipeDatanode(nodeN)`. That runs `removeBlocksAssociatedTo` and moves every chip010 block into needed-reconstruction at once. Rollback does the same thing in reverse: Java re-registers, the Rust descriptor is wiped, and the full report brings the replicas back, so the NameNode sees over-replication and deletes extras. No data is destroyed while `/var/lib/hadoop-hdfs/data` is intact, but availability and durability drop for the whole window. A second board failure during the window means missing blocks.
+**C2. The deploy plan drops all nodea replicas immediately, and the PR body does not disclose it.**
+`runtime.rs:346-360` creates a fresh `hdfs-rs-<hex>` DataNode UUID. `endpoints.rs:87` advertises the same `ip:9866` as the Java DataNode. On Hadoop 3.5.0, `DatanodeManager.registerDatanode` finds `nodeN` (same transfer address) different from `nodeS` (same UUID, which is null here), then calls `removeDatanode(nodeN)` and `wipeDatanode(nodeN)`. That runs `removeBlocksAssociatedTo` and moves every nodea block into needed-reconstruction at once. Rollback does the same thing in reverse: Java re-registers, the Rust descriptor is wiped, and the full report brings the replicas back, so the NameNode sees over-replication and deletes extras. No data is destroyed while `/var/lib/hadoop-hdfs/data` is intact, but availability and durability drop for the whole window. A second board failure during the window means missing blocks.
 
 Fix (procedure):
 - State this in the PR body.
 - Add preflight gates: `hdfs fsck / | grep -E 'Status|Missing|Under-replicated'` must show HEALTHY, 0 missing, and 0 under-replicated. `hdfs dfsadmin -report` must show both NameNodes with every other live node `Normal`.
-- Add a rollback trigger: roll back if `MissingBlocks > 0` on `http://192.168.1.41:9870/jmx?qry=Hadoop:service=NameNode,name=FSNamesystem`.
+- Add a rollback trigger: roll back if `MissingBlocks > 0` on `http://192.0.2.41:9870/jmx?qry=Hadoop:service=NameNode,name=FSNamesystem`.
 - Keep the window to minutes, not hours.
 
 ### High
@@ -63,12 +63,12 @@ Fix: switch on `stage`.
 - `TRANSFER_*`: reject until supported.
 
 **H2. A client heartbeat packet in the middle of a block kills the pipeline.**
-`transfer.rs:189-196` requires `seqno == prev + 1`. `DFSOutputStream` sends heartbeat packets with `seqno = -1` (`DFSPacket.HEART_BEAT_SEQNO`) whenever a writer is idle for half of `dfs.client.socket-timeout`. Probe result: the xceiver drops the connection (EOF where the ack should be). Slow writers, hflush-style log writers, and paused jobs will see pipeline errors through chip010.
+`transfer.rs:189-196` requires `seqno == prev + 1`. `DFSOutputStream` sends heartbeat packets with `seqno = -1` (`DFSPacket.HEART_BEAT_SEQNO`) whenever a writer is idle for half of `dfs.client.socket-timeout`. Probe result: the xceiver drops the connection (EOF where the ack should be). Slow writers, hflush-style log writers, and paused jobs will see pipeline errors through nodea.
 
 Fix: treat `seqno == -1` with empty data as a heartbeat. Skip the order check, forward it, and ack it with seqno `-1`.
 
 **H3. `offsetInBlock` from the network is trusted; no block-size bound.**
-`data_xceiver.rs:119-122` seeks to whatever offset the packet names. Probe result: one packet at offset 2^40 is acked SUCCESS and leaves a 1 TiB sparse file. `runtime.rs:292-306` then adds the apparent size `meta.len()` to `dfs_used`, so the heartbeat tells the NameNode chip010 uses 1 TiB. Nothing caps a block at `dfs.blocksize`, so the disk can be filled. The data port is unauthenticated (SIMPLE, no block tokens).
+`data_xceiver.rs:119-122` seeks to whatever offset the packet names. Probe result: one packet at offset 2^40 is acked SUCCESS and leaves a 1 TiB sparse file. `runtime.rs:292-306` then adds the apparent size `meta.len()` to `dfs_used`, so the heartbeat tells the NameNode nodea uses 1 TiB. Nothing caps a block at `dfs.blocksize`, so the disk can be filled. The data port is unauthenticated (SIMPLE, no block tokens).
 
 Fix:
 - Require `offset_in_block == bytes_on_disk` (or an exact overlap of the last partial chunk, as Java's `BlockReceiver` allows).
@@ -115,7 +115,7 @@ Fix:
 
 Fix:
 - Stream the source instead of writing a file: `head -c "$size" /dev/zero | hdfs dfs -put -f - "$dst"`. If a file is needed, use `TMPDIR=/var/tmp` with a free-space check.
-- Default to `CONCURRENCY=1` and set `HADOOP_CLIENT_OPTS=-Xmx64m`, or better, run the client JVMs from WayStation.
+- Default to `CONCURRENCY=1` and set `HADOOP_CLIENT_OPTS=-Xmx64m`, or better, run the client JVMs from a separate host.
 - Abort if `MemAvailable` drops below 100 MB.
 - Wait on each job's pid and check its exit status and the resulting file length.
 - Get the pid with `systemctl show -p MainPID --value "$unit"`.
@@ -123,13 +123,13 @@ Fix:
 - Do not offer a Java restart in the baseline step.
 
 **H7. The HTTP server answers every path with 200 and Prometheus text, including WebHDFS.**
-`runtime.rs:200-216` returns a 200 for any path, and the body is metrics text unless the path starts with `/jmx`. The NameNode redirects WebHDFS `CREATE` to a DataNode's HTTP port (`chooseTarget4WebHDFS`), and the NameNode UI's upload uses WebHDFS. A `curl -T` uploader that gets redirected to chip010 sees 200 and believes the upload worked, but the data is thrown away. Hadoop's `WebHdfsFileSystem` fails loudly because it expects 201. Same problem for `OPEN` if it is ever routed here.
+`runtime.rs:200-216` returns a 200 for any path, and the body is metrics text unless the path starts with `/jmx`. The NameNode redirects WebHDFS `CREATE` to a DataNode's HTTP port (`chooseTarget4WebHDFS`), and the NameNode UI's upload uses WebHDFS. A `curl -T` uploader that gets redirected to nodea sees 200 and believes the upload worked, but the data is thrown away. Hadoop's `WebHdfsFileSystem` fails loudly because it expects 201. Same problem for `OPEN` if it is ever routed here.
 
 Fix: return 404 for anything other than `/jmx`, `/prom`, and `/metrics`. Return 405 for methods other than GET.
 
 ### Medium
 
-**M1. Downstream failures blame chip010.** At `data_xceiver.rs:95`, `connect_downstream(...)?` closes the upstream socket without sending a `BlockOpResponseProto`. At `:97-101`, a refusal sends `Status::Error` with no `first_bad_link`. The Java client treats an empty `firstBadLink` as node 0 being bad and excludes chip010. Fix: send `ERROR` with `first_bad_link = "<ip>:<xferPort>"` of the target, for connect errors and for refusals.
+**M1. Downstream failures blame nodea.** At `data_xceiver.rs:95`, `connect_downstream(...)?` closes the upstream socket without sending a `BlockOpResponseProto`. At `:97-101`, a refusal sends `Status::Error` with no `first_bad_link`. The Java client treats an empty `firstBadLink` as node 0 being bad and excludes nodea. Fix: send `ERROR` with `first_bad_link = "<ip>:<xferPort>"` of the target, for connect errors and for refusals.
 
 **M2. The forwarded `OpWriteBlockProto` shifts only `targets`.** At `data_xceiver.rs:203-205`, Java's `Sender.writeBlock` uses `convert(x, 1)` on every per-target array and promotes element 0 of each. Probe result: the downstream got `targets=[]` but `target_storage_types=[DISK]`, `storage_id="ds-self"`, `target_storage_ids=["ds-downstream"]`, and `target_pinnings=[false]`. A Java 3.5.0 downstream tolerates this today only because block tokens are off and the volume choosers ignore `storageId`. Fix: set `storage_type = target_storage_types[0]`, `storage_id = target_storage_ids[0]`, `pinning = target_pinnings[0]`, and drop element 0 from each array.
 
@@ -152,13 +152,13 @@ Fix:
 
 **M7. HA role is tracked but never used, and commands are mishandled.** `heartbeat.rs:141-150` dispatches commands from either NameNode, whereas Java's `BPOfferService` acts only on commands from the active (highest-txid) NameNode. `Shutdown` and `RECOVERBLOCK` are noted and dropped. `ipc_port 9867` is advertised (`endpoints.rs:89`) but nothing listens on it, so `getReplicaVisibleLength`, `InterDatanodeProtocol` recovery, and `dfsadmin -getDatanodeInfo` all fail. Fix: keep one `BpOfferService` that holds the active actor, chosen by `haStatus` and txid, and filter commands by it. Either stop advertising 9867 or serve the minimum there, and do not be a write target until recovery works.
 
-**M8. `MemHeapUsedM` reports RSS, and the JVM bean is misleading.** `metrics.rs:105-113` sets `MemHeapUsedM` and `MemHeapCommittedM` to RSS, `MemHeapMaxM` to machine RAM, and `ThreadsRunnable` to the total thread count. If `chip-runtime-metrics.py` is pointed at this endpoint, the "Hadoop JVM heap used" panel will compare Rust RSS with historical Java *heap*, not Java RSS (the 142 MB figure is RSS), and any heap-percentage view becomes RSS divided by RAM. Fix: publish `ResidentSetBytes`, `ProcessCpuTime`, and `ThreadCount` under a non-JVM bean (for example `Hadoop:service=DataNode,name=ProcessMetrics`), drop the fake `JvmMetrics` bean, and compare Rust VmRSS with Java VmRSS (the bench already does that correctly). `jmx_query` (`runtime.rs:220-240`) decodes only `%2A`, `%3A`, and `%2C`; use full percent-decoding, including `%3D` and `+`.
+**M8. `MemHeapUsedM` reports RSS, and the JVM bean is misleading.** `metrics.rs:105-113` sets `MemHeapUsedM` and `MemHeapCommittedM` to RSS, `MemHeapMaxM` to machine RAM, and `ThreadsRunnable` to the total thread count. If `runtime-metrics.py` is pointed at this endpoint, the "Hadoop JVM heap used" panel will compare Rust RSS with historical Java *heap*, not Java RSS (the 142 MB figure is RSS), and any heap-percentage view becomes RSS divided by RAM. Fix: publish `ResidentSetBytes`, `ProcessCpuTime`, and `ThreadCount` under a non-JVM bean (for example `Hadoop:service=DataNode,name=ProcessMetrics`), drop the fake `JvmMetrics` bean, and compare Rust VmRSS with Java VmRSS (the bench already does that correctly). `jmx_query` (`runtime.rs:220-240`) decodes only `%2A`, `%3A`, and `%2C`; use full percent-decoding, including `%3D` and `+`.
 
 **M9. Deploy and rollback gaps in the PR body.**
 - If the Java `hdfs-site.xml` marks `dfs.datanode.data.dir` `<final>`, the JSON override fails with `FinalOverride` (`hdfs-config/src/load.rs:295-301`). `Restart=on-failure`/`RestartSec=2` then turns that into a crash loop that is easy to miss as "not live". Check with `grep -A2 dfs.datanode.data.dir $HADOOP_CONF_DIR/hdfs-site.xml` first.
 - `chown hdfs:hdfs /usr/local/bin/hdfs-datanode` makes the binary writable by the service account. Keep it `root:root 0755`.
 - The rollback triggers do not include "Missing blocks > 0" (C2).
-- Confirm that chip002 runs a NameNode RPC on 8020. The crusher inventory scrapes NameNode JMX only on chip001:9870 and lists chip002 as the checkpoint node (9868). If nn2 is not an HA NameNode, "live on both NameNodes" can never pass, and the nn2 actor reconnects every 3 s forever.
+- Confirm that nnb runs a NameNode RPC on 8020. The the metrics host inventory scrapes NameNode JMX only on nna:9870 and lists nnb as the checkpoint node (9868). If nn2 is not an HA NameNode, "live on both NameNodes" can never pass, and the nn2 actor reconnects every 3 s forever.
 
 **M10. No interoperability test against a real Hadoop 3.5.0 process.** Every protocol test uses hand-built fixtures that the same author wrote. Fix: add an opt-in integration test against `apache/hadoop:3.5.0` containers (one NameNode, one Java DataNode). It should cover register, heartbeat, empty and non-empty full reports, IBR, a write pipeline with Rust first and Java downstream (and the reverse), a read, and a WebHDFS 404.
 
@@ -185,7 +185,7 @@ Fix:
 - Packet framing (payload length includes its own 4 bytes; 2-byte header length).
 - Big-endian CRC32 and CRC32C words per chunk; the vectors check out.
 - Empty last packet; `PipelineAckProto` with one reply per node (no `flag` field, which the Java client falls back from correctly).
-- The `/jmx` bean name `DataNodeActivity-chip010.local-9866` and the json-exporter query `DataNodeActivity-*` match.
+- The `/jmx` bean name `DataNodeActivity-nodea.example-9866` and the json-exporter query `DataNodeActivity-*` match.
 
 ## Probes run
 

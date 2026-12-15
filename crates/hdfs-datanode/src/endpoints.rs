@@ -1,8 +1,8 @@
 //! NameNode addresses for one `BPServiceActor` each.
 //!
-//! HA keys stay in the untyped config map (`docs/CONFIG.md`). chip-hdfs has
-//! two NameNodes and manual failover, so the DataNode talks to both rather
-//! than following `ConfiguredFailoverProxyProvider` to a single address.
+//! HA keys stay in the untyped config map (`docs/CONFIG.md`). When a
+//! nameservice lists more than one NameNode, the DataNode talks to each
+//! address rather than following `ConfiguredFailoverProxyProvider` to one.
 
 use std::collections::BTreeMap;
 
@@ -126,39 +126,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chip_hdfs_has_one_actor_per_namenode() {
+    fn nameservice_has_one_actor_per_namenode() {
         let mut extra = BTreeMap::new();
-        extra.insert("dfs.nameservices".into(), "chip-hdfs".into());
-        extra.insert("dfs.ha.namenodes.chip-hdfs".into(), "nn1,nn2".into());
+        extra.insert("dfs.nameservices".into(), "ns1".into());
+        extra.insert("dfs.ha.namenodes.ns1".into(), "nn1,nn2".into());
         extra.insert(
-            "dfs.namenode.rpc-address.chip-hdfs.nn1".into(),
-            "192.168.1.41:8020".into(),
+            "dfs.namenode.rpc-address.ns1.nn1".into(),
+            "192.0.2.41:8020".into(),
         );
         extra.insert(
-            "dfs.namenode.rpc-address.chip-hdfs.nn2".into(),
-            "192.168.1.42:8020".into(),
+            "dfs.namenode.rpc-address.ns1.nn2".into(),
+            "192.0.2.42:8020".into(),
         );
         let endpoints = namenode_endpoints(&HdfsSettings::default(), &extra);
         assert_eq!(endpoints.len(), 2);
         assert_eq!(endpoints[0].namenode_id, "nn1");
-        assert_eq!(endpoints[0].rpc_address, "192.168.1.41:8020");
+        assert_eq!(endpoints[0].rpc_address, "192.0.2.41:8020");
         assert_eq!(endpoints[1].namenode_id, "nn2");
-        assert_eq!(endpoints[1].rpc_address, "192.168.1.42:8020");
-        assert_eq!(endpoints[0].nameservice, "chip-hdfs");
+        assert_eq!(endpoints[1].rpc_address, "192.0.2.42:8020");
+        assert_eq!(endpoints[0].nameservice, "ns1");
     }
 
     #[test]
-    fn chip010_ports_come_from_the_datanode_settings() {
+    fn nodea_ports_come_from_the_datanode_settings() {
         let settings = HdfsSettings {
-            dfs_datanode_address: "192.168.1.50:9866".into(),
-            dfs_datanode_ipc_address: "192.168.1.50:9867".into(),
-            dfs_datanode_http_address: "192.168.1.50:9864".into(),
-            dfs_datanode_hostname: "chip010.local".into(),
+            dfs_datanode_address: "192.0.2.50:9866".into(),
+            dfs_datanode_ipc_address: "192.0.2.50:9867".into(),
+            dfs_datanode_http_address: "192.0.2.50:9864".into(),
+            dfs_datanode_hostname: "nodea.example".into(),
             ..HdfsSettings::default()
         };
         let reg = registration_from_settings(&settings, "dn-uuid", "ds-1").unwrap();
-        assert_eq!(reg.ip_addr, "192.168.1.50");
-        assert_eq!(reg.hostname, "chip010.local");
+        assert_eq!(reg.ip_addr, "192.0.2.50");
+        assert_eq!(reg.hostname, "nodea.example");
         assert_eq!(reg.xfer_port, 9866);
         assert_eq!(reg.ipc_port, 9867);
         assert_eq!(reg.info_port, 9864);
