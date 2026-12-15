@@ -924,7 +924,7 @@ mod tests {
             let mut names = Names {
                 client_name: client,
                 user: "hdfs",
-                nameservice: "chip-hdfs",
+                nameservice: "ns1",
                 open_authority: None,
                 direct: None,
                 peers: &mut [Peer {
@@ -945,7 +945,7 @@ mod tests {
             let mut names = Names {
                 client_name: client,
                 user: "hdfs",
-                nameservice: "chip-hdfs",
+                nameservice: "ns1",
                 open_authority: None,
                 direct: None,
                 peers: &mut [Peer {
@@ -1057,7 +1057,7 @@ mod tests {
             &mut Names {
                 client_name: "hdfs-rs",
                 user: "hdfs",
-                nameservice: "chip-hdfs",
+                nameservice: "ns1",
                 open_authority: None,
                 direct: None,
                 peers: &mut [Peer {
@@ -1081,7 +1081,7 @@ mod tests {
         Names {
             client_name: "hdfs-rs",
             user,
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: dial,
             direct: None,
             peers,
@@ -1159,7 +1159,7 @@ mod tests {
         }];
         remove(
             &mut names(&mut peers, "alice", Some(&mut unused)),
-            "hdfs://chip-hdfs/data",
+            "hdfs://ns1/data",
             true,
         )
         .unwrap();

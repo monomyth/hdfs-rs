@@ -6,9 +6,11 @@
 //! The summary's `layoutVersion` is the unsigned bits of `-67`. Compression is
 //! omitted, which Java reads as an uncompressed image.
 //!
-//! A section this standby cannot rebuild (snapshots, ACLs, xattrs, erasure
-//! coding policies, delegation tokens) is an error. No partial image is
-//! published over a Java checkpoint.
+//! Snapshots, ACLs, xattrs, erasure-coding policies, and delegation tokens
+//! are open work. Java checkpoints them. This standby fails closed: a section
+//! or an inode it cannot rebuild is an error, and no partial image is
+//! published over a Java checkpoint. Storage-type quotas and cache pools are
+//! refused the same way.
 
 use std::collections::BTreeMap;
 use std::fs::File;

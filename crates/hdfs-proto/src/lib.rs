@@ -5,8 +5,8 @@
 //! it. Hand-written modules do not use unsafe.
 //!
 //! The DataNode's wire protocol is Hadoop's, generated with prost from a
-//! vendored proto bundle. [`hadoop::HADOOP_PROTO_VERSION`] is the cluster
-//! release in `vendor/VERSION` (`3.5.0` for chip-hdfs). See `docs/PROTOCOL.md`.
+//! vendored proto bundle. [`hadoop::HADOOP_PROTO_VERSION`] is the release in
+//! `vendor/VERSION` (Hadoop 3.5.0). See `docs/PROTOCOL.md`.
 
 mod error;
 mod ids;

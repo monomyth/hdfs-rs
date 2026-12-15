@@ -532,7 +532,7 @@ fn load_or_create_ids(storage: &BlockStorage) -> Result<(String, String), HdfsEr
     }
     if std::env::var("HDFS_RS_NEW_DATANODE").ok().as_deref() != Some("1") {
         return Err(HdfsError::Protocol(
-            "refusing to register a new DataNode UUID. A new UUID at an existing transfer address makes the NameNode removeDatanode and wipe that node's replicas. Set HDFS_RS_DATANODE_UUID to the Java datanodeUuid, or HDFS_RS_NEW_DATANODE=1 only when this address is not already a DataNode. The chip010 swap stays held.".into(),
+            "refusing to register a new DataNode UUID. A new UUID at an existing transfer address makes the NameNode removeDatanode and wipe that node's replicas. Set HDFS_RS_DATANODE_UUID to the Java datanodeUuid, or HDFS_RS_NEW_DATANODE=1 only when this address is not already a DataNode.".into(),
         ));
     }
     let dn = format!("hdfs-rs-{}", hex_id());

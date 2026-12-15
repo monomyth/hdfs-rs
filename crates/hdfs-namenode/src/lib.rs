@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! NameNode process. A stub until the DataNode can join a Java cluster.
+//! NameNode process. Loading config does not serve client RPC.
+//! `standby::checkpoint` writes one fsimage and does not become active.
+//! ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits
+//! fail that checkpoint. Java applies them. They are open work here.
 
 mod blockmap;
 mod editlog;

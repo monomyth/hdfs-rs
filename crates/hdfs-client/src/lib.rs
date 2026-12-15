@@ -107,8 +107,8 @@ mod tests {
                 )
                 .unwrap();
                 let di = if req.r#type == DatanodeReportTypeProto::Live as i32 {
-                    let mut node = data_node("192.168.1.50", 9866);
-                    node.id.host_name = "chip010".into();
+                    let mut node = data_node("192.0.2.50", 9866);
+                    node.id.host_name = "nodea".into();
                     node.capacity = Some(100);
                     node.dfs_used = Some(40);
                     node.remaining = Some(60);
@@ -127,7 +127,7 @@ mod tests {
         let mut names = Names {
             client_name: client,
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [Peer {
@@ -140,7 +140,7 @@ mod tests {
         assert!(report.contains("Under replicated blocks: 0"));
         assert!(report.contains("Missing blocks: 0"));
         assert!(report.contains("Blocks with corrupt replicas: 0"));
-        assert!(report.contains("Name: 192.168.1.50:9866 (chip010)"));
+        assert!(report.contains("Name: 192.0.2.50:9866 (nodea)"));
         assert!(report.contains("Decommission Status: Normal"));
         let mode = admin_text(&mut names, AdminAction::Safemode(SafeMode::Get)).unwrap();
         assert_eq!(mode, "Safe mode is OFF\n");
@@ -167,7 +167,7 @@ mod tests {
         let mut names = Names {
             client_name: client,
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [
@@ -206,10 +206,10 @@ mod tests {
                 .iter()
                 .map(|target| target.address.as_str())
                 .collect::<Vec<_>>(),
-            vec!["10.0.0.2:8020", "10.0.0.3:8020"]
+            vec!["192.0.2.2:8020", "192.0.2.3:8020"]
         );
         let targets = roll_edits_targets("hdfs://green/user", "", &extra).unwrap();
-        assert_eq!(targets[0].address, "10.0.0.2:8020");
+        assert_eq!(targets[0].address, "192.0.2.2:8020");
 
         let mut blue = Seq::new(|_, _| Ok(roll_response(111)));
         let mut green_standby = Seq::new(|method, _| {
@@ -275,7 +275,7 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].address, "blue-nn:8020");
         assert!(targets[0].nameservice.is_empty());
-        assert_ne!(targets[0].address, "10.0.0.2:8020");
+        assert_ne!(targets[0].address, "192.0.2.2:8020");
     }
 
     #[test]
@@ -439,18 +439,18 @@ mod tests {
         let mut names = Names {
             client_name: client,
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [
                 Peer {
                     id: "nn2".into(),
-                    nameservice: "chip-hdfs".into(),
+                    nameservice: "ns1".into(),
                     rpc: &mut silent,
                 },
                 Peer {
                     id: "nn1".into(),
-                    nameservice: "chip-hdfs".into(),
+                    nameservice: "ns1".into(),
                     rpc: &mut active,
                 },
             ],
@@ -493,18 +493,18 @@ mod tests {
         let mut names = Names {
             client_name: client,
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [
                 Peer {
                     id: "nn2".into(),
-                    nameservice: "chip-hdfs".into(),
+                    nameservice: "ns1".into(),
                     rpc: &mut silent,
                 },
                 Peer {
                     id: "nn1".into(),
-                    nameservice: "chip-hdfs".into(),
+                    nameservice: "ns1".into(),
                     rpc: &mut active,
                 },
             ],
@@ -542,18 +542,18 @@ mod tests {
         let mut names = Names {
             client_name: client,
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [
                 Peer {
                     id: "nn1".into(),
-                    nameservice: "chip-hdfs".into(),
+                    nameservice: "ns1".into(),
                     rpc: &mut nn1,
                 },
                 Peer {
                     id: "nn2".into(),
-                    nameservice: "chip-hdfs".into(),
+                    nameservice: "ns1".into(),
                     rpc: &mut nn2,
                 },
             ],
@@ -584,16 +584,16 @@ mod tests {
         extra.insert("dfs.ha.namenodes.blue".into(), "nn1".into());
         extra.insert(
             "dfs.namenode.rpc-address.blue.nn1".into(),
-            "10.0.0.1:8020".into(),
+            "192.0.2.10:8020".into(),
         );
         extra.insert("dfs.ha.namenodes.green".into(), "nn1,nn2".into());
         extra.insert(
             "dfs.namenode.rpc-address.green.nn1".into(),
-            "10.0.0.2:8020".into(),
+            "192.0.2.2:8020".into(),
         );
         extra.insert(
             "dfs.namenode.rpc-address.green.nn2".into(),
-            "10.0.0.3:8020".into(),
+            "192.0.2.3:8020".into(),
         );
         extra
     }
@@ -604,7 +604,7 @@ mod tests {
         let mut names = Names {
             client_name: "hdfs-rs",
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [Peer {
@@ -634,7 +634,7 @@ mod tests {
         let mut names = Names {
             client_name: "hdfs-rs",
             user: "hdfs",
-            nameservice: "chip-hdfs",
+            nameservice: "ns1",
             open_authority: None,
             direct: None,
             peers: &mut [Peer {
@@ -767,7 +767,7 @@ mod tests {
             &mut Names {
                 client_name: "hdfs-rs",
                 user: "hdfs",
-                nameservice: "chip-hdfs",
+                nameservice: "ns1",
                 open_authority: None,
                 direct: None,
                 peers: &mut [
