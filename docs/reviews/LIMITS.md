@@ -18,10 +18,14 @@ These are not fixes. Rust is not weaker on these paths.
 
 `FileUtil.replaceFile` deletes the destination and retries only when `renameTo` fails. On Linux the first rename replaces the destination. This port targets Linux.
 
-## Storage rollback when `previous/` was never created
-
-`NNUpgradeUtil.doRollBack` on a journal that was only formatted has no `previous/` directory to restore. The 3.5.0 JournalNode RPC still returns success for that call and leaves `current/` in place. Rust does the same. When `previous/` exists, Java `NNUpgradeUtil.doRollBack` renames that directory back to `current/`. Rust does not implement that rollback. The RPC returns an error and leaves the disk unchanged. That is a missing feature, not a shared refusal.
-
 ## `.stale` rename
 
 `FileJournalManager.isStaleInProgressLog` renames an in-progress file to `.stale` when its start txid is at least `minTxIdToKeep` and the file is not `currentInProgress`. Rust `purge_files` does the same. `currentInProgress` is the segment `startLogSegment` opened. Finalizing a different segment does not clear it, and aborting the stream does not clear it. A file this process is writing is not renamed. After a process restart Java's `currentInProgress` is null until the next `startLogSegment`, and Rust's is too.
+
+# Missing Rust feature
+
+## `doRollback` when `previous/` exists
+
+`Journal.doRollback` calls `FileJournalManager.doRollback`, which calls `NNUpgradeUtil.doRollBack`. When `previous/` exists, Java renames that directory back to `current/`. Rust does not. The RPC returns an error and leaves the disk unchanged. This is a missing Rust feature.
+
+A formatted journal with no `previous/` directory has nothing to restore. The 3.5.0 JournalNode returns success for that call and leaves `current/` in place. Rust does the same.
