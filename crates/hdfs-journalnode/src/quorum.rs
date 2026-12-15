@@ -2271,6 +2271,47 @@ mod tests {
         }
     }
 
+    /// `unshare --user` is refused inside the gate container. The inner test
+    /// still runs anywhere a user namespace is allowed. A refused namespace
+    /// is not a failed journal.
+    fn run_user_namespace(test: &str, inner_env: &str, dir_env: &str, scratch: &Path) {
+        let output = match std::process::Command::new("unshare")
+            .args(["--user", "--map-root-user", "--mount"])
+            .arg(std::env::current_exe().unwrap())
+            .arg(test)
+            .arg("--exact")
+            .env(inner_env, "1")
+            .env(dir_env, scratch)
+            .output()
+        {
+            Ok(output) => output,
+            Err(err) => panic!("unshare failed to start: {err}"),
+        };
+        if output.status.success() {
+            return;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if namespace_unavailable(&stderr)
+            && !stdout.contains("FAILED")
+            && !stderr.contains("panicked at")
+        {
+            eprintln!("skipped {test}: this environment refused a user namespace");
+            return;
+        }
+        panic!(
+            "user namespace test {test} failed: status {:?} stdout {stdout} stderr {stderr}",
+            output.status.code()
+        );
+    }
+
+    fn namespace_unavailable(stderr: &str) -> bool {
+        let text = stderr.to_ascii_lowercase();
+        text.contains("operation not permitted")
+            || text.contains("permission denied")
+            || (text.contains("unshare") && text.contains("invalid argument"))
+    }
+
     /// Two bind-mount paths of one directory are one Journal. The in-flight
     /// epoch-1 append still fails after the other path persists epoch 2.
     #[test]
@@ -2280,16 +2321,12 @@ mod tests {
             return;
         }
         let scratch = Scratch::new("shared-current");
-        let status = std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user", "--mount"])
-            .arg(std::env::current_exe().unwrap())
-            .arg("quorum::tests::two_roots_sharing_current_are_one_journal")
-            .arg("--exact")
-            .env("HDFS_RS_CURRENT_INNER", "1")
-            .env("HDFS_RS_CURRENT_DIR", &scratch.0)
-            .status()
-            .unwrap();
-        assert!(status.success(), "shared current test failed: {status}");
+        run_user_namespace(
+            "quorum::tests::two_roots_sharing_current_are_one_journal",
+            "HDFS_RS_CURRENT_INNER",
+            "HDFS_RS_CURRENT_DIR",
+            &scratch.0,
+        );
     }
 
     fn shared_current_inner() {
@@ -2334,16 +2371,12 @@ mod tests {
             return;
         }
         let scratch = Scratch::new("bind");
-        let status = std::process::Command::new("unshare")
-            .args(["--user", "--map-root-user", "--mount"])
-            .arg(std::env::current_exe().unwrap())
-            .arg("quorum::tests::two_bind_mounts_share_one_journal_and_fence_the_old_writer")
-            .arg("--exact")
-            .env("HDFS_RS_BIND_INNER", "1")
-            .env("HDFS_RS_BIND_DIR", &scratch.0)
-            .status()
-            .unwrap();
-        assert!(status.success(), "bind-mount journal test failed: {status}");
+        run_user_namespace(
+            "quorum::tests::two_bind_mounts_share_one_journal_and_fence_the_old_writer",
+            "HDFS_RS_BIND_INNER",
+            "HDFS_RS_BIND_DIR",
+            &scratch.0,
+        );
     }
 
     fn bind_mount_inner() {
