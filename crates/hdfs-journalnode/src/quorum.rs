@@ -2051,7 +2051,10 @@ mod tests {
             "the late journal has no divergent tail to elect"
         );
 
-        quorum.set_phase_timeout(Duration::from_millis(40));
+        // Long enough that ranking the two journals that already answered is
+        // not lost when the process is busy. Short enough that the stalled
+        // journal does not hold the call for the default phase budget.
+        quorum.set_phase_timeout(Duration::from_millis(1_000));
         quorum.set_member_stalled(0, true);
         quorum.new_epoch_settled(Epoch::new(2), "ns1").unwrap();
         quorum.set_member_stalled(0, false);

@@ -27,7 +27,9 @@ use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::{
     AclFeatureProto, FileUnderConstructionFeature, INode, INodeDirectory, INodeFile, INodeSymlink,
     XAttrCompactProto, XAttrFeatureProto,
 };
-use hdfs_proto::vendor::hadoop::hdfs::fsimage::secret_manager_section::{DelegationKey, PersistToken};
+use hdfs_proto::vendor::hadoop::hdfs::fsimage::secret_manager_section::{
+    DelegationKey, PersistToken,
+};
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::diff_entry::Type as DiffType;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::{DiffEntry, DirectoryDiff};
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_section::Snapshot;
@@ -36,13 +38,13 @@ use hdfs_proto::vendor::hadoop::hdfs::fsimage::{
     CacheManagerSection, ErasureCodingSection, FileSummary, INodeSection, NameSystemSection,
     SecretManagerSection, SnapshotSection, StringTableSection,
 };
-use hdfs_proto::vendor::hadoop::hdfs::BlockProto;
+use hdfs_proto::vendor::hadoop::hdfs::{BlockProto, BlockTypeProto};
 use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::namespace::{
-    pack_permission, unpack_permission, AclRecord, BlockMeta, DelegKey, DelegToken, Kind, Namespace,
-    Node, TakenSnapshot, XAttrRecord, ROOT_INODE_ID,
+    pack_permission, unpack_permission, AclRecord, BlockMeta, DelegKey, DelegToken, Kind,
+    Namespace, Node, TakenSnapshot, XAttrRecord, ROOT_INODE_ID,
 };
 
 const MAGIC: &[u8; 8] = b"HDFSIMG1";
@@ -158,8 +160,8 @@ pub(crate) fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
             }
             "INODE_DIR" => {}
             "FILES_UNDERCONSTRUCTION" => {}
-            "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "INODE_REFERENCE" | "SECRET_MANAGER" => {
-            }
+            "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "INODE_REFERENCE"
+            | "SECRET_MANAGER" => {}
             "CACHE_MANAGER" => load_cache(&mut file, offset, section_len)?,
             "INODE_SUB" | "INODE_DIR_SUB" | "INODE_REFERENCE_SUB" | "EXTENDED_ACL" => {
                 tracing::error!(
@@ -189,12 +191,14 @@ pub(crate) fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
             path.display()
         )));
     }
-    let strings = load_strings(&mut file, &summary)?;
-    load_inodes(&mut file, &mut namespace, &summary, &strings)?;
+    let loaded_strings = load_strings(&mut file, &summary)?;
+    let strings = &loaded_strings.by_id;
+    load_inodes(&mut file, &mut namespace, &summary, strings)?;
     load_directories(&mut file, &mut namespace, &summary)?;
-    load_snapshots(&mut file, &mut namespace, &summary, &strings)?;
+    load_snapshots(&mut file, &mut namespace, &summary, strings)?;
     load_secret(&mut file, &mut namespace, &summary)?;
     load_leases(&mut file, &mut namespace, &summary)?;
+    namespace.string_table = loaded_strings.order;
     if !namespace.nodes.contains_key(&ROOT_INODE_ID) {
         return Err(HdfsError::Protocol(format!(
             "{} has no root inode",
@@ -363,9 +367,41 @@ fn save_snapshot(
         }
     }
     commit(file, sections, "SNAPSHOT", start)?;
-    // FSImageFormatProtobuf.saveSnapshots writes SNAPSHOT_DIFF only when
-    // SnapshotManager.getNumSnapshots() > 0 (line 831).
-    if count > 0 {
+    // Java writes SNAPSHOT_DIFF only when at least one snapshot exists, and a
+    // directory with the snapshot feature still gets an entry when its diff
+    // list is empty. A loaded image keeps that order.
+    if namespace.snapshot_diff_loaded {
+        let diff_start = position(file)?;
+        for (id, kind, num) in &namespace.snapshot_diff_headers {
+            write_message(
+                file,
+                &DiffEntry {
+                    r#type: *kind,
+                    inode_id: Some(*id),
+                    num_of_diff: Some(*num),
+                },
+            )?;
+            if *num == 0 {
+                continue;
+            }
+            if *kind != DiffType::Directorydiff as i32 {
+                return Err(HdfsError::Protocol(
+                    "file snapshot diffs are not checkpointed".into(),
+                ));
+            }
+            let node = namespace.nodes.get(id).ok_or_else(|| {
+                HdfsError::Protocol(format!("snapshot diff inode {id} is missing"))
+            })?;
+            if node.snapshots.len() != usize::try_from(*num).unwrap_or(usize::MAX) {
+                return Err(HdfsError::Protocol(format!(
+                    "snapshot diff inode {id} has {} snapshots, the image listed {num}",
+                    node.snapshots.len()
+                )));
+            }
+            write_directory_diffs(file, node)?;
+        }
+        commit(file, sections, "SNAPSHOT_DIFF", diff_start)?;
+    } else if count > 0 {
         let diff_start = position(file)?;
         for id in &dirs {
             let node = &namespace.nodes[id];
@@ -380,23 +416,28 @@ fn save_snapshot(
                     num_of_diff: Some(u32::try_from(node.snapshots.len()).unwrap_or(0)),
                 },
             )?;
-            for snap in node.snapshots.iter().rev() {
-                write_message(
-                    file,
-                    &DirectoryDiff {
-                        snapshot_id: Some(snap.id),
-                        children_size: Some(snap.children),
-                        is_snapshot_root: Some(true),
-                        name: None,
-                        snapshot_copy: None,
-                        created_list_size: Some(0),
-                        deleted_i_node: Vec::new(),
-                        deleted_i_node_ref: Vec::new(),
-                    },
-                )?;
-            }
+            write_directory_diffs(file, node)?;
         }
         commit(file, sections, "SNAPSHOT_DIFF", diff_start)?;
+    }
+    Ok(())
+}
+
+fn write_directory_diffs(file: &mut File, node: &Node) -> Result<(), HdfsError> {
+    for snap in node.snapshots.iter().rev() {
+        write_message(
+            file,
+            &DirectoryDiff {
+                snapshot_id: Some(snap.id),
+                children_size: Some(snap.children),
+                is_snapshot_root: Some(true),
+                name: None,
+                snapshot_copy: None,
+                created_list_size: Some(0),
+                deleted_i_node: Vec::new(),
+                deleted_i_node_ref: Vec::new(),
+            },
+        )?;
     }
     Ok(())
 }
@@ -423,8 +464,8 @@ fn snapshot_message(
                 ns_quota: Some(snap.ns_quota as u64),
                 ds_quota: Some(snap.ds_quota as u64),
                 permission: Some(permission),
-                acl: None,
-                x_attrs: None,
+                acl: acl_feature(node.id, &snap.acls, strings)?,
+                x_attrs: node_xattrs(node.id, snap.storage_policy, &snap.xattrs, strings)?,
                 type_quotas: None,
             }),
             symlink: None,
@@ -526,11 +567,9 @@ fn inode_message(node: &Node, strings: &StringIds) -> Result<INode, HdfsError> {
         strings.group(&node.group)?,
         node.mode,
     )?;
-    let name = if node.name.is_empty() {
-        None
-    } else {
-        Some(node.name.as_bytes().to_vec())
-    };
+    // Java's `buildINodeCommon` always `setName`, including the root's empty
+    // local name. Proto2 writes that as a present zero-length bytes field.
+    let name = Some(node.name.as_bytes().to_vec());
     let (type_, file, directory, symlink) = match node.kind {
         Kind::Directory => (
             Type::Directory as i32,
@@ -540,8 +579,8 @@ fn inode_message(node: &Node, strings: &StringIds) -> Result<INode, HdfsError> {
                 ns_quota: Some(node.ns_quota as u64),
                 ds_quota: Some(node.ds_quota as u64),
                 permission: Some(permission),
-                acl: acl_feature(node, strings)?,
-                x_attrs: node_xattrs(node, strings)?,
+                acl: acl_feature(node.id, &node.acls, strings)?,
+                x_attrs: node_xattrs(node.id, node.storage_policy, &node.xattrs, strings)?,
                 type_quotas: None,
             }),
             None,
@@ -574,11 +613,7 @@ fn inode_message(node: &Node, strings: &StringIds) -> Result<INode, HdfsError> {
     })
 }
 
-fn file_message(
-    node: &Node,
-    permission: u64,
-    strings: &StringIds,
-) -> Result<INodeFile, HdfsError> {
+fn file_message(node: &Node, permission: u64, strings: &StringIds) -> Result<INodeFile, HdfsError> {
     let mut blocks = Vec::with_capacity(node.blocks.len());
     for block in &node.blocks {
         blocks.push(BlockProto {
@@ -608,25 +643,31 @@ fn file_message(
         permission: Some(permission),
         blocks,
         file_uc,
-        acl: acl_feature(node, strings)?,
-        x_attrs: node_xattrs(node, strings)?,
+        acl: acl_feature(node.id, &node.acls, strings)?,
+        x_attrs: node_xattrs(node.id, node.storage_policy, &node.xattrs, strings)?,
         storage_policy_id: Some(node.storage_policy),
-        block_type: None,
+        // Java's `buildINodeFile` always `setBlockType`. Contiguous is 0, and
+        // proto2 still writes that explicit value.
+        block_type: Some(BlockTypeProto::Contiguous as i32),
         erasure_coding_policy_id: None,
     })
 }
 
-fn node_xattrs(node: &Node, strings: &StringIds) -> Result<Option<XAttrFeatureProto>, HdfsError> {
+fn node_xattrs(
+    inode_id: u64,
+    storage_policy: u32,
+    xattrs: &[XAttrRecord],
+    strings: &StringIds,
+) -> Result<Option<XAttrFeatureProto>, HdfsError> {
     let mut x_attrs = Vec::new();
-    let policy_already = node.xattrs.iter().any(|item| {
+    let policy_already = xattrs.iter().any(|item| {
         item.namespace == u8::try_from(XATTR_NS_SYSTEM).unwrap_or(0)
             && item.name == STORAGE_POLICY_XATTR
     });
-    if node.storage_policy != 0 && !policy_already {
-        let policy = u8::try_from(node.storage_policy).map_err(|_| {
+    if storage_policy != 0 && !policy_already {
+        let policy = u8::try_from(storage_policy).map_err(|_| {
             HdfsError::Protocol(format!(
-                "directory storage policy {} does not fit a byte",
-                node.storage_policy
+                "inode {inode_id} storage policy {storage_policy} does not fit a byte"
             ))
         })?;
         x_attrs.push(XAttrCompactProto {
@@ -634,7 +675,7 @@ fn node_xattrs(node: &Node, strings: &StringIds) -> Result<Option<XAttrFeaturePr
             value: Some(vec![policy]),
         });
     }
-    for item in &node.xattrs {
+    for item in xattrs {
         x_attrs.push(XAttrCompactProto {
             name: compact_xattr_name(u32::from(item.namespace), strings.xattr(&item.name)?),
             value: (!item.value.is_empty()).then(|| item.value.clone()),
@@ -644,20 +685,24 @@ fn node_xattrs(node: &Node, strings: &StringIds) -> Result<Option<XAttrFeaturePr
 }
 
 /// `AclEntryStatusFormat.toInt`: permission 0-2, type 3-4, scope bit 5, name serial 6-29.
-fn acl_feature(node: &Node, strings: &StringIds) -> Result<Option<AclFeatureProto>, HdfsError> {
-    if node.acls.is_empty() {
+fn acl_feature(
+    inode_id: u64,
+    acls: &[AclRecord],
+    strings: &StringIds,
+) -> Result<Option<AclFeatureProto>, HdfsError> {
+    if acls.is_empty() {
         return Ok(None);
     }
     let mut entries = Vec::new();
-    for entry in &node.acls {
+    for entry in acls {
         let serial = match (entry.kind, entry.name.is_empty()) {
             (_, true) => 0,
             (0, false) => strings.user(&entry.name)?,
             (1, false) => strings.group(&entry.name)?,
             _ => {
-                return Err(HdfsError::Protocol(
-                    "ACL name is set on a mask or other entry".into(),
-                ));
+                return Err(HdfsError::Protocol(format!(
+                    "inode {inode_id} names a mask or other ACL entry"
+                )));
             }
         };
         let packed = u32::from(entry.perm & 7)
@@ -688,6 +733,9 @@ struct StringIds {
     users: BTreeMap<String, u32>,
     groups: BTreeMap<String, u32>,
     xattrs: BTreeMap<String, u32>,
+    /// Image order, including strings no inode references. `None` assigns ids.
+    saved: Option<Vec<(u32, String)>>,
+    extra: Vec<(u32, String)>,
 }
 
 impl StringIds {
@@ -698,6 +746,37 @@ impl StringIds {
         let mut next_user = 1u32;
         let mut next_group = 1u32;
         let mut next_xattr = 1u32;
+        let saved = (!namespace.string_table.is_empty()).then(|| namespace.string_table.clone());
+        if let Some(saved) = &saved {
+            for (id, name) in saved {
+                let (table, serial) = split_table_id(*id);
+                let bump = |next: &mut u32| {
+                    *next = (*next).max(serial.saturating_add(1));
+                };
+                match table {
+                    USER_TABLE => {
+                        users.insert(name.clone(), serial);
+                        bump(&mut next_user);
+                    }
+                    GROUP_TABLE => {
+                        groups.insert(name.clone(), serial);
+                        bump(&mut next_group);
+                    }
+                    XATTR_TABLE => {
+                        xattrs.insert(name.clone(), serial);
+                        bump(&mut next_xattr);
+                    }
+                    // `SerialNumberManager.GLOBAL` is ordinal 0. Nothing in the
+                    // inode section addresses it. Keep the entry in `saved`.
+                    0 => {}
+                    other => {
+                        return Err(HdfsError::Protocol(format!(
+                            "string table id {id} is in unknown namespace {other}"
+                        )));
+                    }
+                }
+            }
+        }
         let mut add_user = |name: &str| -> Result<(), HdfsError> {
             if !users.contains_key(name) {
                 users.insert(name.to_string(), next_user);
@@ -744,12 +823,49 @@ impl StringIds {
             for snap in &node.snapshots {
                 add_user(&snap.user)?;
                 add_group(&snap.group)?;
+                if snap.storage_policy != 0 {
+                    add_xattr(STORAGE_POLICY_XATTR)?;
+                }
+                for entry in &snap.acls {
+                    match entry.kind {
+                        0 if !entry.name.is_empty() => add_user(&entry.name)?,
+                        1 if !entry.name.is_empty() => add_group(&entry.name)?,
+                        _ => {}
+                    }
+                }
+                for item in &snap.xattrs {
+                    add_xattr(&item.name)?;
+                }
             }
         }
+        let known: std::collections::BTreeSet<u32> =
+            saved.iter().flatten().map(|(id, _)| *id).collect();
+        let mut extra = Vec::new();
+        for (name, serial) in &users {
+            let id = table_id(USER_TABLE, *serial);
+            if !known.contains(&id) {
+                extra.push((id, name.clone()));
+            }
+        }
+        for (name, serial) in &groups {
+            let id = table_id(GROUP_TABLE, *serial);
+            if !known.contains(&id) {
+                extra.push((id, name.clone()));
+            }
+        }
+        for (name, serial) in &xattrs {
+            let id = table_id(XATTR_TABLE, *serial);
+            if !known.contains(&id) {
+                extra.push((id, name.clone()));
+            }
+        }
+        extra.sort_by_key(|(id, _)| *id);
         Ok(Self {
             users,
             groups,
             xattrs,
+            saved,
+            extra,
         })
     }
 
@@ -775,16 +891,12 @@ impl StringIds {
     }
 
     fn entries(&self) -> Vec<(u32, String)> {
-        let mut entries = Vec::new();
-        for (name, serial) in &self.users {
-            entries.push((table_id(USER_TABLE, *serial), name.clone()));
+        if let Some(saved) = &self.saved {
+            let mut entries = saved.clone();
+            entries.extend(self.extra.iter().cloned());
+            return entries;
         }
-        for (name, serial) in &self.groups {
-            entries.push((table_id(GROUP_TABLE, *serial), name.clone()));
-        }
-        for (name, serial) in &self.xattrs {
-            entries.push((table_id(XATTR_TABLE, *serial), name.clone()));
-        }
+        let mut entries = self.extra.clone();
         entries.sort_by_key(|(id, _)| *id);
         entries
     }
@@ -792,6 +904,12 @@ impl StringIds {
 
 fn table_id(table: u32, serial: u32) -> u32 {
     (table << (32 - STRING_MASK_BITS)) | serial
+}
+
+fn split_table_id(id: u32) -> (u32, u32) {
+    let shift = 32 - STRING_MASK_BITS;
+    let serial_mask = (1u32 << shift) - 1;
+    (id >> shift, id & serial_mask)
 }
 
 /// Signed lexicographic order, matching `DFSUtilClient.compareBytes`.
@@ -933,12 +1051,13 @@ fn load_snapshots(
     let count = message.num_snapshots.unwrap_or(0);
     for _ in 0..count {
         let snap = read_message::<Snapshot>(file, &mut remaining)?;
-        let root = snap.root.ok_or_else(|| {
-            HdfsError::Protocol("snapshot has no root inode".into())
-        })?;
-        let dir = root.directory.as_ref().ok_or_else(|| {
-            HdfsError::Protocol("snapshot root is not a directory".into())
-        })?;
+        let root = snap
+            .root
+            .ok_or_else(|| HdfsError::Protocol("snapshot has no root inode".into()))?;
+        let dir = root
+            .directory
+            .as_ref()
+            .ok_or_else(|| HdfsError::Protocol("snapshot root is not a directory".into()))?;
         let name = root
             .name
             .as_ref()
@@ -949,6 +1068,8 @@ fn load_snapshots(
             .transpose()?
             .unwrap_or_default();
         let (user, group, mode) = names(strings, dir.permission.unwrap_or(0))?;
+        let (storage_policy, xattrs) = directory_xattrs(root.id, dir, strings)?;
+        let acls = unpack_acls(root.id, dir.acl.as_ref(), strings)?;
         let taken = TakenSnapshot {
             id: snap.snapshot_id.unwrap_or(0),
             name,
@@ -959,6 +1080,9 @@ fn load_snapshots(
             ns_quota: dir.ns_quota.unwrap_or(u64::MAX) as i64,
             ds_quota: dir.ds_quota.unwrap_or(u64::MAX) as i64,
             children: 0,
+            storage_policy,
+            acls,
+            xattrs,
         };
         let node = namespace.nodes.get_mut(&root.id).ok_or_else(|| {
             HdfsError::Protocol(format!("snapshot directory {} is missing", root.id))
@@ -968,21 +1092,57 @@ fn load_snapshots(
     }
     expect_consumed(remaining, "SNAPSHOT")?;
     if let Some((offset, length)) = section(summary, "SNAPSHOT_DIFF") {
+        namespace.snapshot_diff_loaded = true;
         let mut remaining = length;
         seek(file, offset)?;
         while remaining > 0 {
             let entry = read_message::<DiffEntry>(file, &mut remaining)?;
             let diffs = entry.num_of_diff.unwrap_or(0);
+            let id = entry.inode_id.unwrap_or(0);
+            namespace
+                .snapshot_diff_headers
+                .push((id, entry.r#type, diffs));
+            if entry.r#type == DiffType::Filediff as i32 {
+                if diffs > 0 {
+                    return Err(HdfsError::Protocol(
+                        "file snapshot diffs are not checkpointed".into(),
+                    ));
+                }
+                continue;
+            }
+            if entry.r#type != DiffType::Directorydiff as i32 {
+                return Err(HdfsError::Protocol(format!(
+                    "snapshot diff type {} is not checkpointed",
+                    entry.r#type
+                )));
+            }
             for _ in 0..diffs {
                 let diff = read_message::<DirectoryDiff>(file, &mut remaining)?;
-                let id = entry.inode_id.unwrap_or(0);
+                if diff.is_snapshot_root != Some(true)
+                    || diff.created_list_size.unwrap_or(0) != 0
+                    || !diff.deleted_i_node.is_empty()
+                    || !diff.deleted_i_node_ref.is_empty()
+                    || diff.snapshot_copy.is_some()
+                {
+                    return Err(HdfsError::Protocol(
+                        "snapshot diff lists are not checkpointed".into(),
+                    ));
+                }
                 let snap_id = diff.snapshot_id.unwrap_or(0);
                 let children = diff.children_size.unwrap_or(0);
-                if let Some(node) = namespace.nodes.get_mut(&id) {
-                    if let Some(snap) = node.snapshots.iter_mut().find(|snap| snap.id == snap_id) {
-                        snap.children = children;
-                    }
-                }
+                let node = namespace.nodes.get_mut(&id).ok_or_else(|| {
+                    HdfsError::Protocol(format!("snapshot diff inode {id} is missing"))
+                })?;
+                let snap = node
+                    .snapshots
+                    .iter_mut()
+                    .find(|snap| snap.id == snap_id)
+                    .ok_or_else(|| {
+                        HdfsError::Protocol(format!(
+                            "snapshot diff inode {id} has no snapshot {snap_id}"
+                        ))
+                    })?;
+                snap.children = children;
             }
         }
     }
@@ -1040,10 +1200,12 @@ fn load_cache(file: &mut File, offset: u64, length: u64) -> Result<(), HdfsError
     expect_consumed(remaining, "CACHE_MANAGER")
 }
 
-fn load_strings(
-    file: &mut File,
-    summary: &FileSummary,
-) -> Result<BTreeMap<u32, String>, HdfsError> {
+struct LoadedStrings {
+    by_id: BTreeMap<u32, String>,
+    order: Vec<(u32, String)>,
+}
+
+fn load_strings(file: &mut File, summary: &FileSummary) -> Result<LoadedStrings, HdfsError> {
     let (offset, length) = section(summary, "STRING_TABLE")
         .ok_or_else(|| HdfsError::Protocol("fsimage has no STRING_TABLE".into()))?;
     let mut remaining = length;
@@ -1056,16 +1218,21 @@ fn load_strings(
     }
     let count = header.num_entry.unwrap_or(0) as usize;
     let mut strings = BTreeMap::new();
+    let mut order = Vec::with_capacity(count);
     for _ in 0..count {
         let entry = read_message::<StringEntry>(file, &mut remaining)?;
         let id = entry.id.unwrap_or(0);
-        let value = entry
-            .r#str
-            .ok_or_else(|| HdfsError::Protocol("string table entry has no value".into()))?;
+        // An empty string is a real entry. Java stores one for an ACL name
+        // that was registered and then left unused.
+        let value = entry.r#str.unwrap_or_default();
+        order.push((id, value.clone()));
         strings.insert(id, value);
     }
     expect_consumed(remaining, "STRING_TABLE")?;
-    Ok(strings)
+    Ok(LoadedStrings {
+        by_id: strings,
+        order,
+    })
 }
 
 fn load_inodes(
@@ -1569,6 +1736,36 @@ mod tests {
     }
 
     #[test]
+    fn java_oiv_image_rewrites_byte_for_byte() {
+        // A Hadoop 3.5.0 NameNode image: root, directories, one file, an ACL,
+        // an xattr, one snapshot, an empty snapshot-diff entry, and string-table
+        // serials no inode still names. `hdfs oiv -p XML` is the reference for
+        // the fields; this test checks the section bytes the viewer parsed.
+        for bytes in [
+            include_bytes!("../fixtures/java-fsimage-txid0").as_slice(),
+            include_bytes!("../fixtures/java-fsimage-txid19").as_slice(),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "hdfs-java-image-{}-{}",
+                std::process::id(),
+                bytes.len()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("fsimage");
+            std::fs::write(&path, bytes).unwrap();
+            let loaded = read_image(&path).unwrap();
+            let out = dir.join("rewritten");
+            let mut file = std::fs::File::create(&out).unwrap();
+            write_image(&loaded, &mut file).unwrap();
+            drop(file);
+            let rewritten = std::fs::read(&out).unwrap();
+            assert_eq!(rewritten, bytes);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn java_builtin_sections_round_trip() {
         // A Hadoop 3.5.0 format image stores the five built-in policies as id
         // plus DISABLED, with no name, schema, or cell size. The empty snapshot
@@ -1617,7 +1814,9 @@ mod tests {
         let rewritten = std::fs::read(&again).unwrap();
         assert!(rewritten.windows(ec.len()).any(|window| window == ec));
         assert!(rewritten.windows(snap.len()).any(|window| window == snap));
-        assert!(rewritten.windows(secret.len()).any(|window| window == secret));
+        assert!(rewritten
+            .windows(secret.len())
+            .any(|window| window == secret));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

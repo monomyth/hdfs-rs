@@ -739,12 +739,15 @@ impl JournalCore {
             committed,
             highest,
             segment: None,
+            current_in_progress: None,
             accepting: true,
             out_of_sync,
             admitted_epoch: None,
             stalled: Arc::new(AtomicBool::new(false)),
             history_stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
+            cached_from: None,
+            cached_through: 0,
         })
     }
 

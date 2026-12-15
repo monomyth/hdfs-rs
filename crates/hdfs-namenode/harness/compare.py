@@ -367,10 +367,7 @@ def cmd_image(args):
             return fail(
                 "fsimage bytes differ and image-bytes is not in the allowlist"
             )
-        print(
-            "allow image-bytes: string-table serial assignment may differ; "
-            "oiv resolves names"
-        )
+        print("allow image-bytes")
     print(
         "image paths={paths} sections={sections} erasure={ec} allowlist={allow}".format(
             paths=len(java_paths),

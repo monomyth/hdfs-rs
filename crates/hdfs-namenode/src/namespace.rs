@@ -94,6 +94,14 @@ pub struct Namespace {
     pub(crate) delegation_sequence: u32,
     pub(crate) delegation_keys: Vec<DelegKey>,
     pub(crate) delegation_tokens: Vec<DelegToken>,
+    /// `STRING_TABLE` entries in file order, including serials no inode uses.
+    /// Java's `SerialNumberManager` never drops a string. Empty means this
+    /// namespace was not loaded from an image, so the writer assigns ids.
+    pub(crate) string_table: Vec<(u32, String)>,
+    /// `SNAPSHOT_DIFF` headers in file order: inode id, diff type, count.
+    /// A count of 0 is a directory that has the snapshot feature and no diffs.
+    pub(crate) snapshot_diff_headers: Vec<(u64, i32, u32)>,
+    pub(crate) snapshot_diff_loaded: bool,
 }
 
 /// One ACL entry. Ordinals match `AclEntryType`, `AclEntryScope`, and `FsAction`.
@@ -125,6 +133,9 @@ pub(crate) struct TakenSnapshot {
     pub ns_quota: i64,
     pub ds_quota: i64,
     pub children: u32,
+    pub storage_policy: u32,
+    pub acls: Vec<AclRecord>,
+    pub xattrs: Vec<XAttrRecord>,
 }
 
 /// `DelegationKey.write`, then stored in `SecretManagerSection.DelegationKey`.
@@ -210,6 +221,9 @@ impl Namespace {
             delegation_sequence: 0,
             delegation_keys: Vec::new(),
             delegation_tokens: Vec::new(),
+            string_table: Vec::new(),
+            snapshot_diff_headers: Vec::new(),
+            snapshot_diff_loaded: false,
         }
     }
 

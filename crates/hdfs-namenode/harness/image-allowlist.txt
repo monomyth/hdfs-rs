@@ -1,10 +1,6 @@
 # Allowed fsimage differences between the Java 3.5.0 standby and the Rust standby.
 # A line is a key compare.py may ignore. Comments and blank lines are not keys.
 #
-# image-bytes: OfflineImageViewer output matches, and these section payloads
-# match byte for byte: ERASURE_CODING (policy ids 1-5, state DISABLED, no
-# name or schema stored), SNAPSHOT (counter 0, numSnapshots 0), SECRET_MANAGER
-# (0 keys, 0 tokens). The remaining byte difference is the string table
-# (Java stored two strings the inode records do not need) and an empty
-# inode name field Java writes and Rust omits. oiv resolves both.
-image-bytes
+# Section bytes are compared. A Java 3.5.0 image rewrites to the same bytes:
+# the empty root name, contiguous block type, snapshot ACL and xattr, an empty
+# snapshot-diff entry, and string-table serials that no inode still names.

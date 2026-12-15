@@ -17,8 +17,9 @@
 # A second upload of an image the active already stored for that txid is
 # rejected. Java's ImageServlet does the same.
 # This one-shot standby does not call rollEdits. It reads the open segment.
-# Image comparison is OfflineImageViewer section by section. image-allowlist.txt
-# names any byte difference that comparison may ignore.
+# Image comparison is OfflineImageViewer section by section, then the image
+# bytes. image-allowlist.txt names a difference that comparison may ignore.
+# It is empty: a loaded Java image is written back byte for byte.
 #
 # Hadoop tests this stands in for (they construct a Java NameNode in-process,
 # so they cannot be pointed at this binary):
