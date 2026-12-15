@@ -41,3 +41,37 @@ jobs:
       - uses: taiki-e/install-action@cargo-zigbuild
       - name: build
         run: cargo zigbuild --workspace --target ${{ matrix.target }}
+
+  journal-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: pin
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq strace
+          curl -fsSL -o hadoop-3.5.0.tar.gz https://dlcdn.apache.org/hadoop/common/hadoop-3.5.0/hadoop-3.5.0.tar.gz
+          sha256sum -c crates/hdfs-journalnode/verify/hadoop-3.5.0/tarball.sha256
+          mkdir -p "$RUNNER_TEMP/hadoop"
+          tar -C "$RUNNER_TEMP/hadoop" -xzf hadoop-3.5.0.tar.gz
+          echo "HADOOP_HOME=$RUNNER_TEMP/hadoop/hadoop-3.5.0" >> "$GITHUB_ENV"
+      - name: portcheck
+        run: python3 crates/hdfs-journalnode/verify/portcheck.py --check
+      - name: build journalnode
+        run: cargo build -p hdfs-journalnode
+      - name: crash images
+        run: python3 crates/hdfs-journalnode/verify/crash-images.py "$RUNNER_TEMP/jn-crash"
+      - name: differential
+        run: crates/hdfs-journalnode/harness/run-differential.sh "$RUNNER_TEMP/jn-diff"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: journal-gate
+          path: |
+            ${{ runner.temp }}/jn-crash/report.txt
+            ${{ runner.temp }}/jn-diff/seeds.log

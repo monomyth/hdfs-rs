@@ -1,0 +1,48 @@
+# Java methods with no Rust body. One row: Class.method<TAB>reason.
+
+EditLogFileOutputStream.getFile	Java assertion or toString helper with no disk effect
+EditLogFileOutputStream.getFileChannelForTesting	test-only setter
+EditLogFileOutputStream.isOpen	Java assertion or toString helper with no disk effect
+EditLogFileOutputStream.setFileChannelForTesting	test-only setter
+EditLogFileOutputStream.setReadyToFlush	the double-buffer flush flag is inside the output stream the segment writer does not expose
+EditLogFileOutputStream.setShouldSkipFsyncForTesting	test-only setter
+EditLogFileOutputStream.shouldForceSync	the double-buffer flush flag is inside the output stream the segment writer does not expose
+EditLogFileOutputStream.toString	Java assertion or toString helper with no disk effect
+FileJournalManager.addStreamsToCollectionFromFiles	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.canRollBack	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.close	Java assertion or toString helper with no disk effect
+FileJournalManager.compare	Java assertion or toString helper with no disk effect
+FileJournalManager.doFinalize	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.doPreUpgrade	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.doUpgrade	layout upgrade renames are refused; there is no previous/ migration
+FileJournalManager.format	FileJournalManager.format and hasSomeData throw UnsupportedOperationException
+FileJournalManager.getFile	Java assertion or toString helper with no disk effect
+FileJournalManager.getLastReadableTxId	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.getStorageDirectory	returns the in-process JournalManager or storage root; Rust has no such object
+FileJournalManager.hasSomeData	FileJournalManager.format and hasSomeData throw UnsupportedOperationException
+FileJournalManager.recoverUnfinalizedSegments	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.setLastReadableTxId	NameNode recovery of unfinalized segments, not the JournalNode
+FileJournalManager.setOutputBufferCapacity	the double-buffer flush flag is inside the output stream the segment writer does not expose
+FileJournalManager.toString	Java assertion or toString helper with no disk effect
+JNStorage.getEditsSyncDir	edits.sync is the syncer scratch directory, which this port does not create
+JNStorage.getJournalManager	returns the in-process JournalManager or storage root; Rust has no such object
+JNStorage.getRoot	returns the in-process JournalManager or storage root; Rust has no such object
+JNStorage.getTemporaryEditsFile	edits.sync is the syncer scratch directory, which this port does not create
+JNStorage.isPreUpgradableLayout	layout upgrade renames are refused; there is no previous/ migration
+JNStorage.refreshStorage	layout upgrade renames are refused; there is no previous/ migration
+JNStorage.setLayoutVersion	layout version is stored in VERSION; a newer layout is not rejected on open
+Journal.alwaysAssert	Java assertion or toString helper with no disk effect
+Journal.createCache	JournaledEditsCache is not on the JournalNode recovery path
+Journal.doFinalize	layout upgrade renames are refused; there is no previous/ migration
+Journal.doPreUpgrade	layout upgrade renames are refused; there is no previous/ migration
+Journal.doUpgrade	layout upgrade renames are refused; there is no previous/ migration
+Journal.getCurrentLagTxns	lag and timestamp metrics are not served
+Journal.getJournaledEditsCache	JournaledEditsCache is not on the JournalNode recovery path
+Journal.getLastJournalTimestamp	lag and timestamp metrics are not served
+Journal.getMetrics	lag and timestamp metrics are not served
+Journal.getStorage	returns the in-process JournalManager or storage root; Rust has no such object
+Journal.getTriedJournalSyncerStartedwithnsId	the JournalNode syncer thread is not part of this port
+Journal.moveTmpSegmentToCurrent	the JournalNode syncer thread is not part of this port
+Journal.refreshCachedData	JournaledEditsCache is not on the JournalNode recovery path
+Journal.run	the JournalNode syncer thread is not part of this port
+Journal.setTriedJournalSyncerStartedwithnsId	the JournalNode syncer thread is not part of this port

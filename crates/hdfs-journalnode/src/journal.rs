@@ -6,6 +6,31 @@
 //! `fsync`s them. It does not move `committed-txid`; the quorum does that
 //! after a majority has the bytes.
 
+// java: Journal.scanStorageForLatestEdits
+// java: Journal.close
+// java: Journal.getJournalId
+// java: Journal.getLastPromisedEpoch
+// java: Journal.getLastWriterEpoch
+// java: Journal.getCommittedTxnId
+// java: Journal.getHighestWrittenTxId
+// java: Journal.updateHighestWrittenTxId
+// java: Journal.newEpoch
+// java: Journal.updateLastPromisedEpoch
+// java: Journal.abortCurSegment
+// java: Journal.journal
+// java: Journal.checkRequest
+// java: Journal.checkWriteRequest
+// java: Journal.checkSync
+// java: Journal.isFormatted
+// java: Journal.checkFormatted
+// java: Journal.format
+// java: Journal.startLogSegment
+// java: Journal.finalizeLogSegment
+// java: Journal.purgePaxosDecision
+// java: Journal.getPersistedPaxosData
+// java: Journal.persistPaxosData
+// java: Journal.txnRange
+
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::os::fd::OwnedFd;
@@ -43,6 +68,9 @@ struct JournalCore {
     committed: Option<u64>,
     highest: u64,
     segment: Option<OpenSegment>,
+    /// `FileJournalManager.currentInProgress`. Purge excludes this file.
+    /// Aborting the stream does not clear it. Only finalizing this txid does.
+    current_in_progress: Option<u64>,
     accepting: bool,
     out_of_sync: bool,
     admitted_epoch: Option<u64>,
@@ -560,6 +588,7 @@ impl JournalCore {
             committed,
             highest,
             segment: None,
+            current_in_progress: None,
             accepting: true,
             out_of_sync,
             admitted_epoch: None,
@@ -690,6 +719,9 @@ impl JournalCore {
         storage::store_long_in(&self.dir(), "last-promised-epoch", epoch.get())?;
         self.last_promised = epoch.get();
         self.admitted_epoch = None;
+        // `Journal.newEpoch` does not drop `curSegment`. The stream is
+        // aborted by the next `startLogSegment`, which still protects
+        // `currentInProgress` until that file is finalized.
         self.segment = None;
         Ok(())
     }
@@ -732,10 +764,8 @@ impl JournalCore {
     }
 
     pub fn start_segment(&mut self, epoch: Epoch, txid: u64) -> Result<(), HdfsError> {
-        // `Quorum::start_segment` lands here. A short in-progress name is not
-        // resumed; `open_segment` truncates it in `create_in` and deletes
-        // `paxos/<txid>` first (`Journal.startLogSegment`, `Journal.java` 618-620).
-        self.open_segment(epoch, txid, self.format.layout_version, false, false)
+        // `Journal.startLogSegment` (`Journal.java` 568-623). No resume.
+        self.open_segment(epoch, txid, self.format.layout_version, false)
     }
 
     /// QJournal `startLogSegment`. A later non-overlapping txid is allowed so a
@@ -782,19 +812,23 @@ impl JournalCore {
         // epoch, delete the Paxos decision, and only then let
         // `FileJournalManager.startLogSegment` (`FileJournalManager.java` 121-127)
         // truncate the file through `EditLogFileOutputStream.create`.
-        self.note_writer_epoch(epoch)?;
-        purge_paxos_file(&self.dir(), txid)?;
-        self.open_segment(epoch, txid, layout, true, true)?;
+        self.open_segment(epoch, txid, layout, true)?;
         Ok(())
     }
 
+    /// `Journal.startLogSegment` (`Journal.java` 568-623).
+    ///
+    /// An existing in-progress file is scanned first. The call throws, and
+    /// does not touch the epoch, the paxos file, or the segment bytes, unless
+    /// that file's last txid is exactly `txid` (one transaction). It then
+    /// stores the writer epoch, deletes `paxos/<txid>`, and truncates via
+    /// `EditLogFileOutputStream.create`. It never reopens the old bytes.
     fn open_segment(
         &mut self,
         epoch: Epoch,
         txid: u64,
         layout: i32,
         allow_gap: bool,
-        fresh: bool,
     ) -> Result<(), HdfsError> {
         self.wait_stall();
         self.promise_matches_disk()?;
@@ -802,36 +836,35 @@ impl JournalCore {
         self.ensure_in_sync()?;
         self.ensure_writer(epoch)?;
         storage::positive_java_long(txid, "segment txid")?;
-        if self.last_writer != epoch.get() {
-            storage::store_long_in(&self.dir(), "last-writer-epoch", epoch.get())?;
-            self.last_writer = epoch.get();
-        }
-        if !fresh {
-            if let Some(segment) = &self.segment {
-                if segment.start_txid() == txid {
-                    return Ok(());
+        // `Journal.java` 574-583. Drop the stream. `currentInProgress` stays
+        // until this call actually starts the new file, or until that file
+        // is finalized.
+        self.segment = None;
+        // `Journal.java` 585-604, before `lastWriterEpoch` and `purgePaxosDecision`.
+        if let Some(found) = segment::locate_segment(&self.dir(), txid)? {
+            match found {
+                segment::LocatedSegment::Finalized { name, .. } => {
+                    return Err(HdfsError::AlreadyExists(format!(
+                        "Already have a finalized segment {name} beginning at {txid}"
+                    )));
                 }
-                return Err(HdfsError::InvalidArgument(format!(
-                    "journal is writing segment {}, not {txid}",
-                    segment.start_txid()
-                )));
+                segment::LocatedSegment::InProgress { name, .. } => {
+                    let mut file = self.dir().open_ro(&name)?;
+                    let scan = segment::scan_file(&mut file, true)?;
+                    if scan.last_txid != Some(txid) {
+                        return Err(HdfsError::AlreadyExists(format!(
+                            "The log file {name} seems to contain valid transactions"
+                        )));
+                    }
+                }
             }
         }
+        self.note_writer_epoch(epoch)?;
         ensure_no_overlap(&self.dir(), txid, allow_gap)?;
-        let name = segment::in_progress_name(txid);
-        let segment = if !fresh && self.dir().is_file(&name) {
-            let segment = OpenSegment::resume_in(&self.dir(), txid, layout)?;
-            self.highest = self.highest.max(segment.next_txid().saturating_sub(1));
-            segment
-        } else {
-            // `Journal.startLogSegment` (`Journal.java` 618-620) calls
-            // `purgePaxosDecision` before `EditLogFileOutputStream.create`
-            // truncates. The 19-digit resume above does not truncate. This
-            // branch does: `create_in` truncates the file `locate_segment`
-            // found, including `edits_inprogress_1`.
-            purge_paxos_file(&self.dir(), txid)?;
-            OpenSegment::create_in(&self.dir(), txid, layout)?
-        };
+        // `Journal.java` 614-620. The decision is gone before the truncate.
+        purge_paxos_file(&self.dir(), txid)?;
+        let segment = OpenSegment::create_in(&self.dir(), txid, layout)?;
+        self.current_in_progress = Some(txid);
         self.segment = Some(segment);
         Ok(())
     }
@@ -935,7 +968,11 @@ impl JournalCore {
 
     fn finalize_open(&mut self, start_txid: u64, end_txid: u64) -> Result<(), HdfsError> {
         if finalized_matches(&self.dir(), start_txid, end_txid)? {
-            self.segment = None;
+            // `Journal.finalizeLogSegment` (`Journal.java` 637-643) closes the
+            // stream only when this txid is the segment being written.
+            // Re-finalizing an older segment leaves `curSegment` and
+            // `currentInProgress` alone, so purge cannot hide the live file.
+            self.release_writer(start_txid);
             // `Journal.java` 680-684: a finalized segment no longer needs
             // its accepted decision.
             purge_paxos_file(&self.dir(), start_txid)?;
@@ -963,6 +1000,7 @@ impl JournalCore {
             self.dir().rename(&in_progress, &finalized)?;
             self.dir().sync()?;
             self.highest = self.highest.max(end_txid);
+            self.release_writer(start_txid);
             purge_paxos_file(&self.dir(), start_txid)?;
             return Ok(());
         }
@@ -981,6 +1019,7 @@ impl JournalCore {
         let layout = segment_layout_of(&mut segment);
         match segment.finalize_in(&self.dir(), end_txid) {
             Ok(()) => {
+                self.release_writer(start_txid);
                 purge_paxos_file(&self.dir(), start_txid)?;
                 Ok(())
             }
@@ -1026,10 +1065,26 @@ impl JournalCore {
         self.segment = None;
     }
 
-    /// The segment this process is writing, if any. Purge treats every other
-    /// in-progress file as stale (`FileJournalManager.java` 216-223).
+    /// `FileJournalManager.currentInProgress` (`FileJournalManager.java` 216-223).
+    /// Purge renames every other in-progress file to `.stale`. Aborting the
+    /// stream does not clear this.
     pub(crate) fn writing_segment(&self) -> Option<u64> {
-        self.segment.as_ref().map(|segment| segment.start_txid())
+        self.current_in_progress
+    }
+
+    /// Drop the writer only when `start_txid` is the segment this process
+    /// started. `Journal.java` 637-643 and `FileJournalManager.java` 158-160.
+    fn release_writer(&mut self, start_txid: u64) {
+        if self
+            .segment
+            .as_ref()
+            .is_some_and(|segment| segment.start_txid() == start_txid)
+        {
+            self.segment = None;
+        }
+        if self.current_in_progress == Some(start_txid) {
+            self.current_in_progress = None;
+        }
     }
 
     /// A new writer may start a segment after a divergent batch.

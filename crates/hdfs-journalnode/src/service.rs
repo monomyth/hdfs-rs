@@ -1,6 +1,28 @@
 //! One JournalNode: the edits directory, the journals it has open, and the
 //! `QJournalProtocol` methods a Java NameNode calls.
 
+// java: Journal.heartbeat
+// java: Journal.getEditLogManifest
+// java: Journal.getJournaledEdits
+// java: Journal.getSegmentInfo
+// java: Journal.prepareRecovery
+// java: Journal.acceptRecovery
+// java: Journal.syncLog
+// java: Journal.completeHalfDoneAcceptRecovery
+// java: Journal.purgeLogsOlderThan
+// java: Journal.discardSegments
+// java: Journal.getJournalCTime
+// java: Journal.doRollback
+// java: Journal.canRollBack
+// java: FileJournalManager.purgeLogsOlderThan
+// java: FileJournalManager.isStaleInProgressLog
+// java: FileJournalManager.discardSegments
+// java: FileJournalManager.discardEditLogSegments
+// java: FileJournalManager.getJournalCTime
+// java: FileJournalManager.doRollback
+// java: JNStorage.purgeDataOlderThan
+// java: JNStorage.purgeMatching
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
@@ -1241,7 +1263,10 @@ fn purge_files(
         drop(file);
         if start < min_tx_id && last < min_tx_id {
             let _ = dir.unlink(&name);
-        } else if start >= min_tx_id && writing != Some(start) {
+        } else if start >= min_tx_id
+            && writing != Some(start)
+            && segment::parse_in_progress_name(&name).is_some()
+        {
             let dest = format!("{name}.stale");
             if !dir.exists(&dest) {
                 let _ = dir.rename(&name, &dest);

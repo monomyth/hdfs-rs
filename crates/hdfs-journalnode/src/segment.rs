@@ -10,6 +10,33 @@
 //!
 //! File names are `edits_inprogress_%019d` and `edits_%019d-%019d`.
 
+// java: FileJournalManager.startLogSegment
+// java: FileJournalManager.finalizeLogSegment
+// java: FileJournalManager.getLogFile
+// java: FileJournalManager.getLogFiles
+// java: FileJournalManager.matchEditLogs
+// java: FileJournalManager.scanLog
+// java: FileJournalManager.moveAsideEmptyFile
+// java: FileJournalManager.moveAsideCorruptFile
+// java: FileJournalManager.moveAsideTrashFile
+// java: FileJournalManager.moveAsideStaleInprogressFile
+// java: FileJournalManager.renameSelf
+// java: FileJournalManager.isInProgress
+// java: FileJournalManager.getFirstTxId
+// java: FileJournalManager.getLastTxId
+// java: FileJournalManager.hasCorruptHeader
+// java: FileJournalManager.containsTxId
+// java: FileJournalManager.getRemoteEditLogs
+// java: FileJournalManager.selectInputStreams
+// java: EditLogFileOutputStream.create
+// java: EditLogFileOutputStream.writeHeader
+// java: EditLogFileOutputStream.write
+// java: EditLogFileOutputStream.writeRaw
+// java: EditLogFileOutputStream.close
+// java: EditLogFileOutputStream.abort
+// java: EditLogFileOutputStream.flushAndSync
+// java: EditLogFileOutputStream.preallocate
+
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -135,10 +162,9 @@ impl OpenSegment {
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         file.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
-        // `EditLogFileOutputStream.flushAndSync` has returned. A fault here is
-        // after the replacement header is durable and before the caller deletes
-        // a Paxos decision. `Journal.startLogSegment` deletes that decision
-        // first (`Journal.java` 614-620).
+        // `Journal.startLogSegment` already deleted the Paxos decision
+        // (`Journal.java` 614-620). A fault here is after that delete and
+        // after the replacement header is durable.
         #[cfg(test)]
         if FAIL_AFTER_HEADER_SYNC.with(std::cell::Cell::get) {
             return Err(HdfsError::Protocol(
@@ -175,6 +201,9 @@ impl OpenSegment {
             })?,
             None => start_txid,
         };
+        // `valid_len` is the offset after the last frame `scanEditLog` kept,
+        // including a gap a damaged `0xff` skipped. Padding after that offset
+        // is the preallocation tail. Later frames are not cut off.
         file.set_len(scan.valid_len)
             .map_err(|err| HdfsError::Protocol(format!("{} {name}: {err}", dir.label())))?;
         file.seek(SeekFrom::Start(scan.valid_len))
@@ -1024,6 +1053,11 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
             break;
         }
         if probe[0] == 0xff {
+            let at = file.stream_position().map_err(|err| io_err(path, &err))? - 1;
+            // `FSEditLogOp.Reader.verifyTerminator`. A pure 0x00/0xff tail ends
+            // the scan. Any other byte is not a terminator:
+            // `FSEditLogLoader.scanEditLog` catches, calls `resync`, and keeps
+            // reading. Restart does not cut the file off at that byte.
             match padding_tail(file, path)? {
                 true => {
                     if !allow_tail {
@@ -1034,18 +1068,19 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
                     }
                     break;
                 }
-                false if allow_tail => break,
                 false => {
-                    return Err(HdfsError::Protocol(format!(
-                        "{} has a corrupt tail",
-                        path.display()
-                    )));
+                    let Some(next) = resync_frame(file, path, at + 1)? else {
+                        break;
+                    };
+                    file.seek(SeekFrom::Start(next))
+                        .map_err(|err| io_err(path, &err))?;
+                    continue;
                 }
             }
         }
         match read_op(file, path, probe[0], allow_tail, &mut crc)? {
             None => break,
-            Some((op, frame_len)) => {
+            Some((op, _frame_len)) => {
                 if let Some(prev) = previous {
                     if op.txid != prev + 1 {
                         return Err(HdfsError::Protocol(format!(
@@ -1060,7 +1095,10 @@ fn scan_reader(file: &mut File, path: &Path, allow_tail: bool) -> Result<Segment
                     first_txid = Some(op.txid);
                 }
                 last_txid = Some(op.txid);
-                valid_len += u64::try_from(frame_len).unwrap_or(0);
+                // File offset, so a skipped gap stays inside the kept prefix.
+                // `resume_in` truncates to this length and must not drop a
+                // later frame. `FSEditLogLoader.EditLogValidation.validLength`.
+                valid_len = file.stream_position().map_err(|err| io_err(path, &err))?;
             }
         }
     }
@@ -1090,6 +1128,46 @@ fn finish_scan(
         valid_len,
         crc: crc.finish(),
     })
+}
+
+/// Byte after a damaged `0xff`, where the next frame or a real terminator starts.
+///
+/// `EditLogInputStream.resync` / `FSEditLogOp.Reader.readOp(skipBrokenEdits)`.
+/// One bad byte is skipped at a time. A later intact frame is kept. A pure
+/// `0x00`/`0xff` tail is returned so the caller can end the scan there
+/// without treating it as a transaction.
+fn resync_frame(file: &mut File, path: &Path, start: u64) -> Result<Option<u64>, HdfsError> {
+    let end = file
+        .seek(SeekFrom::End(0))
+        .map_err(|err| io_err(path, &err))?;
+    let mut pos = start;
+    while pos < end {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|err| io_err(path, &err))?;
+        let mut probe = [0u8; 1];
+        if read_some(file, &mut probe, path)? == 0 {
+            return Ok(None);
+        }
+        if probe[0] == 0xff {
+            if padding_tail(file, path)? {
+                return Ok(Some(pos));
+            }
+            pos += 1;
+            continue;
+        }
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|err| io_err(path, &err))?;
+        let mut opcode = [0u8; 1];
+        if read_some(file, &mut opcode, path)? == 0 {
+            return Ok(None);
+        }
+        let mut ignore = Crc32::new();
+        match read_op(file, path, opcode[0], true, &mut ignore) {
+            Ok(Some(_)) => return Ok(Some(pos)),
+            Ok(None) | Err(_) => pos += 1,
+        }
+    }
+    Ok(None)
 }
 
 /// `true` when every byte still in the file is preallocation (`0x00` or `0xff`).

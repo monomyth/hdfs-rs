@@ -3,6 +3,8 @@
 //! A Java NameNode streams a segment with `GET /getJournal`. Recovery copies
 //! that same URL. The response body is the edit file, header included.
 
+// java: Journal.syncLog
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};

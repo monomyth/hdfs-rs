@@ -12,6 +12,19 @@
 //! `current` are not separated by Java either: Java locks only `root/in_use.lock`.
 //! The file contains `pid@hostname`, the same text Java's `Storage.tryLock` writes.
 
+// java: JNStorage.format
+// java: JNStorage.getOrCreatePaxosDir
+// java: JNStorage.getPaxosFile
+// java: JNStorage.getInProgressEditLog
+// java: JNStorage.getFinalizedEditsFile
+// java: JNStorage.getSyncLogTemporaryFile
+// java: JNStorage.findFinalizedEditsFile
+// java: JNStorage.isFormatted
+// java: JNStorage.close
+// java: JNStorage.analyzeStorage
+// java: JNStorage.analyzeAndRecoverStorage
+// java: JNStorage.checkConsistentNamespace
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::fd::{AsFd, AsRawFd};

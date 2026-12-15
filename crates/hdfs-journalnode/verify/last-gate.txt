@@ -1,0 +1,7 @@
+Differential PASS against Hadoop 3.5.0.
+random seed 0x3510 (300 iterations, response bytes and error class)
+wide seed 0xc0de3510 (four segments, re-finalize, purge, discard, 80-op cross download)
+gaps: damaged 0xff prepare end, re-finalize then purge, padded paxos purge, short-name refuse
+Crash images: rust 4 and java 8 prefixes, including kill -9. Sampled opens PASS on both implementations.
+Logs: /cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate/
+QJM spike: QuorumJournalManager format, recoverUnfinalizedSegments, startLogSegment, purge against three Rust JournalNodes. Empty finalize refused by all three. TestQuorumJournalManager has 32 test methods and constructs MiniJournalCluster in-process, so those tests were not redirected.

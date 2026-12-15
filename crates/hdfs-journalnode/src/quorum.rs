@@ -308,9 +308,14 @@ impl Quorum {
         let ok = results.iter().filter(|(_, result)| result.is_ok()).count();
         let need = self.majority();
         if ok < need {
+            let cause = results.iter().find_map(|(_, result)| match result {
+                Err(err) => Some(err.to_string()),
+                Ok(_) => None,
+            });
             Err(HdfsError::Protocol(format!(
-                "{what} has {ok} of {} journals; need {need}",
-                self.members
+                "{what} has {ok} of {} journals; need {need}{}",
+                self.members,
+                cause.map(|text| format!("; {text}")).unwrap_or_default()
             )))
         } else {
             Ok(())
@@ -1098,15 +1103,22 @@ mod tests {
         quorum.with_journal_mut(0, |journal| journal.set_accepting(true));
         quorum.new_epoch(Epoch::new(2), "ns1").unwrap();
         assert!(quorum.with_journal(0, |journal| journal.is_out_of_sync()));
-        quorum.start_segment(Epoch::new(2), 1).unwrap();
+        // `Journal.startLogSegment` refuses a file that already holds a later
+        // transaction. The next segment starts at 3. Node 0 is out of sync.
+        assert!(quorum.start_segment(Epoch::new(2), 1).is_err());
+        quorum.start_segment(Epoch::new(2), 3).unwrap();
         let next = encode_marker(SegmentMarker::End, 3);
-        quorum.journal(Epoch::new(2), 1, 3, &next).unwrap();
+        quorum.journal(Epoch::new(2), 3, 3, &next).unwrap();
         assert_eq!(
             quorum.with_journal(0, |journal| journal.committed_txid()),
             1
         );
         assert_eq!(
             quorum.with_journal(1, |journal| journal.committed_txid()),
+            3
+        );
+        assert_eq!(
+            quorum.with_journal(2, |journal| journal.committed_txid()),
             3
         );
     }
@@ -1343,9 +1355,11 @@ mod tests {
         quorum.new_epoch(Epoch::new(2), "ns1").unwrap();
         quorum.set_member_stalled(0, false);
         quorum.with_journal(0, |_| ());
+        // Node 0 stored a divergent tx 2, so `startLogSegment` refuses it.
+        // The other two have exactly tx 1, so Java truncates and restarts.
         quorum.start_segment(Epoch::new(2), 1).unwrap();
-        let other = encode_marker(SegmentMarker::Start, 2);
-        quorum.journal(Epoch::new(2), 1, 2, &other).unwrap();
+        let other = encode_marker(SegmentMarker::End, 1);
+        quorum.journal(Epoch::new(2), 1, 1, &other).unwrap();
         assert!(quorum.with_journal(0, |journal| journal.is_out_of_sync()));
         assert_eq!(
             quorum.with_journal(0, |journal| journal.committed_txid()),
@@ -1353,7 +1367,7 @@ mod tests {
         );
         assert_eq!(
             quorum.with_journal(1, |journal| journal.committed_txid()),
-            2
+            1
         );
     }
 
