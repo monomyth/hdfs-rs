@@ -18,6 +18,7 @@ mod lease;
 mod md5;
 mod namespace;
 mod qtail;
+mod qwriter;
 mod registry;
 mod standby;
 mod wire;
@@ -32,9 +33,10 @@ pub use active::{
 };
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
-pub use ha::{serve_ha, FailoverLease};
+pub use ha::{serve_ha, serve_ha_qjournal, FailoverLease};
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
+pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
 pub use standby::{
     checkpoint, checkpoint_qjournal, checkpoint_with, local_name_dir, Checkpoint, CheckpointOptions,

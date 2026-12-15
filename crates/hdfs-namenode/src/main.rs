@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -96,6 +97,34 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    let shared = loaded
+        .extra
+        .get("dfs.namenode.shared.edits.dir")
+        .map(String::as_str)
+        .unwrap_or("");
+    if shared.starts_with("qjournal://") {
+        let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
+        let format = format_from_name_dir(&name_dir)?;
+        let last_applied =
+            hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
+        let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
+            "0.0.0.0:8020"
+        } else {
+            loaded.settings.dfs_namenode_rpc_address.as_str()
+        };
+        let listener = TcpListener::bind(addr)?;
+        tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
+        let stop = AtomicBool::new(false);
+        hdfs_namenode::serve_ha_qjournal(
+            listener,
+            shared.to_string(),
+            format,
+            last_applied,
+            hdfs_namenode::FailoverLease::held(),
+            &stop,
+        )?;
+        return Ok(());
+    }
     if !args.journal.is_empty() {
         let tail = hdfs_journalnode::inspect_journal(&args.journal[0])?;
         let format = hdfs_journalnode::JournalFormat {
@@ -128,6 +157,47 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     hdfs_namenode::run(&loaded.settings)?;
     Ok(())
+}
+
+fn format_from_name_dir(
+    name_dir: &Path,
+) -> Result<hdfs_journalnode::JournalFormat, hdfs_proto::HdfsError> {
+    let path = name_dir.join("current").join("VERSION");
+    let text = fs::read_to_string(&path).map_err(|err| {
+        hdfs_proto::HdfsError::Protocol(format!(
+            "name directory {} has no VERSION ({err})",
+            path.display()
+        ))
+    })?;
+    let field = |key: &str| -> Result<String, hdfs_proto::HdfsError> {
+        text.lines()
+            .find_map(|line| {
+                let line = line.trim();
+                let rest = line.strip_prefix(key)?;
+                rest.strip_prefix('=').map(|value| value.trim().to_string())
+            })
+            .ok_or_else(|| {
+                hdfs_proto::HdfsError::Protocol(format!("{} has no {key}", path.display()))
+            })
+    };
+    let layout_version = field("layoutVersion")?.parse::<i32>().map_err(|_| {
+        hdfs_proto::HdfsError::Protocol(format!("{} layoutVersion is not an int", path.display()))
+    })?;
+    let namespace_id = field("namespaceID")?.parse::<i32>().map_err(|_| {
+        hdfs_proto::HdfsError::Protocol(format!("{} namespaceID is not an int", path.display()))
+    })?;
+    let ctime = field("cTime")
+        .unwrap_or_else(|_| "0".into())
+        .parse::<i64>()
+        .map_err(|_| {
+            hdfs_proto::HdfsError::Protocol(format!("{} cTime is not an int", path.display()))
+        })?;
+    Ok(hdfs_journalnode::JournalFormat {
+        namespace_id,
+        cluster_id: field("clusterID")?,
+        ctime,
+        layout_version,
+    })
 }
 
 fn journal_id_of(path: &Path) -> String {

@@ -223,10 +223,20 @@ impl Quorum {
         })
     }
 
+    /// Majority of `members`, the same count [`Quorum::majority`] uses.
+    ///
+    /// A network writer has no local journals. It still needs this count:
+    /// `newEpoch`, `journal`, and `finalizeLogSegment` succeed only when at
+    /// least this many loggers stored the call.
+    #[must_use]
+    pub fn write_majority(members: usize) -> usize {
+        members / 2 + 1
+    }
+
     /// Majority of the configured membership, including journals that did not open.
     #[must_use]
     pub fn majority(&self) -> usize {
-        self.members / 2 + 1
+        Self::write_majority(self.members)
     }
 
     pub fn new_epoch(&self, epoch: Epoch, namespace: &str) -> Result<(), HdfsError> {

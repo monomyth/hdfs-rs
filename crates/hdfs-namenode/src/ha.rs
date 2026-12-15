@@ -23,6 +23,7 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::active::{transition_to_active, ActiveWriter, FailoverController};
+use crate::qwriter::{transition_to_active_qjournal, RemoteActiveWriter};
 
 const RPC_VERSION: u8 = 9;
 const PING_CALL_ID: i32 = -4;
@@ -34,7 +35,11 @@ struct Service<C: FailoverController> {
     format: JournalFormat,
     last_applied: u64,
     controller: C,
+    /// `qjournal://` target. When set, `transitionToActive` fences over RPC
+    /// and does not open these directories.
+    qjournal: Option<String>,
     writer: Option<ActiveWriter<C>>,
+    remote: Option<RemoteActiveWriter<C>>,
 }
 
 /// Listen for Hadoop HA RPCs. `stop` ends the accept loop.
@@ -47,14 +52,53 @@ pub fn serve_ha<C: FailoverController + Clone + 'static>(
     controller: C,
     stop: &AtomicBool,
 ) -> Result<(), HdfsError> {
-    let service = Arc::new(Mutex::new(Service {
-        journals,
-        journal_id,
-        format,
-        last_applied,
-        controller,
-        writer: None,
-    }));
+    serve_loop(
+        listener,
+        Service {
+            journals,
+            journal_id,
+            format,
+            last_applied,
+            controller,
+            qjournal: None,
+            writer: None,
+            remote: None,
+        },
+        stop,
+    )
+}
+
+/// [`serve_ha`] for a `qjournal://` URI. `transitionToActive` writes over RPC.
+pub fn serve_ha_qjournal<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    uri: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    serve_loop(
+        listener,
+        Service {
+            journals: Vec::new(),
+            journal_id: String::new(),
+            format,
+            last_applied,
+            controller,
+            qjournal: Some(uri),
+            writer: None,
+            remote: None,
+        },
+        stop,
+    )
+}
+
+fn serve_loop<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    service: Service<C>,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    let service = Arc::new(Mutex::new(service));
     listener
         .set_nonblocking(true)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -133,11 +177,8 @@ fn dispatch<C: FailoverController + Clone>(
     match method {
         "getServiceStatus" => {
             let _ = GetServiceStatusRequestProto::decode(body);
-            let active = service
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .writer
-                .is_some();
+            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            let active = guard.writer.is_some() || guard.remote.is_some();
             let state = if active {
                 HaServiceStateProto::Active
             } else {
@@ -156,15 +197,25 @@ fn dispatch<C: FailoverController + Clone>(
         "transitionToActive" => {
             let _ = TransitionToActiveRequestProto::decode(body);
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.writer.is_none() {
-                let writer = transition_to_active(
-                    &guard.journals,
-                    &guard.journal_id,
-                    &guard.format,
-                    guard.last_applied,
-                    &guard.controller,
-                )?;
-                guard.writer = Some(writer);
+            if guard.writer.is_none() && guard.remote.is_none() {
+                if let Some(uri) = guard.qjournal.clone() {
+                    let writer = transition_to_active_qjournal(
+                        &uri,
+                        &guard.format,
+                        guard.last_applied,
+                        &guard.controller,
+                    )?;
+                    guard.remote = Some(writer);
+                } else {
+                    let writer = transition_to_active(
+                        &guard.journals,
+                        &guard.journal_id,
+                        &guard.format,
+                        guard.last_applied,
+                        &guard.controller,
+                    )?;
+                    guard.writer = Some(writer);
+                }
             }
             let mut out = Vec::new();
             TransitionToActiveResponseProto {}
@@ -177,6 +228,7 @@ fn dispatch<C: FailoverController + Clone>(
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
             guard.controller.release_lock();
             guard.writer = None;
+            guard.remote = None;
             let mut out = Vec::new();
             TransitionToStandbyResponseProto {}
                 .encode(&mut out)
