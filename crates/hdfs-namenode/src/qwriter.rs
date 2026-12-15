@@ -14,9 +14,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use hdfs_datanode::RpcClient;
-use hdfs_journalnode::{
-    choose_recovery, count_edits, ChosenSegment, JournalFormat, Quorum, RecoveryOffer,
-};
+use hdfs_journalnode::{choose_recovery, count_edits, JournalFormat, Quorum, RecoveryOffer};
 use hdfs_proto::vendor::hadoop::hdfs::qjournal::{
     AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, GetEditLogManifestRequestProto,
     GetEditLogManifestResponseProto, GetJournalStateRequestProto, GetJournalStateResponseProto,
@@ -193,10 +191,15 @@ impl QJournal {
                 committed_txid: usable_txid(response.last_committed_tx_id),
             });
         }
-        let Some(chosen) = choose_recovery(&offers)? else {
+        let Some((source, chosen)) = choose_recovery(&offers)? else {
             return Ok(None);
         };
-        let source = best_source(&prepared, &chosen)?;
+        let source = prepared
+            .get(source)
+            .map(|(index, _)| *index)
+            .ok_or_else(|| {
+                HdfsError::Protocol("recovery winner was not a prepared logger".into())
+            })?;
         let url = self.fetch_url(source, chosen.start)?;
         let state = hdfs_proto::vendor::hadoop::hdfs::qjournal::SegmentStateProto {
             start_tx_id: chosen.start,
@@ -351,16 +354,16 @@ impl QJournal {
 
     fn fetch_url(&self, index: usize, segment_txid: u64) -> Result<String, HdfsError> {
         let logger = &self.loggers[index];
-        let base = if let Some(url) = logger.from_url.as_deref() {
-            url.trim_end_matches('/').to_string()
-        } else if let Some(port) = logger.http_port {
-            format!("http://{}:{port}", logger.host)
-        } else {
+        let Some(http_port) = logger.http_port else {
             return Err(HdfsError::Protocol(format!(
                 "journal {} has no http endpoint for recovery",
                 logger.host
             )));
         };
+        // `IPCLoggerChannel.getHttpServerURI` keeps the scheme and port from
+        // `fromURL` and dials the host from the qjournal address. The
+        // JournalNode's own host, including `0.0.0.0`, is not the dial target.
+        let base = journal_http_base(&logger.host, logger.from_url.as_deref(), http_port)?;
         let storage = storage_info(&self.namespace);
         Ok(format!(
             "{base}/getJournal?jid={}&segmentTxId={segment_txid}&storageInfo={}&inProgressOk=true",
@@ -532,21 +535,48 @@ pub fn write_majority(members: usize) -> usize {
     Quorum::write_majority(members)
 }
 
-fn best_source(prepared: &[(usize, Vec<u8>)], chosen: &ChosenSegment) -> Result<usize, HdfsError> {
-    for (index, bytes) in prepared {
-        let response = PrepareRecoveryResponseProto::decode(bytes.as_slice())
-            .map_err(|err| HdfsError::Protocol(format!("prepareRecovery: {err}")))?;
-        let Some(state) = response.segment_state else {
-            continue;
-        };
-        if state.start_tx_id == chosen.start && state.end_tx_id == chosen.end {
-            return Ok(*index);
+/// Scheme and port come from `fromURL` when the JournalNode sent one.
+/// The host is always the qjournal address.
+fn journal_http_base(
+    host: &str,
+    from_url: Option<&str>,
+    http_port: u32,
+) -> Result<String, HdfsError> {
+    let (scheme, port) = match from_url {
+        Some(url) => {
+            let (scheme, port) = scheme_and_port(url)?;
+            (scheme, port.unwrap_or(http_port))
         }
-    }
-    Err(HdfsError::Protocol(format!(
-        "no logger offered segment {}-{}",
-        chosen.start, chosen.end
-    )))
+        None => ("http".to_string(), http_port),
+    };
+    Ok(format!("{scheme}://{host}:{port}"))
+}
+
+fn scheme_and_port(url: &str) -> Result<(String, Option<u32>), HdfsError> {
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest)
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        ("http", rest)
+    } else {
+        return Err(HdfsError::Protocol(format!(
+            "journal fromURL {url} is not http"
+        )));
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let port = match authority.rfind(':') {
+        Some(split) => {
+            let text = &authority[split + 1..];
+            if text.is_empty() || text.contains(']') {
+                None
+            } else {
+                Some(text.parse::<u32>().map_err(|_| {
+                    HdfsError::Protocol(format!("journal fromURL {url} has no port"))
+                })?)
+            }
+        }
+        None => None,
+    };
+    Ok((scheme.to_string(), port))
 }
 
 fn require_majority(
@@ -759,6 +789,119 @@ mod tests {
     }
 
     #[test]
+    fn recovery_downloads_the_higher_epoch_when_the_lengths_match() {
+        let older = RecoveryOffer {
+            start: Some(1),
+            end: Some(1),
+            in_progress: true,
+            accepted_epoch: 0,
+            last_writer_epoch: 4,
+            committed_txid: 0,
+        };
+        let newer = RecoveryOffer {
+            start: Some(1),
+            end: Some(1),
+            in_progress: true,
+            accepted_epoch: 0,
+            last_writer_epoch: 5,
+            committed_txid: 0,
+        };
+        let empty = RecoveryOffer {
+            start: None,
+            end: None,
+            in_progress: false,
+            accepted_epoch: 0,
+            last_writer_epoch: 0,
+            committed_txid: 0,
+        };
+        let (index, chosen) = choose_recovery(&[older, newer, empty]).unwrap().unwrap();
+        assert_eq!(index, 1);
+        assert_eq!(chosen.end, 1);
+        assert!(chosen.in_progress);
+
+        let finalized = RecoveryOffer {
+            start: Some(1),
+            end: Some(1),
+            in_progress: false,
+            accepted_epoch: 0,
+            last_writer_epoch: 1,
+            committed_txid: 0,
+        };
+        let longer = RecoveryOffer {
+            start: Some(1),
+            end: Some(9),
+            in_progress: true,
+            accepted_epoch: 0,
+            last_writer_epoch: 9,
+            committed_txid: 0,
+        };
+        let (index, chosen) = choose_recovery(&[longer, finalized]).unwrap().unwrap();
+        assert_eq!(index, 1);
+        assert!(!chosen.in_progress);
+    }
+
+    #[test]
+    fn recovery_url_keeps_the_qjournal_host() {
+        assert_eq!(
+            journal_http_base("10.1.2.3", Some("http://0.0.0.0:8480"), 9).unwrap(),
+            "http://10.1.2.3:8480"
+        );
+        assert_eq!(
+            journal_http_base("jn.example", Some("https://wrong.example:8481/extra"), 80).unwrap(),
+            "https://jn.example:8481"
+        );
+        assert_eq!(
+            journal_http_base("10.1.2.3", None, 8480).unwrap(),
+            "http://10.1.2.3:8480"
+        );
+    }
+
+    #[test]
+    fn a_short_journal_copies_the_newer_writers_bytes_not_the_advertised_host() {
+        let scratch = Scratch::new("qwriter-recover");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut rpc_addrs = Vec::new();
+        let mut edit_dirs = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) =
+                hdfs_journalnode::serve_loopback_advertised(&edits, "192.0.2.1").unwrap();
+            format_journal(rpc, &format);
+            rpc_addrs.push(rpc);
+            edit_dirs.push(edits);
+        }
+        let older = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::End, 1);
+        let newer = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1);
+        assert_eq!(older.len(), newer.len());
+        assert_ne!(older, newer);
+        seed_segment(rpc_addrs[0], &format, 4, &older);
+        seed_segment(rpc_addrs[1], &format, 5, &newer);
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_addrs[0].port(),
+            rpc_addrs[1].port(),
+            rpc_addrs[2].port()
+        );
+        let mut writer = QJournal::open(&uri, &format).unwrap();
+        let fence = writer.fence().unwrap();
+        assert_eq!(fence.epoch, 6);
+        assert_eq!(fence.latest_segment, Some(1));
+        assert_eq!(writer.recover_segment(1).unwrap(), Some(1));
+        let kept = fs::read(finalized(&edit_dirs[1], 1, 1)).unwrap();
+        let copied = fs::read(finalized(&edit_dirs[2], 1, 1)).unwrap();
+        let stale = fs::read(finalized(&edit_dirs[0], 1, 1)).unwrap();
+        assert_eq!(copied, kept);
+        assert_ne!(stale, kept);
+        assert!(kept
+            .windows(newer.len())
+            .any(|window| window == newer.as_slice()));
+        assert!(stale
+            .windows(older.len())
+            .any(|window| window == older.as_slice()));
+    }
+
+    #[test]
     fn network_writer_matches_the_local_quorum_on_recover_journal_and_finalize() {
         let scratch = Scratch::new("qwriter");
         let format = JournalFormat::hadoop_3_5(7, "CID-test");
@@ -853,6 +996,54 @@ mod tests {
         };
         let bytes = client.call("format", &request.encode_to_vec()).unwrap();
         FormatResponseProto::decode(bytes.as_slice()).unwrap();
+    }
+
+    fn seed_segment(rpc: std::net::SocketAddr, format: &JournalFormat, epoch: u64, records: &[u8]) {
+        let stream = std::net::TcpStream::connect(rpc).unwrap();
+        let mut client =
+            RpcClient::handshake(stream, "hdfs", [8; 16], PROTOCOL, PROTOCOL_VERSION).unwrap();
+        let namespace = namespace_info(format).unwrap();
+        let jid = JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        let epoch_request = hdfs_proto::vendor::hadoop::hdfs::qjournal::NewEpochRequestProto {
+            jid: jid.clone(),
+            ns_info: namespace,
+            epoch,
+            name_service_id: None,
+        };
+        client
+            .call("newEpoch", &epoch_request.encode_to_vec())
+            .unwrap();
+        let start = hdfs_proto::vendor::hadoop::hdfs::qjournal::StartLogSegmentRequestProto {
+            req_info: hdfs_proto::vendor::hadoop::hdfs::qjournal::RequestInfoProto {
+                journal_id: jid.clone(),
+                epoch,
+                ipc_serial_number: 1,
+                committed_tx_id: None,
+                name_service_id: None,
+            },
+            txid: 1,
+            layout_version: Some(format.layout_version),
+        };
+        client
+            .call("startLogSegment", &start.encode_to_vec())
+            .unwrap();
+        let journal = hdfs_proto::vendor::hadoop::hdfs::qjournal::JournalRequestProto {
+            req_info: hdfs_proto::vendor::hadoop::hdfs::qjournal::RequestInfoProto {
+                journal_id: jid,
+                epoch,
+                ipc_serial_number: 2,
+                committed_tx_id: None,
+                name_service_id: None,
+            },
+            first_txn_id: 1,
+            num_txns: 1,
+            records: records.to_vec(),
+            segment_txn_id: 1,
+            name_service_id: None,
+        };
+        client.call("journal", &journal.encode_to_vec()).unwrap();
     }
 
     fn in_progress(edits: &std::path::Path, txid: u64) -> PathBuf {

@@ -33,17 +33,17 @@ tarball name hadoop-3.5.0.tar.gz
 | `FileJournalManager.close` | 101 | NOT_PORTED: Java assertion or toString helper with no disk effect |
 | `FileJournalManager.compare` | 542 | NOT_PORTED: Java assertion or toString helper with no disk effect |
 | `FileJournalManager.containsTxId` | 582 | crates/hdfs-journalnode/src/segment.rs:1013 |
-| `FileJournalManager.discardEditLogSegments` | 273 | crates/hdfs-journalnode/src/service.rs:838 |
-| `FileJournalManager.discardSegments` | 701 | crates/hdfs-journalnode/src/service.rs:837 |
+| `FileJournalManager.discardEditLogSegments` | 273 | crates/hdfs-journalnode/src/service.rs:858 |
+| `FileJournalManager.discardSegments` | 701 | crates/hdfs-journalnode/src/service.rs:857 |
 | `FileJournalManager.doFinalize` | 684 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `FileJournalManager.doPreUpgrade` | 663 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
-| `FileJournalManager.doRollback` | 696 | crates/hdfs-journalnode/src/service.rs:266 |
+| `FileJournalManager.doRollback` | 696 | crates/hdfs-journalnode/src/service.rs:286 |
 | `FileJournalManager.doUpgrade` | 679 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `FileJournalManager.finalizeLogSegment` | 138 | crates/hdfs-journalnode/src/segment.rs:315 |
 | `FileJournalManager.format` | 104 | NOT_PORTED: FileJournalManager.format and hasSomeData throw UnsupportedOperationException |
 | `FileJournalManager.getFile` | 608 | NOT_PORTED: Java assertion or toString helper with no disk effect |
 | `FileJournalManager.getFirstTxId` | 574 | crates/hdfs-journalnode/src/segment.rs:753 |
-| `FileJournalManager.getJournalCTime` | 706 | crates/hdfs-journalnode/src/service.rs:366 |
+| `FileJournalManager.getJournalCTime` | 706 | crates/hdfs-journalnode/src/service.rs:386 |
 | `FileJournalManager.getLastReadableTxId` | 174 | NOT_PORTED: NameNode recovery of unfinalized segments, not the JournalNode |
 | `FileJournalManager.getLastTxId` | 578 | crates/hdfs-journalnode/src/segment.rs:754 |
 | `FileJournalManager.getLogFile` | 485, 486, 489, 491, 494, 496, 499 | crates/hdfs-journalnode/src/segment.rs:780 |
@@ -53,13 +53,13 @@ tarball name hadoop-3.5.0.tar.gz
 | `FileJournalManager.hasCorruptHeader` | 612 | crates/hdfs-journalnode/src/segment.rs:1012 |
 | `FileJournalManager.hasSomeData` | 112 | NOT_PORTED: FileJournalManager.format and hasSomeData throw UnsupportedOperationException |
 | `FileJournalManager.isInProgress` | 604 | crates/hdfs-journalnode/src/segment.rs:747 |
-| `FileJournalManager.isStaleInProgressLog` | 216 | crates/hdfs-journalnode/src/service.rs:557 |
+| `FileJournalManager.isStaleInProgressLog` | 216 | crates/hdfs-journalnode/src/service.rs:577 |
 | `FileJournalManager.matchEditLogs` | 305, 306, 309, 310, 313 | crates/hdfs-journalnode/src/segment.rs:853 |
 | `FileJournalManager.moveAsideCorruptFile` | 616 | crates/hdfs-journalnode/src/segment.rs:1014 |
 | `FileJournalManager.moveAsideEmptyFile` | 626 | crates/hdfs-journalnode/src/segment.rs:817 |
 | `FileJournalManager.moveAsideStaleInprogressFile` | 631 | crates/hdfs-journalnode/src/segment.rs:1016 |
 | `FileJournalManager.moveAsideTrashFile` | 621 | crates/hdfs-journalnode/src/segment.rs:1015 |
-| `FileJournalManager.purgeLogsOlderThan` | 198 | crates/hdfs-journalnode/src/service.rs:555 |
+| `FileJournalManager.purgeLogsOlderThan` | 198 | crates/hdfs-journalnode/src/service.rs:575 |
 | `FileJournalManager.recoverUnfinalizedSegments` | 425 | NOT_PORTED: NameNode recovery of unfinalized segments, not the JournalNode |
 | `FileJournalManager.renameSelf` | 636 | crates/hdfs-journalnode/src/segment.rs:1017 |
 | `FileJournalManager.scanLog` | 596 | crates/hdfs-journalnode/src/segment.rs:433 |
@@ -83,54 +83,54 @@ tarball name hadoop-3.5.0.tar.gz
 | `JNStorage.getRoot` | 166 | NOT_PORTED: returns the in-process JournalManager or storage root; Rust has no such object |
 | `JNStorage.getSyncLogTemporaryFile` | 120 | crates/hdfs-journalnode/src/storage.rs:142 |
 | `JNStorage.getTemporaryEditsFile` | 137 | NOT_PORTED: edits.sync is the syncer scratch directory, which this port does not create |
-| `JNStorage.isFormatted` | 287 | crates/hdfs-journalnode/src/service.rs:327 |
+| `JNStorage.isFormatted` | 287 | crates/hdfs-journalnode/src/service.rs:347 |
 | `JNStorage.isPreUpgradableLayout` | 83 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
-| `JNStorage.purgeDataOlderThan` | 174 | crates/hdfs-journalnode/src/service.rs:1443 |
-| `JNStorage.purgeMatching` | 188 | crates/hdfs-journalnode/src/service.rs:1444 |
+| `JNStorage.purgeDataOlderThan` | 174 | crates/hdfs-journalnode/src/service.rs:1463 |
+| `JNStorage.purgeMatching` | 188 | crates/hdfs-journalnode/src/service.rs:1464 |
 | `JNStorage.refreshStorage` | 238 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `JNStorage.setLayoutVersion` | 244 | NOT_PORTED: layout version is stored in VERSION; a newer layout is not rejected on open |
 | `Journal.abortCurSegment` | 378 | crates/hdfs-journalnode/src/journal.rs:547 |
-| `Journal.acceptRecovery` | 871 | crates/hdfs-journalnode/src/service.rs:708 |
+| `Journal.acceptRecovery` | 871 | crates/hdfs-journalnode/src/service.rs:728 |
 | `Journal.alwaysAssert` | 557 | NOT_PORTED: Java assertion or toString helper with no disk effect |
-| `Journal.canRollBack` | 1183 | crates/hdfs-journalnode/src/service.rs:263 |
+| `Journal.canRollBack` | 1183 | crates/hdfs-journalnode/src/service.rs:283 |
 | `Journal.checkFormatted` | 528 | crates/hdfs-journalnode/src/journal.rs:207 |
 | `Journal.checkRequest` | 484 | crates/hdfs-journalnode/src/journal.rs:560 |
 | `Journal.checkSync` | 541 | crates/hdfs-journalnode/src/journal.rs:1323 |
 | `Journal.checkWriteRequest` | 514 | crates/hdfs-journalnode/src/journal.rs:1363 |
 | `Journal.close` | 266 | crates/hdfs-journalnode/src/journal.rs:630 |
-| `Journal.completeHalfDoneAcceptRecovery` | 1051 | crates/hdfs-journalnode/src/service.rs:1535 |
+| `Journal.completeHalfDoneAcceptRecovery` | 1051 | crates/hdfs-journalnode/src/service.rs:1555 |
 | `Journal.createCache` | 180 | NOT_PORTED: JournaledEditsCache is not on the JournalNode recovery path |
-| `Journal.discardSegments` | 1198 | crates/hdfs-journalnode/src/service.rs:836 |
+| `Journal.discardSegments` | 1198 | crates/hdfs-journalnode/src/service.rs:856 |
 | `Journal.doFinalize` | 1174 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `Journal.doPreUpgrade` | 1125 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
-| `Journal.doRollback` | 1189 | crates/hdfs-journalnode/src/service.rs:262 |
+| `Journal.doRollback` | 1189 | crates/hdfs-journalnode/src/service.rs:282 |
 | `Journal.doUpgrade` | 1132 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `Journal.finalizeLogSegment` | 629 | crates/hdfs-journalnode/src/journal.rs:513 |
 | `Journal.format` | 251 | crates/hdfs-journalnode/src/journal.rs:569 |
 | `Journal.getCommittedTxnId` | 294 | crates/hdfs-journalnode/src/journal.rs:365 |
 | `Journal.getCurrentLagTxns` | 302 | NOT_PORTED: lag and timestamp metrics are not served |
-| `Journal.getEditLogManifest` | 717 | crates/hdfs-journalnode/src/service.rs:573 |
+| `Journal.getEditLogManifest` | 717 | crates/hdfs-journalnode/src/service.rs:593 |
 | `Journal.getHighestWrittenTxId` | 311 | crates/hdfs-journalnode/src/journal.rs:406 |
-| `Journal.getJournalCTime` | 1232 | crates/hdfs-journalnode/src/service.rs:365 |
+| `Journal.getJournalCTime` | 1232 | crates/hdfs-journalnode/src/service.rs:385 |
 | `Journal.getJournalId` | 276 | crates/hdfs-journalnode/src/journal.rs:344 |
-| `Journal.getJournaledEdits` | 746 | crates/hdfs-journalnode/src/service.rs:601 |
+| `Journal.getJournaledEdits` | 746 | crates/hdfs-journalnode/src/service.rs:621 |
 | `Journal.getJournaledEditsCache` | 1236 | NOT_PORTED: JournaledEditsCache is not on the JournalNode recovery path |
 | `Journal.getLastJournalTimestamp` | 298 | NOT_PORTED: lag and timestamp metrics are not served |
 | `Journal.getLastPromisedEpoch` | 284 | crates/hdfs-journalnode/src/journal.rs:349 |
 | `Journal.getLastWriterEpoch` | 289 | crates/hdfs-journalnode/src/journal.rs:354 |
 | `Journal.getMetrics` | 325 | NOT_PORTED: lag and timestamp metrics are not served |
-| `Journal.getPersistedPaxosData` | 1073 | crates/hdfs-journalnode/src/service.rs:1671 |
-| `Journal.getSegmentInfo` | 798 | crates/hdfs-journalnode/src/service.rs:1185 |
+| `Journal.getPersistedPaxosData` | 1073 | crates/hdfs-journalnode/src/service.rs:1691 |
+| `Journal.getSegmentInfo` | 798 | crates/hdfs-journalnode/src/service.rs:1205 |
 | `Journal.getStorage` | 272 | NOT_PORTED: returns the in-process JournalManager or storage root; Rust has no such object |
 | `Journal.getTriedJournalSyncerStartedwithnsId` | 193 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
-| `Journal.heartbeat` | 475 | crates/hdfs-journalnode/src/service.rs:488 |
-| `Journal.isFormatted` | 524 | crates/hdfs-journalnode/src/service.rs:326 |
+| `Journal.heartbeat` | 475 | crates/hdfs-journalnode/src/service.rs:508 |
+| `Journal.isFormatted` | 524 | crates/hdfs-journalnode/src/service.rs:346 |
 | `Journal.journal` | 393 | crates/hdfs-journalnode/src/journal.rs:480 |
 | `Journal.moveTmpSegmentToCurrent` | 1204 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
 | `Journal.newEpoch` | 339 | crates/hdfs-journalnode/src/journal.rs:426 |
-| `Journal.persistPaxosData` | 1097 | crates/hdfs-journalnode/src/service.rs:1569 |
-| `Journal.prepareRecovery` | 827 | crates/hdfs-journalnode/src/service.rs:651 |
-| `Journal.purgeLogsOlderThan` | 690 | crates/hdfs-journalnode/src/service.rs:554 |
+| `Journal.persistPaxosData` | 1097 | crates/hdfs-journalnode/src/service.rs:1589 |
+| `Journal.prepareRecovery` | 827 | crates/hdfs-journalnode/src/service.rs:671 |
+| `Journal.purgeLogsOlderThan` | 690 | crates/hdfs-journalnode/src/service.rs:574 |
 | `Journal.purgePaxosDecision` | 704 | crates/hdfs-journalnode/src/journal.rs:1555 |
 | `Journal.refreshCachedData` | 202 | NOT_PORTED: JournaledEditsCache is not on the JournalNode recovery path |
 | `Journal.run` | 1011 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
@@ -138,18 +138,18 @@ tarball name hadoop-3.5.0.tar.gz
 | `Journal.setTriedJournalSyncerStartedwithnsId` | 189 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
 | `Journal.startLogSegment` | 568 | crates/hdfs-journalnode/src/journal.rs:451 |
 | `Journal.syncLog` | 1001 | crates/hdfs-journalnode/src/http.rs:19 |
-| `Journal.txnRange` | 988 | crates/hdfs-journalnode/src/service.rs:707 |
+| `Journal.txnRange` | 988 | crates/hdfs-journalnode/src/service.rs:727 |
 | `Journal.updateHighestWrittenTxId` | 320 | crates/hdfs-journalnode/src/journal.rs:538 |
 | `Journal.updateLastPromisedEpoch` | 367 | crates/hdfs-journalnode/src/journal.rs:427 |
-| `JournalFaultInjector.afterPersistPaxosData` | 40 | crates/hdfs-journalnode/src/service.rs:1637 |
-| `JournalFaultInjector.beforePersistPaxosData` | 39 | crates/hdfs-journalnode/src/service.rs:1636 |
+| `JournalFaultInjector.afterPersistPaxosData` | 40 | crates/hdfs-journalnode/src/service.rs:1657 |
+| `JournalFaultInjector.beforePersistPaxosData` | 39 | crates/hdfs-journalnode/src/service.rs:1656 |
 | `JournalFaultInjector.get` | 35 | NOT_PORTED: static accessor; the daemon reads HDFS_RS_JN_FAILPOINT instead of a process-local injector |
 | `JournalNode.accept` | 387 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
-| `JournalNode.canRollBack` | 479 | crates/hdfs-journalnode/src/service.rs:268 |
-| `JournalNode.discardSegments` | 493 | crates/hdfs-journalnode/src/service.rs:840 |
+| `JournalNode.canRollBack` | 479 | crates/hdfs-journalnode/src/service.rs:288 |
+| `JournalNode.discardSegments` | 493 | crates/hdfs-journalnode/src/service.rs:860 |
 | `JournalNode.doFinalize` | 473 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `JournalNode.doPreUpgrade` | 465 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
-| `JournalNode.doRollback` | 487 | crates/hdfs-journalnode/src/service.rs:267 |
+| `JournalNode.doRollback` | 487 | crates/hdfs-journalnode/src/service.rs:287 |
 | `JournalNode.doUpgrade` | 469 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `JournalNode.getBoundHttpAddress` | 541 | NOT_PORTED: HTTP and IPC bind addresses are configuration, not a journal method |
 | `JournalNode.getBoundIpcAddress` | 267 | NOT_PORTED: HTTP and IPC bind addresses are configuration, not a journal method |
@@ -162,12 +162,12 @@ tarball name hadoop-3.5.0.tar.gz
 | `JournalNode.getHttpsAddress` | 555 | NOT_PORTED: HTTP and IPC bind addresses are configuration, not a journal method |
 | `JournalNode.getJNStartedTimeInMillis` | 427 | NOT_PORTED: JMX and status strings are not served |
 | `JournalNode.getJournal` | 504 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
-| `JournalNode.getJournalCTime` | 499 | crates/hdfs-journalnode/src/service.rs:368 |
+| `JournalNode.getJournalCTime` | 499 | crates/hdfs-journalnode/src/service.rs:388 |
 | `JournalNode.getJournalSyncer` | 127 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
 | `JournalNode.getJournalSyncerStatus` | 132 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
 | `JournalNode.getJournalsStatus` | 365 | NOT_PORTED: JMX and status strings are not served |
 | `JournalNode.getLogDir` | 337 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
-| `JournalNode.getOrCreateJournal` | 98, 150, 152, 155, 158, 482, 501 | crates/hdfs-journalnode/src/service.rs:873 |
+| `JournalNode.getOrCreateJournal` | 98, 150, 152, 155, 158, 482, 501 | crates/hdfs-journalnode/src/service.rs:893 |
 | `JournalNode.getRpcServer` | 532 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
 | `JournalNode.getStorageInfos` | 433 | NOT_PORTED: JMX and status strings are not served |
 | `JournalNode.getVersion` | 422 | NOT_PORTED: JMX and status strings are not served |
@@ -183,31 +183,31 @@ tarball name hadoop-3.5.0.tar.gz
 | `JournalNode.stop` | 280 | NOT_PORTED: process stop and configuration live on the binary, not a second journal body |
 | `JournalNode.stopAndJoin` | 326 | NOT_PORTED: process stop and configuration live on the binary, not a second journal body |
 | `JournalNode.validateAndCreateJournalDir` | 199 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
-| `JournalNodeRpcServer.acceptRecovery` | 282 | crates/hdfs-journalnode/src/service.rs:709 |
-| `JournalNodeRpcServer.canRollBack` | 305 | crates/hdfs-journalnode/src/service.rs:265 |
-| `JournalNodeRpcServer.discardSegments` | 320 | crates/hdfs-journalnode/src/service.rs:839 |
+| `JournalNodeRpcServer.acceptRecovery` | 282 | crates/hdfs-journalnode/src/service.rs:729 |
+| `JournalNodeRpcServer.canRollBack` | 305 | crates/hdfs-journalnode/src/service.rs:285 |
+| `JournalNodeRpcServer.discardSegments` | 320 | crates/hdfs-journalnode/src/service.rs:859 |
 | `JournalNodeRpcServer.doFinalize` | 299 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
 | `JournalNodeRpcServer.doPreUpgrade` | 289 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
-| `JournalNodeRpcServer.doRollback` | 314 | crates/hdfs-journalnode/src/service.rs:264 |
+| `JournalNodeRpcServer.doRollback` | 314 | crates/hdfs-journalnode/src/service.rs:284 |
 | `JournalNodeRpcServer.doUpgrade` | 294 | NOT_PORTED: layout upgrade renames are refused; there is no previous/ migration |
-| `JournalNodeRpcServer.finalizeLogSegment` | 229 | crates/hdfs-journalnode/src/service.rs:527 |
-| `JournalNodeRpcServer.format` | 199 | crates/hdfs-journalnode/src/service.rs:385 |
+| `JournalNodeRpcServer.finalizeLogSegment` | 229 | crates/hdfs-journalnode/src/service.rs:547 |
+| `JournalNodeRpcServer.format` | 199 | crates/hdfs-journalnode/src/service.rs:405 |
 | `JournalNodeRpcServer.getAddress` | 150, 162 | NOT_PORTED: HTTP and IPC bind addresses are configuration, not a journal method |
-| `JournalNodeRpcServer.getEditLogManifest` | 244 | crates/hdfs-journalnode/src/service.rs:574 |
+| `JournalNodeRpcServer.getEditLogManifest` | 244 | crates/hdfs-journalnode/src/service.rs:594 |
 | `JournalNodeRpcServer.getEditLogManifestFromJournal` | 334 | NOT_PORTED: no separate RPC; storage info and the from-journal manifest are the existing manifest path |
 | `JournalNodeRpcServer.getHandlerCount` | 141 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
-| `JournalNodeRpcServer.getJournalCTime` | 327 | crates/hdfs-journalnode/src/service.rs:367 |
-| `JournalNodeRpcServer.getJournalState` | 177 | crates/hdfs-journalnode/src/service.rs:351 |
-| `JournalNodeRpcServer.getJournaledEdits` | 267 | crates/hdfs-journalnode/src/service.rs:602 |
+| `JournalNodeRpcServer.getJournalCTime` | 327 | crates/hdfs-journalnode/src/service.rs:387 |
+| `JournalNodeRpcServer.getJournalState` | 177 | crates/hdfs-journalnode/src/service.rs:371 |
+| `JournalNodeRpcServer.getJournaledEdits` | 267 | crates/hdfs-journalnode/src/service.rs:622 |
 | `JournalNodeRpcServer.getRpcServer` | 351 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
 | `JournalNodeRpcServer.getStorageInfo` | 260 | NOT_PORTED: no separate RPC; storage info and the from-journal manifest are the existing manifest path |
-| `JournalNodeRpcServer.heartbeat` | 216 | crates/hdfs-journalnode/src/service.rs:489 |
-| `JournalNodeRpcServer.isFormatted` | 170 | crates/hdfs-journalnode/src/service.rs:328 |
+| `JournalNodeRpcServer.heartbeat` | 216 | crates/hdfs-journalnode/src/service.rs:509 |
+| `JournalNodeRpcServer.isFormatted` | 170 | crates/hdfs-journalnode/src/service.rs:348 |
 | `JournalNodeRpcServer.join` | 154 | NOT_PORTED: process stop and configuration live on the binary, not a second journal body |
-| `JournalNodeRpcServer.journal` | 208 | crates/hdfs-journalnode/src/service.rs:444 |
-| `JournalNodeRpcServer.newEpoch` | 190 | crates/hdfs-journalnode/src/service.rs:420 |
-| `JournalNodeRpcServer.prepareRecovery` | 274 | crates/hdfs-journalnode/src/service.rs:652 |
-| `JournalNodeRpcServer.purgeLogsOlderThan` | 236 | crates/hdfs-journalnode/src/service.rs:556 |
+| `JournalNodeRpcServer.journal` | 208 | crates/hdfs-journalnode/src/service.rs:464 |
+| `JournalNodeRpcServer.newEpoch` | 190 | crates/hdfs-journalnode/src/service.rs:440 |
+| `JournalNodeRpcServer.prepareRecovery` | 274 | crates/hdfs-journalnode/src/service.rs:672 |
+| `JournalNodeRpcServer.purgeLogsOlderThan` | 236 | crates/hdfs-journalnode/src/service.rs:576 |
 | `JournalNodeRpcServer.start` | 146 | NOT_PORTED: returns an in-process server object or bind helper; Rust has no such object |
-| `JournalNodeRpcServer.startLogSegment` | 222 | crates/hdfs-journalnode/src/service.rs:501 |
+| `JournalNodeRpcServer.startLogSegment` | 222 | crates/hdfs-journalnode/src/service.rs:521 |
 | `JournalNodeRpcServer.stop` | 158 | NOT_PORTED: process stop and configuration live on the binary, not a second journal body |

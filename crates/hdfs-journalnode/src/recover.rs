@@ -533,7 +533,9 @@ pub struct RecoveryOffer {
 /// ordered by `max(acceptedEpoch, lastWriterEpoch)`, then by the longer tail.
 /// `Ok(None)` means no responder had a segment. A committed txid past the
 /// chosen end is an error, as in `recoverUnclosedSegment`.
-pub fn choose_recovery(offers: &[RecoveryOffer]) -> Result<Option<ChosenSegment>, HdfsError> {
+pub fn choose_recovery(
+    offers: &[RecoveryOffer],
+) -> Result<Option<(usize, ChosenSegment)>, HdfsError> {
     let prepared = offers
         .iter()
         .map(|offer| Prepared {
@@ -550,15 +552,35 @@ pub fn choose_recovery(offers: &[RecoveryOffer]) -> Result<Option<ChosenSegment>
             committed_txid: offer.committed_txid,
         })
         .collect::<Vec<_>>();
-    let chosen = choose(&prepared)?;
-    if let Some(segment) = &chosen {
-        committed_fits(&prepared, segment.end)?;
+    // `Collections.max` with `SegmentRecoveryComparator`: replace the
+    // candidate only when the new reply is strictly greater. A tie keeps the
+    // earlier logger. The index is that winning logger, which is who
+    // `recoverUnclosedSegment` downloads from.
+    let mut winner: Option<usize> = None;
+    for (index, response) in prepared.iter().enumerate() {
+        winner = Some(match winner {
+            None => index,
+            Some(current) => match compare_prepared(response, &prepared[current])? {
+                Ordering::Greater => index,
+                Ordering::Less | Ordering::Equal => current,
+            },
+        });
     }
-    Ok(chosen.map(|segment| ChosenSegment {
-        start: segment.start,
-        end: segment.end,
-        in_progress: segment.in_progress,
-    }))
+    let Some(index) = winner else {
+        return Ok(None);
+    };
+    let Some(segment) = prepared[index].segment else {
+        return Ok(None);
+    };
+    committed_fits(&prepared, segment.end)?;
+    Ok(Some((
+        index,
+        ChosenSegment {
+            start: segment.start,
+            end: segment.end,
+            in_progress: segment.in_progress,
+        },
+    )))
 }
 
 /// `Ok(None)` means no responder had a non-empty segment. Hadoop allows that

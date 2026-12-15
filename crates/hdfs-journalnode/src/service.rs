@@ -190,6 +190,22 @@ pub(crate) fn run(
 pub(crate) fn serve_loopback(
     edits_dir: &std::path::Path,
 ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    serve_loopback_inner(edits_dir, None)
+}
+
+/// [`serve_loopback`], but `getJournalState` reports `fromURL` as
+/// `http://{advertised_host}:{port}`. The socket stays on `127.0.0.1`.
+pub(crate) fn serve_loopback_advertised(
+    edits_dir: &std::path::Path,
+    advertised_host: &str,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    serve_loopback_inner(edits_dir, Some(advertised_host))
+}
+
+fn serve_loopback_inner(
+    edits_dir: &std::path::Path,
+    advertised_host: Option<&str>,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
     let edits = edits_dir.to_path_buf();
     let edits_locks = lock_roots(std::slice::from_ref(&edits))?;
     let rpc_listener = TcpListener::bind("127.0.0.1:0")
@@ -203,7 +219,11 @@ pub(crate) fn serve_loopback(
     let http_addr = http_listener
         .local_addr()
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    let node = Arc::new(Node::new(edits, BTreeMap::new(), http_addr));
+    let mut node = Node::new(edits, BTreeMap::new(), http_addr);
+    if let Some(host) = advertised_host {
+        node.from_url = Some(format!("http://{host}:{}", http_addr.port()));
+    }
+    let node = Arc::new(node);
     *node
         .edits_locks
         .lock()

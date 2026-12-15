@@ -79,3 +79,12 @@ pub fn serve_loopback(
 ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
     service::serve_loopback(edits_dir)
 }
+
+/// [`serve_loopback`] with `fromURL` advertising `advertised_host` instead of
+/// the loopback address the socket is bound to.
+pub fn serve_loopback_advertised(
+    edits_dir: &std::path::Path,
+    advertised_host: &str,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    service::serve_loopback_advertised(edits_dir, advertised_host)
+}
