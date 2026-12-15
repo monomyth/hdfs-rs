@@ -186,6 +186,62 @@ pub(crate) fn run(
     rpc::serve(rpc_listener, node)
 }
 
+/// One JournalNode on loopback, for a writer test. Does not dial the cluster.
+pub(crate) fn serve_loopback(
+    edits_dir: &std::path::Path,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    serve_loopback_inner(edits_dir, None)
+}
+
+/// [`serve_loopback`], but `getJournalState` reports `fromURL` as
+/// `http://{advertised_host}:{port}`. The socket stays on `127.0.0.1`.
+pub(crate) fn serve_loopback_advertised(
+    edits_dir: &std::path::Path,
+    advertised_host: &str,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    serve_loopback_inner(edits_dir, Some(advertised_host))
+}
+
+fn serve_loopback_inner(
+    edits_dir: &std::path::Path,
+    advertised_host: Option<&str>,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    let edits = edits_dir.to_path_buf();
+    let edits_locks = lock_roots(std::slice::from_ref(&edits))?;
+    let rpc_listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|err| HdfsError::Protocol(format!("cannot bind a loopback journal rpc: {err}")))?;
+    let http_listener = TcpListener::bind("127.0.0.1:0").map_err(|err| {
+        HdfsError::Protocol(format!("cannot bind a loopback journal http: {err}"))
+    })?;
+    let rpc_addr = rpc_listener
+        .local_addr()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let http_addr = http_listener
+        .local_addr()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let mut node = Node::new(edits, BTreeMap::new(), http_addr);
+    if let Some(host) = advertised_host {
+        node.from_url = Some(format!("http://{host}:{}", http_addr.port()));
+    }
+    let node = Arc::new(node);
+    *node
+        .edits_locks
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = edits_locks;
+    let http_node = Arc::clone(&node);
+    thread::Builder::new()
+        .name("jn-http".into())
+        .spawn(move || http::serve(http_listener, http_node))
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    thread::Builder::new()
+        .name("jn-rpc".into())
+        .spawn(move || {
+            let _ = rpc::serve(rpc_listener, node);
+        })
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok((rpc_addr, http_addr))
+}
+
 impl Node {
     pub(crate) fn new(
         default_edits: PathBuf,
@@ -541,9 +597,10 @@ impl Node {
             let in_progress_ok = request.in_progress_ok.unwrap_or(false);
             let since = request.since_tx_id;
             let highest = live.journal.highest_txid();
+            let committed = live.journal.stored_committed();
             let logs = live
                 .journal
-                .with_current(|dir| list_logs(dir, since, in_progress_ok, highest))
+                .with_current(|dir| list_logs(dir, since, in_progress_ok, highest, committed))
                 .map_err(map_err)?;
             // `Journal.getEditLogManifest` / `BestEffortLongFile.get`.
             let committed_txn_id = match live.journal.stored_committed() {
@@ -1195,6 +1252,7 @@ fn list_logs(
     since: u64,
     in_progress_ok: bool,
     highest_written: u64,
+    committed: Option<u64>,
 ) -> Result<Vec<RemoteEditLogProto>, HdfsError> {
     let mut logs = Vec::new();
     for name in dir.file_names()? {
@@ -1234,14 +1292,31 @@ fn list_logs(
         }
     }
     logs.sort_by_key(|log| log.start_tx_id);
-    // `Journal.getEditLogManifest`: the first in-progress log is removed and
-    // appended with `endTxId = highestWrittenTxId`. A second in-progress file
-    // then overlaps that range, and `checkState` throws IllegalStateException.
+    // `JournalSet.getEditLogManifest` keeps a logger that still has a usable
+    // chain. `RemoteEditLogManifest.checkState` then accepts that chain.
+    // A stale `edits_inprogress` whose start sits inside a finalized segment,
+    // or at or before committed-txid while a later segment exists, is not part
+    // of the chain. The open segment that starts after that range stays.
+    // Leaving the stale file in and rewriting it to `highestWrittenTxId`
+    // makes `checkState` throw and drops the whole logger.
     if in_progress_ok {
+        let committed = committed.filter(|txid| *txid > 0 && *txid <= i64::MAX as u64);
+        let starts: Vec<u64> = logs.iter().map(|log| log.start_tx_id).collect();
+        let keep: Vec<bool> = logs
+            .iter()
+            .map(|log| keep_log(log, &logs, committed, &starts))
+            .collect();
+        let mut index = 0;
+        logs.retain(|_| {
+            let kept = keep[index];
+            index += 1;
+            kept
+        });
+        // `Journal.getEditLogManifest` (`Journal.java` 725-737): the first
+        // remaining in-progress log is removed and appended with
+        // `endTxId = highestWrittenTxId`.
         if let Some(index) = logs.iter().position(|log| log.is_in_progress == Some(true)) {
             let start = logs[index].start_tx_id;
-            // `Journal.getEditLogManifest` (`Journal.java` 734-736) uses
-            // `highestWrittenTxId`, not the maximum end in this listing.
             logs.remove(index);
             logs.push(RemoteEditLogProto {
                 start_tx_id: start,
@@ -1252,6 +1327,33 @@ fn list_logs(
     }
     check_manifest(&logs)?;
     Ok(logs)
+}
+
+/// Whether this log belongs in the manifest `JournalSet` would hand to
+/// `RemoteEditLogManifest`.
+fn keep_log(
+    log: &RemoteEditLogProto,
+    logs: &[RemoteEditLogProto],
+    committed: Option<u64>,
+    starts: &[u64],
+) -> bool {
+    if log.is_in_progress != Some(true) {
+        return true;
+    }
+    let inside_finalized = logs.iter().any(|other| {
+        other.is_in_progress != Some(true)
+            && log.start_tx_id >= other.start_tx_id
+            && log.start_tx_id <= other.end_tx_id
+    });
+    if inside_finalized {
+        return false;
+    }
+    if let Some(committed) = committed {
+        if log.start_tx_id <= committed && starts.iter().any(|start| *start > log.start_tx_id) {
+            return false;
+        }
+    }
+    true
 }
 
 /// `RemoteEditLogManifest.checkState`. Logs do not need to be contiguous.
@@ -2097,6 +2199,124 @@ mod tests {
             panic!("expected an overlap, got {err:?}");
         };
         assert!(message.contains("overlaps"), "{message}");
+        let _ = fs::remove_dir_all(&edits);
+    }
+
+    /// chip006's shape, with small txids: a stale `edits_inprogress` at 5
+    /// overlaps committed txid 10, and the open segment starts at 11.
+    /// The live disks are 34348 / 34546 / 34547. `JournalSet` keeps the
+    /// logger; `RemoteEditLogManifest.checkState` accepts the chain that
+    /// omits the stale file.
+    #[test]
+    fn a_stale_in_progress_overlapping_committed_txid_stays_in_the_manifest() {
+        let edits = scratch("stale-overlap");
+        let node = Node::new(
+            edits.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        node.format_journal(&qj::FormatRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            name_service_id: None,
+            force: None,
+        })
+        .unwrap();
+        node.new_epoch(&qj::NewEpochRequestProto {
+            jid: jid.clone(),
+            ns_info: ns_info(),
+            epoch: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let info = qj::RequestInfoProto {
+            journal_id: jid.clone(),
+            epoch: 1,
+            ipc_serial_number: 1,
+            committed_tx_id: None,
+            name_service_id: None,
+        };
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: info.clone(),
+            txid: 1,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        let mut records = Vec::new();
+        for txid in 1..=10 {
+            records.extend(encode_marker(SegmentMarker::Start, txid));
+        }
+        let mut append = info.clone();
+        append.ipc_serial_number = 2;
+        append.committed_tx_id = Some(10);
+        node.journal(&qj::JournalRequestProto {
+            req_info: append,
+            first_txn_id: 1,
+            num_txns: 10,
+            records,
+            segment_txn_id: 1,
+            name_service_id: None,
+        })
+        .unwrap();
+        let mut finalize = info.clone();
+        finalize.ipc_serial_number = 3;
+        finalize.committed_tx_id = Some(10);
+        node.finalize_segment(&qj::FinalizeLogSegmentRequestProto {
+            req_info: finalize,
+            start_tx_id: 1,
+            end_tx_id: 10,
+        })
+        .unwrap();
+        let mut next = info.clone();
+        next.ipc_serial_number = 4;
+        next.committed_tx_id = Some(10);
+        node.start_segment(&qj::StartLogSegmentRequestProto {
+            req_info: next.clone(),
+            txid: 11,
+            layout_version: Some(-67),
+        })
+        .unwrap();
+        let mut written = next;
+        written.ipc_serial_number = 5;
+        node.journal(&qj::JournalRequestProto {
+            req_info: written,
+            first_txn_id: 11,
+            num_txns: 1,
+            records: encode_marker(SegmentMarker::Start, 11),
+            segment_txn_id: 11,
+            name_service_id: None,
+        })
+        .unwrap();
+        let current = edits.join("ns1").join("current");
+        let mut stale = header_bytes(LAYOUT_VERSION);
+        stale.extend(encode_marker(SegmentMarker::Start, 5));
+        fs::write(current.join(segment::in_progress_name(5)), &stale).unwrap();
+
+        let response = node
+            .manifest(&qj::GetEditLogManifestRequestProto {
+                jid: jid.clone(),
+                since_tx_id: 1,
+                in_progress_ok: Some(true),
+                name_service_id: None,
+            })
+            .unwrap();
+        let manifest = qj::GetEditLogManifestResponseProto::decode(response.as_slice())
+            .unwrap()
+            .manifest;
+        let listed = manifest
+            .logs
+            .iter()
+            .map(|log| (log.start_tx_id, log.end_tx_id, log.is_in_progress))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            vec![(1, 10, Some(false)), (11, 11, Some(true))],
+            "stale in-progress at 5 must not drop the logger"
+        );
+        assert_eq!(manifest.committed_txn_id, Some(10));
         let _ = fs::remove_dir_all(&edits);
     }
 

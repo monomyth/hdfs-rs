@@ -504,6 +504,85 @@ fn purge_paxos(dir: &JournalDir<'_>, segment_txid: u64) -> Result<(), HdfsError>
     Ok(())
 }
 
+/// The segment `choose_recovery` told the writer to synchronize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChosenSegment {
+    pub start: u64,
+    pub end: u64,
+    pub in_progress: bool,
+}
+
+/// One `prepareRecovery` answer, in the shape `QuorumJournalManager` compares.
+///
+/// `start` and `end` are both set when the logger had a segment. A missing
+/// segment is `None` for both. `committed_txid` is `0` when the logger has
+/// not stored one (`INVALID_TXID` is not a commit).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveryOffer {
+    pub start: Option<u64>,
+    pub end: Option<u64>,
+    pub in_progress: bool,
+    pub accepted_epoch: u64,
+    pub last_writer_epoch: u64,
+    pub committed_txid: u64,
+}
+
+/// Pick the segment `QuorumJournalManager.recoverUnclosedSegment` would sync.
+///
+/// A finalized copy beats an in-progress copy. Two in-progress copies are
+/// ordered by `max(acceptedEpoch, lastWriterEpoch)`, then by the longer tail.
+/// `Ok(None)` means no responder had a segment. A committed txid past the
+/// chosen end is an error, as in `recoverUnclosedSegment`.
+pub fn choose_recovery(
+    offers: &[RecoveryOffer],
+) -> Result<Option<(usize, ChosenSegment)>, HdfsError> {
+    let prepared = offers
+        .iter()
+        .map(|offer| Prepared {
+            segment: match (offer.start, offer.end) {
+                (Some(start), Some(end)) => Some(SegmentState {
+                    start,
+                    end,
+                    in_progress: offer.in_progress,
+                }),
+                _ => None,
+            },
+            accepted_epoch: offer.accepted_epoch,
+            last_writer_epoch: offer.last_writer_epoch,
+            committed_txid: offer.committed_txid,
+        })
+        .collect::<Vec<_>>();
+    // `Collections.max` with `SegmentRecoveryComparator`: replace the
+    // candidate only when the new reply is strictly greater. A tie keeps the
+    // earlier logger. The index is that winning logger, which is who
+    // `recoverUnclosedSegment` downloads from.
+    let mut winner: Option<usize> = None;
+    for (index, response) in prepared.iter().enumerate() {
+        winner = Some(match winner {
+            None => index,
+            Some(current) => match compare_prepared(response, &prepared[current])? {
+                Ordering::Greater => index,
+                Ordering::Less | Ordering::Equal => current,
+            },
+        });
+    }
+    let Some(index) = winner else {
+        return Ok(None);
+    };
+    let Some(segment) = prepared[index].segment else {
+        return Ok(None);
+    };
+    committed_fits(&prepared, segment.end)?;
+    Ok(Some((
+        index,
+        ChosenSegment {
+            start: segment.start,
+            end: segment.end,
+            in_progress: segment.in_progress,
+        },
+    )))
+}
+
 /// `Ok(None)` means no responder had a non-empty segment. Hadoop allows that
 /// when the only copy disappeared between `newEpoch` and `prepareRecovery`.
 pub(crate) fn choose(responses: &[Prepared]) -> Result<Option<SegmentState>, HdfsError> {

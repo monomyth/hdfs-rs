@@ -33,10 +33,16 @@ use hdfs_proto::HdfsError;
 pub use epoch::Epoch;
 pub use journal::{Journal, JournalState};
 pub use quorum::Quorum;
+pub use recover::{choose_recovery, ChosenSegment, RecoveryOffer};
 pub use segment::{
     encode_edit, encode_marker, SegmentMarker, LAYOUT_VERSION, OP_END_LOG_SEGMENT,
     OP_START_LOG_SEGMENT,
 };
+
+/// How many edit ops `records` contains. `journal` sends this as `numTxns`.
+pub fn count_edits(records: &[u8]) -> Result<usize, HdfsError> {
+    Ok(segment::parse_ops(records)?.len())
+}
 pub use storage::JournalFormat;
 pub use tail::{inspect_journal, EditCursor, EditFrame, FrameMeta, JournalTail};
 
@@ -61,4 +67,24 @@ pub fn run_with(
     extra: &BTreeMap<String, String>,
 ) -> Result<(), HdfsError> {
     service::run(settings, extra)
+}
+
+/// Bind one JournalNode on `127.0.0.1` and return `(rpc, http)`.
+///
+/// The listeners use port 0. This is the stand-in a NameNode writer test uses
+/// instead of a cluster JournalNode. The accept loops run until the process
+/// exits.
+pub fn serve_loopback(
+    edits_dir: &std::path::Path,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    service::serve_loopback(edits_dir)
+}
+
+/// [`serve_loopback`] with `fromURL` advertising `advertised_host` instead of
+/// the loopback address the socket is bound to.
+pub fn serve_loopback_advertised(
+    edits_dir: &std::path::Path,
+    advertised_host: &str,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    service::serve_loopback_advertised(edits_dir, advertised_host)
 }
