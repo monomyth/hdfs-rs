@@ -29,6 +29,7 @@ CLASSES = (
     "EditLogFileOutputStream.java",
     "JournalNode.java",
     "JournalNodeRpcServer.java",
+    "JournalFaultInjector.java",
 )
 
 METHOD_RE = re.compile(

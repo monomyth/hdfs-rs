@@ -900,6 +900,9 @@ public final class Differential {
         Path live = current.resolve(name);
         if (Files.exists(staged)) {
             failures.add("staged epoch file still present " + staged);
+            System.out.println("staged epoch file still present " + staged.getFileName());
+        } else {
+            System.out.println("staged epoch file absent " + staged.getFileName());
         }
         long got = Files.exists(live) ? Files.size(live) : -1L;
         if (got < 100L * 1024L * 1024L) {

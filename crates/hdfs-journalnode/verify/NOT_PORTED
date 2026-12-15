@@ -1,5 +1,7 @@
 # Java methods with no Rust body. One row: Class.method<TAB>reason.
 
+JournalFaultInjector.get	static accessor; the daemon reads HDFS_RS_JN_FAILPOINT instead of a process-local injector
+
 EditLogFileOutputStream.getFile	Java assertion or toString helper with no disk effect
 EditLogFileOutputStream.getFileChannelForTesting	test-only setter
 EditLogFileOutputStream.isOpen	Java assertion or toString helper with no disk effect

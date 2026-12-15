@@ -112,6 +112,7 @@ for n in 1 2 3; do
 done
 echo "PASS differential"
 STORE="/cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate"
-mkdir -p "$STORE"
-cp "$ROOT/differential.log" "$STORE/differential.log"
-cp "$ROOT/seeds.log" "$STORE/seeds.log" 2>/dev/null || true
+if mkdir -p "$STORE" 2>/dev/null; then
+  cp "$ROOT/differential.log" "$STORE/differential.log" || true
+  cp "$ROOT/seeds.log" "$STORE/seeds.log" 2>/dev/null || true
+fi

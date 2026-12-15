@@ -760,6 +760,7 @@ impl Node {
                     // `JournalFaultInjector.beforePersistPaxosData` (`Journal.java` 975).
                     #[cfg(test)]
                     recovery_fault("before-persist-paxos")?;
+                    daemon_failpoint("before-persist-paxos")?;
                     let epoch = request.req_info.epoch;
                     let state = *state;
                     live.journal
@@ -772,6 +773,7 @@ impl Node {
                     // `JournalFaultInjector.beforePersistPaxosData` (`Journal.java` 975).
                     #[cfg(test)]
                     recovery_fault("before-persist-paxos")?;
+                    daemon_failpoint("before-persist-paxos")?;
                     let epoch = request.req_info.epoch;
                     let state = *state;
                     live.journal
@@ -1435,6 +1437,7 @@ fn commit_recovered_segment(
     // place and `prepareRecovery` rolls the staged file forward.
     #[cfg(test)]
     recovery_fault("after-persist-paxos")?;
+    daemon_failpoint("after-persist-paxos")?;
     // `Journal.acceptRecovery` (`Journal.java` 979-982) then
     // `FileUtil.replaceFile` (`FileUtil.java` 1567-1586).
     complete_half_done(
@@ -1546,6 +1549,28 @@ fn recovery_fault(point: &'static str) -> Result<(), RpcError> {
 #[cfg(test)]
 fn arm_recovery_fault(point: Option<&'static str>) {
     RECOVERY_FAULT.with(|flag| flag.set(point));
+}
+
+// java: JournalFaultInjector.beforePersistPaxosData
+// java: JournalFaultInjector.afterPersistPaxosData
+// `Journal.java` 975 is after `syncLog` and before `persistPaxosData`.
+// Inert unless `HDFS_RS_JN_FAILPOINT` names the point or a file whose
+// contents are that point. The test shim writes the file when the
+// Java injector mock is stubbed to throw.
+fn daemon_failpoint(point: &str) -> Result<(), RpcError> {
+    let Some(flag) = std::env::var_os("HDFS_RS_JN_FAILPOINT") else {
+        return Ok(());
+    };
+    let raw = flag.to_string_lossy();
+    let armed = if raw.contains('/') {
+        fs::read_to_string(raw.as_ref()).unwrap_or_default()
+    } else {
+        raw.into_owned()
+    };
+    if armed.lines().any(|line| line.trim() == point) {
+        return Err(RpcError::Io("Injected".into()));
+    }
+    Ok(())
 }
 
 fn sync_paxos_dir(dir: &JournalDir<'_>) -> Result<(), RpcError> {

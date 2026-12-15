@@ -509,8 +509,11 @@ def main() -> int:
                         report.flush()
     text = report_path.read_text()
     print(text)
-    STORE.mkdir(parents=True, exist_ok=True)
-    shutil.copy(report_path, STORE / "crash-images.txt")
+    try:
+        STORE.mkdir(parents=True, exist_ok=True)
+        shutil.copy(report_path, STORE / "crash-images.txt")
+    except OSError:
+        pass
     if "FAIL " in text:
         return 1
     return 0

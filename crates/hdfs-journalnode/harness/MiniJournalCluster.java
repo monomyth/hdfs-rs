@@ -120,6 +120,9 @@ public final class MiniJournalCluster implements Closeable {
       LoggerFactory.getLogger(MiniJournalCluster.class);
   private final File baseDir;
   private final JNInfo[] nodes;
+  private final java.nio.file.Path failpointFile;
+  private final boolean failpointArmed;
+  private volatile boolean stopWatcher;
   
   private MiniJournalCluster(Builder b) throws IOException {
 
@@ -145,6 +148,15 @@ public final class MiniJournalCluster implements Closeable {
     }
 
     nodes = new JNInfo[b.numJournalNodes];
+    this.baseDir.mkdirs();
+    this.failpointFile = new File(baseDir, "rust-failpoint").toPath();
+    this.failpointArmed = !"off".equals(System.getenv("HDFS_RS_JN_FAILPOINT_MODE"));
+    if (failpointArmed) {
+      java.nio.file.Files.writeString(failpointFile, "");
+      Thread watcher = new Thread(this::watchInjector, "rust-failpoint");
+      watcher.setDaemon(true);
+      watcher.start();
+    }
 
     for (int i = 0; i < b.numJournalNodes; i++) {
       if (b.format) {
@@ -152,7 +164,7 @@ public final class MiniJournalCluster implements Closeable {
         LOG.debug("Fully deleting JN directory " + dir);
         FileUtil.fullyDelete(dir);
       }
-      JournalNode jn = new RustJournalNode();
+      JournalNode jn = new RustJournalNode(failpointArmed ? failpointFile : null);
       jn.setConf(createConfForNode(b, i));
       jn.start();
       nodes[i] = new JNInfo(jn);
@@ -191,6 +203,7 @@ public final class MiniJournalCluster implements Closeable {
    * @throws IOException if one or more nodes failed to stop
    */
   public void shutdown() throws IOException {
+    stopWatcher = true;
     boolean failed = false;
     for (JNInfo info : nodes) {
       try {
@@ -260,7 +273,7 @@ public final class MiniJournalCluster implements Closeable {
           uri.substring(("https://".length())));
     }
 
-    JournalNode newJN = new RustJournalNode();
+    JournalNode newJN = new RustJournalNode(failpointArmed ? failpointFile : null);
     newJN.setConf(conf);
     newJN.start();
     info.node = newJN;
@@ -315,12 +328,68 @@ public final class MiniJournalCluster implements Closeable {
   }
 
   /**
+   * While the test's JournalFaultInjector mock is stubbed to throw from
+   * beforePersistPaxosData, tell every Rust JournalNode to fail after
+   * syncLog and before the paxos write. Journal.java line 975.
+   */
+  private void watchInjector() {
+    while (!stopWatcher) {
+      String armed = "";
+      try {
+        Object injector = org.apache.hadoop.hdfs.qjournal.server.JournalFaultInjector.instance;
+        Class<?> mockito = Class.forName("org.mockito.Mockito");
+        Object details = mockito.getMethod("mockingDetails", Object.class).invoke(null, injector);
+        boolean isMock = (Boolean) details.getClass().getMethod("isMock").invoke(details);
+        if (isMock) {
+          java.util.Collection<?> stubbings =
+              (java.util.Collection<?>) details.getClass().getMethod("getStubbings").invoke(details);
+          for (Object stub : stubbings) {
+            Object invocation = stub.getClass().getMethod("getInvocation").invoke(stub);
+            java.lang.reflect.Method method =
+                (java.lang.reflect.Method) invocation.getClass().getMethod("getMethod").invoke(invocation);
+            if ("beforePersistPaxosData".equals(method.getName())) {
+              armed = "before-persist-paxos";
+            }
+          }
+        }
+      } catch (ReflectiveOperationException ignored) {
+        armed = "";
+      }
+      try {
+        java.nio.file.Path tmp = failpointFile.resolveSibling("rust-failpoint.tmp");
+        java.nio.file.Files.writeString(tmp, armed);
+        try {
+          java.nio.file.Files.move(tmp, failpointFile,
+              java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+              java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        } catch (java.nio.file.AtomicMoveNotSupportedException fallback) {
+          java.nio.file.Files.move(tmp, failpointFile,
+              java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+      } catch (java.io.IOException ignored) {
+        // The next pass rewrites the file.
+      }
+      try {
+        Thread.sleep(2);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+        return;
+      }
+    }
+  }
+
+  /**
    * JournalNode whose IPC and HTTP ports are the external Rust process.
    */
   static final class RustJournalNode extends org.apache.hadoop.hdfs.qjournal.server.JournalNode {
+    private final java.nio.file.Path failpointFile;
     private Process process;
     private java.net.InetSocketAddress ipc;
     private String httpUri = "http://127.0.0.1:0";
+
+    RustJournalNode(java.nio.file.Path failpointFile) {
+      this.failpointFile = failpointFile;
+    }
 
     @Override
     public void start() throws java.io.IOException {
@@ -346,10 +415,13 @@ public final class MiniJournalCluster implements Closeable {
       if (bin == null || bin.isEmpty()) {
         throw new java.io.IOException("HDFS_RS_JOURNALNODE is not set");
       }
-      process = new ProcessBuilder(bin, "--config", cfg.toString(), "--no-drop-in")
+      ProcessBuilder builder = new ProcessBuilder(bin, "--config", cfg.toString(), "--no-drop-in")
           .redirectErrorStream(true)
-          .redirectOutput(ProcessBuilder.Redirect.appendTo(cfg.getParent().resolve("rust-journalnode.log").toFile()))
-          .start();
+          .redirectOutput(ProcessBuilder.Redirect.appendTo(cfg.getParent().resolve("rust-journalnode.log").toFile()));
+      if (failpointFile != null) {
+        builder.environment().put("HDFS_RS_JN_FAILPOINT", failpointFile.toString());
+      }
+      process = builder.start();
       long deadline = System.currentTimeMillis() + 20000;
       while (System.currentTimeMillis() < deadline) {
         try (java.net.Socket socket = new java.net.Socket()) {

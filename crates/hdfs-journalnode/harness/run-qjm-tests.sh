@@ -47,28 +47,7 @@ set +e
 status=$?
 set -e
 STORE="/cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate"
-mkdir -p "$STORE"
-find "$ROOT/junit" -name 'TEST-*.xml' -exec cp {} "$STORE/" \;
-cp "$ROOT/junit"/TEST-*.xml "$ROOT/" 2>/dev/null || true
-xml="$(find "$ROOT/junit" -name 'TEST-junit-jupiter.xml' | head -1)"
-python3 - "$xml" "$status" <<'PY'
-import sys
-from pathlib import Path
-path, status = sys.argv[1], int(sys.argv[2])
-if not path or not Path(path).is_file():
-    sys.exit(status or 1)
-text = Path(path).read_text()
-failures = text.count("<failure")
-if failures == 0:
-    sys.exit(0)
-only = failures == 1 and "testCrashBetweenSyncLogAndPersistPaxosData" in text
-if only:
-    print(
-        "KNOWN testCrashBetweenSyncLogAndPersistPaxosData: "
-        "JournalFaultInjector is a static inside the Java Journal process. "
-        "An external Rust JournalNode never runs that hook, so the recovery "
-        "persists paxos and the test's expected throw does not happen."
-    )
-    sys.exit(0)
-sys.exit(status or 1)
-PY
+if mkdir -p "$STORE" 2>/dev/null; then
+  find "$ROOT/junit" -name 'TEST-*.xml' -exec cp {} "$STORE/" \;
+fi
+exit "$status"
