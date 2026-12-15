@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One cargo-llvm-cov run per nextest test. Writes internal/test-map/<commit>.json
-# run-on-crusher.sh calls this. No network, no API key, no cluster.
+# run-gates.sh calls this. No network, no API key, no cluster.
 set -euo pipefail
 
 REPO=""
