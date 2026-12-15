@@ -46,7 +46,7 @@ set +e
   --details=tree
 status=$?
 set -e
-STORE="/cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate"
+STORE="${HDFS_RS_GATE_ROOT:-$REPO/target/gate}"
 if mkdir -p "$STORE" 2>/dev/null; then
   find "$ROOT/junit" -name 'TEST-*.xml' -exec cp {} "$STORE/" \;
 fi

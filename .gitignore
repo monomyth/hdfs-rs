@@ -4,3 +4,4 @@ crates/hdfs-journalnode/harness/out/
 .DS_Store
 __pycache__/
 internal/test-map/
+verify/local/

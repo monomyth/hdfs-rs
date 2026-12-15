@@ -25,8 +25,14 @@ HERE = REPO / "crates" / "hdfs-journalnode" / "harness"
 VERIFY = Path(__file__).resolve().parent
 JAVA_HOME = os.environ.get("JAVA_HOME", "/usr/lib/jvm/java-21-openjdk-amd64")
 HADOOP_HOME = os.environ.get("HADOOP_HOME", "/tmp/hadoop-dist/hadoop-3.5.0")
-STORE = Path("/cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate")
 KILL_AT = {2, 5, 8}
+
+
+def gate_log_dir() -> Path:
+    override = os.environ.get("HDFS_RS_GATE_ROOT", "").strip()
+    if override:
+        return Path(override)
+    return REPO / "target" / "gate"
 
 
 def port_open(port: int) -> bool:
@@ -544,8 +550,9 @@ def main() -> int:
     text = report_path.read_text()
     print(text, end="" if text.endswith("\n") else "\n")
     try:
-        STORE.mkdir(parents=True, exist_ok=True)
-        shutil.copy(report_path, STORE / "crash-images.txt")
+        log_dir = gate_log_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(report_path, log_dir / "crash-images.txt")
     except OSError:
         pass
     checker = REPO / "verify" / "gate-check.py"

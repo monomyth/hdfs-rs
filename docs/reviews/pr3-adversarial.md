@@ -1,6 +1,6 @@
 # PR 3 adversarial review: adopt a Java DataNode directory in place
 
-- Author: agent `bc-945c359e` (a different model family from the reviewer)
+- Author: a different model family from the reviewer
 - Reviewer model: **Claude Opus 5.5**
 - PR: https://cursor.com/codebase/monomyth/hdfs-rs/pull/3, branch `cursor/java-storage-adoption-12ce`, reviewed at `6e5727b`
 - Scope: code and docs in the PR. No product code was changed. The live cluster was not contacted.

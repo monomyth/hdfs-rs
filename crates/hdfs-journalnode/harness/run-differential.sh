@@ -117,7 +117,7 @@ epoch="$(grep -c 'staged epoch file absent' "$ROOT/differential.log" || true)"
 echo "differential checks=$checks bytes=$bytes epoch_absent=$epoch"
 python3 "$REPO/verify/gate-check.py" differential --checks "$checks" --bytes "$bytes" --epoch-absent "$epoch"
 echo "PASS differential"
-STORE="/cursor/stores/bc-cdf69eeb-aeac-5caa-9a9c-2f92548355d8/internal/pr16-gate"
+STORE="${HDFS_RS_GATE_ROOT:-$REPO/target/gate}"
 if mkdir -p "$STORE" 2>/dev/null; then
   cp "$ROOT/differential.log" "$STORE/differential.log" || true
   cp "$ROOT/seeds.log" "$STORE/seeds.log" 2>/dev/null || true

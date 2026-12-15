@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Plant one failing count per gate and require a nonzero exit.
-# Nothing here is committed. run-on-crusher.sh --all runs this.
+# Nothing here is committed. run-gates.sh --all runs this.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHECK="$ROOT/verify/gate-check.py"
