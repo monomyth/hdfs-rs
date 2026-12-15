@@ -3,9 +3,10 @@
 # gates verify/affected.sh selects. No secrets. Before any gate, the
 # container rejects every address in HDFS_RS_BLOCKED_HOSTS or
 # verify/local/blocked-hosts. If neither is set, the script refuses to
-# run unless --no-guard is passed.
+# run. An empty blocked-hosts file means no addresses, and the script
+# warns and continues.
 #
-#   verify/run-gates.sh [--all] [--no-guard] <commit>
+#   verify/run-gates.sh [--all] <commit>
 #   verify/run-gates.sh --build-map [--all] <commit>
 #   verify/run-gates.sh --build-map --local --repo <checkout>
 #
@@ -17,7 +18,6 @@ ALL=0
 BUILD_MAP=0
 LOCAL=0
 INSIDE=0
-NO_GUARD=0
 REPO=""
 COMMIT=""
 while [[ $# -gt 0 ]]; do
@@ -38,10 +38,6 @@ while [[ $# -gt 0 ]]; do
       INSIDE=1
       shift
       ;;
-    --no-guard)
-      NO_GUARD=1
-      shift
-      ;;
     --repo)
       REPO="$2"
       shift 2
@@ -49,6 +45,10 @@ while [[ $# -gt 0 ]]; do
     -h | --help)
       sed -n '2,14p' "$0" >&2
       exit 0
+      ;;
+    --*)
+      echo "run-gates: unknown option $1" >&2
+      exit 2
       ;;
     *)
       COMMIT="$1"
@@ -61,22 +61,13 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 unset TYPESAFE_API_KEY AI_GATEWAY_API_KEY || true
 
-if [[ "$LOCAL" == "1" && "$BUILD_MAP" == "1" ]]; then
-  REPO="${REPO:-$SCRIPT_REPO}"
-  exec "$SCRIPT_DIR/build-test-map.sh" --repo "$REPO"
-fi
-
-if [[ -z "$COMMIT" ]]; then
-  echo "run-gates: commit required" >&2
-  exit 2
-fi
-
 # Addresses from the environment and from an untracked local file.
-# The file is gitignored. Neither source is printed.
+# The file is gitignored. Addresses are not printed.
 load_blocked_hosts() {
   local file="$1"
   local raw item
   BLOCKED_HOSTS=()
+  BLOCKED_FILE_PRESENT=0
   if [[ -n "${HDFS_RS_BLOCKED_HOSTS:-}" ]]; then
     raw="${HDFS_RS_BLOCKED_HOSTS//,/ }"
     # shellcheck disable=SC2086
@@ -85,6 +76,7 @@ load_blocked_hosts() {
     done
   fi
   if [[ -n "$file" && -f "$file" ]]; then
+    BLOCKED_FILE_PRESENT=1
     while IFS= read -r raw || [[ -n "$raw" ]]; do
       raw="${raw%%#*}"
       raw="${raw#"${raw%%[![:space:]]*}"}"
@@ -95,27 +87,31 @@ load_blocked_hosts() {
   fi
 }
 
-refuse_without_guard() {
+warn_empty_block_list() {
+  echo "run-gates: WARNING" >&2
+  echo "run-gates: WARNING: blocked-hosts is empty. No addresses will be rejected." >&2
+  echo "run-gates: WARNING" >&2
+}
+
+require_block_list() {
   local file="$1"
-  if [[ "$NO_GUARD" == "1" ]]; then
+  load_blocked_hosts "$file"
+  if [[ ${#BLOCKED_HOSTS[@]} -gt 0 ]]; then
     return 0
   fi
-  load_blocked_hosts "$file"
-  if [[ ${#BLOCKED_HOSTS[@]} -eq 0 ]]; then
-    echo "run-gates: refusing to run. Set HDFS_RS_BLOCKED_HOSTS or ${file}, or pass --no-guard." >&2
-    exit 1
+  if [[ "$BLOCKED_FILE_PRESENT" == "1" ]]; then
+    warn_empty_block_list
+    return 0
   fi
+  echo "run-gates: refusing to run. Set HDFS_RS_BLOCKED_HOSTS or create ${file}." >&2
+  exit 1
 }
 
 reject_cluster() {
   local addr file="${1:-}"
-  if [[ "$NO_GUARD" == "1" ]]; then
-    return 0
-  fi
-  load_blocked_hosts "$file"
+  require_block_list "$file"
   if [[ ${#BLOCKED_HOSTS[@]} -eq 0 ]]; then
-    echo "run-gates: refusing to run. Set HDFS_RS_BLOCKED_HOSTS or ${file}, or pass --no-guard." >&2
-    exit 1
+    return 0
   fi
   if ! command -v iptables >/dev/null 2>&1; then
     echo "run-gates: iptables is missing; refusing to run gates" >&2
@@ -125,6 +121,18 @@ reject_cluster() {
     iptables -I OUTPUT -d "$addr" -j REJECT
   done
 }
+
+require_block_list "$SCRIPT_REPO/verify/local/blocked-hosts"
+
+if [[ "$LOCAL" == "1" && "$BUILD_MAP" == "1" ]]; then
+  REPO="${REPO:-$SCRIPT_REPO}"
+  exec "$SCRIPT_DIR/build-test-map.sh" --repo "$REPO"
+fi
+
+if [[ -z "$COMMIT" ]]; then
+  echo "run-gates: commit required" >&2
+  exit 2
+fi
 
 summary_line() {
   printf '%s\n' "$1"
@@ -413,13 +421,12 @@ if clean and parts.username:
 PY
 }
 
-refuse_without_guard "$SCRIPT_REPO/verify/local/blocked-hosts"
-if [[ "$NO_GUARD" != "1" ]]; then
+if [[ ${#BLOCKED_HOSTS[@]} -gt 0 ]]; then
   joined="$(IFS=,; echo "${BLOCKED_HOSTS[*]}")"
   export HDFS_RS_BLOCKED_HOSTS="$joined"
 fi
 
-GATE_ROOT="${HDFS_RS_GATE_ROOT:-$HOME/hdfs-rs-gate}"
+GATE_ROOT="${HDFS_RS_CHECKOUT_ROOT:-$HOME/hdfs-rs-gate}"
 DEST="$GATE_ROOT/$COMMIT"
 mkdir -p "$GATE_ROOT"
 if ! git -C "$SCRIPT_REPO" cat-file -e "${COMMIT}^{commit}" 2>/dev/null; then
@@ -437,6 +444,10 @@ fi
 git -C "$DEST" checkout --force "$COMMIT"
 git -C "$DEST" clean -fdx -e target -e internal/test-map
 strip_origin "$DEST"
+if [[ -f "$SCRIPT_REPO/verify/local/blocked-hosts" ]]; then
+  mkdir -p "$DEST/verify/local"
+  cp "$SCRIPT_REPO/verify/local/blocked-hosts" "$DEST/verify/local/blocked-hosts"
+fi
 
 IMAGE="${HDFS_RS_GATE_IMAGE:-hdfs-rs-gate:17}"
 CTX="$(mktemp -d)"
@@ -476,7 +487,6 @@ M2_CACHE="${HDFS_RS_M2:-hdfs-rs-m2}"
 extra=""
 [[ "$ALL" == "1" ]] && extra+=" --all"
 [[ "$BUILD_MAP" == "1" ]] && extra+=" --build-map"
-[[ "$NO_GUARD" == "1" ]] && extra+=" --no-guard"
 guard_env=()
 if [[ -n "${HDFS_RS_BLOCKED_HOSTS:-}" ]]; then
   guard_env+=(-e "HDFS_RS_BLOCKED_HOSTS=${HDFS_RS_BLOCKED_HOSTS}")

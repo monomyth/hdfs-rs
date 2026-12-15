@@ -44,7 +44,9 @@ A passing gate prints its count and fails when the count is zero or below the fl
 
 ## How to run
 
-Put the addresses that must be unreachable in `verify/local/blocked-hosts` (one per line, not committed) or in `HDFS_RS_BLOCKED_HOSTS` (comma or space separated). The script refuses to start when both are unset. `--no-guard` skips that check; it is never the default.
+Put the addresses that must be unreachable in `verify/local/blocked-hosts` (one per line, not committed) or in `HDFS_RS_BLOCKED_HOSTS` (comma or space separated). The script refuses to start when both are unset. An empty `verify/local/blocked-hosts` file is the way to run with no blocked addresses: the script prints a warning and does not reject any address.
+
+Gate logs are copied to `HDFS_RS_GATE_ROOT` when that variable is set, and otherwise to `target/gate` under the checkout.
 
 ```sh
 verify/run-gates.sh <commit>
