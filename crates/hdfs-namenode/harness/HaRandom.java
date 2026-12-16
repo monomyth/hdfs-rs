@@ -89,6 +89,7 @@ public final class HaRandom {
         waitPort(jnRpc);
         try {
             HdfsConfiguration conf = conf(name, jnRpc, nnRpc, nnHttp, root);
+            conf.set("dfs.permissions.superusergroup", supergroupMember()[1]);
             NameNode.format(conf);
             NameNode nn = new NameNode(conf);
             HaRandom walk = null;
@@ -322,7 +323,7 @@ public final class HaRandom {
         volumeShort();
         status();
         volumeRecover();
-        superuserDenied();
+        superuserCases();
         leaseClock(seed);
     }
 
@@ -336,10 +337,26 @@ public final class HaRandom {
         record("observer-write", path, code);
     }
 
-    private void superuserDenied() throws Exception {
+    private void superuserCases() throws Exception {
+        String owner = processUser();
+        String[] member = supergroupMember();
+        superuserCall(owner, "superuser-owner", owner);
+        superuserCall(member[0], "superuser-member", member[0]);
+        superuserCall("alice", "superuser-plain", "alice");
+        // No connection user: NameNode.getRemoteUser falls back to the process user.
+        String missing = "ok";
+        try {
+            nn.getRpcServer().monitorHealth();
+        } catch (Exception err) {
+            missing = codeOf(err);
+        }
+        record("superuser-missing", "missing", missing);
+    }
+
+    private void superuserCall(String user, String kind, String detail) throws Exception {
         String code = "ok";
         try {
-            UserGroupInformation.createRemoteUser("alice").doAs(
+            UserGroupInformation.createRemoteUser(user).doAs(
                 (PrivilegedExceptionAction<Void>) () -> {
                     nn.getRpcServer().monitorHealth();
                     return null;
@@ -348,7 +365,63 @@ public final class HaRandom {
             Throwable cause = err.getCause() == null ? err : err.getCause();
             code = codeOf(cause instanceof Exception ? (Exception) cause : err);
         }
-        record("superuser", "alice", code);
+        record(kind, detail, code);
+    }
+
+    private static String processUser() {
+        String env = System.getenv("HADOOP_USER_NAME");
+        if (env == null || env.isEmpty()) {
+            env = System.getProperty("HADOOP_USER_NAME");
+        }
+        if (env == null || env.isEmpty()) {
+            return System.getProperty("user.name");
+        }
+        return env;
+    }
+
+    private static List<String> unixGroups(String user) throws Exception {
+        String quoted = "'" + user.replace("'", "'\\''") + "'";
+        Process process = new ProcessBuilder("bash", "-c", "id -gn " + quoted + "; id -Gn " + quoted)
+            .redirectErrorStream(true)
+            .start();
+        String text = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        int status = process.waitFor();
+        if (status != 0 && text.trim().isEmpty()) {
+            return List.of();
+        }
+        java.util.LinkedHashSet<String> groups = new java.util.LinkedHashSet<>();
+        for (String token : text.split("\\s+")) {
+            if (!token.isEmpty()) {
+                groups.add(token);
+            }
+        }
+        return new ArrayList<>(groups);
+    }
+
+    /** Smallest passwd name other than the process user, and that user's primary group. */
+    private static String[] supergroupMember() throws Exception {
+        String owner = processUser();
+        Process process = new ProcessBuilder("getent", "passwd").start();
+        String text = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+        process.waitFor();
+        ArrayList<String> users = new ArrayList<>();
+        for (String line : text.split("\n")) {
+            int colon = line.indexOf(':');
+            if (colon > 0) {
+                users.add(line.substring(0, colon));
+            }
+        }
+        Collections.sort(users);
+        for (String user : users) {
+            if (user.equals(owner)) {
+                continue;
+            }
+            List<String> groups = unixGroups(user);
+            if (!groups.isEmpty()) {
+                return new String[] {user, groups.get(0)};
+            }
+        }
+        return new String[] {"nobody", "nogroup"};
     }
 
     private void leaseClock(int seed) throws Exception {

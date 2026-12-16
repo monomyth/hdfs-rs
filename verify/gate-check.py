@@ -31,7 +31,7 @@ NAMESPACE_FIELDS = 282
 DATANODE_LINES = 156
 RANDOM_STEPS = 4320
 CLIENT_LINES = 20
-HA_STEPS = 800
+HA_STEPS = 860
 HA_COVERAGE = {
     "checkpoint": 20,
     "fence": 20,
@@ -47,7 +47,10 @@ HA_COVERAGE = {
     "monitorHealth": 20,
     "safemode": 20,
     "safemode-active": 20,
-    "superuser": 20,
+    "superuser-member": 20,
+    "superuser-missing": 20,
+    "superuser-owner": 20,
+    "superuser-plain": 20,
     "tail": 20,
     "to-active": 20,
     "to-observer": 20,

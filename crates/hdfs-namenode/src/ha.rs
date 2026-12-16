@@ -124,14 +124,106 @@ fn new_service<C: FailoverController>(
     }
 }
 
-const NN_OWNER: &str = "hdfs";
+/// Default `dfs.permissions.superusergroup`.
 const SUPERGROUP: &str = "supergroup";
 
-/// `FSPermissionChecker` (`FSPermissionChecker.java` constructor): the caller
-/// is a superuser when the name matches the NameNode owner or a group is
-/// `dfs.permissions.superusergroup`.
+/// `FSPermissionChecker.java` 115. The short user equals the filesystem owner,
+/// or `UserGroupInformation.getGroupsSet` contains the supergroup.
 pub(crate) fn is_superuser(user: &str, groups: &[&str], owner: &str, supergroup: &str) -> bool {
     user == owner || groups.contains(&supergroup)
+}
+
+/// `UserGroupInformation` login when security is off (`UserGroupInformation.java` 204-215).
+/// `HADOOP_USER_NAME`, otherwise the OS account.
+pub(crate) fn process_user() -> String {
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    let output = std::process::Command::new("id").arg("-un").output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    std::env::var("USER").unwrap_or_else(|_| "nobody".into())
+}
+
+/// `Shell.getGroupsForUserCommand` then `ShellBasedUnixGroupsMapping.getUnixGroups`.
+/// A missing account yields an empty set.
+pub(crate) fn unix_groups(user: &str) -> Vec<String> {
+    let quoted = format!("'{}'", user.replace('\'', "'\\''"));
+    let script = format!("id -gn {quoted}; id -Gn {quoted}");
+    let Ok(output) = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() && text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut groups = Vec::new();
+    for token in text.split_whitespace() {
+        if !groups.iter().any(|group| group == token) {
+            groups.push(token.to_string());
+        }
+    }
+    groups
+}
+
+/// Smallest passwd name other than the process user, and that user's primary group.
+#[cfg(test)]
+pub(crate) fn supergroup_member() -> (String, String) {
+    let owner = process_user();
+    let mut users = passwd_users();
+    users.sort();
+    for user in users {
+        if user == owner {
+            continue;
+        }
+        let groups = unix_groups(&user);
+        if let Some(group) = groups.first() {
+            return (user, group.clone());
+        }
+    }
+    ("nobody".into(), "nogroup".into())
+}
+
+#[cfg(test)]
+fn passwd_users() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("getent").arg("passwd").output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split(':').next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `ok` or `AccessControlException`. A missing caller is
+/// `NameNode.getRemoteUser`: `Server.getRemoteUser()` null falls back to
+/// `UserGroupInformation.getCurrentUser`, the process user.
+pub(crate) fn superuser_code(caller: Option<&str>, supergroup: &str) -> &'static str {
+    let user = match caller {
+        Some(user) if !user.is_empty() => user.to_string(),
+        _ => process_user(),
+    };
+    let groups = unix_groups(&user);
+    let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+    if is_superuser(&user, &refs, &process_user(), supergroup) {
+        "ok"
+    } else {
+        "AccessControlException"
+    }
 }
 
 fn connection_user(frame: &[u8]) -> Option<String> {
@@ -142,14 +234,19 @@ fn connection_user(frame: &[u8]) -> Option<String> {
     context.user_info.and_then(|info| info.effective_user)
 }
 
-fn require_superuser(caller: Option<&str>) -> Result<(), HdfsError> {
-    let user = caller.unwrap_or(NN_OWNER);
-    if is_superuser(user, &[], NN_OWNER, SUPERGROUP) {
+fn require_superuser(caller: Option<&str>, operation: &str) -> Result<(), HdfsError> {
+    if superuser_code(caller, SUPERGROUP) == "ok" {
         return Ok(());
     }
+    let user = match caller {
+        Some(user) if !user.is_empty() => user.to_string(),
+        _ => process_user(),
+    };
     Err(HdfsError::Remote {
         class: "org.apache.hadoop.security.AccessControlException".into(),
-        message: format!("Access denied for user {user}. Superuser privilege is required"),
+        message: format!(
+            "Access denied for user {user}. Superuser privilege is required for operation {operation}"
+        ),
     })
 }
 
@@ -306,7 +403,7 @@ fn handle_frame<C: FailoverController + Clone>(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body =
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
-    if let Err(err) = require_superuser(caller.as_deref()) {
+    if let Err(err) = require_superuser(caller.as_deref(), &request.method_name) {
         let (class, message) = match err {
             HdfsError::Remote { class, message } => (Some(class), message),
             other => (None, other.to_string()),
@@ -847,13 +944,15 @@ mod tests {
 
     #[test]
     fn a_non_superuser_is_rejected_and_the_supergroup_is_not() {
-        assert!(is_superuser("hdfs", &[], "hdfs", "supergroup"));
-        assert!(is_superuser("alice", &["supergroup"], "hdfs", "supergroup"));
-        assert!(!is_superuser("alice", &["users"], "hdfs", "supergroup"));
-        let err = require_superuser(Some("alice")).unwrap_err();
+        let owner = process_user();
+        assert!(is_superuser(&owner, &[], &owner, "supergroup"));
+        assert!(is_superuser("alice", &["supergroup"], &owner, "supergroup"));
+        assert!(!is_superuser("alice", &["users"], &owner, "supergroup"));
+        let err = require_superuser(Some("alice"), "monitorHealth").unwrap_err();
         assert!(err.to_string().contains("AccessControlException"), "{err}");
-        require_superuser(None).unwrap();
-        require_superuser(Some("hdfs")).unwrap();
+        assert!(err.to_string().contains("operation monitorHealth"), "{err}");
+        require_superuser(None, "monitorHealth").unwrap();
+        require_superuser(Some(owner.as_str()), "monitorHealth").unwrap();
     }
 
     #[test]

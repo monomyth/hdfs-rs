@@ -573,13 +573,20 @@ fn cycles(
     sim.reserved = 0;
     cover(coverage, "volume-recover");
     push(sim, seed, step, "volume-recover", "du", "ok", lines);
-    let super_code = if crate::ha::is_superuser("alice", &[], "hdfs", "supergroup") {
-        "ok"
-    } else {
-        "AccessControlException"
-    };
-    cover(coverage, "superuser");
-    push(sim, seed, step, "superuser", "alice", super_code, lines);
+    let owner = crate::ha::process_user();
+    let (member, group) = crate::ha::supergroup_member();
+    let callers = [
+        ("superuser-owner", Some(owner.as_str())),
+        ("superuser-member", Some(member.as_str())),
+        ("superuser-plain", Some("alice")),
+        ("superuser-missing", None),
+    ];
+    for (kind, caller) in callers {
+        let code = crate::ha::superuser_code(caller, &group);
+        let detail = caller.unwrap_or("missing");
+        cover(coverage, kind);
+        push(sim, seed, step, kind, detail, code, lines);
+    }
     // Second NameNode lease clock (`FSNamesystem.java` 1464-1469): the
     // standby's copy is newer than the open, and becoming active renews it.
     cover(coverage, "lease-clock");
@@ -659,7 +666,7 @@ mod tests {
     #[test]
     fn ha_random_matches_java() {
         let (trace, steps, coverage) = ha_random_trace();
-        assert!(steps >= 800, "ha steps {steps}");
+        assert!(steps >= 860, "ha steps {steps}");
         for name in [
             "checkpoint",
             "fence",
@@ -675,7 +682,10 @@ mod tests {
             "monitorHealth",
             "safemode",
             "safemode-active",
-            "superuser",
+            "superuser-member",
+            "superuser-missing",
+            "superuser-owner",
+            "superuser-plain",
             "tail",
             "to-active",
             "to-observer",
