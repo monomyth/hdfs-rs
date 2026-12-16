@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import org.apache.hadoop.hdfs.HdfsConfiguration;
 import org.apache.hadoop.hdfs.protocol.Block;
 import org.apache.hadoop.hdfs.protocol.BlockListAsLongs;
@@ -397,19 +399,27 @@ public final class DnState {
     }
 
     /**
-     * Twenty seeds, 213 steps each. Same events on the Java NameNode and the
-     * Rust block manager. Heartbeat expiry stays at the default so the
-     * monitor does not remove a node during the loop.
+     * Twenty seeds. Clock advances fall before, inside, and past the safe-mode
+     * extension. Heartbeat expiry stays at the default so the monitor does
+     * not remove a node during the loop.
      */
     private static void randomWalk(Path root) throws Exception {
         int steps = 0;
+        Map<String, Integer> coverage = new TreeMap<>();
         for (int seed = 1; seed <= 20; seed++) {
-            steps += randomSeed(root, seed);
+            steps += randomSeed(root, seed, coverage);
+        }
+        for (Map.Entry<String, Integer> entry : coverage.entrySet()) {
+            System.out.println("coverage " + entry.getKey() + "=" + entry.getValue());
         }
         System.out.println("random steps=" + steps);
     }
 
-    private static int randomSeed(Path root, int seed) throws Exception {
+    private static void cover(Map<String, Integer> coverage, String name) {
+        coverage.merge(name, 1, Integer::sum);
+    }
+
+    private static int randomSeed(Path root, int seed, Map<String, Integer> coverage) throws Exception {
         Path dir = root.resolve("rand-" + seed);
         SeedBlocks.seedMany(dir);
         HdfsConfiguration conf = conf(dir, 18420 + seed, 20100 + seed);
@@ -433,37 +443,63 @@ public final class DnState {
             long[] rng = new long[] {seed & 0xffffffffL};
             for (int i = 0; i < 4; i++) {
                 event(nodes, "register dn-" + i);
+                cover(coverage, "register");
                 nodes.registerDatanode(regs[i]);
                 refresh(nodes, regs[i], pool);
                 steps += dumpRand(blocks, nodes, seed, steps);
             }
+            event(nodes, "advance-before 100");
+            cover(coverage, "advance-before");
+            Thread.sleep(100);
+            steps += dumpRand(blocks, nodes, seed, steps);
             event(nodes, "report dn-0 all");
+            cover(coverage, "report");
             report(blocks, regs[0], "stor-0", manyLongs(0, 30, false), 40L + seed);
             steps += dumpRand(blocks, nodes, seed, steps);
             int subset = (int) (lcg(rng) % 10) + 1;
             event(nodes, "report dn-0 subset " + subset);
+            cover(coverage, "report");
             report(blocks, regs[0], "stor-0", manyLongs(0, subset, false), 50L + seed);
             steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "advance-inside 50");
+            cover(coverage, "advance-inside");
+            Thread.sleep(50);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "fatal dn-0");
+            cover(coverage, "fatal");
+            nn.getRpcServer().errorReport(regs[0], DatanodeProtocol.FATAL_DISK_ERROR, "rand-fatal");
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "disk dn-1");
+            cover(coverage, "disk");
+            nn.getRpcServer().errorReport(regs[1], DatanodeProtocol.DISK_ERROR, "rand-disk");
+            steps += dumpRand(blocks, nodes, seed, steps);
             event(nodes, "reregister dn-0");
+            cover(coverage, "reregister");
             nodes.registerDatanode(regs[0]);
             refresh(nodes, regs[0], pool);
             steps += dumpRand(blocks, nodes, seed, steps);
             int partial = (int) (lcg(rng) % 29) + 1;
             event(nodes, "report dn-0 partial " + partial);
+            cover(coverage, "report");
             report(blocks, regs[0], "stor-0", manyLongs(0, partial, false), 60L + seed);
             steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "advance-past 400");
+            cover(coverage, "advance-past");
+            Thread.sleep(400);
+            steps += dumpRand(blocks, nodes, seed, steps);
             event(nodes, "reregister dn-0");
+            cover(coverage, "reregister");
             nodes.registerDatanode(regs[0]);
             refresh(nodes, regs[0], pool);
-            steps += dumpRand(blocks, nodes, seed, steps);
             event(nodes, "report dn-0 restore");
+            cover(coverage, "report");
             report(blocks, regs[0], "stor-0", manyLongs(0, 30, false), 65L + seed);
-            steps += dumpRand(blocks, nodes, seed, steps);
-            event(nodes, "advance 800");
+            event(nodes, "advance-leave 800");
+            cover(coverage, "advance-leave");
             Thread.sleep(800);
             steps += dumpRand(blocks, nodes, seed, steps);
             for (int n = 0; n < 200; n++) {
-                randomEvent(nn, blocks, nodes, regs, pool, rng);
+                randomEvent(nn, blocks, nodes, regs, pool, rng, coverage);
                 steps += dumpRand(blocks, nodes, seed, steps);
             }
             event(nodes, "advance-expire 600");
@@ -497,7 +533,8 @@ public final class DnState {
             DatanodeManager nodes,
             DatanodeRegistration[] regs,
             String pool,
-            long[] rng)
+            long[] rng,
+            Map<String, Integer> coverage)
             throws Exception {
         int node = (int) (lcg(rng) % 4);
         int kind = (int) (lcg(rng) % 8);
@@ -509,39 +546,48 @@ public final class DnState {
         boolean needsAlive = kind == 1 || kind == 2 || kind == 3 || kind == 7;
         if (needsAlive && !alive) {
             event(nodes, "reregister " + uuid);
+            cover(coverage, "reregister");
             nodes.registerDatanode(reg);
             refresh(nodes, reg, pool);
             return;
         }
         if (kind == 0) {
             event(nodes, "hb " + uuid);
+            cover(coverage, "heartbeat");
             refresh(nodes, reg, pool);
         } else if (kind == 1) {
             int start = (int) (lcg(rng) % 30);
             int count = (int) Math.min((lcg(rng) % 10) + 1, 30 - start);
             event(nodes, "report " + uuid + " " + start + "+" + count);
+            cover(coverage, "report");
             report(blocks, reg, storage, manyLongs(start, count, false), 70L + node);
         } else if (kind == 2) {
             int index = (int) (lcg(rng) % 30);
             event(nodes, "received " + uuid + " " + index);
+            cover(coverage, "received");
             received(blocks, reg, storage, 1073742000L + index, 100L + index, 7000L + index);
         } else if (kind == 3) {
             int index = (int) (lcg(rng) % 30);
             event(nodes, "deleted " + uuid + " " + index);
+            cover(coverage, "deleted");
             deleted(blocks, reg, storage, 1073742000L + index, 100L + index, 7000L + index);
         } else if (kind == 4) {
             event(nodes, "fatal " + uuid);
+            cover(coverage, "fatal");
             nn.getRpcServer().errorReport(reg, DatanodeProtocol.FATAL_DISK_ERROR, "rand-fatal");
         } else if (kind == 5) {
             event(nodes, "reregister " + uuid);
+            cover(coverage, "reregister");
             nodes.registerDatanode(reg);
             refresh(nodes, reg, pool);
         } else if (kind == 6) {
             event(nodes, "disk " + uuid);
+            cover(coverage, "disk");
             nn.getRpcServer().errorReport(reg, DatanodeProtocol.DISK_ERROR, "rand-disk");
         } else {
             int index = (int) (lcg(rng) % 30);
             event(nodes, "bad " + uuid + " " + index);
+            cover(coverage, "bad");
             report(blocks, reg, storage, manyLongs(index, 1, true), 80L + node);
         }
     }

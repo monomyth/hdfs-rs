@@ -437,7 +437,10 @@ impl BlockManager {
     pub fn in_safemode(&self) -> bool {
         match self.mode {
             Mode::Off => false,
-            Mode::Extension(until) => self.now_ms < until,
+            // Stay until `tick` moves to `Off`. Java's monitor will not
+            // leave while the block threshold is missed
+            // (`BlockManagerSafeMode.java` `canLeave`, 697-708).
+            Mode::Extension(_) => true,
             Mode::Pending | Mode::Unset => !self.thresholds_met(),
         }
     }
@@ -548,7 +551,7 @@ impl BlockManager {
             self.queues_ready = true;
         }
         if let Mode::Extension(until) = self.mode {
-            if self.now_ms >= until {
+            if self.now_ms >= until && self.thresholds_met() {
                 self.mode = Mode::Off;
             }
         }
@@ -1137,11 +1140,20 @@ fn lifecycle(lines: &mut Vec<String>) {
 fn random_trace() -> String {
     let mut lines = Vec::new();
     let mut steps = 0u32;
+    let mut coverage = BTreeMap::new();
     for seed in 1u32..=20 {
-        steps += play_seed(seed, &mut lines);
+        steps += play_seed(seed, &mut lines, &mut coverage);
+    }
+    for (name, count) in &coverage {
+        lines.push(format!("coverage {name}={count}"));
     }
     lines.push(format!("random steps={steps}"));
     lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+fn cover(coverage: &mut BTreeMap<&'static str, u32>, name: &'static str) {
+    *coverage.entry(name).or_insert(0) += 1;
 }
 
 #[cfg(test)]
@@ -1151,7 +1163,11 @@ fn lcg(state: &mut u32) -> u32 {
 }
 
 #[cfg(test)]
-fn play_seed(seed: u32, lines: &mut Vec<String>) -> u32 {
+fn play_seed(
+    seed: u32,
+    lines: &mut Vec<String>,
+    coverage: &mut BTreeMap<&'static str, u32>,
+) -> u32 {
     // Heartbeat recheck stays at the default so the Java monitor does not
     // expire a node during the loop. Pending timeout stays short.
     let mut blocks = BlockManager::new(3)
@@ -1172,38 +1188,65 @@ fn play_seed(seed: u32, lines: &mut Vec<String>) -> u32 {
     };
     for i in 0..4 {
         lines.push(format!("EVENT register dn-{i}"));
+        cover(coverage, "register");
         blocks.register_datanode(&format!("dn-{i}"));
         step(&mut blocks, lines);
     }
+    // Before the extension window: no block is safe yet.
+    lines.push("EVENT advance-before 100".into());
+    cover(coverage, "advance-before");
+    blocks.advance_ms(100);
+    step(&mut blocks, lines);
     lines.push("EVENT report dn-0 all".into());
+    cover(coverage, "report");
     let all = reports(0, 30, false);
     blocks.block_report("dn-0", "stor-0", &all).unwrap();
     step(&mut blocks, lines);
     lines.push(format!("EVENT report dn-0 subset {subset}"));
+    cover(coverage, "report");
     let sub = reports(0, subset, false);
     blocks.block_report("dn-0", "stor-0", &sub).unwrap();
     step(&mut blocks, lines);
+    // Inside the extension window, before it elapses.
+    lines.push("EVENT advance-inside 50".into());
+    cover(coverage, "advance-inside");
+    blocks.advance_ms(50);
+    step(&mut blocks, lines);
+    lines.push("EVENT fatal dn-0".into());
+    cover(coverage, "fatal");
+    blocks.error_report("dn-0", ERROR_FATAL_DISK, "rand-fatal");
+    step(&mut blocks, lines);
+    lines.push("EVENT disk dn-1".into());
+    cover(coverage, "disk");
+    blocks.error_report("dn-1", ERROR_DISK, "rand-disk");
+    step(&mut blocks, lines);
     lines.push("EVENT reregister dn-0".into());
+    cover(coverage, "reregister");
     blocks.register_datanode("dn-0");
     step(&mut blocks, lines);
     lines.push(format!("EVENT report dn-0 partial {partial}"));
+    cover(coverage, "report");
     let part = reports(0, partial, false);
     blocks.block_report("dn-0", "stor-0", &part).unwrap();
     step(&mut blocks, lines);
-    // The partial report drops replicas, so Java will not leave safe mode
-    // until they are back. Re-register opens one more report for the restore.
-    lines.push("EVENT reregister dn-0".into());
-    blocks.register_datanode("dn-0");
+    // Past the extension. The threshold is missed, so safe mode stays.
+    lines.push("EVENT advance-past 400".into());
+    cover(coverage, "advance-past");
+    blocks.advance_ms(400);
     step(&mut blocks, lines);
+    lines.push("EVENT reregister dn-0".into());
+    cover(coverage, "reregister");
+    blocks.register_datanode("dn-0");
     lines.push("EVENT report dn-0 restore".into());
+    cover(coverage, "report");
     let restore = reports(0, 30, false);
     blocks.block_report("dn-0", "stor-0", &restore).unwrap();
-    step(&mut blocks, lines);
-    lines.push("EVENT advance 800".into());
+    lines.push("EVENT advance-leave 800".into());
+    cover(coverage, "advance-leave");
     blocks.advance_ms(800);
     step(&mut blocks, lines);
     for _ in 0..200 {
-        random_event(&mut blocks, &mut rng, lines);
+        random_event(&mut blocks, &mut rng, lines, coverage);
         step(&mut blocks, lines);
     }
     lines.push("EVENT advance-expire 600".into());
@@ -1226,7 +1269,12 @@ fn play_seed(seed: u32, lines: &mut Vec<String>) -> u32 {
 }
 
 #[cfg(test)]
-fn random_event(blocks: &mut BlockManager, rng: &mut u32, lines: &mut Vec<String>) {
+fn random_event(
+    blocks: &mut BlockManager,
+    rng: &mut u32,
+    lines: &mut Vec<String>,
+    coverage: &mut BTreeMap<&'static str, u32>,
+) {
     let node = lcg(rng) % 4;
     let kind = lcg(rng) % 8;
     let uuid = format!("dn-{node}");
@@ -1235,24 +1283,28 @@ fn random_event(blocks: &mut BlockManager, rng: &mut u32, lines: &mut Vec<String
     let needs_alive = matches!(kind, 1 | 2 | 3 | 7);
     if needs_alive && !alive {
         lines.push(format!("EVENT reregister {uuid}"));
+        cover(coverage, "reregister");
         blocks.register_datanode(&uuid);
         return;
     }
     match kind {
         0 => {
             lines.push(format!("EVENT hb {uuid}"));
+            cover(coverage, "heartbeat");
             let _ = blocks.send_heartbeat(&uuid);
         }
         1 => {
             let start = lcg(rng) % 30;
             let count = ((lcg(rng) % 10) + 1).min(30 - start);
             lines.push(format!("EVENT report {uuid} {start}+{count}"));
+            cover(coverage, "report");
             let window = reports(u64::from(start), count, false);
             blocks.block_report(&uuid, &storage, &window).unwrap();
         }
         2 => {
             let index = lcg(rng) % 30;
             lines.push(format!("EVENT received {uuid} {index}"));
+            cover(coverage, "received");
             blocks
                 .block_received_and_deleted(
                     &uuid,
@@ -1266,6 +1318,7 @@ fn random_event(blocks: &mut BlockManager, rng: &mut u32, lines: &mut Vec<String
         }
         3 => {
             let index = lcg(rng) % 30;
+            cover(coverage, "deleted");
             lines.push(format!("EVENT deleted {uuid} {index}"));
             blocks
                 .block_received_and_deleted(
@@ -1280,19 +1333,23 @@ fn random_event(blocks: &mut BlockManager, rng: &mut u32, lines: &mut Vec<String
         }
         4 => {
             lines.push(format!("EVENT fatal {uuid}"));
+            cover(coverage, "fatal");
             blocks.error_report(&uuid, ERROR_FATAL_DISK, "rand-fatal");
         }
         5 => {
             lines.push(format!("EVENT reregister {uuid}"));
+            cover(coverage, "reregister");
             blocks.register_datanode(&uuid);
         }
         6 => {
             lines.push(format!("EVENT disk {uuid}"));
+            cover(coverage, "disk");
             blocks.error_report(&uuid, ERROR_DISK, "rand-disk");
         }
         7 => {
             let index = lcg(rng) % 30;
             lines.push(format!("EVENT bad {uuid} {index}"));
+            cover(coverage, "bad");
             let bad = reports(u64::from(index), 1, true);
             blocks.block_report(&uuid, &storage, &bad).unwrap();
         }
@@ -1470,7 +1527,7 @@ mod tests {
             .find_map(|line| line.strip_prefix("random steps="))
             .and_then(|value| value.parse().ok())
             .unwrap();
-        assert!(steps >= 4260, "random steps {steps}");
+        assert!(steps >= 4_320, "random steps {steps}");
         if let Ok(path) = std::env::var("HDFS_DN_RANDOM") {
             let java = std::fs::read_to_string(&path).unwrap();
             assert_same_lines(&trace, &java);
@@ -1564,6 +1621,32 @@ mod tests {
         assert!(blocks.in_safemode());
         assert_eq!(blocks.live_replicas(1), 1);
         assert_eq!(blocks.holders(2), Vec::<String>::new());
+    }
+
+    #[test]
+    fn extension_stays_when_the_threshold_drops() {
+        // canLeave: time has passed and the block threshold no longer holds.
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(200);
+        blocks.expect_meta(1, 1, 9, 6000);
+        blocks.expect_meta(2, 1, 9, 6001);
+        blocks.register_datanode("dn-a");
+        blocks
+            .block_report("dn-a", "stor", &[(1, 9, 6000), (2, 9, 6001)])
+            .unwrap();
+        assert!(blocks.in_safemode());
+        blocks.register_datanode("dn-a");
+        blocks
+            .block_report("dn-a", "stor", &[(1, 9, 6000)])
+            .unwrap();
+        blocks.advance_ms(800);
+        assert!(blocks.in_safemode());
+        blocks.register_datanode("dn-a");
+        blocks
+            .block_report("dn-a", "stor", &[(1, 9, 6000), (2, 9, 6001)])
+            .unwrap();
+        assert!(!blocks.in_safemode());
     }
 
     #[test]

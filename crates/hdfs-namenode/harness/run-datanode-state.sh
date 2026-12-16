@@ -26,7 +26,11 @@ java -cp "$ROOT/classes:$CP" org.apache.hadoop.hdfs.server.blockmanagement.DnSta
 HDFS_DN_RANDOM="$ROOT/random.txt" \
   cargo test -p hdfs-namenode --lib blockmap::tests::random_sequence_matches_java -- --exact --nocapture
 steps="$(grep -E '^random steps=' "$ROOT/random.txt" | tail -1 | cut -d= -f2)"
+coverage=()
+while IFS= read -r row; do
+  coverage+=(--coverage "${row#coverage }")
+done < <(grep '^coverage ' "$ROOT/random.txt")
 echo "datanode lines=${lines:-0}"
 echo "random steps=${steps:-0}"
-python3 "$REPO/verify/gate-check.py" datanode --lines "${lines:-0}" --steps "${steps:-0}"
+python3 "$REPO/verify/gate-check.py" datanode --lines "${lines:-0}" --steps "${steps:-0}" "${coverage[@]}"
 echo "PASS datanode"

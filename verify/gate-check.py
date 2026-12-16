@@ -29,7 +29,23 @@ DIFF_BYTES = 100 * 1024 * 1024
 QJM_TESTS = 32
 NAMESPACE_FIELDS = 282
 DATANODE_LINES = 156
-RANDOM_STEPS = 4260
+RANDOM_STEPS = 4320
+# Each seed performs these. Loop-only kinds are floored at 1.
+COVERAGE_FLOORS = {
+    "advance-before": 20,
+    "advance-inside": 20,
+    "advance-leave": 20,
+    "advance-past": 20,
+    "bad": 1,
+    "deleted": 1,
+    "disk": 20,
+    "fatal": 20,
+    "heartbeat": 1,
+    "received": 1,
+    "register": 80,
+    "report": 80,
+    "reregister": 40,
+}
 # Rust and Java image counts are not the same number. This is the only
 # accepted explanation. A difference without this line fails the gate.
 STOP_DIFF_REASON = (
@@ -117,13 +133,19 @@ def check_namespace(fields: int) -> int:
     return 0
 
 
-def check_datanode(lines: int, steps: int) -> int:
+def check_datanode(lines: int, steps: int, coverage: dict[str, int]) -> int:
     print(f"datanode lines={lines}")
     print(f"random steps={steps}")
     if lines < DATANODE_LINES:
         return fail(f"datanode lines {lines} < {DATANODE_LINES}")
     if steps < RANDOM_STEPS:
         return fail(f"random steps {steps} < {RANDOM_STEPS}")
+    for name in sorted(COVERAGE_FLOORS):
+        count = coverage.get(name, 0)
+        print(f"coverage {name}={count}")
+        floor = COVERAGE_FLOORS[name]
+        if count < floor:
+            return fail(f"coverage {name} {count} < {floor}")
     return 0
 
 
@@ -249,6 +271,7 @@ def main() -> int:
     parser.add_argument("--fields", type=int)
     parser.add_argument("--lines", type=int)
     parser.add_argument("--steps", type=int)
+    parser.add_argument("--coverage", action="append", default=[])
     parser.add_argument("--line")
     args = parser.parse_args()
     gate = args.gate
@@ -276,9 +299,14 @@ def main() -> int:
     if gate == "namespace":
         return check_namespace(args.fields if args.fields is not None else 0)
     if gate == "datanode":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
         return check_datanode(
             args.lines if args.lines is not None else 0,
             args.steps if args.steps is not None else 0,
+            coverage,
         )
     if gate == "qjm":
         if args.junit is not None:

@@ -390,7 +390,7 @@ inside_main() {
           detail="$(grep -E '^qjm counts ' "$logs/qjm.log" | tail -1 || true)"
           ;;
         namespace)
-          detail="$(grep -E '^(namespace fields=|datanode lines=|random steps=)' "$logs/namespace.log" | tr '\n' ' ' | sed 's/ *$//' || true)"
+          detail="$(grep -E '^(namespace fields=|datanode lines=|random steps=|coverage )' "$logs/namespace.log" | tr '\n' ' ' | sed 's/ *$//' || true)"
           ;;
       esac
       if [[ "$status" == "0" && -n "$detail" ]]; then
