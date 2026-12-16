@@ -25,6 +25,7 @@ mod namespace;
 mod qtail;
 mod qwriter;
 mod registry;
+mod roll;
 mod standby;
 mod statecheck;
 mod wire;

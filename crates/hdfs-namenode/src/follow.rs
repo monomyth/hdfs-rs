@@ -7,8 +7,14 @@
 //! must not stop the process.
 //!
 //! `StandbyCheckpointer.doWork` (`StandbyCheckpointer.java` 431-490) saves an
-//! image when the txn or time threshold is crossed. Uploading that image
-//! (`StandbyCheckpointer.java` 248-349) is not done here.
+//! image when the txn or time threshold is crossed, then uploads it
+//! (`StandbyCheckpointer.java` 248-349).
+//!
+//! When `dfs.ha.log-roll.period` is non-negative and has elapsed, and this
+//! standby has applied transactions past the last roll it asked for, it
+//! calls `NamenodeProtocol.rollEditLog` (`EditLogTailer.java` 405-447,
+//! 507-515). That call is not a journal write. A failure is logged and the
+//! loop continues (`EditLogTailer.java` 438-445).
 //!
 //! Image retention is `NNStorageRetentionManager.getImageTxIdToRetain`
 //! (`NNStorageRetentionManager.java` 189-206). It stays off unless
@@ -55,6 +61,16 @@ pub struct FollowConfig {
     pub upload_to: Vec<String>,
     /// `dfs.image.transfer.timeout`. Bounds the checkpoint upload connect.
     pub transfer_timeout: Duration,
+    /// `dfs.ha.log-roll.period` in milliseconds. Negative disables the roll.
+    pub log_roll_period_ms: i64,
+    /// `dfs.ha.log-roll.rpc.timeout`.
+    pub roll_rpc_timeout: Duration,
+    /// `dfs.ha.tail-edits.rolledits.timeout`.
+    pub roll_timeout: Duration,
+    /// `dfs.ha.tail-edits.namenode-retries`.
+    pub roll_retries: u32,
+    /// RPC addresses of the other NameNodes. Empty skips the roll.
+    pub roll_targets: Vec<String>,
     /// `dfs.namenode.retention.purge`. False deletes nothing.
     pub purge: bool,
     pub retain: u32,
@@ -75,6 +91,11 @@ impl Default for FollowConfig {
             http_read: Duration::from_millis(60_000),
             upload_to: Vec::new(),
             transfer_timeout: Duration::from_millis(60_000),
+            log_roll_period_ms: 120_000,
+            roll_rpc_timeout: Duration::from_millis(20_000),
+            roll_timeout: Duration::from_secs(60),
+            roll_retries: 3,
+            roll_targets: Vec::new(),
             purge: false,
             retain: RETAIN_DEFAULT,
             http: "0.0.0.0:0".into(),
@@ -148,21 +169,28 @@ pub fn config_from_extra(
         TimeUnit::Seconds,
     )?;
     let checkpoint_check = check_secs.min(checkpoint_secs);
-    // Parsed so a suffixed value is not ignored. The tail quorum uses the
-    // select-input-streams timeout, which is what Java waits on
-    // (`QuorumJournalManager.java` 169-171, 550-551). Roll RPCs are not sent.
-    let _roll_edit = duration::read_time(
+    // The tail quorum uses the select-input-streams timeout
+    // (`QuorumJournalManager.java` 169-171, 550-551). The roll below is
+    // `NamenodeProtocol.rollEditLog`, not a journal write.
+    let roll_edit = duration::read_time(
         extra,
         "dfs.ha.tail-edits.rolledits.timeout",
         60,
         TimeUnit::Seconds,
         TimeUnit::Millis,
     )?;
-    let _roll_rpc = duration::read_time(
+    let roll_rpc = duration::read_time(
         extra,
         "dfs.ha.log-roll.rpc.timeout",
         20_000,
         TimeUnit::Millis,
+        TimeUnit::Millis,
+    )?;
+    let log_roll_period_ms = duration::read_time(
+        extra,
+        "dfs.ha.log-roll.period",
+        120,
+        TimeUnit::Seconds,
         TimeUnit::Millis,
     )?;
     let _operations = duration::read_time(
@@ -220,6 +248,11 @@ pub fn config_from_extra(
             .unwrap_or_else(|| "0.0.0.0:0".into()),
         upload_to: other_http(extra),
         transfer_timeout: crate::standby::image_transfer_timeout(extra)?,
+        log_roll_period_ms,
+        roll_rpc_timeout: duration::as_duration(roll_rpc.max(0)),
+        roll_timeout: duration::as_duration(roll_edit.max(0)),
+        roll_retries: extra_u32(extra, "dfs.ha.tail-edits.namenode-retries", 3),
+        roll_targets: other_rpc(extra),
     })
 }
 
@@ -248,6 +281,28 @@ fn other_http(extra: &std::collections::BTreeMap<String, String>) -> Vec<String>
                 format!("http://{addr}")
             }
         })
+        .collect()
+}
+
+/// Other NameNodes' `dfs.namenode.rpc-address.<ns>.<id>`.
+/// `EditLogTailer` calls `rollEditLog` on these (`EditLogTailer.java` 419-421).
+fn other_rpc(extra: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let Some(ns) = extra.get("dfs.nameservices") else {
+        return Vec::new();
+    };
+    let Some(mine) = extra.get("dfs.ha.namenode.id") else {
+        return Vec::new();
+    };
+    let Some(nodes) = extra.get(&format!("dfs.ha.namenodes.{ns}")) else {
+        return Vec::new();
+    };
+    nodes
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != mine)
+        .filter_map(|id| extra.get(&format!("dfs.namenode.rpc-address.{ns}.{id}")))
+        .filter(|addr| !addr.is_empty())
+        .cloned()
         .collect()
 }
 
@@ -353,10 +408,38 @@ pub fn follow_with<R: JournalRead>(
     let http = serve_status(listener, Arc::clone(&shared), Arc::clone(&http_stop));
     let mut last_checkpoint = Instant::now();
     let mut last_check = Instant::now();
+    let mut last_roll = Instant::now();
+    let mut last_roll_txid: Option<u64> = None;
     let mut sleep_ms = duration_ms(config.period);
     let period_ms = duration_ms(config.period);
     let max_ms = duration_ms(config.max_sleep);
     while !stop.load(Ordering::SeqCst) {
+        if !config.roll_targets.is_empty()
+            && crate::roll::should_trigger_roll(
+                config.log_roll_period_ms,
+                elapsed_ms(last_roll),
+                last_roll_txid,
+                standby.applied(),
+            )
+        {
+            match crate::roll::trigger_active_log_roll(
+                &config.roll_targets,
+                config.roll_rpc_timeout,
+                config.roll_timeout,
+                config.roll_retries,
+            ) {
+                Ok(()) => {
+                    last_roll = Instant::now();
+                    last_roll_txid = Some(standby.applied());
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "unable to trigger a roll of the active namenode");
+                }
+            }
+        }
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
         let edits = tail_pass(&mut standby, uri, config.in_progress, false, io);
         publish_status(&shared, &standby);
         if last_check.elapsed() >= config.checkpoint_check && !stop.load(Ordering::SeqCst) {
@@ -500,6 +583,10 @@ fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 fn rss_kb() -> u64 {
     let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
         return 0;
@@ -611,10 +698,43 @@ mod tests {
         assert_eq!(timed.select_timeout, Duration::from_secs(5));
         assert!(!config.purge);
         assert_eq!(config.retain, 2);
+        assert_eq!(config.log_roll_period_ms, 120_000);
+        assert_eq!(config.roll_retries, 3);
         assert_eq!(config.transfer_timeout, Duration::from_millis(60_000));
         extra.insert("dfs.image.transfer.timeout".into(), "10000".into());
         let bounded = config_from_extra(&extra).unwrap();
         assert_eq!(bounded.transfer_timeout, Duration::from_millis(10_000));
+    }
+
+    #[test]
+    fn log_roll_period_follows_the_tailer_keys() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("dfs.ha.log-roll.period".into(), "-1".into());
+        let off = config_from_extra(&extra).unwrap();
+        assert!(off.log_roll_period_ms < 0);
+        assert!(!crate::roll::should_trigger_roll(
+            off.log_roll_period_ms,
+            1_000_000,
+            None,
+            9
+        ));
+        extra.insert("dfs.ha.log-roll.period".into(), "2m".into());
+        extra.insert("dfs.nameservices".into(), "ns".into());
+        extra.insert("dfs.ha.namenode.id".into(), "nn2".into());
+        extra.insert("dfs.ha.namenodes.ns".into(), "nn1,nn2".into());
+        extra.insert(
+            "dfs.namenode.rpc-address.ns.nn1".into(),
+            "127.0.0.1:8020".into(),
+        );
+        extra.insert(
+            "dfs.namenode.rpc-address.ns.nn2".into(),
+            "127.0.0.1:8021".into(),
+        );
+        let on = config_from_extra(&extra).unwrap();
+        assert_eq!(on.log_roll_period_ms, 120_000);
+        assert_eq!(on.roll_targets, vec!["127.0.0.1:8020".to_string()]);
+        assert_eq!(on.roll_timeout, Duration::from_secs(60));
+        assert_eq!(on.roll_rpc_timeout, Duration::from_millis(20_000));
     }
 
     #[test]
