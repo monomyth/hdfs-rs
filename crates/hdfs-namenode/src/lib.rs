@@ -15,6 +15,7 @@ mod editlog;
 mod edits;
 mod fsimage;
 mod ha;
+mod hajmx;
 mod lease;
 mod md5;
 mod namespace;

@@ -31,6 +31,17 @@ NAMESPACE_FIELDS = 282
 DATANODE_LINES = 156
 RANDOM_STEPS = 4320
 CLIENT_LINES = 20
+HA_STEPS = 240
+HA_COVERAGE = {
+    "checkpoint": 20,
+    "fence": 20,
+    "health": 20,
+    "jmx": 20,
+    "mkdir": 20,
+    "tail": 20,
+    "to-active": 20,
+    "to-standby": 20,
+}
 CLIENT_STEPS = 1027
 # One of each per seed. Counts above the floor are the extra random draws.
 CLIENT_COVERAGE = {
@@ -169,6 +180,19 @@ def check_client(lines: int, steps: int, coverage: dict[str, int]) -> int:
     return 0
 
 
+def check_ha(steps: int, coverage: dict[str, int]) -> int:
+    print(f"ha steps={steps}")
+    if steps < HA_STEPS:
+        return fail(f"ha steps {steps} < {HA_STEPS}")
+    for name in sorted(HA_COVERAGE):
+        count = coverage.get(name, 0)
+        print(f"ha coverage {name}={count}")
+        floor = HA_COVERAGE[name]
+        if count < floor:
+            return fail(f"ha coverage {name} {count} < {floor}")
+    return 0
+
+
 def check_namespace(fields: int) -> int:
     print(f"namespace fields={fields}")
     if fields < NAMESPACE_FIELDS:
@@ -293,6 +317,7 @@ def main() -> int:
             "namespace",
             "datanode",
             "client",
+            "ha",
             "classify",
         ),
     )
@@ -352,6 +377,12 @@ def main() -> int:
             args.steps if args.steps is not None else 0,
             coverage,
         )
+    if gate == "ha":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        return check_ha(args.steps if args.steps is not None else 0, coverage)
     if gate == "client":
         coverage: dict[str, int] = {}
         for item in args.coverage:

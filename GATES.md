@@ -39,10 +39,11 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | namespace | namespace fields 282 |
 | datanode | datanode lines 156, random steps 4320, coverage advance-before 20, coverage advance-inside 20, coverage advance-past 20, coverage fatal 20 |
 | client | client lines 20, client steps 1027, client coverage create 20, client coverage create-overwrite 20, client coverage create-exists 20, client coverage addblock 20, client coverage complete 20, client coverage complete-early 20, client coverage abandon 20, client coverage renew 20, client coverage second-writer 20, client coverage recover 20, client coverage delete-open 20, client coverage rename-open 20, client coverage client-death 20, client coverage soft-before 20, client coverage soft-inside 20, client coverage soft-past 20, client coverage hard-before 20, client coverage hard-inside 20, client coverage hard-past 20 |
+| ha | ha steps 240, ha coverage to-active 20, ha coverage to-standby 20, ha coverage fence 20, ha coverage tail 20, ha coverage checkpoint 20, ha coverage jmx 20, ha coverage health 20, ha coverage mkdir 20 |
 
 ## Selftest
 
-`verify/gate-selftest.sh` does not edit the tree. For each gate it plants a failure: an empty fmt set, zero crates, zero packages, zero tests, three cross targets, an empty portcheck, a crash report with zero Rust images, a differential with no bytes, a QJM run of 31 tests, a namespace comparison of 0 fields, a datanode comparison of 0 lines, and a datanode comparison at the line floor with 0 random steps, a client comparison of 0 lines, and a client walk at the line floor with 0 steps. Each planted failure must exit nonzero. It also checks that `classify` accepts the strace pid prefixes, and that a crash report at the floor is accepted.
+`verify/gate-selftest.sh` does not edit the tree. For each gate it plants a failure: an empty fmt set, zero crates, zero packages, zero tests, three cross targets, an empty portcheck, a crash report with zero Rust images, a differential with no bytes, a QJM run of 31 tests, a namespace comparison of 0 fields, a datanode comparison of 0 lines, and a datanode comparison at the line floor with 0 random steps, a client comparison of 0 lines, a client walk at the line floor with 0 steps, and an HA walk of 0 steps. Each planted failure must exit nonzero. It also checks that `classify` accepts the strace pid prefixes, and that a crash report at the floor is accepted.
 
 `verify/run-gates.sh --all <commit>` runs this selftest before the gates.
 
