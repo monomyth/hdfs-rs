@@ -58,6 +58,7 @@ HA_COVERAGE = {
     "volume-recover": 20,
     "volume-short": 20,
 }
+DURATION_CASES = 37
 STANDBY_STEPS = 140
 STANDBY_COVERAGE = {
     "checkpoint": 20,
@@ -233,6 +234,13 @@ def check_ha(steps: int, coverage: dict[str, int]) -> int:
     return 0
 
 
+def check_duration(cases: int) -> int:
+    print(f"duration cases={cases}")
+    if cases < DURATION_CASES:
+        return fail(f"duration cases {cases} < {DURATION_CASES}")
+    return 0
+
+
 def check_standby(steps: int, coverage: dict[str, int]) -> int:
     print(f"standby steps={steps}")
     if steps < STANDBY_STEPS:
@@ -386,6 +394,7 @@ def main() -> int:
             "ha",
             "long",
             "standby",
+            "duration",
             "classify",
         ),
     )
@@ -463,6 +472,8 @@ def main() -> int:
             name, _, raw = item.partition("=")
             coverage[name] = int(raw or "0")
         return check_standby(args.steps if args.steps is not None else 0, coverage)
+    if gate == "duration":
+        return check_duration(args.tests if args.tests is not None else 0)
     if gate == "client":
         coverage: dict[str, int] = {}
         for item in args.coverage:
