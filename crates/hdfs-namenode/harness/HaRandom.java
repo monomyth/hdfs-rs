@@ -8,7 +8,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumSet;
+import java.util.List;
 import java.util.TreeMap;
+import org.apache.hadoop.fs.CreateFlag;
+import org.apache.hadoop.io.EnumSetWritable;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.hadoop.hdfs.protocol.HdfsConstants.SafeModeAction;
@@ -35,6 +39,7 @@ public final class HaRandom {
     private final HttpClient http = HttpClient.newHttpClient();
     private int seed;
     private int step;
+    private boolean leaseHeld;
 
     private HaRandom(NameNode nn, Path edits, String jmx) {
         this.nn = nn;
@@ -179,6 +184,94 @@ public final class HaRandom {
         // response or the exception class. Safemode standby, active, and
         // observer are all visited.
         surface();
+        cycles(dir);
+    }
+
+    private void cycles(String dir) throws Exception {
+        toActive();
+        leaseOpen(dir + "/open");
+        toStandby();
+        toActive();
+        leaseRenew("lease-failover");
+        toStandby();
+        toObserver();
+        toStandby();
+        toActive();
+        leaseRenew("lease-observer");
+        nn.getNamesystem().setSafeMode(SafeModeAction.SAFEMODE_ENTER);
+        record("safemode-active", "enter", "ok");
+        status();
+        nn.getNamesystem().setSafeMode(SafeModeAction.SAFEMODE_LEAVE);
+        record("safemode-active", "leave", "ok");
+        toStandby();
+        volumeShort();
+        status();
+        volumeRecover();
+    }
+
+    private void leaseOpen(String path) throws Exception {
+        String code = "ok";
+        try {
+            EnumSet<CreateFlag> flags = EnumSet.of(CreateFlag.CREATE);
+            nn.getRpcServer().create(
+                path,
+                perm().getPermission(),
+                "ha-client",
+                new EnumSetWritable<>(flags),
+                true,
+                (short) 1,
+                134217728L,
+                null,
+                null,
+                null);
+            leaseHeld = true;
+        } catch (Exception err) {
+            code = codeOf(err);
+        }
+        record("lease-open", path, code);
+    }
+
+    private void leaseRenew(String kind) throws Exception {
+        String code = "ok";
+        try {
+            nn.getRpcServer().renewLease("ha-client", List.of());
+        } catch (Exception err) {
+            code = codeOf(err);
+        }
+        record(kind, "ha-client", code);
+    }
+
+    private void volumeShort() throws Exception {
+        Path name = edits.getParent().resolve("name");
+        HdfsConfiguration low = new HdfsConfiguration(false);
+        low.set("dfs.namenode.name.dir", name.toAbsolutePath().toString());
+        low.set("dfs.namenode.edits.dir", name.toAbsolutePath().toString());
+        low.setLong("dfs.namenode.resource.du.reserved", Long.MAX_VALUE / 4);
+        nn.getNamesystem().setNNResourceChecker(new NameNodeResourceChecker(low));
+        String code = "ok";
+        try {
+            nn.getRpcServer().monitorHealth();
+        } catch (HealthCheckFailedException err) {
+            code = "HealthCheckFailedException";
+        } catch (Exception err) {
+            code = codeOf(err);
+        }
+        record("volume-short", "du", code);
+    }
+
+    private void volumeRecover() throws Exception {
+        Path name = edits.getParent().resolve("name");
+        HdfsConfiguration restored = new HdfsConfiguration(false);
+        restored.set("dfs.namenode.name.dir", name.toAbsolutePath().toString());
+        restored.set("dfs.namenode.edits.dir", name.toAbsolutePath().toString());
+        restored.setLong("dfs.namenode.resource.du.reserved", 0L);
+        nn.getNamesystem().setNNResourceChecker(new NameNodeResourceChecker(restored));
+        try {
+            nn.getNamesystem().setSafeMode(SafeModeAction.SAFEMODE_LEAVE);
+        } catch (Exception ignored) {
+            // Leaving safemode is a no-op when the resource check did not enter it.
+        }
+        record("volume-recover", "du", "ok");
     }
 
     private void surface() throws Exception {
@@ -327,7 +420,8 @@ public final class HaRandom {
             + " live=" + field(counts, "NumLiveDataNodes")
             + " txid=" + nn.getNamesystem().getEditLog().getLastWrittenTxId()
             + " jmx=" + field(status, "State")
-            + " jmxFiles=" + field(counts, "FilesTotal");
+            + " jmxFiles=" + field(counts, "FilesTotal")
+            + " lease=" + (leaseHeld ? "held" : "none");
     }
 
     private String canonicalJmx() {

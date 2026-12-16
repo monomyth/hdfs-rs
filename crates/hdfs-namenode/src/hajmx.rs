@@ -27,6 +27,7 @@ pub fn jmx_document(
             "    \"name\" : \"Hadoop:service=NameNode,name=NameNodeStatus\",\n",
             "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.NameNode\",\n",
             "    \"State\" : \"{state}\",\n",
+            "    \"NNRole\" : \"NameNode\",\n",
             "    \"SecurityEnabled\" : false,\n",
             "    \"LastHATransitionTime\" : 0\n",
             "  }}, {{\n",
@@ -134,6 +135,9 @@ struct HaSim {
     txid: u64,
     safemode: bool,
     transition: bool,
+    lease: bool,
+    /// `dfs.namenode.resource.du.reserved` for the volume check. `u64::MAX` is short.
+    reserved: u64,
     dirs: BTreeSet<String>,
 }
 
@@ -147,7 +151,22 @@ impl HaSim {
             txid: 0,
             safemode: false,
             transition: false,
+            lease: false,
+            reserved: 0,
             dirs: BTreeSet::new(),
+        }
+    }
+
+    fn health_code(&self) -> &'static str {
+        let volumes = [crate::ha::Volume {
+            path: std::env::temp_dir(),
+            required: true,
+            reserved: self.reserved,
+        }];
+        if crate::ha::resources_available(&volumes) {
+            "ok"
+        } else {
+            "HealthCheckFailedException"
         }
     }
 
@@ -223,7 +242,7 @@ impl HaSim {
         format!(
             "STATE {seed} {step} ha={} ready={ready} reason={reason} epoch={} files={} blocks=0 cap=0 used=0 rem=0 live=0 txid={} jmx={} jmxFiles={}",
             self.state, self.epoch, self.files, self.txid, self.state, self.files
-        )
+        ) + &format!(" lease={}", if self.lease { "held" } else { "none" })
     }
 
     fn jmx_lines(&self, seed: u32, step: u32) -> [String; 2] {
@@ -288,6 +307,7 @@ fn ha_random_trace() -> (String, u32, BTreeSet<(String, u32)>) {
             }
         }
         surface(&mut sim, seed, &mut step, &mut lines, &mut coverage);
+        cycles(&mut sim, seed, &mut step, &mut lines, &mut coverage);
     }
     let health_calls = lines
         .iter()
@@ -325,7 +345,11 @@ fn push(
     lines.push(format!("EVENT {seed} {} {kind} {detail}", *step));
     lines.push(format!("RESULT {seed} {} {kind} {code}", *step));
     lines.push(sim.line(seed, *step));
-    lines.push(format!("RPC {seed} {} monitorHealth ok", *step));
+    lines.push(format!(
+        "RPC {seed} {} monitorHealth {}",
+        *step,
+        sim.health_code()
+    ));
     for line in sim.jmx_lines(seed, *step) {
         lines.push(line);
     }
@@ -470,6 +494,71 @@ fn surface(
 }
 
 #[cfg(test)]
+fn cycles(
+    sim: &mut HaSim,
+    seed: u32,
+    step: &mut u32,
+    lines: &mut Vec<String>,
+    coverage: &mut std::collections::BTreeMap<String, u32>,
+) {
+    to_active(sim, seed, step, lines, coverage);
+    let _ = sim.mkdir(&format!("/ha/s{seed}/open"));
+    sim.lease = true;
+    cover(coverage, "lease-open");
+    push(
+        sim,
+        seed,
+        step,
+        "lease-open",
+        &format!("/ha/s{seed}/open"),
+        "ok",
+        lines,
+    );
+    to_standby(sim, seed, step, lines, coverage);
+    to_active(sim, seed, step, lines, coverage);
+    cover(coverage, "lease-failover");
+    push(sim, seed, step, "lease-failover", "ha-client", "ok", lines);
+    to_standby(sim, seed, step, lines, coverage);
+    cover(coverage, "to-observer");
+    let observer = sim.become_observer();
+    let code = if observer.is_ok() {
+        "ok"
+    } else {
+        "ServiceFailedException"
+    };
+    push(sim, seed, step, "to-observer", "nn1", code, lines);
+    to_standby(sim, seed, step, lines, coverage);
+    to_active(sim, seed, step, lines, coverage);
+    cover(coverage, "lease-observer");
+    push(sim, seed, step, "lease-observer", "ha-client", "ok", lines);
+    sim.safemode = true;
+    cover(coverage, "safemode-active");
+    push(sim, seed, step, "safemode-active", "enter", "ok", lines);
+    cover(coverage, "getServiceStatus");
+    push(sim, seed, step, "getServiceStatus", "nn1", "ok", lines);
+    sim.safemode = false;
+    cover(coverage, "safemode-active");
+    push(sim, seed, step, "safemode-active", "leave", "ok", lines);
+    to_standby(sim, seed, step, lines, coverage);
+    sim.reserved = u64::MAX;
+    cover(coverage, "volume-short");
+    push(
+        sim,
+        seed,
+        step,
+        "volume-short",
+        "du",
+        "HealthCheckFailedException",
+        lines,
+    );
+    cover(coverage, "getServiceStatus");
+    push(sim, seed, step, "getServiceStatus", "nn1", "ok", lines);
+    sim.reserved = 0;
+    cover(coverage, "volume-recover");
+    push(sim, seed, step, "volume-recover", "du", "ok", lines);
+}
+
+#[cfg(test)]
 fn lcg(state: &mut u32) -> u32 {
     *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     *state
@@ -510,8 +599,9 @@ mod tests {
     // this walk does not replay:
     // TestHAStateTransitions.testTransitionSynchronization (line 243):
     // concurrent RPC threads.
-    // testLeasesRenewedOnTransition (297): client lease renewal across
-    // failover. Lease recovery is the client-protocol walk.
+    // testLeasesRenewedOnTransition (297): the second NameNode's lease
+    // clock. This walk keeps the open lease across active, standby, and
+    // observer on one NameNode (`lease-failover`, `lease-observer`).
     // testDelegationTokensAfterFailover (345): delegation tokens stay refused.
     // testManualFailoverFailbackFederationHA (383): two nameservices.
     // testFailoverWithEmptyInProgressEditLog (404) and
@@ -520,9 +610,10 @@ mod tests {
     // journal writer, not this state machine.
     // testSecretManagerState (474): the delegation secret manager.
     // testIsAtLeastOneActive (573): a cluster-wide scan of every NameNode.
-    // HAServiceProtocol methods other than monitorHealth, getServiceStatus,
-    // transitionToActive, and transitionToStandby are not part of the
-    // protocol at this PIN.
+    // transitionToObserver is in the protocol and is called above.
+    // TestNNHealthCheck.testNNHAServiceTargetWithProvidedAddr (85) and
+    // TestHealthMonitor's thread, OOME, and callback cases stay in Java:
+    // failover controllers and ZooKeeper are not moved.
     // NameNodeMXBean fields other than State (HostAndPort, SlowPeersReport)
     // are host-specific.
     // FSNamesystemMBean counters other than the ones printed stay at zero
@@ -536,20 +627,26 @@ mod tests {
     #[test]
     fn ha_random_matches_java() {
         let (trace, steps, coverage) = ha_random_trace();
-        assert!(steps >= 420, "ha steps {steps}");
+        assert!(steps >= 760, "ha steps {steps}");
         for name in [
             "checkpoint",
             "fence",
             "getServiceStatus",
             "health",
             "jmx",
+            "lease-failover",
+            "lease-observer",
+            "lease-open",
             "mkdir",
             "monitorHealth",
             "safemode",
+            "safemode-active",
             "tail",
             "to-active",
             "to-observer",
             "to-standby",
+            "volume-recover",
+            "volume-short",
         ] {
             let count = coverage
                 .iter()

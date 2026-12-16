@@ -31,20 +31,26 @@ NAMESPACE_FIELDS = 282
 DATANODE_LINES = 156
 RANDOM_STEPS = 4320
 CLIENT_LINES = 20
-HA_STEPS = 420
+HA_STEPS = 760
 HA_COVERAGE = {
     "checkpoint": 20,
     "fence": 20,
     "getServiceStatus": 20,
     "health": 20,
     "jmx": 20,
+    "lease-failover": 20,
+    "lease-observer": 20,
+    "lease-open": 20,
     "mkdir": 20,
     "monitorHealth": 20,
     "safemode": 20,
+    "safemode-active": 20,
     "tail": 20,
     "to-active": 20,
     "to-observer": 20,
     "to-standby": 20,
+    "volume-recover": 20,
+    "volume-short": 20,
 }
 CLIENT_STEPS = 1027
 # One of each per seed. Counts above the floor are the extra random draws.

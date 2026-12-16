@@ -53,7 +53,7 @@ for token in \
   "client coverage hard-inside 20" \
   "client coverage hard-past 20" \
   "client coverage second-writer 20" \
-  "ha steps 420" \
+  "ha steps 760" \
   "ha coverage to-active 20" \
   "ha coverage to-standby 20" \
   "ha coverage to-observer 20" \
@@ -64,6 +64,12 @@ for token in \
   "ha coverage monitorHealth 20" \
   "ha coverage getServiceStatus 20" \
   "ha coverage safemode 20" \
+  "ha coverage safemode-active 20" \
+  "ha coverage lease-open 20" \
+  "ha coverage lease-failover 20" \
+  "ha coverage lease-observer 20" \
+  "ha coverage volume-short 20" \
+  "ha coverage volume-recover 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -134,6 +140,6 @@ expect_fail client client --lines 0
 expect_fail client-steps client --lines 20 --steps 0
 expect_fail client-coverage client --lines 20 --steps 1027
 expect_fail ha ha --steps 0
-expect_fail ha-coverage ha --steps 420
+expect_fail ha-coverage ha --steps 760
 
 exit "$fail"
