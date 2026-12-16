@@ -870,6 +870,15 @@ pub(crate) fn upload_image(
             text.chars().take(200).collect::<String>()
         ))
     })?;
+    classify_upload(status, &host, port, &text)
+}
+
+pub(crate) fn classify_upload(
+    status: u16,
+    host: &str,
+    port: u16,
+    text: &str,
+) -> Result<UploadResult, HdfsError> {
     match status {
         200 => Ok(UploadResult::Success),
         409 => Ok(UploadResult::OldTransaction),
@@ -1545,6 +1554,23 @@ storageType=NAME_NODE
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn upload_status_codes_match_transfer_fs_image() {
+        assert_eq!(
+            super::classify_upload(200, "h", 1, "").unwrap(),
+            super::UploadResult::Success
+        );
+        assert_eq!(
+            super::classify_upload(409, "h", 1, "").unwrap(),
+            super::UploadResult::OldTransaction
+        );
+        assert_eq!(
+            super::classify_upload(417, "h", 1, "").unwrap(),
+            super::UploadResult::NotActive
+        );
+        assert!(super::classify_upload(403, "h", 1, "no").is_err());
+    }
+
     /// `TransferFsImage.uploadImageFromStorage` treats 409 and 417 as results,
     /// not exceptions (`TransferFsImage.java` 250-256).
     #[test]
@@ -1574,16 +1600,31 @@ storageType=NAME_NODE
             let port = listener.local_addr().unwrap().port();
             let server = std::thread::spawn(move || {
                 let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 1024];
-                loop {
+                let mut header_end = None;
+                while header_end.is_none() {
                     let n = sock.read(&mut buf).unwrap_or(0);
                     if n == 0 {
                         break;
                     }
                     raw.extend_from_slice(&buf[..n]);
-                    if raw.windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
+                    header_end = raw.windows(4).position(|window| window == b"\r\n\r\n");
+                }
+                if let Some(at) = header_end {
+                    let header = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+                    let length = header
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while raw.len() < at + 4 + length {
+                        let n = sock.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
                     }
                 }
                 let body = format!(
