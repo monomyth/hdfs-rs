@@ -29,6 +29,17 @@ public final class SeedBlocks {
         load(nameDir, lifeEdits());
     }
 
+    /** One closed file. Replication is the file's factor, not dfs.replication. */
+    public static void seedSingle(
+            Path nameDir, long block, long bytes, long stamp, short replication) throws Exception {
+        load(nameDir, singleEdits(block, bytes, stamp, replication));
+    }
+
+    /** Thirty closed files for the seeded sequence. Replication is 1, 2, or 3. */
+    public static void seedMany(Path nameDir) throws Exception {
+        load(nameDir, manyEdits());
+    }
+
     private static void load(Path nameDir, byte[] body) throws Exception {
         FileSystem.enableSymlinks();
         Files.createDirectories(nameDir);
@@ -83,6 +94,45 @@ public final class SeedBlocks {
         writer.writeOp(close(cache, tx++, "/data/c", 1073741830L, 10L, 1001L, (short) 1), -67);
         writer.writeOp(add(cache, tx++, 16388, "/data/d", 1073741831L, 2000L, (short) 2), -67);
         writer.writeOp(close(cache, tx++, "/data/d", 1073741831L, 8L, 2000L, (short) 2), -67);
+        writer.writeOp(marker(cache, false, tx), -67);
+        return Arrays.copyOf(buf.getData(), buf.getLength());
+    }
+
+    private static byte[] singleEdits(long block, long bytes, long stamp, short replication)
+            throws Exception {
+        DataOutputBuffer buf = new DataOutputBuffer();
+        buf.writeInt(-67);
+        buf.writeInt(0);
+        FSEditLogOp.OpInstanceCache cache = new FSEditLogOp.OpInstanceCache();
+        FSEditLogOp.Writer writer = new FSEditLogOp.Writer(buf);
+        long tx = 1;
+        writer.writeOp(marker(cache, true, tx++), -67);
+        writer.writeOp(mkdir(cache, tx++), -67);
+        writer.writeOp(add(cache, tx++, 16387, "/data/only", block, stamp, replication), -67);
+        writer.writeOp(close(cache, tx++, "/data/only", block, bytes, stamp, replication), -67);
+        writer.writeOp(marker(cache, false, tx), -67);
+        return Arrays.copyOf(buf.getData(), buf.getLength());
+    }
+
+    private static byte[] manyEdits() throws Exception {
+        DataOutputBuffer buf = new DataOutputBuffer();
+        buf.writeInt(-67);
+        buf.writeInt(0);
+        FSEditLogOp.OpInstanceCache cache = new FSEditLogOp.OpInstanceCache();
+        FSEditLogOp.Writer writer = new FSEditLogOp.Writer(buf);
+        long tx = 1;
+        writer.writeOp(marker(cache, true, tx++), -67);
+        writer.writeOp(mkdir(cache, tx++), -67);
+        for (int i = 0; i < 30; i++) {
+            long block = 1073742000L + i;
+            long bytes = 100L + i;
+            long stamp = 7000L + i;
+            short replication = (short) ((i % 3) + 1);
+            long inode = 16387L + i;
+            String path = "/data/b" + i;
+            writer.writeOp(add(cache, tx++, inode, path, block, stamp, replication), -67);
+            writer.writeOp(close(cache, tx++, path, block, bytes, stamp, replication), -67);
+        }
         writer.writeOp(marker(cache, false, tx), -67);
         return Arrays.copyOf(buf.getData(), buf.getLength());
     }

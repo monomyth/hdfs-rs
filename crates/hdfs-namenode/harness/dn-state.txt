@@ -89,10 +89,10 @@ STATE life-invalidate block 1073741831 replicas=1 dns=dn-a
 STATE life-invalidate node dn-a alive=true
 STATE life-invalidate node dn-b alive=true
 STATE life-invalidate node dn-c alive=true
-STATE life-invalidate cmd dn-a 1 1073741831 dn-c
+STATE life-invalidate cmd dn-a 1 1073741831 dn-b
 STATE life-invalidate cmd dn-a 2 1073741990 
 STATE life-pending cmd dn-a none
-STATE life-retry cmd dn-a 1 1073741831 dn-b
+STATE life-retry cmd dn-a 1 1073741831 dn-c
 STATE life-mismatch safemode=false under=0 excess=0
 STATE life-mismatch block 1073741830 replicas=1 dns=dn-a
 STATE life-mismatch block 1073741831 replicas=1 dns=dn-a,dn-c
@@ -137,3 +137,13 @@ STATE life-expire node dn-a alive=true
 STATE life-expire node dn-b alive=true
 STATE life-expire node dn-c alive=true
 STATE life-expire node dn-x alive=false
+STATE gap-reregister safemode=true under=0 excess=0
+STATE gap-reregister block 1073741840 replicas=1 dns=dn-a
+STATE gap-reregister node dn-a alive=true
+STATE gap-armed cmd dn-a 1 1073741841 dn-b
+STATE gap-received safemode=false under=0 excess=0
+STATE gap-received block 1073741841 replicas=2 dns=dn-a,dn-b
+STATE gap-received node dn-a alive=true
+STATE gap-received node dn-b alive=true
+STATE gap-received node dn-c alive=true
+STATE gap-received cmd dn-a 1 1073741841 dn-c

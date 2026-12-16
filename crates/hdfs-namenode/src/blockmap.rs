@@ -233,6 +233,9 @@ impl BlockManager {
         if let Some(node) = self.nodes.get_mut(uuid) {
             node.alive = true;
             node.last = self.now_ms;
+            // updateRegInfo sets blockReportCount back to 0, so the next
+            // report is a first report and is applied during safe mode.
+            node.reported.clear();
             return;
         }
         self.nodes.insert(
@@ -342,6 +345,7 @@ impl BlockManager {
         match change {
             BlockChange::Receiving => Ok(()),
             BlockChange::Received => {
+                self.clear_pending(uuid, block, stamp);
                 self.add_replica(uuid, storage, block, bytes, stamp, true);
                 self.drop_satisfied_corrupt();
                 self.tick();
@@ -564,6 +568,27 @@ impl BlockManager {
         }
     }
 
+    /// `pendingReconstruction.decrement` when the target reports the block
+    /// with the generation stamp the namespace has.
+    fn clear_pending(&mut self, uuid: &str, block: u64, stamp: u64) {
+        let Some(tracked) = self.blocks.get_mut(&block) else {
+            return;
+        };
+        if tracked.stamp != 0 && tracked.stamp != stamp {
+            return;
+        }
+        tracked.pending.retain(|pending| pending.target != uuid);
+        let block_id = block;
+        for node in self.nodes.values_mut() {
+            node.transfers.retain(|command| match command {
+                DatanodeCommand::Transfer { block, target } => {
+                    !(*block == block_id && target == uuid)
+                }
+                DatanodeCommand::Invalidate { .. } | DatanodeCommand::Register => true,
+            });
+        }
+    }
+
     fn expire_pending(&mut self) {
         let now = self.now_ms;
         let timeout = self.pending_ms;
@@ -705,7 +730,51 @@ fn datanode_protocol_trace() -> String {
     let mut lines = Vec::new();
     opening(&mut lines);
     lifecycle(&mut lines);
+    gaps(&mut lines);
     lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+fn gaps(lines: &mut Vec<String>) {
+    const AGAIN: u64 = 1_073_741_840;
+    let mut again = BlockManager::new(3)
+        .with_safemode(1.0, 1)
+        .with_extension_ms(5_000);
+    again.expect_meta(AGAIN, 1, 12, 4000);
+    again.register_datanode("dn-a");
+    again
+        .block_report("dn-a", "stor-a", &[(AGAIN, 12, 4000)])
+        .unwrap();
+    again.error_report("dn-a", ERROR_FATAL_DISK, "gap-fatal");
+    again.register_datanode("dn-a");
+    again
+        .block_report("dn-a", "stor-a", &[(AGAIN, 12, 4000)])
+        .unwrap();
+    dump(&again, "gap-reregister", &[AGAIN], &["dn-a"], lines);
+
+    const COPY: u64 = 1_073_741_841;
+    let mut copy = BlockManager::new(3)
+        .with_safemode(1.0, 1)
+        .with_extension_ms(0);
+    copy.expect_meta(COPY, 3, 16, 5000);
+    copy.register_datanode("dn-a");
+    copy.register_datanode("dn-b");
+    copy.block_report("dn-a", "stor-a", &[(COPY, 16, 5000)])
+        .unwrap();
+    copy.schedule();
+    commands(&mut copy, "gap-armed", &["dn-a"], lines);
+    copy.block_received_and_deleted("dn-b", "stor-b", COPY, 16, 5000, BlockChange::Received)
+        .unwrap();
+    copy.register_datanode("dn-c");
+    copy.schedule();
+    dump(
+        &copy,
+        "gap-received",
+        &[COPY],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut copy, "gap-received", &["dn-a"], lines);
 }
 
 #[cfg(test)]
@@ -960,6 +1029,159 @@ fn lifecycle(lines: &mut Vec<String>) {
     lines.push(format!("STATE life-expire node dn-x alive={alive}"));
 }
 
+/// Three fixed seeds. The steps are the same ones `DnState.randomWalk` runs.
+#[cfg(test)]
+fn random_trace() -> String {
+    let mut lines = Vec::new();
+    let mut steps = 0u32;
+    for seed in [1u32, 7, 42] {
+        steps += play_seed(seed, &mut lines);
+    }
+    lines.push(format!("random steps={steps}"));
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+fn lcg(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    *state
+}
+
+#[cfg(test)]
+fn play_seed(seed: u32, lines: &mut Vec<String>) -> u32 {
+    let mut blocks = BlockManager::new(3)
+        .with_safemode(1.0, 1)
+        .with_extension_ms(200)
+        .with_pending_timeout_ms(1000)
+        .with_heartbeat(200, 0);
+    for i in 0..30u64 {
+        blocks.expect_meta(1_073_742_000 + i, ((i % 3) + 1) as u32, 100 + i, 7000 + i);
+    }
+    let mut rng = seed;
+    let subset = (lcg(&mut rng) % 10) + 1;
+    let mut n = 0u32;
+    let mut step = |blocks: &mut BlockManager, lines: &mut Vec<String>| {
+        dump_rand(blocks, seed, n, lines);
+        n += 1;
+    };
+    for i in 0..4 {
+        lines.push(format!("EVENT register dn-{i}"));
+        blocks.register_datanode(&format!("dn-{i}"));
+        step(&mut blocks, lines);
+    }
+    lines.push("EVENT report dn-0 all".into());
+    let all = reports(0, 30, false);
+    blocks.block_report("dn-0", "stor-0", &all).unwrap();
+    step(&mut blocks, lines);
+    lines.push(format!("EVENT report dn-0 subset {subset}"));
+    let sub = reports(0, subset, false);
+    blocks.block_report("dn-0", "stor-0", &sub).unwrap();
+    step(&mut blocks, lines);
+    lines.push("EVENT advance 800".into());
+    blocks.advance_ms(800);
+    step(&mut blocks, lines);
+    lines.push("EVENT schedule".into());
+    blocks.schedule();
+    step(&mut blocks, lines);
+    lines.push("EVENT error dn-0 3".into());
+    blocks.error_report("dn-0", ERROR_FATAL_DISK, "rand-fatal");
+    step(&mut blocks, lines);
+    lines.push("EVENT register dn-0".into());
+    blocks.register_datanode("dn-0");
+    step(&mut blocks, lines);
+    lines.push(format!("EVENT report dn-0 restored {subset}"));
+    let restored = reports(0, subset, false);
+    blocks.block_report("dn-0", "stor-0", &restored).unwrap();
+    step(&mut blocks, lines);
+    lines.push("EVENT received dn-1 2".into());
+    blocks
+        .block_received_and_deleted(
+            "dn-1",
+            "stor-1",
+            1_073_742_002,
+            102,
+            7002,
+            BlockChange::Received,
+        )
+        .unwrap();
+    step(&mut blocks, lines);
+    lines.push("EVENT schedule".into());
+    blocks.schedule();
+    step(&mut blocks, lines);
+    lines.push("EVENT deleted dn-0 0".into());
+    blocks
+        .block_received_and_deleted(
+            "dn-0",
+            "stor-0",
+            1_073_742_000,
+            100,
+            7000,
+            BlockChange::Deleted,
+        )
+        .unwrap();
+    step(&mut blocks, lines);
+    lines.push("EVENT error dn-2 3".into());
+    blocks.error_report("dn-2", ERROR_FATAL_DISK, "rand-2");
+    step(&mut blocks, lines);
+    lines.push("EVENT register dn-2".into());
+    blocks.register_datanode("dn-2");
+    step(&mut blocks, lines);
+    lines.push("EVENT report dn-2 block1".into());
+    let one = reports(1, 1, false);
+    blocks.block_report("dn-2", "stor-2", &one).unwrap();
+    step(&mut blocks, lines);
+    lines.push("EVENT report dn-3 bad-block1".into());
+    let bad = reports(1, 1, true);
+    blocks.block_report("dn-3", "stor-3", &bad).unwrap();
+    step(&mut blocks, lines);
+    lines.push("EVENT advance-expire 600".into());
+    blocks.advance_ms(600);
+    let _ = blocks.send_heartbeat("dn-0");
+    let _ = blocks.send_heartbeat("dn-1");
+    let _ = blocks.send_heartbeat("dn-2");
+    blocks.expire_dead();
+    step(&mut blocks, lines);
+    lines.push("EVENT advance-pending 1500".into());
+    blocks.advance_ms(1500);
+    blocks.schedule();
+    step(&mut blocks, lines);
+    lines.push(format!("EVENT seed {seed} subset {subset}"));
+    n
+}
+
+#[cfg(test)]
+fn reports(from: u64, count: u32, bad_length: bool) -> Vec<ReportedBlock> {
+    (0..count)
+        .map(|offset| {
+            let id = from + u64::from(offset);
+            let bytes = if bad_length { 1 } else { 100 + id };
+            (1_073_742_000 + id, bytes, 7000 + id)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn dump_rand(blocks: &BlockManager, seed: u32, step: u32, lines: &mut Vec<String>) {
+    let tag = format!("s{seed} n{step}");
+    lines.push(format!("STATE {tag} safemode={}", blocks.in_safemode()));
+    for i in 0..30u64 {
+        let id = 1_073_742_000 + i;
+        lines.push(format!(
+            "STATE {tag} block {id} replicas={} dns={}",
+            blocks.live_replicas(id),
+            blocks.holders(id).join(",")
+        ));
+    }
+    for i in 0..4 {
+        let uuid = format!("dn-{i}");
+        let alive = match blocks.node_alive(&uuid) {
+            None => "absent".to_string(),
+            Some(value) => value.to_string(),
+        };
+        lines.push(format!("STATE {tag} node {uuid} alive={alive}"));
+    }
+}
+
 /// Placement among equally good nodes is random in
 /// `BlockPlacementPolicyDefault`. A transfer target of `dn-b` or `dn-c` is
 /// a node that does not already store the block.
@@ -1048,6 +1270,26 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
 mod tests {
     use super::*;
 
+    // Upstream tests at PIN dbcc7cd797100e6b32cd84f85b53a5193a5f9af0 that
+    // this port does not replay:
+    // TestHeartbeatHandling.testHeartbeatBlockRecovery: block recovery is
+    // not a command this port returns.
+    // TestHeartbeatHandling.testHeartbeatStopWatch: the scan abort is not
+    // a protocol result.
+    // TestBlockManagerSafeMode.testCheckSafeMode4: whitebox forces
+    // EXTENSION while the extension field is 0.
+    // testCheckSafeMode6 and testCheckSafeMode7: HA inTransitionToActive.
+    // testCheckSafeMode9 and testCheckSafeMode10: log the recheck interval.
+    // Striped safe-block counts, bytes-in-future, future generation stamps,
+    // and safe-mode tip strings are not implemented.
+    // testDatanodeThreshod*: dfs.namenode.safemode.min.datanodes is unread;
+    // the default 0 matches Java.
+    // TestDatanodeRegistration: DNS lookups, IPC port, storage id, software
+    // version, upgrade, and forceRegistration are not tracked.
+    // TestPendingReconstruction.testPendingAndInvalidate,
+    // testReplicationCounter, and testPendingReConstructionBlocksForSameDN:
+    // MiniDFS replication counters and a second pending copy on one node.
+
     #[test]
     fn datanode_protocol_matches_java() {
         let trace = normalize_targets(&datanode_protocol_trace());
@@ -1057,6 +1299,76 @@ mod tests {
             let java = std::fs::read_to_string(&path).unwrap();
             assert_eq!(trace, normalize_targets(&java), "java state in {path}");
         }
+    }
+
+    #[test]
+    fn random_sequence_matches_java() {
+        let trace = random_trace();
+        let steps: u32 = trace
+            .lines()
+            .find_map(|line| line.strip_prefix("random steps="))
+            .and_then(|value| value.parse().ok())
+            .unwrap();
+        assert!(steps >= 60, "random steps {steps}");
+        if let Ok(path) = std::env::var("HDFS_DN_RANDOM") {
+            let java = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(trace, java, "java random state in {path}");
+        }
+    }
+
+    #[test]
+    fn received_clears_the_pending_transfer() {
+        // TestPendingReconstruction.testBlockReceived: a received copy
+        // decrements the pending count, and a repeat does not.
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
+        blocks.expect_meta(9, 3, 4, 8);
+        blocks.register_datanode("dn-a");
+        blocks.register_datanode("dn-b");
+        blocks.block_report("dn-a", "stor", &[(9, 4, 8)]).unwrap();
+        blocks.schedule();
+        let cmds = blocks.send_heartbeat("dn-a").unwrap();
+        assert!(matches!(
+            cmds.first(),
+            Some(DatanodeCommand::Transfer { block: 9, target }) if target == "dn-b"
+        ));
+        blocks
+            .block_received_and_deleted("dn-b", "stor", 9, 4, 8, BlockChange::Received)
+            .unwrap();
+        blocks.register_datanode("dn-c");
+        blocks.schedule();
+        let next = blocks.send_heartbeat("dn-a").unwrap();
+        assert!(
+            matches!(
+                next.first(),
+                Some(DatanodeCommand::Transfer { block: 9, target }) if target == "dn-c"
+            ),
+            "the third replica must be queued without waiting out the timeout"
+        );
+        blocks
+            .block_received_and_deleted("dn-b", "stor", 9, 4, 8, BlockChange::Received)
+            .unwrap();
+        blocks.schedule();
+        assert!(blocks.send_heartbeat("dn-a").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reregister_report_applies_during_safe_mode() {
+        // DatanodeDescriptor.updateRegInfo zeros the block-report count.
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(5_000);
+        blocks.expect_meta(4, 1, 2, 9);
+        blocks.register_datanode("dn-a");
+        blocks.block_report("dn-a", "stor", &[(4, 2, 9)]).unwrap();
+        assert!(blocks.in_safemode());
+        blocks.error_report("dn-a", ERROR_FATAL_DISK, "down");
+        assert_eq!(blocks.live_replicas(4), 0);
+        blocks.register_datanode("dn-a");
+        blocks.block_report("dn-a", "stor", &[(4, 2, 9)]).unwrap();
+        assert!(blocks.in_safemode());
+        assert_eq!(blocks.live_replicas(4), 1);
     }
 
     #[test]
@@ -1117,6 +1429,31 @@ mod tests {
         blocks.schedule();
         let second = blocks.send_heartbeat("dn-a").unwrap();
         assert_eq!(second.len(), 1);
+        // The same heartbeat also returns invalidates, up to the invalidate
+        // limit, after the transfer cap. TestHeartbeatHandling queues both.
+        // Incremental received keeps the replicas the earlier report stored.
+        blocks.expect(5, 2);
+        blocks
+            .block_received_and_deleted("dn-a", "stor", 5, 1, 1, BlockChange::Received)
+            .unwrap();
+        blocks.expect(4, 1);
+        blocks
+            .block_received_and_deleted("dn-a", "stor", 4, 1, 1, BlockChange::Received)
+            .unwrap();
+        blocks
+            .block_received_and_deleted("dn-b", "stor", 4, 1, 1, BlockChange::Received)
+            .unwrap();
+        blocks.schedule();
+        let mixed = blocks.send_heartbeat("dn-a").unwrap();
+        let transfers = mixed
+            .iter()
+            .filter(|command| matches!(command, DatanodeCommand::Transfer { .. }))
+            .count();
+        assert!(transfers <= 2);
+        assert!(transfers >= 1);
+        assert!(mixed
+            .iter()
+            .any(|command| matches!(command, DatanodeCommand::Invalidate { block: 4 })));
     }
 
     #[test]

@@ -21,6 +21,12 @@ cd "$REPO"
 HDFS_DN_JAVA="$ROOT/java.txt" \
   cargo test -p hdfs-namenode --lib blockmap::tests::datanode_protocol_matches_java -- --exact --nocapture
 lines="$(grep -c '^STATE ' "$ROOT/java.txt")"
+java -cp "$ROOT/classes:$CP" org.apache.hadoop.hdfs.server.blockmanagement.DnState \
+  "$ROOT/rand" random >"$ROOT/random.txt" 2>"$ROOT/random.err"
+HDFS_DN_RANDOM="$ROOT/random.txt" \
+  cargo test -p hdfs-namenode --lib blockmap::tests::random_sequence_matches_java -- --exact --nocapture
+steps="$(grep -E '^random steps=' "$ROOT/random.txt" | tail -1 | cut -d= -f2)"
 echo "datanode lines=${lines:-0}"
-python3 "$REPO/verify/gate-check.py" datanode --lines "${lines:-0}"
+echo "random steps=${steps:-0}"
+python3 "$REPO/verify/gate-check.py" datanode --lines "${lines:-0}" --steps "${steps:-0}"
 echo "PASS datanode"

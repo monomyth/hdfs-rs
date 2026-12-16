@@ -46,8 +46,12 @@ public final class DnState {
     private DnState() {}
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) {
-            throw new IllegalArgumentException("usage: DnState <work-dir>");
+        if (args.length < 1 || args.length > 2) {
+            throw new IllegalArgumentException("usage: DnState <work-dir> [random]");
+        }
+        if (args.length == 2 && args[1].equals("random")) {
+            randomWalk(Path.of(args[0]));
+            return;
         }
         Path root = Path.of(args[0]);
         if (Files.exists(root)) {
@@ -106,6 +110,7 @@ public final class DnState {
             nn.getRpcServer().errorReport(c, DatanodeProtocol.FATAL_DISK_ERROR, "fatal-c");
             dump(blocks, nodes, "errors");
             life(root);
+            gaps(root);
         } finally {
             nn.stop();
         }
@@ -206,6 +211,218 @@ public final class DnState {
         }
     }
 
+    /** The two reports reviewers named: re-register during safe mode, and a received copy. */
+    private static void gaps(Path root) throws Exception {
+        final long again = 1073741840L;
+        Path againDir = root.resolve("gap-reg");
+        SeedBlocks.seedSingle(againDir, again, 12, 4000, (short) 1);
+        HdfsConfiguration againConf = conf(againDir, 18220, 19980);
+        againConf.setLong("dfs.namenode.safemode.extension", 5000L);
+        againConf.setLong("dfs.namenode.safemode.recheck.interval", 5000L);
+        NameNode againNn = new NameNode(againConf);
+        try {
+            BlockManager blocks = againNn.getNamesystem().getBlockManager();
+            DatanodeManager nodes = blocks.getDatanodeManager();
+            StorageInfo info = againNn.getNamesystem().getFSImage().getStorage();
+            DatanodeRegistration a = registration("dn-a", 50210, info);
+            nodes.registerDatanode(a);
+            refresh(nodes, a, againNn.getNamesystem().getBlockPoolId());
+            report(blocks, a, "stor-a", new long[] {1, 0, again, 12, 4000}, 21);
+            againNn.getRpcServer().errorReport(a, DatanodeProtocol.FATAL_DISK_ERROR, "gap-fatal");
+            nodes.registerDatanode(a);
+            report(blocks, a, "stor-a", new long[] {1, 0, again, 12, 4000}, 22);
+            System.out.println(
+                "STATE gap-reregister safemode=" + blocks.isInSafeMode()
+                    + " under=" + blocks.numOfUnderReplicatedBlocks()
+                    + " excess=" + blocks.getExcessBlocksCount());
+            printBlock(blocks, "gap-reregister", again);
+            printNode(nodes, "gap-reregister", "dn-a");
+        } finally {
+            againNn.stop();
+        }
+
+        final long copy = 1073741841L;
+        Path copyDir = root.resolve("gap-recv");
+        SeedBlocks.seedSingle(copyDir, copy, 16, 5000, (short) 3);
+        HdfsConfiguration copyConf = conf(copyDir, 18320, 19990);
+        copyConf.setLong("dfs.namenode.safemode.extension", 0L);
+        NameNode copyNn = new NameNode(copyConf);
+        try {
+            FSNamesystem names = copyNn.getNamesystem();
+            BlockManager blocks = names.getBlockManager();
+            DatanodeManager nodes = blocks.getDatanodeManager();
+            String pool = names.getBlockPoolId();
+            StorageInfo info = names.getFSImage().getStorage();
+            DatanodeRegistration a = registration("dn-a", 50310, info);
+            DatanodeRegistration b = registration("dn-b", 50311, info);
+            DatanodeRegistration cNode = registration("dn-c", 50312, info);
+            nodes.registerDatanode(a);
+            nodes.registerDatanode(b);
+            refresh(nodes, a, pool);
+            refresh(nodes, b, pool);
+            report(blocks, a, "stor-a", new long[] {1, 0, copy, 16, 5000}, 31);
+            waitUntil(blocks, false);
+            schedule(blocks);
+            commands(nodes, a, pool, "gap-armed");
+            received(blocks, b, "stor-b", copy, 16, 5000);
+            nodes.registerDatanode(cNode);
+            refresh(nodes, cNode, pool);
+            schedule(blocks);
+            System.out.println(
+                "STATE gap-received safemode=" + blocks.isInSafeMode()
+                    + " under=" + blocks.numOfUnderReplicatedBlocks()
+                    + " excess=" + blocks.getExcessBlocksCount());
+            printBlock(blocks, "gap-received", copy);
+            printNode(nodes, "gap-received", "dn-a");
+            printNode(nodes, "gap-received", "dn-b");
+            printNode(nodes, "gap-received", "dn-c");
+            commands(nodes, a, pool, "gap-received");
+        } finally {
+            copyNn.stop();
+        }
+    }
+
+    /**
+     * One seeded sequence, three seeds. Same events on the Java NameNode and,
+     * via the EVENT lines, on the Rust block manager. Timeouts stay short.
+     */
+    private static void randomWalk(Path root) throws Exception {
+        int steps = 0;
+        for (int seed : new int[] {1, 7, 42}) {
+            steps += randomSeed(root, seed);
+        }
+        System.out.println("random steps=" + steps);
+    }
+
+    private static int randomSeed(Path root, int seed) throws Exception {
+        Path dir = root.resolve("rand-" + seed);
+        SeedBlocks.seedMany(dir);
+        HdfsConfiguration conf = conf(dir, 18420 + seed, 20100 + seed);
+        conf.setLong("dfs.namenode.safemode.extension", 200L);
+        conf.setLong("dfs.namenode.safemode.recheck.interval", 200L);
+        conf.set("dfs.heartbeat.interval", "0s");
+        conf.setInt("dfs.namenode.heartbeat.recheck-interval", 200);
+        conf.setInt("dfs.namenode.reconstruction.pending.timeout-sec", 1);
+        NameNode nn = new NameNode(conf);
+        int steps = 0;
+        try {
+            FSNamesystem names = nn.getNamesystem();
+            BlockManager blocks = names.getBlockManager();
+            DatanodeManager nodes = blocks.getDatanodeManager();
+            String pool = names.getBlockPoolId();
+            StorageInfo info = names.getFSImage().getStorage();
+            DatanodeRegistration[] regs = new DatanodeRegistration[4];
+            for (int i = 0; i < 4; i++) {
+                regs[i] = registration("dn-" + i, 50410 + seed * 10 + i, info);
+            }
+            long rng = seed & 0xffffffffL;
+            java.util.function.LongSupplier next = new java.util.function.LongSupplier() {
+                long state = rng;
+                @Override public long getAsLong() {
+                    state = (state * 1664525L + 1013904223L) & 0xffffffffL;
+                    return state;
+                }
+            };
+            for (int i = 0; i < 4; i++) {
+                event(nodes, "register dn-" + i);
+                nodes.registerDatanode(regs[i]);
+                refresh(nodes, regs[i], pool);
+                steps += dumpRand(blocks, nodes, seed, steps);
+            }
+            event(nodes, "report dn-0 all");
+            report(blocks, regs[0], "stor-0", manyLongs(0, 30, false), 40 + seed);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            int subset = (int) (next.getAsLong() % 10) + 1;
+            event(nodes, "report dn-0 subset " + subset);
+            report(blocks, regs[0], "stor-0", manyLongs(0, subset, false), 50 + seed);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "advance 800");
+            Thread.sleep(800);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "schedule");
+            schedule(blocks);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "error dn-0 3");
+            nn.getRpcServer().errorReport(regs[0], DatanodeProtocol.FATAL_DISK_ERROR, "rand-fatal");
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "register dn-0");
+            nodes.registerDatanode(regs[0]);
+            refresh(nodes, regs[0], pool);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "report dn-0 restored " + subset);
+            report(blocks, regs[0], "stor-0", manyLongs(0, subset, false), 60 + seed);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "received dn-1 2");
+            received(blocks, regs[1], "stor-1", 1073742002L, 102, 7002);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "schedule");
+            schedule(blocks);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "deleted dn-0 0");
+            deleted(blocks, regs[0], "stor-0", 1073742000L, 100, 7000);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "error dn-2 3");
+            nn.getRpcServer().errorReport(regs[2], DatanodeProtocol.FATAL_DISK_ERROR, "rand-2");
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "register dn-2");
+            nodes.registerDatanode(regs[2]);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "report dn-2 block1");
+            report(blocks, regs[2], "stor-2", manyLongs(1, 1, false), 70 + seed);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "report dn-3 bad-block1");
+            report(blocks, regs[3], "stor-3", manyLongs(1, 1, true), 80 + seed);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "advance-expire 600");
+            Thread.sleep(600);
+            for (int i = 0; i < 3; i++) {
+                refresh(nodes, regs[i], pool);
+            }
+            nodes.getHeartbeatManager().restartHeartbeatStopWatch();
+            nodes.getHeartbeatManager().heartbeatCheck();
+            steps += dumpRand(blocks, nodes, seed, steps);
+            event(nodes, "advance-pending 1500");
+            Thread.sleep(1500);
+            blocks.processPendingReconstructions();
+            schedule(blocks);
+            steps += dumpRand(blocks, nodes, seed, steps);
+            // The subset size is consumed so two seeds differ; keep it in the log.
+            System.out.println("EVENT seed " + seed + " subset " + subset);
+        } finally {
+            nn.stop();
+        }
+        return steps;
+    }
+
+    private static void event(DatanodeManager ignored, String text) {
+        System.out.println("EVENT " + text);
+    }
+
+    private static int dumpRand(BlockManager blocks, DatanodeManager nodes, int seed, int step) {
+        String tag = "s" + seed + " n" + step;
+        System.out.println("STATE " + tag + " safemode=" + blocks.isInSafeMode());
+        for (int i = 0; i < 30; i++) {
+            printBlock(blocks, tag, 1073742000L + i);
+        }
+        for (int i = 0; i < 4; i++) {
+            printNode(nodes, tag, "dn-" + i);
+        }
+        return 1;
+    }
+
+    private static long[] manyLongs(int from, int count, boolean badLength) {
+        long[] values = new long[2 + count * 3];
+        values[0] = count;
+        values[1] = 0;
+        for (int i = 0; i < count; i++) {
+            int id = from + i;
+            values[2 + i * 3] = 1073742000L + id;
+            values[3 + i * 3] = (badLength ? 1 : 100 + id);
+            values[4 + i * 3] = 7000L + id;
+        }
+        return values;
+    }
+
     private static void waitUntil(BlockManager blocks, boolean safemode) throws InterruptedException {
         long deadline = System.currentTimeMillis() + 5000;
         while (blocks.isInSafeMode() != safemode && System.currentTimeMillis() < deadline) {
@@ -237,6 +454,17 @@ public final class DnState {
             new DatanodeStorage(storage),
             BlockListAsLongs.decodeLongs(values),
             new BlockReportContext(1, 0, reportId, 0));
+    }
+
+    private static void received(
+            BlockManager blocks, DatanodeRegistration reg, String storage, long id, long bytes, long stamp)
+            throws IOException {
+        ReceivedDeletedBlockInfo info = new ReceivedDeletedBlockInfo(
+            new Block(id, bytes, stamp),
+            ReceivedDeletedBlockInfo.BlockStatus.RECEIVED_BLOCK,
+            "");
+        blocks.processIncrementalBlockReport(
+            reg, new StorageReceivedDeletedBlocks(new DatanodeStorage(storage), new ReceivedDeletedBlockInfo[] {info}));
     }
 
     private static void deleted(
