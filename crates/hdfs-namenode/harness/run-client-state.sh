@@ -20,6 +20,18 @@ cd "$REPO"
 HDFS_CLIENT_JAVA="$ROOT/java.txt" \
   cargo test -p hdfs-namenode --lib client::tests::client_protocol_matches_java -- --exact --nocapture
 lines="$(grep -c '^STATE ' "$ROOT/java.txt")"
+javac --release 17 -cp "$CP" -d "$ROOT/classes" "$HERE/ClientRandom.java"
+java -cp "$ROOT/classes:$CP" org.apache.hadoop.hdfs.server.namenode.ClientRandom \
+  "$ROOT/rand" >"$ROOT/random.txt" 2>"$ROOT/random.err"
+grep -E '^(EVENT|RESULT|STATE|client )' "$ROOT/random.txt" >"$ROOT/random-clean.txt"
+HDFS_CLIENT_RANDOM="$ROOT/random-clean.txt" \
+  cargo test -p hdfs-namenode --lib client::tests::client_random_matches_java -- --exact --nocapture
+steps="$(grep -E '^client steps=' "$ROOT/random-clean.txt" | tail -1 | cut -d= -f2)"
+coverage=()
+while IFS= read -r row; do
+  coverage+=(--coverage "${row#client coverage }")
+done < <(grep '^client coverage ' "$ROOT/random-clean.txt")
 echo "client lines=${lines:-0}"
-python3 "$REPO/verify/gate-check.py" client --lines "${lines:-0}"
+echo "client steps=${steps:-0}"
+python3 "$REPO/verify/gate-check.py" client --lines "${lines:-0}" --steps "${steps:-0}" "${coverage[@]}"
 echo "PASS client"

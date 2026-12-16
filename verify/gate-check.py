@@ -31,6 +31,32 @@ NAMESPACE_FIELDS = 282
 DATANODE_LINES = 156
 RANDOM_STEPS = 4320
 CLIENT_LINES = 20
+CLIENT_STEPS = 1027
+# One of each per seed. Counts above the floor are the extra random draws.
+CLIENT_COVERAGE = {
+    "abandon": 20,
+    "addblock": 20,
+    "client-death": 20,
+    "complete": 20,
+    "complete-early": 20,
+    "create": 20,
+    "create-exists": 20,
+    "create-overwrite": 20,
+    "delete-open": 20,
+    "hard-before": 20,
+    "hard-inside": 20,
+    "hard-past": 20,
+    "multi-client": 20,
+    "multi-file": 20,
+    "received": 20,
+    "recover": 20,
+    "rename-open": 20,
+    "renew": 20,
+    "second-writer": 20,
+    "soft-before": 20,
+    "soft-inside": 20,
+    "soft-past": 20,
+}
 # Each seed performs these. Loop-only kinds are floored at 1.
 COVERAGE_FLOORS = {
     "advance-before": 20,
@@ -127,10 +153,19 @@ def check_differential(checks: int, nbytes: int, epoch_absent: int) -> int:
     return 0
 
 
-def check_client(lines: int) -> int:
+def check_client(lines: int, steps: int, coverage: dict[str, int]) -> int:
     print(f"client lines={lines}")
+    print(f"client steps={steps}")
     if lines < CLIENT_LINES:
         return fail(f"client lines {lines} < {CLIENT_LINES}")
+    if steps < CLIENT_STEPS:
+        return fail(f"client steps {steps} < {CLIENT_STEPS}")
+    for name in sorted(CLIENT_COVERAGE):
+        count = coverage.get(name, 0)
+        print(f"client coverage {name}={count}")
+        floor = CLIENT_COVERAGE[name]
+        if count < floor:
+            return fail(f"client coverage {name} {count} < {floor}")
     return 0
 
 
@@ -318,7 +353,15 @@ def main() -> int:
             coverage,
         )
     if gate == "client":
-        return check_client(args.lines if args.lines is not None else 0)
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        return check_client(
+            args.lines if args.lines is not None else 0,
+            args.steps if args.steps is not None else 0,
+            coverage,
+        )
     if gate == "qjm":
         if args.junit is not None:
             junit = args.junit / "TEST-junit-jupiter.xml"

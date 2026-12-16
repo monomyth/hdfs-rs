@@ -101,6 +101,11 @@ impl LeaseManager {
     }
 
     #[must_use]
+    pub fn path_count(&self) -> usize {
+        self.path_holder.len()
+    }
+
+    #[must_use]
     pub fn paths(&self, holder: &str) -> Vec<String> {
         self.by_holder
             .get(holder)
@@ -117,19 +122,49 @@ impl LeaseManager {
         let Some(lease) = self.by_holder.get(holder) else {
             return false;
         };
-        now.saturating_sub(lease.last) >= self.soft_limit_ms
+        // `Lease.expiredSoftLimit` is `now - lastUpdate > softLimit`
+        // (`LeaseManager.java` 472).
+        now.saturating_sub(lease.last) > self.soft_limit_ms
     }
 
     #[must_use]
     pub fn hard_expired(&self, now: u64) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for (holder, lease) in &self.by_holder {
-            if now.saturating_sub(lease.last) >= self.hard_limit_ms {
+            // `Lease.expiredHardLimit` is `now - lastUpdate > hardLimit`
+            // (`LeaseManager.java` 467).
+            if now.saturating_sub(lease.last) > self.hard_limit_ms {
                 for path in &lease.paths {
                     out.push((holder.clone(), path.clone()));
                 }
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `TestLeaseManager.testCountPath` (`TestLeaseManager.java` 118).
+    /// A duplicate grant does not add a path. Reassign keeps the count.
+    /// Removing a path that is not leased does not change the count.
+    #[test]
+    fn count_path_matches_the_lease_manager_test() {
+        let mut leases = LeaseManager::new();
+        leases.grant("holder1", "/a", 0).unwrap();
+        assert_eq!(leases.path_count(), 1);
+        leases.grant("holder2", "/b", 0).unwrap();
+        assert_eq!(leases.path_count(), 2);
+        leases.grant("holder2", "/b", 1).unwrap();
+        assert_eq!(leases.path_count(), 2);
+        leases.release("/missing");
+        assert_eq!(leases.path_count(), 2);
+        leases.release("/a");
+        leases.grant("holder2", "/a", 2).unwrap();
+        assert_eq!(leases.path_count(), 2);
+        leases.release("/b");
+        assert_eq!(leases.path_count(), 1);
     }
 }
