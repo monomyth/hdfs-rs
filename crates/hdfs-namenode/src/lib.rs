@@ -50,7 +50,8 @@ pub use namespace::Namespace;
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
 pub use standby::{
-    checkpoint, checkpoint_qjournal, checkpoint_with, local_name_dir, Checkpoint, CheckpointOptions,
+    checkpoint, checkpoint_qjournal, checkpoint_with, image_transfer_timeout, local_name_dir,
+    Checkpoint, CheckpointOptions,
 };
 
 /// Load-time check only. Does not open a socket.
