@@ -13,7 +13,7 @@ The cluster has 10 nodes.
 - A Rust DataNode is running on all 10. It registers with the NameNode, sends heartbeats and block reports, and serves reads and pipeline writes. An existing Java data directory can be used in place. A directory without Java's `current/VERSION` still uses the earlier `blocks/` layout.
 - A Rust JournalNode is running on 3 of the nodes. It serves Hadoop's quorum journal protocol (`QJournalProtocol`) on `dfs.journalnode.rpc-address` until the process is stopped.
 - The `hdfs` client is in use. The commands it accepts are listed below.
-- A Rust NameNode is running as a read-only standby: `hdfs-namenode --standby --follow`. It tails `dfs.namenode.shared.edits.dir` (a `qjournal://` address) and writes namespace images under `dfs.namenode.name.dir`. On `dfs.namenode.rpc-address` it answers the failover controller: `monitorHealth`, `getServiceStatus`, and `transitionToStandby`. `getServiceStatus` stays standby and not ready to become active. `transitionToActive` returns `ServiceFailedException` ("The NameNode cannot become active.") and does not take a journal epoch, fence a writer, or open a segment.
+- A Rust NameNode is running as a read-only standby: `hdfs-namenode --standby --follow`. It tails `dfs.namenode.shared.edits.dir` (a `qjournal://` address) and writes namespace images under `dfs.namenode.name.dir`. On `dfs.namenode.rpc-address` it answers the failover controller: `monitorHealth`, `getServiceStatus`, and `transitionToStandby`. `getServiceStatus` stays standby and not ready to become active. `transitionToActive` returns `ServiceFailedException` ("The NameNode cannot become active.") and does not take a journal epoch, fence a writer, or open a segment. On main, after a save it also sends that image to the other NameNodes' HTTP addresses (`crates/hdfs-namenode/src/follow.rs`). HTTP 409 means the active already has this transaction or a newer one. HTTP 417 means the peer is not active. Both are ordinary results (`crates/hdfs-namenode/src/standby.rs`). Any other status is a failed upload. An empty address list skips the upload.
 
 `hdfs-namenode` with no extra flags loads configuration and exits. It does not listen. `--standby` without `--follow` writes one image and exits.
 
@@ -90,17 +90,15 @@ Continuous integration is `.github/workflows/ci.yml`. On a normal push or pull r
 
 DataNode throughput has not been measured yet. `bench/datanode-perf.sh` can record read and write rates and resident memory, and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says how to run it. No result file from that script is in this tree. Journal sync latency has not been measured yet.
 
-The numbers below are from one full gate, `verify/run-gates.sh --all`, on commit `fc0f3c32fbefeb82e32320d588b223ff0b96a5bf` (the standby high-availability commit that main contains). The run is journal-gate `cr_01ma05308se8f9c78x9hjb27g5`. It exited 0. Eleven gates passed and none failed. The suite took 18 minutes. The published summary does not name the processor. Both memory figures are the Rust process high-water mark (`VmHWM`, kilobytes) inside the journal-gate container. That container is the image `eclipse-temurin:17-jdk-jammy` in `verify/run-gates.sh`.
+The numbers below are from one full gate, `verify/run-gates.sh --all`, journal-gate `cr_01ma05308se8f9c78x9hjb27g5`, on commit `fc0f3c32fbefeb82e32320d588b223ff0b96a5bf`. Main contains that commit. They are not a measurement of the later checkpoint-upload commits. The published summary says exit code 0, 11 gates passed, 0 failed, after 18 minutes. It does not name the processor. Memory is the Rust process high-water mark (`VmHWM`, kilobytes) inside the journal-gate container, image `eclipse-temurin:17-jdk-jammy` in `verify/run-gates.sh`.
 
-- Read-only merge walk: 120 steps, high-water mark 13092 kB. The harness prints `merge steps` and `merge rss` (`crates/hdfs-namenode/harness/run-standby-ha.sh`).
-- Tail-only standby on the same run: 140 steps, high-water mark 11068 kB. The process prints `standby rss` from `VmHWM` (`crates/hdfs-namenode/src/follow.rs`).
-- Unit tests on that run: 367.
+- Read-only merge walk, same summary (`merge steps=120`, `merge rss=13092`): 120 steps, high-water mark 13092 kB. The harness prints those lines (`crates/hdfs-namenode/harness/run-standby-ha.sh`).
+- Tail-only standby, same summary (`standby steps=140`, `standby rss=11068`): 140 steps, high-water mark 11068 kB. The process prints `standby rss` from `VmHWM` (`crates/hdfs-namenode/src/follow.rs`).
+- Unit tests, same summary (`unit PASS tests=367`): 367.
 
 ## NameNode replacement
 
-Replacing the Java NameNode is still open. There is no date. On main, the Rust NameNode that is running is the read-only standby above. It does not become active.
-
-Two changes are open pull requests and are not in main. One uploads a saved checkpoint to the other NameNode and treats HTTP 409 and HTTP 417 as ordinary results (pull request 30). The other asks the active NameNode to roll its edit log (pull request 31). Neither is merged.
+Replacing the Java NameNode is still open. There is no date. The Rust NameNode on main is the read-only standby above. It does not become active. Sending a saved checkpoint to the other NameNode is on main. Still open, and not on main: pull request 31 asks the active NameNode to roll its edit log.
 
 ## Roll back a DataNode
 
