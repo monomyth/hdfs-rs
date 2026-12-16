@@ -140,6 +140,9 @@ pub(crate) struct CacheDirective {
     pub expiration: Option<i64>,
 }
 
+/// `CachePoolInfo.RELATIVE_EXPIRY_NEVER`, `Expiration.MAX_RELATIVE_EXPIRY_MS`.
+pub(crate) const RELATIVE_EXPIRY_NEVER: i64 = 2_305_843_009_213_693_951;
+
 /// One cache pool. Absent fields are the ones the edit left unset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CachePool {
@@ -831,6 +834,12 @@ impl Namespace {
         if self.cache_pools.contains_key(&pool.name) {
             return Err(HdfsError::AlreadyExists(pool.name));
         }
+        let mut pool = pool;
+        // CachePool substitutes this when the edit omits the expiry.
+        // CachePoolInfo.DEFAULT_MAX_RELATIVE_EXPIRY / Expiration.MAX_RELATIVE_EXPIRY_MS.
+        if pool.max_relative_expiry_ms.is_none() {
+            pool.max_relative_expiry_ms = Some(RELATIVE_EXPIRY_NEVER);
+        }
         self.cache_pools.insert(pool.name.clone(), pool);
         Ok(())
     }
@@ -1103,7 +1112,8 @@ impl Namespace {
                 block.id
             )));
         }
-        self.last_block_id = self.last_block_id.max(block.id);
+        // `OP_ALLOCATE_BLOCK_ID` is what moves the allocator. A block that
+        // appears in an add or a close does not.
         self.genstamp_v2 = self.genstamp_v2.max(block.gen_stamp);
         Ok(())
     }

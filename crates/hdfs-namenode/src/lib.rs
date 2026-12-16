@@ -21,6 +21,7 @@ mod qtail;
 mod qwriter;
 mod registry;
 mod standby;
+mod statecheck;
 mod wire;
 
 use hdfs_config::HdfsSettings;

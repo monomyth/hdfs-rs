@@ -15,6 +15,7 @@ These checks compare the Rust JournalNode with Hadoop 3.5.0. `verify/run-gates.s
 | crash-images | `crates/hdfs-journalnode/verify/crash-images.py` | Java answers `getJournalState` for every stopped image, including `kill -9` images. There is no cap on how many stops are kept. |
 | differential | `crates/hdfs-journalnode/harness/run-differential.sh` | Java and Rust agree on the scripted calls, restarts, corrupt tails, a download of at least 100 MB, and the staged `.epoch` file is gone afterward. |
 | qjm | `crates/hdfs-journalnode/harness/run-qjm-tests.sh` | `TestQuorumJournalManager` is 32/32 with the paxos failpoint armed. With the failpoint off, that one crash test fails and the harness exits nonzero. |
+| namespace | `crates/hdfs-namenode/harness/run-namespace-state.sh` | Java and Rust load the same edit log onto the same formatted image. The saved namespaces match field by field, and the Rust image matches again after save and load. |
 
 The four cross targets are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `i686-unknown-linux-gnu`.
 
@@ -35,10 +36,11 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | crash-images | java images 36, rust images 42, and rust images must not be 0. kill-at-2 images 7, kill-at-5 images 13, kill-at-8 images 19, for Java and for Rust |
 | differential | differential checks 7, differential bytes 104857600, and the staged `.epoch` file is absent |
 | qjm | qjm tests 32. Off: exit 1 and only `testCrashBetweenSyncLogAndPersistPaxosData` fails. Armed: exit 0 and 32 pass |
+| namespace | namespace fields 282 |
 
 ## Selftest
 
-`verify/gate-selftest.sh` does not edit the tree. For each gate it plants a failure: an empty fmt set, zero crates, zero packages, zero tests, three cross targets, an empty portcheck, a crash report with zero Rust images, a differential with no bytes, and a QJM run of 31 tests. Each planted failure must exit nonzero. It also checks that `classify` accepts the strace pid prefixes, and that a crash report at the floor is accepted.
+`verify/gate-selftest.sh` does not edit the tree. For each gate it plants a failure: an empty fmt set, zero crates, zero packages, zero tests, three cross targets, an empty portcheck, a crash report with zero Rust images, a differential with no bytes, a QJM run of 31 tests, and a namespace comparison of 0 fields. Each planted failure must exit nonzero. It also checks that `classify` accepts the strace pid prefixes, and that a crash report at the floor is accepted.
 
 `verify/run-gates.sh --all <commit>` runs this selftest before the gates.
 

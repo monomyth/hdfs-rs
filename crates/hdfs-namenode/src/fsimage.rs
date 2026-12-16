@@ -703,7 +703,8 @@ fn file_message(node: &Node, permission: u64, strings: &StringIds) -> Result<INo
         blocks,
         file_uc,
         acl: acl_feature(node.id, &node.acls, strings)?,
-        x_attrs: node_xattrs(node.id, node.storage_policy, &node.xattrs, strings)?,
+        // A file's policy is `storagePolicyID`. The directory xattr is not written here.
+        x_attrs: node_xattrs(node.id, 0, &node.xattrs, strings)?,
         storage_policy_id: Some(node.storage_policy),
         // Java's `buildINodeFile` always `setBlockType`. Contiguous is 0, and
         // proto2 still writes that explicit value.

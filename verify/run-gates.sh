@@ -344,6 +344,7 @@ inside_main() {
   [[ "${gate_crash_images:-0}" == "1" ]] && slow+=(crash-images)
   [[ "${gate_differential:-0}" == "1" ]] && slow+=(differential)
   [[ "${gate_qjm:-0}" == "1" ]] && slow+=(qjm)
+  [[ "${gate_namespace:-0}" == "1" ]] && slow+=(namespace)
   if [[ ${#slow[@]} -gt 0 && "$failed" == "0" ]]; then
     local name pid
     local -a pids=()
@@ -358,6 +359,9 @@ inside_main() {
           ;;
         qjm)
           run_qjm_pair "$root" "$logs" >"$logs/qjm.log" 2>&1 &
+          ;;
+        namespace)
+          "$root/crates/hdfs-namenode/harness/run-namespace-state.sh" "$logs/namespace-work" >"$logs/namespace.log" 2>&1 &
           ;;
         *)
           echo "run-gates: unknown gate $name" >&2
@@ -384,6 +388,9 @@ inside_main() {
           ;;
         qjm)
           detail="$(grep -E '^qjm counts ' "$logs/qjm.log" | tail -1 || true)"
+          ;;
+        namespace)
+          detail="$(grep -E '^namespace fields=' "$logs/namespace.log" | tail -1 || true)"
           ;;
       esac
       if [[ "$status" == "0" && -n "$detail" ]]; then
