@@ -1,0 +1,20 @@
+STATE defaults repl=3 block=134217728 checksum=512
+STATE dns dn-a
+STATE stats cap=1000000000 used=10 rem=999999990
+STATE fsstats cap=1000000000 used=10 rem=999999990
+STATE safemode false
+STATE safemode-enter true
+STATE safemode-leave false
+STATE info /data kind=dir len=0 repl=0 mode=493 owner=hdfs group=supergroup uc=false lease= blocks=
+STATE list / data
+STATE add /data/a id=1073741825 stamp=1001 targets=dn-a
+STATE locs /data/a id=1073741825 off=0 len=0 stamp=1001 dns=dn-a
+STATE renew client /data/a
+STATE pipeline /data/a id=1073741825 stamp=1002
+STATE info /data/a kind=file len=5 repl=1 mode=420 owner=hdfs group=supergroup uc=false lease= blocks=1073741825
+STATE info /data/a kind=file len=5 repl=1 mode=511 owner=alice group=staff uc=false lease= blocks=1073741825
+STATE info /data/b kind=file len=0 repl=1 mode=420 owner=hdfs group=supergroup uc=true lease=client blocks=
+STATE info /data/c kind=file len=0 repl=1 mode=420 owner=hdfs group=supergroup uc=true lease=client blocks=
+STATE info /data/keep kind=file len=0 repl=1 mode=420 owner=hdfs group=supergroup uc=true lease=client blocks=
+STATE info /data/keep missing
+STATE info /data/e kind=file len=0 repl=1 mode=420 owner=hdfs group=supergroup uc=true lease=other blocks=1073741827

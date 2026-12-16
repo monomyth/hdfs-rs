@@ -30,6 +30,7 @@ QJM_TESTS = 32
 NAMESPACE_FIELDS = 282
 DATANODE_LINES = 156
 RANDOM_STEPS = 4320
+CLIENT_LINES = 20
 # Each seed performs these. Loop-only kinds are floored at 1.
 COVERAGE_FLOORS = {
     "advance-before": 20,
@@ -123,6 +124,13 @@ def check_differential(checks: int, nbytes: int, epoch_absent: int) -> int:
     print(f"differential checks={checks} bytes={nbytes} epoch_absent={epoch_absent}")
     if checks < DIFF_CHECKS or nbytes < DIFF_BYTES or epoch_absent < 1:
         return fail(f"differential checks {checks} bytes {nbytes} epoch_absent {epoch_absent}")
+    return 0
+
+
+def check_client(lines: int) -> int:
+    print(f"client lines={lines}")
+    if lines < CLIENT_LINES:
+        return fail(f"client lines {lines} < {CLIENT_LINES}")
     return 0
 
 
@@ -249,6 +257,7 @@ def main() -> int:
             "qjm",
             "namespace",
             "datanode",
+            "client",
             "classify",
         ),
     )
@@ -308,6 +317,8 @@ def main() -> int:
             args.steps if args.steps is not None else 0,
             coverage,
         )
+    if gate == "client":
+        return check_client(args.lines if args.lines is not None else 0)
     if gate == "qjm":
         if args.junit is not None:
             junit = args.junit / "TEST-junit-jupiter.xml"

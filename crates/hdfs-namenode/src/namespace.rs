@@ -599,6 +599,56 @@ impl Namespace {
         self.genstamp_v2 = self.genstamp_v2.max(stamp);
     }
 
+    pub(crate) fn alloc_inode(&mut self) -> u64 {
+        self.last_inode_id += 1;
+        self.last_inode_id
+    }
+
+    /// Next contiguous block id and generation stamp. Does not change
+    /// `dfs.replication`.
+    pub(crate) fn alloc_block(&mut self) -> BlockMeta {
+        self.last_block_id += 1;
+        self.genstamp_v2 += 1;
+        BlockMeta {
+            id: self.last_block_id,
+            num_bytes: 0,
+            gen_stamp: self.genstamp_v2,
+        }
+    }
+
+    pub(crate) fn next_stamp(&mut self) -> u64 {
+        self.genstamp_v2 += 1;
+        self.genstamp_v2
+    }
+
+    pub(crate) fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node(id)?;
+        if node.kind != Kind::Directory {
+            return Err(HdfsError::NotADirectory(path.to_string()));
+        }
+        let mut names = Vec::new();
+        for child in &node.child_ids {
+            names.push(self.node(*child)?.name.clone());
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    pub(crate) fn lookup(&self, path: &str) -> Result<Option<u64>, HdfsError> {
+        self.find(path)
+    }
+
+    pub(crate) fn file_id_of(&self, path: &str) -> Result<u64, HdfsError> {
+        self.file_id(path)
+    }
+
+    pub(crate) fn node_mut_of(&mut self, id: u64) -> Result<&mut Node, HdfsError> {
+        self.node_mut(id)
+    }
+
     pub(crate) fn allocate_block_id(&mut self, id: u64) -> Result<(), HdfsError> {
         if id >= INITIAL_STRIPED_BLOCK_ID {
             return Err(HdfsError::Protocol(format!(

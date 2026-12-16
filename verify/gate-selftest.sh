@@ -41,6 +41,7 @@ for token in \
   "coverage advance-inside 20" \
   "coverage advance-past 20" \
   "coverage fatal 20" \
+  "client lines 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -107,5 +108,6 @@ expect_fail namespace namespace --fields 0
 expect_fail datanode datanode --lines 0 --steps 0
 expect_fail datanode-steps datanode --lines 156 --steps 0
 expect_fail datanode-coverage datanode --lines 156 --steps 4320
+expect_fail client client --lines 0
 
 exit "$fail"
