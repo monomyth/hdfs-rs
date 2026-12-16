@@ -1,0 +1,156 @@
+STATE startup safemode=true under=0 excess=0
+STATE startup block 1073741825 replicas=0 dns=
+STATE startup block 1073741826 replicas=0 dns=
+STATE startup node dn-a alive=absent
+STATE startup node dn-b alive=absent
+STATE startup node dn-c alive=absent
+STATE registered safemode=true under=0 excess=0
+STATE registered block 1073741825 replicas=0 dns=
+STATE registered block 1073741826 replicas=0 dns=
+STATE registered node dn-a alive=true
+STATE registered node dn-b alive=true
+STATE registered node dn-c alive=true
+STATE one-replica safemode=false under=0 excess=0
+STATE one-replica block 1073741825 replicas=1 dns=dn-a
+STATE one-replica block 1073741826 replicas=1 dns=dn-a
+STATE one-replica node dn-a alive=true
+STATE one-replica node dn-b alive=true
+STATE one-replica node dn-c alive=true
+STATE one-replica cmd dn-a 1 1073741825 dn-c
+STATE one-replica cmd dn-a 1 1073741826 dn-c
+STATE replicated safemode=false under=0 excess=0
+STATE replicated block 1073741825 replicas=2 dns=dn-a,dn-b
+STATE replicated block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE replicated node dn-a alive=true
+STATE replicated node dn-b alive=true
+STATE replicated node dn-c alive=true
+STATE replicated cmd dn-a none
+STATE replicated cmd dn-b none
+STATE over safemode=false under=0 excess=1
+STATE over block 1073741825 replicas=2 dns=dn-a,dn-b,dn-c
+STATE over block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE over node dn-a alive=true
+STATE over node dn-b alive=true
+STATE over node dn-c alive=true
+STATE over cmd dn-a 2 1073741825 
+STATE over cmd dn-b none
+STATE over cmd dn-c none
+STATE deleted safemode=false under=0 excess=1
+STATE deleted block 1073741825 replicas=1 dns=dn-a,dn-b
+STATE deleted block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE deleted node dn-a alive=true
+STATE deleted node dn-b alive=true
+STATE deleted node dn-c alive=true
+STATE deleted cmd dn-c none
+STATE stray safemode=false under=0 excess=1
+STATE stray block 1073741825 replicas=1 dns=dn-a,dn-b
+STATE stray block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE stray node dn-a alive=true
+STATE stray node dn-b alive=true
+STATE stray node dn-c alive=true
+STATE stray cmd dn-a 2 1073741999 
+STATE errors safemode=false under=0 excess=1
+STATE errors block 1073741825 replicas=1 dns=dn-a,dn-b
+STATE errors block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE errors node dn-a alive=true
+STATE errors node dn-b alive=true
+STATE errors node dn-c alive=false
+STATE float-threshold total=17001 needed=16984
+STATE unregistered cmd dn-z 4 register
+STATE life-registered safemode=true under=0 excess=0
+STATE life-registered block 1073741830 replicas=0 dns=
+STATE life-registered block 1073741831 replicas=0 dns=
+STATE life-registered node dn-a alive=true
+STATE life-registered node dn-b alive=true
+STATE life-registered node dn-c alive=true
+STATE life-extension safemode=true under=1 excess=0
+STATE life-extension block 1073741830 replicas=1 dns=dn-a
+STATE life-extension block 1073741831 replicas=1 dns=dn-a
+STATE life-extension node dn-a alive=true
+STATE life-extension node dn-b alive=true
+STATE life-extension node dn-c alive=true
+STATE life-extension cmd dn-a none
+STATE life-discarded safemode=true under=1 excess=0
+STATE life-discarded block 1073741830 replicas=1 dns=dn-a
+STATE life-discarded block 1073741831 replicas=1 dns=dn-a
+STATE life-discarded node dn-a alive=true
+STATE life-discarded node dn-b alive=true
+STATE life-discarded node dn-c alive=true
+STATE life-discarded cmd dn-a none
+STATE life-left safemode=false under=0 excess=0
+STATE life-left block 1073741830 replicas=1 dns=dn-a
+STATE life-left block 1073741831 replicas=1 dns=dn-a
+STATE life-left node dn-a alive=true
+STATE life-left node dn-b alive=true
+STATE life-left node dn-c alive=true
+STATE life-invalidate safemode=false under=0 excess=0
+STATE life-invalidate block 1073741830 replicas=1 dns=dn-a
+STATE life-invalidate block 1073741831 replicas=1 dns=dn-a
+STATE life-invalidate node dn-a alive=true
+STATE life-invalidate node dn-b alive=true
+STATE life-invalidate node dn-c alive=true
+STATE life-invalidate cmd dn-a 1 1073741831 dn-c
+STATE life-invalidate cmd dn-a 2 1073741990 
+STATE life-pending cmd dn-a none
+STATE life-retry cmd dn-a 1 1073741831 dn-c
+STATE life-mismatch safemode=false under=0 excess=0
+STATE life-mismatch block 1073741830 replicas=1 dns=dn-a
+STATE life-mismatch block 1073741831 replicas=1 dns=dn-a,dn-c
+STATE life-mismatch node dn-a alive=true
+STATE life-mismatch node dn-b alive=true
+STATE life-mismatch node dn-c alive=true
+STATE life-held safemode=false under=0 excess=0
+STATE life-held block 1073741830 replicas=1 dns=dn-a
+STATE life-held block 1073741831 replicas=2 dns=dn-a,dn-b
+STATE life-held node dn-a alive=true
+STATE life-held node dn-b alive=true
+STATE life-held node dn-c alive=true
+STATE life-fatal safemode=false under=0 excess=0
+STATE life-fatal block 1073741830 replicas=1 dns=dn-a
+STATE life-fatal block 1073741831 replicas=1 dns=dn-a
+STATE life-fatal node dn-a alive=true
+STATE life-fatal node dn-b alive=false
+STATE life-fatal node dn-c alive=true
+STATE life-fatal cmd dn-a none
+STATE life-revive safemode=false under=0 excess=0
+STATE life-revive block 1073741830 replicas=1 dns=dn-a
+STATE life-revive block 1073741831 replicas=1 dns=dn-a
+STATE life-revive node dn-a alive=true
+STATE life-revive node dn-b alive=true
+STATE life-revive node dn-c alive=true
+STATE life-reregister safemode=false under=0 excess=0
+STATE life-reregister block 1073741830 replicas=1 dns=dn-a
+STATE life-reregister block 1073741831 replicas=2 dns=dn-a,dn-b
+STATE life-reregister node dn-a alive=true
+STATE life-reregister node dn-b alive=true
+STATE life-reregister node dn-c alive=true
+STATE life-stays-off safemode=false under=1 excess=0
+STATE life-stays-off block 1073741830 replicas=0 dns=
+STATE life-stays-off block 1073741831 replicas=2 dns=dn-a,dn-b
+STATE life-stays-off node dn-a alive=true
+STATE life-stays-off node dn-b alive=true
+STATE life-stays-off node dn-c alive=true
+STATE life-expire safemode=false under=1 excess=0
+STATE life-expire block 1073741830 replicas=0 dns=
+STATE life-expire block 1073741831 replicas=2 dns=dn-a,dn-b
+STATE life-expire node dn-a alive=true
+STATE life-expire node dn-b alive=true
+STATE life-expire node dn-c alive=true
+STATE life-expire node dn-x alive=false
+STATE gap-reregister safemode=true under=0 excess=0
+STATE gap-reregister block 1073741840 replicas=1 dns=dn-a
+STATE gap-reregister node dn-a alive=true
+STATE gap-armed cmd dn-a 1 1073741841 dn-b
+STATE gap-received safemode=false under=0 excess=0
+STATE gap-received block 1073741841 replicas=2 dns=dn-a,dn-b
+STATE gap-received node dn-a alive=true
+STATE gap-received node dn-b alive=true
+STATE gap-received node dn-c alive=true
+STATE gap-received cmd SOURCE 1 1073741841 TARGET
+STATE gap-omit safemode=true under=1 excess=0
+STATE gap-omit block 1073741842 replicas=1 dns=dn-a
+STATE gap-omit block 1073741843 replicas=0 dns=
+STATE gap-omit node dn-a alive=true
+STATE same-dn second=0
+STATE no-source pending=0
+STATE received-cleared pending=0

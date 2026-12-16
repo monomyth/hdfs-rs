@@ -35,6 +35,12 @@ for token in \
   "differential bytes 104857600" \
   "qjm tests 32" \
   "namespace fields 282" \
+  "datanode lines 156" \
+  "random steps 4320" \
+  "coverage advance-before 20" \
+  "coverage advance-inside 20" \
+  "coverage advance-past 20" \
+  "coverage fatal 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -98,5 +104,8 @@ rm -f "$zero" "$unequal" "$good"
 expect_fail differential differential --checks 7 --bytes 0 --epoch-absent 0
 expect_fail qjm qjm --mode armed --tests 31 --failed 0 --status 0
 expect_fail namespace namespace --fields 0
+expect_fail datanode datanode --lines 0 --steps 0
+expect_fail datanode-steps datanode --lines 156 --steps 0
+expect_fail datanode-coverage datanode --lines 156 --steps 4320
 
 exit "$fail"

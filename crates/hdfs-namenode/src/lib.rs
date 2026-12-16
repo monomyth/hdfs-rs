@@ -46,7 +46,7 @@ pub use standby::{
 /// Load-time check only. Does not open a socket.
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
     let namespace = Namespace::new();
-    let block_map = BlockMap::new();
+    let block_map = BlockMap::new(settings.dfs_replication);
     let edit_log = EditLog::open(&settings.dfs_namenode_name_dir);
     let leases = LeaseManager::new();
     let registry = DatanodeRegistry::new(settings.dfs_heartbeat_interval_sec);
