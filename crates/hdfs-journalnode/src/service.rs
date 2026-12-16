@@ -129,6 +129,18 @@ pub(crate) fn run(
 ) -> Result<(), HdfsError> {
     let edits = local_edits_dir(&settings.dfs_journalnode_edits_dir)?;
     let nameservice_edits = nameservice_dirs(extra)?;
+    let bind = bind_rpc_address(
+        &settings.dfs_journalnode_rpc_address,
+        extra
+            .get("dfs.journalnode.rpc-bind-host")
+            .map(String::as_str),
+    )?;
+    // Listen before the edits directories are created or locked. A process
+    // killed on this port leaves the address in TIME_WAIT, and the next
+    // start has to bind anyway. Accept waits until those locks are held;
+    // a failed lock drops the sockets and returns.
+    let rpc_listener = bind_listener(&bind)?;
+    let http_listener = bind_listener(&settings.dfs_journalnode_http_address)?;
     let mut dirs = vec![edits.clone()];
     dirs.extend(nameservice_edits.values().cloned());
     let edits_locks = lock_roots(&dirs)?;
@@ -144,21 +156,6 @@ pub(crate) fn run(
             }
         }
     }
-    let bind = bind_rpc_address(
-        &settings.dfs_journalnode_rpc_address,
-        extra
-            .get("dfs.journalnode.rpc-bind-host")
-            .map(String::as_str),
-    )?;
-    let rpc_listener = TcpListener::bind(&bind)
-        .map_err(|err| HdfsError::Protocol(format!("cannot bind {bind}: {err}")))?;
-    let http_listener =
-        TcpListener::bind(&settings.dfs_journalnode_http_address).map_err(|err| {
-            HdfsError::Protocol(format!(
-                "cannot bind {}: {err}",
-                settings.dfs_journalnode_http_address
-            ))
-        })?;
     let rpc_addr = rpc_listener
         .local_addr()
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -207,12 +204,9 @@ fn serve_loopback_inner(
     advertised_host: Option<&str>,
 ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
     let edits = edits_dir.to_path_buf();
+    let rpc_listener = bind_listener("127.0.0.1:0")?;
+    let http_listener = bind_listener("127.0.0.1:0")?;
     let edits_locks = lock_roots(std::slice::from_ref(&edits))?;
-    let rpc_listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|err| HdfsError::Protocol(format!("cannot bind a loopback journal rpc: {err}")))?;
-    let http_listener = TcpListener::bind("127.0.0.1:0").map_err(|err| {
-        HdfsError::Protocol(format!("cannot bind a loopback journal http: {err}"))
-    })?;
     let rpc_addr = rpc_listener
         .local_addr()
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -1120,6 +1114,51 @@ pub(crate) fn claim_formatted_journals(edits: &Path) -> Result<Vec<Arc<Journal>>
     Ok(claimed)
 }
 
+/// Bind a listening socket with `SO_REUSEADDR`.
+///
+/// After this process closes a connection, or a killed process leaves one
+/// behind, the port stays in `TIME_WAIT`. The next JournalNode has to bind
+/// that same port. `SO_REUSEADDR` is set before `bind`.
+pub(crate) fn bind_listener(address: &str) -> Result<TcpListener, HdfsError> {
+    let mut failure = None;
+    let resolved = std::net::ToSocketAddrs::to_socket_addrs(address)
+        .map_err(|err| HdfsError::Protocol(format!("cannot resolve {address}: {err}")))?;
+    for addr in resolved {
+        match bind_socket(addr) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => failure = Some(err),
+        }
+    }
+    Err(failure.unwrap_or_else(|| HdfsError::Protocol(format!("cannot bind {address}"))))
+}
+
+fn bind_socket(addr: SocketAddr) -> Result<TcpListener, HdfsError> {
+    let family = if addr.is_ipv6() {
+        rustix::net::AddressFamily::INET6
+    } else {
+        rustix::net::AddressFamily::INET
+    };
+    let sock = rustix::net::socket_with(
+        family,
+        rustix::net::SocketType::STREAM,
+        rustix::net::SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|err| HdfsError::Protocol(format!("cannot open a socket for {addr}: {err}")))?;
+    rustix::net::sockopt::set_socket_reuseaddr(&sock, true)
+        .map_err(|err| HdfsError::Protocol(format!("cannot set SO_REUSEADDR on {addr}: {err}")))?;
+    if addr.is_ipv6() {
+        rustix::net::sockopt::set_ipv6_v6only(&sock, true).map_err(|err| {
+            HdfsError::Protocol(format!("cannot set IPV6_V6ONLY on {addr}: {err}"))
+        })?;
+    }
+    rustix::net::bind(&sock, &addr)
+        .map_err(|err| HdfsError::Protocol(format!("cannot bind {addr}: {err}")))?;
+    rustix::net::listen(&sock, 128)
+        .map_err(|err| HdfsError::Protocol(format!("cannot listen on {addr}: {err}")))?;
+    Ok(TcpListener::from(sock))
+}
+
 /// `dfs.journalnode.rpc-bind-host` selects the interface. The port stays the
 /// one in `dfs.journalnode.rpc-address`.
 pub(crate) fn bind_rpc_address(
@@ -1746,6 +1785,25 @@ mod tests {
     use crate::epoch::Epoch;
     use crate::segment::{self, encode_marker, header_bytes, SegmentMarker, LAYOUT_VERSION};
     use crate::Journal;
+
+    #[test]
+    fn a_restart_binds_while_the_previous_connection_is_in_time_wait() {
+        let listener = bind_listener("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let addr = format!("127.0.0.1:{port}");
+        let client = std::net::TcpStream::connect(&addr).unwrap();
+        let accepted = listener.accept().unwrap().0;
+        drop(accepted);
+        drop(listener);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let again = bind_listener(&addr);
+        assert!(
+            again.is_ok(),
+            "restart must bind {addr} while the previous connection is in TIME_WAIT: {again:?}"
+        );
+        drop(client);
+        drop(again);
+    }
 
     #[test]
     fn a_second_process_fails_at_start_before_it_listens() {
