@@ -1,0 +1,19 @@
+[Unit]
+Description=hdfs-rs standby NameNode
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hdfs
+Group=hdfs
+# A 512 MB armv7 board is the memory budget. The process tails journals,
+# keeps one namespace, and writes local images. It does not become active.
+ExecStart=/usr/local/bin/hdfs-namenode --standby --follow --config /etc/hdfs-rs/standby.json
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

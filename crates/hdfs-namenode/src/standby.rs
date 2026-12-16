@@ -926,6 +926,129 @@ fn http_status(response: &str) -> Option<u16> {
     parts.next()?.parse().ok()
 }
 
+/// The namespace a long-lived standby keeps in memory. The name-dir lock is
+/// held until this value is dropped, so a second process cannot publish an
+/// image over the same directory. This value never opens a journal for write.
+pub(crate) struct MemoryStandby {
+    namespace: Namespace,
+    applied: u64,
+    checkpoint: u64,
+    storage: String,
+    current: PathBuf,
+    _lock: NameLock,
+}
+
+impl MemoryStandby {
+    pub(crate) fn open(name_dir: &Path) -> Result<Self, HdfsError> {
+        let current = name_dir.join("current");
+        let version = fs::read_to_string(current.join("VERSION"))
+            .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+        let namespace_id = property(&version, "namespaceID")
+            .unwrap_or("")
+            .parse::<i32>()
+            .map_err(|_| HdfsError::Protocol("VERSION namespaceID is not an int".into()))?;
+        let cluster_id = property(&version, "clusterID").unwrap_or("").to_string();
+        let identity = Identity {
+            namespace_id,
+            cluster_id,
+        };
+        let lock = NameLock::acquire(name_dir)?;
+        require_version(&current, &identity)?;
+        let storage = storage_info_string(&version)?;
+        let existing = newest_image(&current, namespace_id)?;
+        let txid = existing.txid;
+        Ok(Self {
+            namespace: existing.namespace,
+            applied: txid,
+            checkpoint: txid,
+            storage,
+            current,
+            _lock: lock,
+        })
+    }
+
+    pub(crate) fn storage(&self) -> &str {
+        &self.storage
+    }
+
+    pub(crate) fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    pub(crate) fn checkpoint_txid(&self) -> u64 {
+        self.checkpoint
+    }
+
+    pub(crate) fn files(&self) -> u64 {
+        self.namespace.inode_count()
+    }
+
+    /// Apply one tail. An empty tail loads nothing. Returns how many txids
+    /// moved forward.
+    pub(crate) fn apply_tail(&mut self, tail: &Tail, dump: bool) -> Result<u64, HdfsError> {
+        if tail.limit <= self.applied || tail.segments.is_empty() {
+            return Ok(0);
+        }
+        apply_remote(tail, self.applied, &mut self.namespace, dump)?;
+        let loaded = tail.limit - self.applied;
+        self.namespace.txid = tail.limit;
+        self.applied = tail.limit;
+        Ok(loaded)
+    }
+
+    /// Save the in-memory namespace when it is ahead of the last image.
+    /// `StandbyCheckpointer.doCheckpoint` skips the save when the txid has
+    /// not moved (`StandbyCheckpointer.java` 214-218). No image is uploaded.
+    pub(crate) fn save(&mut self) -> Result<bool, HdfsError> {
+        if self.applied <= self.checkpoint {
+            return Ok(false);
+        }
+        publish(&self.current, &self.namespace, self.applied)?;
+        self.checkpoint = self.applied;
+        Ok(true)
+    }
+}
+
+/// Keep the `keep` newest `fsimage_<txid>` files and their `.md5` sidecars.
+/// `NNStorageRetentionManager.getImageTxIdToRetain` (`NNStorageRetentionManager.java`
+/// 189-206). Edit logs are not deleted: this standby does not write journals.
+pub(crate) fn purge_images(current: &Path, keep: u32) -> Result<u32, HdfsError> {
+    if keep == 0 {
+        return Err(HdfsError::InvalidArgument(
+            "Must retain at least one checkpoint".into(),
+        ));
+    }
+    let mut txids = Vec::new();
+    for entry in fs::read_dir(current).map_err(|err| HdfsError::Protocol(format!("{err}")))? {
+        let entry = entry.map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(txid) = image_txid(name) {
+            txids.push(txid);
+        }
+    }
+    txids.sort_unstable_by(|left, right| right.cmp(left));
+    txids.dedup();
+    if txids.len() <= keep as usize {
+        return Ok(0);
+    }
+    let mut removed = 0u32;
+    for txid in txids.into_iter().skip(keep as usize) {
+        let name = format!("fsimage_{txid:019}");
+        for path in [current.join(&name), current.join(format!("{name}.md5"))] {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|err| {
+                    HdfsError::Protocol(format!("cannot delete {}: {err}", path.display()))
+                })?;
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1371,5 +1494,33 @@ storageType=NAME_NODE
             .unwrap();
         assert!(file.client_name.is_none());
         assert_eq!(file.blocks[0].num_bytes, 5_000_000_000);
+    }
+
+    #[test]
+    fn retention_keeps_the_newest_images_and_does_not_touch_edits() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-retain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for txid in 1..=4 {
+            let name = format!("fsimage_{txid:019}");
+            fs::write(dir.join(&name), b"x").unwrap();
+            fs::write(dir.join(format!("{name}.md5")), b"m").unwrap();
+        }
+        let edits = dir.join("edits_0000000000000000001-0000000000000000004");
+        fs::write(&edits, b"e").unwrap();
+        let removed = super::purge_images(&dir, 2).unwrap();
+        assert_eq!(removed, 4);
+        assert!(dir.join("fsimage_0000000000000000004").is_file());
+        assert!(dir.join("fsimage_0000000000000000003").is_file());
+        assert!(!dir.join("fsimage_0000000000000000001").exists());
+        assert!(edits.is_file());
+        assert!(super::purge_images(&dir, 0).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

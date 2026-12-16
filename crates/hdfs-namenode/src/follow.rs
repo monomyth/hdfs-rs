@@ -1,0 +1,497 @@
+//! Long-lived standby. It tails JournalNodes and writes local images.
+//!
+//! `EditLogTailer` (`EditLogTailer.java` 74-75, 502-569) loops on
+//! `dfs.ha.tail-edits.period`. A journal read that fails is logged and the
+//! loop tries again (`EditLogTailer.java` 345-351). This loop does not call
+//! `ExitUtil.terminate` (`EditLogTailer.java` 548-551): a journal failure
+//! must not stop the process.
+//!
+//! `StandbyCheckpointer.doWork` (`StandbyCheckpointer.java` 431-490) saves an
+//! image when the txn or time threshold is crossed. Uploading that image
+//! (`StandbyCheckpointer.java` 248-349) is not done here.
+//!
+//! Image retention is `NNStorageRetentionManager.getImageTxIdToRetain`
+//! (`NNStorageRetentionManager.java` 189-206). It stays off unless
+//! `dfs.namenode.retention.purge` is true. Edit-log purge
+//! (`NNStorageRetentionManager.java` 125-171) is not done: this process does
+//! not write journals.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use hdfs_proto::HdfsError;
+
+use crate::qtail::{self, JournalRead, QuorumUri, TcpQuorum};
+use crate::standby::{purge_images, MemoryStandby};
+
+/// Defaults from `DFSConfigKeys.java` at the pin.
+const TAIL_PERIOD_DEFAULT: u64 = 60;
+const TAIL_BACKOFF_MAX_DEFAULT: u64 = 0;
+const CHECKPOINT_PERIOD_DEFAULT: u64 = 3600;
+const CHECKPOINT_CHECK_DEFAULT: u64 = 60;
+const CHECKPOINT_TXNS_DEFAULT: u64 = 1_000_000;
+const RETAIN_DEFAULT: u32 = 2;
+
+#[derive(Clone, Debug)]
+pub struct FollowConfig {
+    pub period: Duration,
+    pub max_sleep: Duration,
+    pub in_progress: bool,
+    pub checkpoint_period: Duration,
+    pub checkpoint_check: Duration,
+    pub checkpoint_txns: u64,
+    /// `dfs.namenode.retention.purge`. False deletes nothing.
+    pub purge: bool,
+    pub retain: u32,
+    pub http: String,
+}
+
+impl Default for FollowConfig {
+    fn default() -> Self {
+        Self {
+            period: Duration::from_secs(TAIL_PERIOD_DEFAULT),
+            max_sleep: Duration::from_secs(TAIL_BACKOFF_MAX_DEFAULT),
+            in_progress: false,
+            checkpoint_period: Duration::from_secs(CHECKPOINT_PERIOD_DEFAULT),
+            checkpoint_check: Duration::from_secs(CHECKPOINT_CHECK_DEFAULT),
+            checkpoint_txns: CHECKPOINT_TXNS_DEFAULT,
+            purge: false,
+            retain: RETAIN_DEFAULT,
+            http: "0.0.0.0:0".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub state: &'static str,
+    pub applied: u64,
+    pub checkpoint: u64,
+    pub files: u64,
+}
+
+/// `EditLogTailer` sleep after one pass (`EditLogTailer.java` 554-564).
+/// A configured max below the period disables backoff (`EditLogTailer.java` 228-233).
+#[must_use]
+pub fn next_sleep_ms(current_ms: u64, period_ms: u64, max_ms: u64, edits: u64) -> u64 {
+    if edits == 0 && max_ms > 0 {
+        let base = if current_ms == 0 { 1 } else { current_ms };
+        max_ms.min(base.saturating_mul(2))
+    } else {
+        period_ms
+    }
+}
+
+/// `StandbyCheckpointer` txn and time triggers (`StandbyCheckpointer.java` 462-474).
+#[must_use]
+pub fn need_checkpoint(uncheckpointed: u64, secs_since: u64, txns: u64, period_secs: u64) -> bool {
+    uncheckpointed >= txns || secs_since >= period_secs
+}
+
+pub fn config_from_extra(extra: &std::collections::BTreeMap<String, String>) -> FollowConfig {
+    let period = extra_secs(extra, "dfs.ha.tail-edits.period", TAIL_PERIOD_DEFAULT);
+    let mut max_sleep = extra_secs(
+        extra,
+        "dfs.ha.tail-edits.period.backoff-max",
+        TAIL_BACKOFF_MAX_DEFAULT,
+    );
+    if max_sleep > 0 && max_sleep < period {
+        tracing::warn!(
+            max_sleep,
+            period,
+            "dfs.ha.tail-edits.period.backoff-max is below the tail period; backoff is off"
+        );
+        max_sleep = 0;
+    }
+    let checkpoint_period = extra_secs(
+        extra,
+        "dfs.namenode.checkpoint.period",
+        CHECKPOINT_PERIOD_DEFAULT,
+    );
+    let check = extra_secs(
+        extra,
+        "dfs.namenode.checkpoint.check.period",
+        CHECKPOINT_CHECK_DEFAULT,
+    );
+    let checkpoint_check = check.min(checkpoint_period);
+    FollowConfig {
+        period: Duration::from_secs(period),
+        max_sleep: Duration::from_secs(max_sleep),
+        in_progress: extra_bool(extra, "dfs.ha.tail-edits.in-progress"),
+        checkpoint_period: Duration::from_secs(checkpoint_period),
+        checkpoint_check: Duration::from_secs(checkpoint_check),
+        checkpoint_txns: extra_u64(
+            extra,
+            "dfs.namenode.checkpoint.txns",
+            CHECKPOINT_TXNS_DEFAULT,
+        ),
+        purge: extra_bool(extra, "dfs.namenode.retention.purge"),
+        retain: extra_u32(
+            extra,
+            "dfs.namenode.num.checkpoints.retained",
+            RETAIN_DEFAULT,
+        ),
+        http: extra
+            .get("dfs.namenode.http-address")
+            .filter(|value| !value.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "0.0.0.0:0".into()),
+    }
+}
+
+fn extra_secs(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u64) -> u64 {
+    extra
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn extra_u64(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u64) -> u64 {
+    extra_secs(extra, key, default)
+}
+
+fn extra_u32(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u32) -> u32 {
+    extra
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
+}
+
+fn extra_bool(extra: &std::collections::BTreeMap<String, String>, key: &str) -> bool {
+    extra
+        .get(key)
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
+/// One tail. A journal failure returns 0 so the caller sleeps and retries.
+pub fn tail_pass<R: JournalRead>(
+    standby: &mut MemoryStandby,
+    uri: &QuorumUri,
+    in_progress: bool,
+    dump: bool,
+    io: &mut R,
+) -> u64 {
+    let since = standby
+        .applied()
+        .checked_add(1)
+        .unwrap_or(standby.applied());
+    match qtail::select_input_streams(uri, since, standby.storage(), in_progress, io) {
+        Ok(tail) => match standby.apply_tail(&tail, dump) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                tracing::warn!(%err, "standby could not apply edits; will try again");
+                0
+            }
+        },
+        Err(err) => {
+            tracing::warn!(%err, "standby journal read failed; will try again");
+            0
+        }
+    }
+}
+
+struct Shared {
+    status: Mutex<Status>,
+    rss_kb: AtomicU64,
+}
+
+/// Tail until `stop` is set. Binds the status HTTP listener first and prints
+/// `standby-http-port <port>` so another machine can curl it.
+pub fn follow_qjournal(
+    shared_edits: &str,
+    name_dir: &std::path::Path,
+    config: &FollowConfig,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    let uri = qtail::parse_quorum(shared_edits)?;
+    let mut io = TcpQuorum::new(&uri);
+    follow_with(&uri, name_dir, config, stop, &mut io)
+}
+
+pub fn follow_with<R: JournalRead>(
+    uri: &QuorumUri,
+    name_dir: &std::path::Path,
+    config: &FollowConfig,
+    stop: &AtomicBool,
+    io: &mut R,
+) -> Result<(), HdfsError> {
+    let mut standby = MemoryStandby::open(name_dir)?;
+    let shared = Arc::new(Shared {
+        status: Mutex::new(Status {
+            state: "standby",
+            applied: standby.applied(),
+            checkpoint: standby.checkpoint_txid(),
+            files: standby.files(),
+        }),
+        rss_kb: AtomicU64::new(rss_kb()),
+    });
+    let listener = TcpListener::bind(&config.http)
+        .map_err(|err| HdfsError::Protocol(format!("standby HTTP {}: {err}", config.http)))?;
+    listener
+        .set_nonblocking(false)
+        .map_err(|err| HdfsError::Protocol(format!("standby HTTP: {err}")))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| HdfsError::Protocol(format!("standby HTTP: {err}")))?
+        .port();
+    println!("standby-http-port {port}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let http_stop = Arc::new(AtomicBool::new(false));
+    let http = serve_status(listener, Arc::clone(&shared), Arc::clone(&http_stop));
+    let mut last_checkpoint = Instant::now();
+    let mut last_check = Instant::now();
+    let mut sleep_ms = duration_ms(config.period);
+    let period_ms = duration_ms(config.period);
+    let max_ms = duration_ms(config.max_sleep);
+    while !stop.load(Ordering::SeqCst) {
+        let edits = tail_pass(&mut standby, uri, config.in_progress, false, io);
+        publish_status(&shared, &standby);
+        if last_check.elapsed() >= config.checkpoint_check && !stop.load(Ordering::SeqCst) {
+            last_check = Instant::now();
+            let uncheckpointed = standby.applied().saturating_sub(standby.checkpoint_txid());
+            let secs = last_checkpoint.elapsed().as_secs();
+            if uncheckpointed > 0
+                && need_checkpoint(
+                    uncheckpointed,
+                    secs,
+                    config.checkpoint_txns,
+                    config.checkpoint_period.as_secs(),
+                )
+            {
+                match standby.save() {
+                    Ok(true) => {
+                        last_checkpoint = Instant::now();
+                        if config.purge {
+                            let current = name_dir.join("current");
+                            if let Err(err) = purge_images(&current, config.retain) {
+                                tracing::warn!(%err, "standby image retention failed");
+                            }
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(%err, "standby checkpoint failed; will try again");
+                    }
+                }
+                publish_status(&shared, &standby);
+            }
+        }
+        sleep_ms = next_sleep_ms(sleep_ms, period_ms, max_ms, edits);
+        if wait_stop(stop, Duration::from_millis(sleep_ms)) {
+            break;
+        }
+    }
+    http_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = http.join();
+    let peak = rss_kb().max(shared.rss_kb.load(Ordering::SeqCst));
+    println!("standby rss={peak}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    Ok(())
+}
+
+fn publish_status(shared: &Shared, standby: &MemoryStandby) {
+    if let Ok(mut status) = shared.status.lock() {
+        status.state = "standby";
+        status.applied = standby.applied();
+        status.checkpoint = standby.checkpoint_txid();
+        status.files = standby.files();
+    }
+    let sample = rss_kb();
+    shared.rss_kb.fetch_max(sample, Ordering::SeqCst);
+}
+
+fn serve_status(
+    listener: TcpListener,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = status_json(&shared);
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    })
+}
+
+fn status_json(shared: &Shared) -> String {
+    let status = shared.status.lock().unwrap_or_else(|err| err.into_inner());
+    format!(
+        "{{\"beans\":[{{\"name\":\"Hadoop:service=NameNode,name=NameNodeStatus\",\"State\":\"{}\",\"LastAppliedTxId\":{},\"LastCheckpointTxId\":{},\"Files\":{}}}]}}",
+        status.state, status.applied, status.checkpoint, status.files
+    )
+}
+
+fn wait_stop(stop: &AtomicBool, total: Duration) -> bool {
+    if total.is_zero() {
+        return stop.load(Ordering::SeqCst);
+    }
+    let step = Duration::from_millis(50);
+    let start = Instant::now();
+    while start.elapsed() < total {
+        if stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        thread::sleep(step.min(total.saturating_sub(start.elapsed())));
+    }
+    stop.load(Ordering::SeqCst)
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn rss_kb() -> u64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for key in ["VmHWM:", "VmRSS:"] {
+        if let Some(line) = text.lines().find(|line| line.starts_with(key)) {
+            if let Some(value) = line.split_whitespace().nth(1) {
+                if let Ok(kb) = value.parse::<u64>() {
+                    return kb;
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdfs_proto::vendor::hadoop::hdfs::qjournal::{
+        GetEditLogManifestResponseProto, GetJournaledEditsResponseProto,
+    };
+    use hdfs_proto::vendor::hadoop::hdfs::RemoteEditLogManifestProto;
+    use prost::Message;
+
+    struct Fake {
+        methods: Vec<String>,
+        fail_times: u32,
+        calls: u32,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl JournalRead for Fake {
+        fn rpc(
+            &mut self,
+            _index: usize,
+            method: &str,
+            _request: &[u8],
+        ) -> Result<Vec<u8>, HdfsError> {
+            self.methods.push(method.to_string());
+            self.calls += 1;
+            if self.calls >= 200 {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            if method != "getEditLogManifest" && method != "getJournaledEdits" {
+                return Err(HdfsError::Protocol(format!("write rpc {method}")));
+            }
+            if self.fail_times > 0 {
+                self.fail_times -= 1;
+                return Err(HdfsError::Protocol("journal down".into()));
+            }
+            if method == "getJournaledEdits" {
+                return Ok(GetJournaledEditsResponseProto {
+                    txn_count: 0,
+                    edit_log: None,
+                }
+                .encode_to_vec());
+            }
+            Ok(GetEditLogManifestResponseProto {
+                manifest: RemoteEditLogManifestProto {
+                    logs: Vec::new(),
+                    committed_txn_id: Some(0),
+                },
+                http_port: 8480,
+                from_url: None,
+            }
+            .encode_to_vec())
+        }
+
+        fn http(&mut self, _index: usize, _port: u16, path: &str) -> Result<Vec<u8>, HdfsError> {
+            self.methods.push(format!("HTTP {path}"));
+            Err(HdfsError::Protocol("no segment".into()))
+        }
+    }
+
+    #[test]
+    fn sleep_backs_off_only_when_a_max_is_set() {
+        assert_eq!(next_sleep_ms(1000, 1000, 0, 0), 1000);
+        assert_eq!(next_sleep_ms(1000, 1000, 8000, 0), 2000);
+        assert_eq!(next_sleep_ms(0, 1000, 8000, 0), 2);
+        assert_eq!(next_sleep_ms(8000, 1000, 8000, 0), 8000);
+        assert_eq!(next_sleep_ms(8000, 1000, 8000, 4), 1000);
+    }
+
+    #[test]
+    fn checkpoint_triggers_match_the_standby_checkpointer() {
+        assert!(!need_checkpoint(0, 10, 100, 3600));
+        assert!(need_checkpoint(100, 0, 100, 3600));
+        assert!(need_checkpoint(1, 3600, 1_000_000, 3600));
+        assert!(!need_checkpoint(3, 10, 1_000_000, 3600));
+    }
+
+    #[test]
+    fn backoff_below_the_period_is_disabled() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("dfs.ha.tail-edits.period".into(), "60".into());
+        extra.insert("dfs.ha.tail-edits.period.backoff-max".into(), "1".into());
+        let config = config_from_extra(&extra);
+        assert_eq!(config.period, Duration::from_secs(60));
+        assert_eq!(config.max_sleep, Duration::from_secs(0));
+        assert!(!config.purge);
+        assert_eq!(config.retain, 2);
+    }
+
+    #[test]
+    fn a_long_tail_uses_only_read_rpcs_and_retries_a_down_journal() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut fake = Fake {
+            methods: Vec::new(),
+            fail_times: 3,
+            calls: 0,
+            stop: Arc::clone(&stop),
+        };
+        let uri = qtail::parse_quorum("qjournal://127.0.0.1:1/ns").unwrap();
+        let mut loaded = 0u64;
+        let mut failures = 0u32;
+        while !stop.load(Ordering::SeqCst) {
+            let since = 1u64;
+            match qtail::select_input_streams(&uri, since, "storage", false, &mut fake) {
+                Ok(tail) => loaded += tail.limit,
+                Err(_) => failures += 1,
+            }
+        }
+        assert!(failures >= 3, "failures {failures}");
+        assert_eq!(loaded, 0);
+        assert!(fake.methods.len() >= 200, "{}", fake.methods.len());
+        for method in &fake.methods {
+            assert!(
+                method == "getEditLogManifest" || method == "getJournaledEdits",
+                "{method}"
+            );
+        }
+    }
+}

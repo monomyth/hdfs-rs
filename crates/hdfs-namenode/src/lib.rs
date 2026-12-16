@@ -13,6 +13,7 @@ mod blockmap;
 mod client;
 mod editlog;
 mod edits;
+mod follow;
 mod fsimage;
 mod ha;
 mod hajmx;
@@ -37,6 +38,7 @@ pub use active::{
 };
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
+pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
 pub use ha::{
     serve_ha, serve_ha_qjournal, serve_ha_qjournal_with_supergroup, serve_ha_with_supergroup,
     serve_ha_without_resources, FailoverLease,
