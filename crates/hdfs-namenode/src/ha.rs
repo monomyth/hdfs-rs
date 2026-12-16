@@ -15,19 +15,29 @@ use std::time::Duration;
 use hdfs_journalnode::JournalFormat;
 use hdfs_proto::vendor::hadoop::common::{
     rpc_response_header_proto, GetServiceStatusRequestProto, GetServiceStatusResponseProto,
-    HaServiceStateProto, RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
+    HaServiceStateProto, IpcConnectionContextProto, MonitorHealthRequestProto,
+    MonitorHealthResponseProto, RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
     TransitionToActiveRequestProto, TransitionToActiveResponseProto,
+    TransitionToObserverRequestProto, TransitionToObserverResponseProto,
     TransitionToStandbyRequestProto, TransitionToStandbyResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::active::{transition_to_active, ActiveWriter, FailoverController};
+use crate::lease::LeaseManager;
 use crate::qwriter::{transition_to_active_qjournal, RemoteActiveWriter};
 
 const RPC_VERSION: u8 = 9;
 const PING_CALL_ID: i32 = -4;
 const CONNECTION_CONTEXT_CALL_ID: i32 = -3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Standby,
+    Active,
+    Observer,
+}
 
 struct Service<C: FailoverController> {
     journals: Vec<std::path::PathBuf>,
@@ -40,6 +50,204 @@ struct Service<C: FailoverController> {
     qjournal: Option<String>,
     writer: Option<ActiveWriter<C>>,
     remote: Option<RemoteActiveWriter<C>>,
+    role: Role,
+    /// Standby in safemode is not ready to become active
+    /// (`NameNode.java` 2065-2067). Manual safemode sets this true. A short
+    /// volume while active does too (`FSNamesystem.java` 4590-4597).
+    safemode: bool,
+    /// `setSafeMode(ENTER)` rather than the resource monitor.
+    manual_safemode: bool,
+    /// `enterSafeMode(true)` from `NameNodeResourceMonitor`. Cleared on
+    /// standby (`TestHASafeMode.testTransitionToStandbyWhenSafeModeWithResourcesLow`).
+    safemode_from_resources: bool,
+    /// `dfs.ha.nn.not-become-active-in-safemode`.
+    refuse_active_in_safemode: bool,
+    /// Local edits directories `NameNodeResourceChecker` stats.
+    volumes: Vec<Volume>,
+    /// Open-file leases renewed on the transition into active.
+    leases: LeaseManager,
+}
+
+/// One directory `NameNodeResourceChecker.CheckedVolume` stats.
+#[derive(Clone)]
+pub(crate) struct Volume {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) required: bool,
+    /// `dfs.namenode.resource.du.reserved`. Available bytes below this are short.
+    pub(crate) reserved: u64,
+}
+
+const DU_RESERVED_DEFAULT: u64 = 104_857_600;
+
+fn new_service<C: FailoverController>(
+    journals: Vec<std::path::PathBuf>,
+    journal_id: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    qjournal: Option<String>,
+    reserved: u64,
+) -> Service<C> {
+    let volumes = if reserved == u64::MAX && journals.is_empty() {
+        vec![Volume {
+            path: std::env::temp_dir(),
+            required: true,
+            reserved,
+        }]
+    } else {
+        journals
+            .iter()
+            .cloned()
+            .map(|path| Volume {
+                path,
+                required: true,
+                reserved,
+            })
+            .collect()
+    };
+    Service {
+        journals,
+        journal_id,
+        format,
+        last_applied,
+        controller,
+        qjournal,
+        writer: None,
+        remote: None,
+        role: Role::Standby,
+        safemode: false,
+        manual_safemode: false,
+        safemode_from_resources: false,
+        refuse_active_in_safemode: false,
+        volumes,
+        leases: LeaseManager::new(),
+    }
+}
+
+/// Default `dfs.permissions.superusergroup`.
+const SUPERGROUP: &str = "supergroup";
+
+/// `FSPermissionChecker.java` 115. The short user equals the filesystem owner,
+/// or `UserGroupInformation.getGroupsSet` contains the supergroup.
+pub(crate) fn is_superuser(user: &str, groups: &[&str], owner: &str, supergroup: &str) -> bool {
+    user == owner || groups.contains(&supergroup)
+}
+
+/// `UserGroupInformation` login when security is off (`UserGroupInformation.java` 204-215).
+/// `HADOOP_USER_NAME`, otherwise the OS account.
+pub(crate) fn process_user() -> String {
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    let output = std::process::Command::new("id").arg("-un").output();
+    if let Ok(output) = output {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    std::env::var("USER").unwrap_or_else(|_| "nobody".into())
+}
+
+/// `Shell.getGroupsForUserCommand` then `ShellBasedUnixGroupsMapping.getUnixGroups`.
+/// A missing account yields an empty set.
+pub(crate) fn unix_groups(user: &str) -> Vec<String> {
+    let quoted = format!("'{}'", user.replace('\'', "'\\''"));
+    let script = format!("id -gn {quoted}; id -Gn {quoted}");
+    let Ok(output) = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() && text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut groups = Vec::new();
+    for token in text.split_whitespace() {
+        if !groups.iter().any(|group| group == token) {
+            groups.push(token.to_string());
+        }
+    }
+    groups
+}
+
+/// Smallest passwd name other than the process user, and that user's primary group.
+#[cfg(test)]
+pub(crate) fn supergroup_member() -> (String, String) {
+    let owner = process_user();
+    let mut users = passwd_users();
+    users.sort();
+    for user in users {
+        if user == owner {
+            continue;
+        }
+        let groups = unix_groups(&user);
+        if let Some(group) = groups.first() {
+            return (user, group.clone());
+        }
+    }
+    ("nobody".into(), "nogroup".into())
+}
+
+#[cfg(test)]
+fn passwd_users() -> Vec<String> {
+    let Ok(output) = std::process::Command::new("getent").arg("passwd").output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split(':').next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `ok` or `AccessControlException`. A missing caller is
+/// `NameNode.getRemoteUser`: `Server.getRemoteUser()` null falls back to
+/// `UserGroupInformation.getCurrentUser`, the process user.
+pub(crate) fn superuser_code(caller: Option<&str>, supergroup: &str) -> &'static str {
+    let user = match caller {
+        Some(user) if !user.is_empty() => user.to_string(),
+        _ => process_user(),
+    };
+    let groups = unix_groups(&user);
+    let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+    if is_superuser(&user, &refs, &process_user(), supergroup) {
+        "ok"
+    } else {
+        "AccessControlException"
+    }
+}
+
+fn connection_user(frame: &[u8]) -> Option<String> {
+    let (_header, header_end) = split_delimited(frame).ok()?;
+    let rest = frame.get(header_end..)?;
+    let (body, _) = split_delimited(rest).ok()?;
+    let context = IpcConnectionContextProto::decode(body).ok()?;
+    context.user_info.and_then(|info| info.effective_user)
+}
+
+fn require_superuser(caller: Option<&str>, operation: &str) -> Result<(), HdfsError> {
+    if superuser_code(caller, SUPERGROUP) == "ok" {
+        return Ok(());
+    }
+    let user = match caller {
+        Some(user) if !user.is_empty() => user.to_string(),
+        _ => process_user(),
+    };
+    Err(HdfsError::Remote {
+        class: "org.apache.hadoop.security.AccessControlException".into(),
+        message: format!(
+            "Access denied for user {user}. Superuser privilege is required for operation {operation}"
+        ),
+    })
 }
 
 /// Listen for Hadoop HA RPCs. `stop` ends the accept loop.
@@ -54,16 +262,41 @@ pub fn serve_ha<C: FailoverController + Clone + 'static>(
 ) -> Result<(), HdfsError> {
     serve_loop(
         listener,
-        Service {
+        new_service(
             journals,
             journal_id,
             format,
             last_applied,
             controller,
-            qjournal: None,
-            writer: None,
-            remote: None,
-        },
+            None,
+            DU_RESERVED_DEFAULT,
+        ),
+        stop,
+    )
+}
+
+/// [`serve_ha`] whose volume reserve is above the free space, so
+/// `monitorHealth` throws `HealthCheckFailedException` (`NameNode.java` 2000-2003).
+pub fn serve_ha_without_resources<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    journals: Vec<std::path::PathBuf>,
+    journal_id: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    serve_loop(
+        listener,
+        new_service(
+            journals,
+            journal_id,
+            format,
+            last_applied,
+            controller,
+            None,
+            u64::MAX,
+        ),
         stop,
     )
 }
@@ -79,16 +312,15 @@ pub fn serve_ha_qjournal<C: FailoverController + Clone + 'static>(
 ) -> Result<(), HdfsError> {
     serve_loop(
         listener,
-        Service {
-            journals: Vec::new(),
-            journal_id: String::new(),
+        new_service(
+            Vec::new(),
+            String::new(),
             format,
             last_applied,
             controller,
-            qjournal: Some(uri),
-            writer: None,
-            remote: None,
-        },
+            Some(uri),
+            DU_RESERVED_DEFAULT,
+        ),
         stop,
     )
 }
@@ -134,12 +366,13 @@ fn serve_connection<C: FailoverController + Clone>(
             "namenode ha preamble is not hrpc version 9".into(),
         ));
     }
+    let mut caller = None;
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, service)?;
+        handle_frame(&mut stream, &frame, service, &mut caller)?;
     }
 }
 
@@ -147,6 +380,7 @@ fn handle_frame<C: FailoverController + Clone>(
     stream: &mut impl Write,
     frame: &[u8],
     service: &Mutex<Service<C>>,
+    caller: &mut Option<String>,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
@@ -154,7 +388,13 @@ fn handle_frame<C: FailoverController + Clone>(
     if header.call_id == PING_CALL_ID {
         return write_success(stream, header.call_id, &[]);
     }
-    if header.call_id < 0 || header.call_id == CONNECTION_CONTEXT_CALL_ID {
+    if header.call_id == CONNECTION_CONTEXT_CALL_ID {
+        if let Some(user) = connection_user(frame) {
+            *caller = Some(user);
+        }
+        return Ok(());
+    }
+    if header.call_id < 0 {
         return Ok(());
     }
     let rest = frame.get(header_end..).unwrap_or_default();
@@ -163,9 +403,22 @@ fn handle_frame<C: FailoverController + Clone>(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body =
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
+    if let Err(err) = require_superuser(caller.as_deref(), &request.method_name) {
+        let (class, message) = match err {
+            HdfsError::Remote { class, message } => (Some(class), message),
+            other => (None, other.to_string()),
+        };
+        return write_failure(stream, header.call_id, class, &message);
+    }
     match dispatch(&request.method_name, &body, service) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
-        Err(err) => write_failure(stream, header.call_id, &err.to_string()),
+        Err(err) => {
+            let (class, message) = match err {
+                HdfsError::Remote { class, message } => (Some(class), message),
+                other => (None, other.to_string()),
+            };
+            write_failure(stream, header.call_id, class, &message)
+        }
     }
 }
 
@@ -177,26 +430,64 @@ fn dispatch<C: FailoverController + Clone>(
     match method {
         "getServiceStatus" => {
             let _ = GetServiceStatusRequestProto::decode(body);
-            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            let active = guard.writer.is_some() || guard.remote.is_some();
-            let state = if active {
-                HaServiceStateProto::Active
-            } else {
-                HaServiceStateProto::Standby
-            };
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            note_resources(&mut guard);
+            let (state, ready, reason) = service_status(&guard);
             let mut out = Vec::new();
             GetServiceStatusResponseProto {
                 state: state as i32,
-                ready_to_become_active: Some(!active),
-                not_ready_reason: None,
+                ready_to_become_active: Some(ready),
+                not_ready_reason: reason,
             }
             .encode(&mut out)
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
         }
+        "monitorHealth" => {
+            let _ = MonitorHealthRequestProto::decode(body);
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            note_resources(&mut guard);
+            if !resources_available(&guard.volumes) {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.HealthCheckFailedException".into(),
+                    message: "The NameNode has no resources available".into(),
+                });
+            }
+            if guard.safemode && guard.refuse_active_in_safemode {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.HealthCheckFailedException".into(),
+                    message: "The NameNode is configured to report UNHEALTHY to ZKFC in Safemode."
+                        .into(),
+                });
+            }
+            let mut out = Vec::new();
+            MonitorHealthResponseProto {}
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
         "transitionToActive" => {
             let _ = TransitionToActiveRequestProto::decode(body);
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.role == Role::Observer {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: "Cannot transition from 'observer' to 'active'".into(),
+                });
+            }
+            if guard.safemode && guard.refuse_active_in_safemode {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: "NameNode still not leave safemode".into(),
+                });
+            }
+            if guard.role == Role::Active {
+                let mut out = Vec::new();
+                TransitionToActiveResponseProto {}
+                    .encode(&mut out)
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                return Ok(out);
+            }
             if guard.writer.is_none() && guard.remote.is_none() {
                 if let Some(uri) = guard.qjournal.clone() {
                     let writer = transition_to_active_qjournal(
@@ -217,6 +508,12 @@ fn dispatch<C: FailoverController + Clone>(
                     guard.writer = Some(writer);
                 }
             }
+            guard.role = Role::Active;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            guard.leases.renew_all(now);
             let mut out = Vec::new();
             TransitionToActiveResponseProto {}
                 .encode(&mut out)
@@ -226,16 +523,122 @@ fn dispatch<C: FailoverController + Clone>(
         "transitionToStandby" => {
             let _ = TransitionToStandbyRequestProto::decode(body);
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            guard.controller.release_lock();
-            guard.writer = None;
-            guard.remote = None;
+            if guard.role != Role::Standby {
+                // The failover lock stays held. Java becomes active again
+                // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
+                guard.writer = None;
+                guard.remote = None;
+                guard.role = Role::Standby;
+                if guard.safemode_from_resources {
+                    guard.safemode_from_resources = false;
+                    if !guard.manual_safemode {
+                        guard.safemode = false;
+                    }
+                }
+            }
             let mut out = Vec::new();
             TransitionToStandbyResponseProto {}
                 .encode(&mut out)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
         }
+        "transitionToObserver" => {
+            let _ = TransitionToObserverRequestProto::decode(body);
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.role == Role::Active {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: "Cannot transition from 'active' to 'observer'".into(),
+                });
+            }
+            if guard.safemode && guard.refuse_active_in_safemode {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: "NameNode still not leave safemode".into(),
+                });
+            }
+            if guard.role != Role::Observer {
+                guard.role = Role::Observer;
+            }
+            let mut out = Vec::new();
+            TransitionToObserverResponseProto {}
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
         other => Err(HdfsError::Protocol(format!("no such method {other}"))),
+    }
+}
+
+/// `NameNodeResourcePolicy.areResourcesAvailable`. An empty list is available
+/// (`NameNodeResourcePolicy.java` 54-56). A required volume under its reserve
+/// is not (`NameNodeResourceChecker.java` 81-91).
+pub(crate) fn resources_available(volumes: &[Volume]) -> bool {
+    if volumes.is_empty() {
+        return true;
+    }
+    let mut required = 0u32;
+    let mut redundant = 0u32;
+    let mut redundant_down = 0u32;
+    for volume in volumes {
+        let ok = available_bytes(&volume.path) >= volume.reserved;
+        if volume.required {
+            required += 1;
+            if !ok {
+                return false;
+            }
+        } else {
+            redundant += 1;
+            if !ok {
+                redundant_down += 1;
+            }
+        }
+    }
+    if redundant == 0 {
+        return required > 0;
+    }
+    redundant.saturating_sub(redundant_down) >= 1
+}
+
+fn available_bytes(path: &std::path::Path) -> u64 {
+    let Ok(stat) = rustix::fs::statvfs(path) else {
+        return 0;
+    };
+    stat.f_bavail.saturating_mul(stat.f_frsize)
+}
+
+/// Cache the volume check. While active, a short volume enters safemode
+/// (`FSNamesystem.java` 4589-4597) and a recovery leaves it (4598-4601).
+fn note_resources<C: FailoverController>(guard: &mut Service<C>) {
+    let ok = resources_available(&guard.volumes);
+    if !ok && guard.role == Role::Active {
+        guard.safemode_from_resources = true;
+        guard.safemode = true;
+    } else if ok && guard.safemode_from_resources {
+        guard.safemode_from_resources = false;
+        if !guard.manual_safemode {
+            guard.safemode = false;
+        }
+    }
+}
+
+/// `NameNode.getServiceStatus` (`NameNode.java` 2064-2074).
+fn service_status<C: FailoverController>(
+    guard: &Service<C>,
+) -> (HaServiceStateProto, bool, Option<String>) {
+    match guard.role {
+        Role::Active => (HaServiceStateProto::Active, true, None),
+        Role::Standby if guard.safemode => (
+            HaServiceStateProto::Standby,
+            false,
+            Some("The NameNode is in safemode. ".into()),
+        ),
+        Role::Standby => (HaServiceStateProto::Standby, true, None),
+        Role::Observer => (
+            HaServiceStateProto::Observer,
+            false,
+            Some("State is observer".into()),
+        ),
     }
 }
 
@@ -245,15 +648,22 @@ fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(
         call_id,
         rpc_response_header_proto::RpcStatusProto::Success as i32,
         None,
+        None,
         body,
     )
 }
 
-fn write_failure(stream: &mut impl Write, call_id: i32, message: &str) -> Result<(), HdfsError> {
+fn write_failure(
+    stream: &mut impl Write,
+    call_id: i32,
+    class_name: Option<String>,
+    message: &str,
+) -> Result<(), HdfsError> {
     write_rpc(
         stream,
         call_id,
         rpc_response_header_proto::RpcStatusProto::Error as i32,
+        class_name,
         Some(message.to_string()),
         &[],
     )
@@ -263,6 +673,7 @@ fn write_rpc(
     stream: &mut impl Write,
     call_id: i32,
     status: i32,
+    class_name: Option<String>,
     error_msg: Option<String>,
     body: &[u8],
 ) -> Result<(), HdfsError> {
@@ -271,7 +682,7 @@ fn write_rpc(
         call_id: u32::try_from(call_id).unwrap_or(0),
         status,
         server_ipc_version_num: Some(u32::from(RPC_VERSION)),
-        exception_class_name: None,
+        exception_class_name: class_name,
         error_msg,
         error_detail: None,
         client_id: None,
@@ -459,6 +870,7 @@ mod tests {
         client.write_all(&[9, 0, 0]).unwrap();
         let standby = call(&mut client, 0, "getServiceStatus", &[]);
         assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        assert_eq!(standby.ready, Some(true));
         let _ = call(
             &mut client,
             1,
@@ -472,6 +884,47 @@ mod tests {
         );
         let active = call(&mut client, 2, "getServiceStatus", &[]);
         assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        assert_eq!(active.ready, Some(true), "active is ready to become active");
+        let refused = rpc(&mut client, 3, "transitionToObserver", &[]);
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{refused:?}"
+        );
+        let _ = call(&mut client, 4, "transitionToStandby", &[]);
+        // The lock is still held, so active again succeeds
+        // (`TestHAStateTransitions.testManualFailoverAndFailback` line 219).
+        let _ = call(
+            &mut client,
+            9,
+            "transitionToActive",
+            &TransitionToActiveRequestProto {
+                req_info: HaStateChangeRequestInfoProto {
+                    req_source: HaRequestSource::RequestByUser as i32,
+                },
+            }
+            .encode_to_vec(),
+        );
+        let again = call(&mut client, 10, "getServiceStatus", &[]);
+        assert_eq!(again.state, HaServiceStateProto::Active as i32);
+        assert_eq!(again.ready, Some(true));
+        let _ = call(&mut client, 11, "transitionToStandby", &[]);
+        let _ = call(&mut client, 5, "transitionToObserver", &[]);
+        let observer = call(&mut client, 6, "getServiceStatus", &[]);
+        assert_eq!(observer.state, HaServiceStateProto::Observer as i32);
+        assert_eq!(observer.ready, Some(false));
+        assert_eq!(observer.reason.as_deref(), Some("State is observer"));
+        let blocked = rpc(&mut client, 7, "transitionToActive", &[]);
+        assert!(
+            blocked
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{blocked:?}"
+        );
+        let _ = call(&mut client, 8, "monitorHealth", &[]);
         drop(client);
         // The server loop stops when the process ends; detach by leaking the stop flag
         // is unnecessary because the test can end the thread by dropping the listener
@@ -489,8 +942,134 @@ mod tests {
         assert!(err.to_string().contains("failover lock"), "{err}");
     }
 
+    #[test]
+    fn a_non_superuser_is_rejected_and_the_supergroup_is_not() {
+        let owner = process_user();
+        assert!(is_superuser(&owner, &[], &owner, "supergroup"));
+        assert!(is_superuser("alice", &["supergroup"], &owner, "supergroup"));
+        assert!(!is_superuser("alice", &["users"], &owner, "supergroup"));
+        let err = require_superuser(Some("alice"), "monitorHealth").unwrap_err();
+        assert!(err.to_string().contains("AccessControlException"), "{err}");
+        assert!(err.to_string().contains("operation monitorHealth"), "{err}");
+        require_superuser(None, "monitorHealth").unwrap();
+        require_superuser(Some(owner.as_str()), "monitorHealth").unwrap();
+    }
+
+    #[test]
+    fn a_safemode_standby_is_not_ready_and_a_short_volume_throws() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-ha-safe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = std::sync::Mutex::new(new_service(
+            vec![dir.clone()],
+            "ns1".into(),
+            JournalFormat::hadoop_3_5(0, "CID-health"),
+            0,
+            FailoverLease::held(),
+            None,
+            DU_RESERVED_DEFAULT,
+        ));
+        {
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            guard.manual_safemode = true;
+            guard.safemode = true;
+        }
+        let status = GetServiceStatusResponseProto::decode(
+            dispatch("getServiceStatus", &[], &service)
+                .unwrap()
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(status.ready_to_become_active, Some(false));
+        assert!(
+            status
+                .not_ready_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("The NameNode is in safemode.")),
+            "{status:?}"
+        );
+        {
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            guard.manual_safemode = false;
+            guard.safemode = false;
+            guard.refuse_active_in_safemode = true;
+            guard.manual_safemode = true;
+            guard.safemode = true;
+        }
+        let refused = dispatch("transitionToActive", &[], &service).unwrap_err();
+        assert!(
+            refused.to_string().contains("still not leave safemode"),
+            "{refused}"
+        );
+        let observer = dispatch("transitionToObserver", &[], &service).unwrap_err();
+        assert!(
+            observer.to_string().contains("still not leave safemode"),
+            "{observer}"
+        );
+        {
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            guard.manual_safemode = false;
+            guard.safemode = false;
+            guard.refuse_active_in_safemode = false;
+            guard.volumes[0].reserved = u64::MAX;
+        }
+        let health = dispatch("monitorHealth", &[], &service).unwrap_err();
+        assert!(
+            health.to_string().contains("HealthCheckFailedException"),
+            "{health}"
+        );
+        assert!(
+            health
+                .to_string()
+                .contains("The NameNode has no resources available"),
+            "{health}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn monitor_health_fails_without_resources() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let _server = thread::spawn(move || {
+            serve_ha_without_resources(
+                listener,
+                Vec::new(),
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(0, "CID-health"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"hrpc").unwrap();
+        client.write_all(&[9, 0, 0]).unwrap();
+        let health = rpc(&mut client, 1, "monitorHealth", &[]);
+        assert!(
+            health
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("HealthCheckFailedException")),
+            "{health:?}"
+        );
+        let unknown = rpc(&mut client, 2, "noSuchMethod", &[]);
+        assert!(unknown.exception_class_name.is_none(), "{unknown:?}");
+    }
+
     struct Status {
         state: i32,
+        ready: Option<bool>,
+        reason: Option<String>,
     }
 
     fn call(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) -> Status {
@@ -534,10 +1113,54 @@ mod tests {
         );
         if method == "getServiceStatus" {
             let msg = GetServiceStatusResponseProto::decode(split_body(&reply).as_slice()).unwrap();
-            Status { state: msg.state }
+            Status {
+                state: msg.state,
+                ready: msg.ready_to_become_active,
+                reason: msg.not_ready_reason,
+            }
         } else {
-            Status { state: 0 }
+            Status {
+                state: 0,
+                ready: None,
+                reason: None,
+            }
         }
+    }
+
+    fn rpc(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) -> RpcResponseHeaderProto {
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: id,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: method.into(),
+            declaring_class_protocol_name: "org.apache.hadoop.ha.HAServiceProtocol".into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        write_delimited(&mut frame, body);
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let n = u32::from_be_bytes(len_buf) as usize;
+        let mut reply = vec![0u8; n];
+        stream.read_exact(&mut reply).unwrap();
+        RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap()
     }
 
     fn split_body(frame: &[u8]) -> Vec<u8> {

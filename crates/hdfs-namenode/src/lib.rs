@@ -15,6 +15,7 @@ mod editlog;
 mod edits;
 mod fsimage;
 mod ha;
+mod hajmx;
 mod lease;
 mod md5;
 mod namespace;
@@ -35,7 +36,7 @@ pub use active::{
 };
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
-pub use ha::{serve_ha, serve_ha_qjournal, FailoverLease};
+pub use ha::{serve_ha, serve_ha_qjournal, serve_ha_without_resources, FailoverLease};
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
