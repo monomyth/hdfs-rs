@@ -153,6 +153,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let opts = hdfs_namenode::CheckpointOptions {
             dump_tail: args.dump_tail,
             upload_to: args.upload_to.clone(),
+            transfer_timeout: hdfs_namenode::image_transfer_timeout(&loaded.extra)?,
         };
         let shared = loaded
             .extra
