@@ -30,6 +30,7 @@ public final class LiveOps {
         Files.write(dir.resolve("start-only.edits"), segment(false, false));
         Files.write(dir.resolve("markers-42.edits"), segment(true, false));
         Files.write(dir.resolve("padded-1mb.edits"), segment(true, true));
+        RestOps.write(dir);
     }
 
     private static byte[] ops() throws Exception {

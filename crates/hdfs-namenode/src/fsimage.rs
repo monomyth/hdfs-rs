@@ -1380,6 +1380,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
         xattrs: extra.xattrs,
         snapshottable: false,
         snapshots: Vec::new(),
+        type_quotas: Vec::new(),
     })
 }
 

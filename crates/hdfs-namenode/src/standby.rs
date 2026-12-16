@@ -1238,10 +1238,9 @@ storageType=NAME_NODE
 
     #[test]
     fn an_unknown_opcode_does_not_publish_an_image() {
-        // ACL, xattr, snapshot, delegation token, erasure-coding policy, and
-        // any other unapplied opcode. Each one must refuse the checkpoint and
-        // leave the previous image bytes in place.
-        for opcode in [18_u8, 26, 40, 43, 49, 34] {
+        // ACL, xattr, snapshot, delegation token, and erasure-coding policy.
+        // Each one must refuse the checkpoint and leave the previous image.
+        for opcode in [18_u8, 26, 40, 43, 49] {
             let scratch = Scratch::new(&format!("unknown-{opcode}"));
             let dir = scratch.0.join("jn");
             let mut bytes = header();

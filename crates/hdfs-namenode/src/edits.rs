@@ -7,7 +7,7 @@
 use hdfs_journalnode::{OP_END_LOG_SEGMENT, OP_START_LOG_SEGMENT};
 use hdfs_proto::HdfsError;
 
-use crate::namespace::{Namespace, NewFile, Symlink};
+use crate::namespace::{CacheDirective, CachePool, Namespace, NewFile, Symlink};
 use crate::wire::{self, Cursor};
 
 const OP_ADD: u8 = 0;
@@ -18,6 +18,8 @@ const OP_SET_REPLICATION: u8 = 4;
 const OP_SET_PERMISSIONS: u8 = 7;
 const OP_SET_OWNER: u8 = 8;
 const OP_CLOSE: u8 = 9;
+const OP_DATANODE_ADD: u8 = 5;
+const OP_DATANODE_REMOVE: u8 = 6;
 const OP_SET_GENSTAMP_V1: u8 = 10;
 const OP_SET_NS_QUOTA: u8 = 11;
 const OP_CLEAR_NS_QUOTA: u8 = 12;
@@ -31,6 +33,16 @@ const OP_RENEW_DELEGATION_TOKEN: u8 = 19;
 const OP_CANCEL_DELEGATION_TOKEN: u8 = 20;
 const OP_UPDATE_MASTER_KEY: u8 = 21;
 const OP_REASSIGN_LEASE: u8 = 22;
+const OP_ADD_CACHE_DIRECTIVE: u8 = 34;
+const OP_REMOVE_CACHE_DIRECTIVE: u8 = 35;
+const OP_ADD_CACHE_POOL: u8 = 36;
+const OP_MODIFY_CACHE_POOL: u8 = 37;
+const OP_REMOVE_CACHE_POOL: u8 = 38;
+const OP_MODIFY_CACHE_DIRECTIVE: u8 = 39;
+const OP_ROLLING_UPGRADE_START: u8 = 41;
+const OP_ROLLING_UPGRADE_FINALIZE: u8 = 42;
+const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
+const OP_INVALID: u8 = 0xff;
 const OP_UPDATE_BLOCKS: u8 = 25;
 const OP_CREATE_SNAPSHOT: u8 = 26;
 const OP_DELETE_SNAPSHOT: u8 = 27;
@@ -78,6 +90,22 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         OP_TRUNCATE => truncate(namespace, body),
         OP_REASSIGN_LEASE => reassign_lease(namespace, body),
         OP_SET_STORAGE_POLICY => set_storage_policy(namespace, body),
+        OP_SET_QUOTA_BY_STORAGETYPE => set_quota_by_storage_type(namespace, body),
+        OP_ADD_CACHE_DIRECTIVE => add_cache_directive(namespace, body),
+        OP_MODIFY_CACHE_DIRECTIVE => modify_cache_directive(namespace, body),
+        OP_REMOVE_CACHE_DIRECTIVE => remove_cache_directive(namespace, body),
+        OP_ADD_CACHE_POOL => add_cache_pool(namespace, body),
+        OP_MODIFY_CACHE_POOL => modify_cache_pool(namespace, body),
+        OP_REMOVE_CACHE_POOL => remove_cache_pool(namespace, body),
+        OP_ROLLING_UPGRADE_START => rolling_upgrade_start(namespace, body),
+        OP_ROLLING_UPGRADE_FINALIZE => rolling_upgrade_finalize(namespace, body),
+        // FSEditLogOpCodes gives these no class. Reader.decodeOp throws
+        // "Read invalid opcode" at FSEditLogOp.java:5203.
+        OP_DATANODE_ADD | OP_DATANODE_REMOVE => invalid_opcode(code),
+        // A 0xff byte ends the log. FSEditLogOp.java:5238.
+        OP_INVALID => Err(HdfsError::Protocol(
+            "OP_INVALID is the edit-log terminator".into(),
+        )),
         // These families are applied by Java's standby. This checkpoint does
         // not apply them yet, so it stops and leaves the previous image.
         OP_GET_DELEGATION_TOKEN
@@ -402,10 +430,10 @@ fn concat(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     for _ in 0..count {
         sources.push(cursor.utf8()?);
     }
-    let _timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
+    let timestamp = wire::non_negative_long(cursor.u64()?, "mtime")?;
     cursor.skip_rpc()?;
     cursor.finish()?;
-    namespace.concat(&target, &sources)
+    namespace.concat(&target, &sources, timestamp)
 }
 
 fn truncate(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
@@ -431,11 +459,179 @@ fn truncate(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
 
 fn reassign_lease(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
-    let _old = cursor.utf8()?;
+    let lease_holder = cursor.utf8()?;
     let path = cursor.utf8()?;
-    let holder = cursor.utf8()?;
+    let new_holder = cursor.utf8()?;
     cursor.finish()?;
-    namespace.reassign_lease(&path, &holder)
+    namespace.reassign_lease(&path, &lease_holder, &new_holder)
+}
+
+fn set_quota_by_storage_type(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let path = cursor.utf8()?;
+    let storage_type = cursor.u32()?;
+    let ds_quota = cursor.u64()? as i64;
+    cursor.finish()?;
+    namespace.set_quota_by_storage_type(&path, storage_type, ds_quota)
+}
+
+fn rolling_upgrade_start(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let time = wire::non_negative_long(cursor.u64()?, "rolling upgrade start")?;
+    cursor.finish()?;
+    namespace.start_rolling_upgrade(time);
+    Ok(())
+}
+
+fn rolling_upgrade_finalize(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let time = wire::non_negative_long(cursor.u64()?, "rolling upgrade finalize")?;
+    cursor.finish()?;
+    namespace.finalize_rolling_upgrade(time);
+    Ok(())
+}
+
+fn read_cache_directive(cursor: &mut Cursor<'_>) -> Result<CacheDirective, HdfsError> {
+    let id = cursor.u64()? as i64;
+    let flags = cursor.u32()?;
+    if flags & !0xF != 0 {
+        return Err(HdfsError::Protocol(format!(
+            "cache directive flags {flags:#x} are unknown"
+        )));
+    }
+    let path = if flags & 0x1 != 0 {
+        Some(cursor.utf8()?)
+    } else {
+        None
+    };
+    let replication = if flags & 0x2 != 0 {
+        Some(cursor.u16()?)
+    } else {
+        None
+    };
+    let pool = if flags & 0x4 != 0 {
+        Some(cursor.utf8()?)
+    } else {
+        None
+    };
+    let expiration = if flags & 0x8 != 0 {
+        Some(cursor.u64()? as i64)
+    } else {
+        None
+    };
+    Ok(CacheDirective {
+        id,
+        path,
+        replication,
+        pool,
+        expiration,
+    })
+}
+
+fn add_cache_directive(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let directive = read_cache_directive(&mut cursor)?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.add_cache_directive(directive)
+}
+
+fn modify_cache_directive(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let directive = read_cache_directive(&mut cursor)?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.modify_cache_directive(directive)
+}
+
+fn remove_cache_directive(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let id = cursor.u64()? as i64;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.remove_cache_directive(id)
+}
+
+fn read_cache_pool(cursor: &mut Cursor<'_>) -> Result<CachePool, HdfsError> {
+    let name = cursor.utf8()?;
+    let flags = cursor.u32()?;
+    if flags & !0x3F != 0 {
+        return Err(HdfsError::Protocol(format!(
+            "cache pool flags {flags:#x} are unknown"
+        )));
+    }
+    let owner = if flags & 0x1 != 0 {
+        Some(cursor.utf8()?)
+    } else {
+        None
+    };
+    let group = if flags & 0x2 != 0 {
+        Some(cursor.utf8()?)
+    } else {
+        None
+    };
+    let mode = if flags & 0x4 != 0 {
+        Some(cursor.u16()?)
+    } else {
+        None
+    };
+    let limit = if flags & 0x8 != 0 {
+        Some(cursor.u64()? as i64)
+    } else {
+        None
+    };
+    let max_relative_expiry_ms = if flags & 0x10 != 0 {
+        Some(cursor.u64()? as i64)
+    } else {
+        None
+    };
+    let default_replication = if flags & 0x20 != 0 {
+        Some(cursor.u16()?)
+    } else {
+        None
+    };
+    Ok(CachePool {
+        name,
+        owner,
+        group,
+        mode,
+        limit,
+        max_relative_expiry_ms,
+        default_replication,
+    })
+}
+
+fn add_cache_pool(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let pool = read_cache_pool(&mut cursor)?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.add_cache_pool(pool)
+}
+
+fn modify_cache_pool(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let pool = read_cache_pool(&mut cursor)?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.modify_cache_pool(pool)
+}
+
+fn remove_cache_pool(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let name = cursor.utf8()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.remove_cache_pool(&name)
+}
+
+fn invalid_opcode(code: u8) -> Result<(), HdfsError> {
+    let name = match code {
+        OP_DATANODE_ADD => "OP_DATANODE_ADD",
+        OP_DATANODE_REMOVE => "OP_DATANODE_REMOVE",
+        _ => "unknown",
+    };
+    Err(HdfsError::Protocol(format!("Read invalid opcode {name}")))
 }
 
 fn set_storage_policy(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
@@ -457,6 +653,17 @@ mod tests {
     const LIVE_OEV: &str = include_str!("../fixtures/live-ops.xml");
     const CLIENT_OPS: &[u8] = include_bytes!("../fixtures/client-ops.edits");
     const CLIENT_OEV: &str = include_str!("../fixtures/client-ops.xml");
+    const POLICY_CONCAT: &[u8] = include_bytes!("../fixtures/policy-concat.edits");
+    const POLICY_OEV: &str = include_str!("../fixtures/policy-concat.xml");
+    const REST_OPS: &[u8] = include_bytes!("../fixtures/rest-ops.edits");
+    const REST_OEV: &str = include_str!("../fixtures/rest-ops.xml");
+    const INVALID_TAIL: &[u8] = include_bytes!("../fixtures/invalid-tail.edits");
+    const INVALID_OEV: &str = include_str!("../fixtures/invalid-tail.xml");
+    const DATANODE_ADD: &[u8] = include_bytes!("../fixtures/datanode-add.edits");
+    const DATANODE_ADD_MSG: &str = include_str!("../fixtures/datanode-add.refused");
+    const DATANODE_REMOVE: &[u8] = include_bytes!("../fixtures/datanode-remove.edits");
+    const DATANODE_REMOVE_MSG: &str = include_str!("../fixtures/datanode-remove.refused");
+    const DEPRECATED_WRITES: &str = include_str!("../fixtures/deprecated-writes.txt");
 
     /// Hadoop 3.5.0 `FSEditLogOp.Writer` bytes for the 13 opcodes in the live journal.
     #[test]
@@ -540,6 +747,182 @@ mod tests {
         let link = namespace.node(16403).unwrap();
         assert_eq!(namespace.full_path(16403).unwrap(), "/work/link");
         assert_eq!(link.target, "/work/a");
+    }
+
+    /// Close keeps the policy already on the file. Concat sets both mtimes.
+    #[test]
+    fn java_bytes_keep_policy_across_close_and_concat_mtime() {
+        let frames = hdfs_journalnode::read_frames(POLICY_CONCAT).unwrap();
+        let oev_codes = oev_opcodes(POLICY_OEV);
+        assert_eq!(
+            oev_codes,
+            vec![
+                "OP_START_LOG_SEGMENT",
+                "OP_MKDIR",
+                "OP_ADD",
+                "OP_CLOSE",
+                "OP_SET_STORAGE_POLICY",
+                "OP_APPEND",
+                "OP_CLOSE",
+                "OP_ADD",
+                "OP_CLOSE",
+                "OP_CONCAT_DELETE",
+                "OP_END_LOG_SEGMENT",
+            ]
+        );
+        assert!(oev_codes.iter().all(|code| *code != "OP_TRUNCATE"));
+        assert_eq!(frames.len(), oev_codes.len());
+        let mut namespace = Namespace::new();
+        let mut closes = 0u32;
+        for frame in &frames {
+            apply(&mut namespace, frame.code, &frame.body).unwrap();
+            if frame.code == 9 {
+                closes += 1;
+                let warm = namespace.node(16501).unwrap();
+                if closes == 1 {
+                    assert_eq!(warm.storage_policy, 5);
+                }
+                if closes == 2 {
+                    assert_eq!(warm.storage_policy, 7);
+                }
+            }
+            if frame.code == 16 {
+                let warm = namespace.node(16501).unwrap();
+                assert_eq!(warm.mtime, 1_700_000_200_999);
+                assert_eq!(namespace.node(16500).unwrap().mtime, 1_700_000_200_999);
+                assert_eq!(warm.storage_policy, 7);
+                assert!(namespace.full_path(16502).is_err());
+            }
+        }
+        assert_eq!(closes, 3);
+    }
+
+    /// The remaining opcodes, each checked against Hadoop 3.5.0 bytes.
+    #[test]
+    fn java_bytes_for_the_remaining_opcodes() {
+        let frames = hdfs_journalnode::read_frames(REST_OPS).unwrap();
+        let oev_codes = oev_opcodes(REST_OEV);
+        assert_eq!(
+            oev_codes,
+            vec![
+                "OP_START_LOG_SEGMENT",
+                "OP_MKDIR",
+                "OP_SET_QUOTA",
+                "OP_SET_NS_QUOTA",
+                "OP_CLEAR_NS_QUOTA",
+                "OP_SET_QUOTA_BY_STORAGETYPE",
+                "OP_ADD",
+                "OP_REASSIGN_LEASE",
+                "OP_SET_GENSTAMP_V1",
+                "OP_ADD_CACHE_POOL",
+                "OP_ADD_CACHE_DIRECTIVE",
+                "OP_MODIFY_CACHE_DIRECTIVE",
+                "OP_MODIFY_CACHE_POOL",
+                "OP_REMOVE_CACHE_DIRECTIVE",
+                "OP_REMOVE_CACHE_POOL",
+                "OP_ROLLING_UPGRADE_START",
+                "OP_ROLLING_UPGRADE_FINALIZE",
+                "OP_END_LOG_SEGMENT",
+            ]
+        );
+        assert_eq!(frames.len(), oev_codes.len());
+        // SetNSQuotaOp and ClearNSQuotaOp writeFields throw Deprecated
+        // (FSEditLogOp.java:2156 and :2213). Reader still accepts the bodies.
+        assert_eq!(
+            DEPRECATED_WRITES,
+            "opcode 11 writeFields Deprecated\nopcode 12 writeFields Deprecated\n"
+        );
+        let mut namespace = Namespace::new();
+        for (frame, name) in frames.iter().zip(oev_codes.iter()) {
+            apply(&mut namespace, frame.code, &frame.body).unwrap();
+            match *name {
+                "OP_SET_QUOTA" => {
+                    let dir = namespace.node(16600).unwrap();
+                    assert_eq!(dir.ns_quota, 10);
+                    assert_eq!(dir.ds_quota, 20);
+                }
+                "OP_SET_NS_QUOTA" => {
+                    let dir = namespace.node(16600).unwrap();
+                    assert_eq!(dir.ns_quota, 7);
+                    assert_eq!(dir.ds_quota, 20);
+                }
+                "OP_CLEAR_NS_QUOTA" => {
+                    let dir = namespace.node(16600).unwrap();
+                    assert_eq!(dir.ns_quota, -1);
+                    assert_eq!(dir.ds_quota, 20);
+                }
+                "OP_SET_QUOTA_BY_STORAGETYPE" => {
+                    assert_eq!(namespace.node(16600).unwrap().type_quotas, vec![(1, 30)]);
+                }
+                "OP_REASSIGN_LEASE" => {
+                    assert_eq!(
+                        namespace.node(16601).unwrap().client_name.as_deref(),
+                        Some("bob")
+                    );
+                }
+                "OP_SET_GENSTAMP_V1" => assert_eq!(namespace.genstamp_v1, 4000),
+                "OP_ADD_CACHE_POOL" => {
+                    let pool = namespace.cache_pools.get("pool").unwrap();
+                    assert_eq!(pool.owner.as_deref(), Some("alice"));
+                    assert_eq!(pool.group.as_deref(), Some("staff"));
+                    assert_eq!(pool.mode, Some(0o755));
+                    assert_eq!(pool.limit, Some(1000));
+                }
+                "OP_ADD_CACHE_DIRECTIVE" => {
+                    let directive = namespace.cache_directives.get(&1).unwrap();
+                    assert_eq!(directive.path.as_deref(), Some("/q/open"));
+                    assert_eq!(directive.replication, Some(1));
+                    assert_eq!(directive.pool.as_deref(), Some("pool"));
+                    assert_eq!(directive.expiration, Some(1_700_000_300_000));
+                }
+                "OP_MODIFY_CACHE_DIRECTIVE" => {
+                    let directive = namespace.cache_directives.get(&1).unwrap();
+                    assert_eq!(directive.replication, Some(2));
+                    assert_eq!(directive.path.as_deref(), Some("/q/open"));
+                }
+                "OP_MODIFY_CACHE_POOL" => {
+                    assert_eq!(namespace.cache_pools.get("pool").unwrap().limit, Some(50));
+                }
+                "OP_REMOVE_CACHE_DIRECTIVE" => {
+                    assert!(namespace.cache_directives.is_empty());
+                }
+                "OP_REMOVE_CACHE_POOL" => assert!(namespace.cache_pools.is_empty()),
+                "OP_ROLLING_UPGRADE_START" => {
+                    assert_eq!(namespace.rolling_upgrade_start, Some(1_700_000_400_000));
+                }
+                "OP_ROLLING_UPGRADE_FINALIZE" => {
+                    assert_eq!(namespace.rolling_upgrade_start, None);
+                    assert_eq!(namespace.rolling_upgrade_finalize, Some(1_700_000_400_001));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `OP_DATANODE_ADD` and `OP_DATANODE_REMOVE` have no class.
+    /// `FSEditLogOp.Reader.decodeOp` throws at line 5203. `OP_INVALID` is the
+    /// 0xff terminator at line 5238, not a record.
+    #[test]
+    fn java_refuses_datanode_ops_and_stops_at_invalid() {
+        assert_eq!(DATANODE_ADD_MSG, "Read invalid opcode OP_DATANODE_ADD");
+        assert_eq!(
+            DATANODE_REMOVE_MSG,
+            "Read invalid opcode OP_DATANODE_REMOVE"
+        );
+        for (bytes, code) in [(DATANODE_ADD, 5u8), (DATANODE_REMOVE, 6u8)] {
+            let frames = hdfs_journalnode::read_frames(bytes).unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].code, code);
+            let err = apply(&mut Namespace::new(), frames[0].code, &frames[0].body).unwrap_err();
+            assert!(err.to_string().contains("Read invalid opcode"), "{err}");
+        }
+        let frames = hdfs_journalnode::read_frames(INVALID_TAIL).unwrap();
+        assert_eq!(oev_opcodes(INVALID_OEV), vec!["OP_START_LOG_SEGMENT"]);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].code, OP_START_LOG_SEGMENT);
+        assert!(INVALID_TAIL.ends_with(&[0xff]));
+        let err = apply(&mut Namespace::new(), 0xff, &[]).unwrap_err();
+        assert!(err.to_string().contains("OP_INVALID"), "{err}");
     }
 
     #[test]
