@@ -51,6 +51,10 @@ pub struct FollowConfig {
     pub http_open: Duration,
     /// `dfs.qjournal.http.read.timeout.ms`.
     pub http_read: Duration,
+    /// HTTP addresses of the other NameNodes. Empty skips upload.
+    pub upload_to: Vec<String>,
+    /// `dfs.image.transfer.timeout`. Bounds the checkpoint upload connect.
+    pub transfer_timeout: Duration,
     /// `dfs.namenode.retention.purge`. False deletes nothing.
     pub purge: bool,
     pub retain: u32,
@@ -69,6 +73,8 @@ impl Default for FollowConfig {
             select_timeout: Duration::from_millis(20_000),
             http_open: Duration::from_millis(60_000),
             http_read: Duration::from_millis(60_000),
+            upload_to: Vec::new(),
+            transfer_timeout: Duration::from_millis(60_000),
             purge: false,
             retain: RETAIN_DEFAULT,
             http: "0.0.0.0:0".into(),
@@ -212,7 +218,37 @@ pub fn config_from_extra(
             .filter(|value| !value.is_empty())
             .cloned()
             .unwrap_or_else(|| "0.0.0.0:0".into()),
+        upload_to: other_http(extra),
+        transfer_timeout: crate::standby::image_transfer_timeout(extra)?,
     })
+}
+
+/// Other NameNodes' `dfs.namenode.http-address.<ns>.<id>`, as
+/// `StandbyCheckpointer.setNameNodeAddresses` looks them up.
+fn other_http(extra: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let Some(ns) = extra.get("dfs.nameservices") else {
+        return Vec::new();
+    };
+    let Some(mine) = extra.get("dfs.ha.namenode.id") else {
+        return Vec::new();
+    };
+    let Some(nodes) = extra.get(&format!("dfs.ha.namenodes.{ns}")) else {
+        return Vec::new();
+    };
+    nodes
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != mine)
+        .filter_map(|id| extra.get(&format!("dfs.namenode.http-address.{ns}.{id}")))
+        .filter(|addr| !addr.is_empty())
+        .map(|addr| {
+            if addr.starts_with("http://") || addr.starts_with("https://") {
+                addr.clone()
+            } else {
+                format!("http://{addr}")
+            }
+        })
+        .collect()
 }
 
 fn extra_u64(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u64) -> u64 {
@@ -338,6 +374,36 @@ pub fn follow_with<R: JournalRead>(
                 match standby.save() {
                     Ok(true) => {
                         last_checkpoint = Instant::now();
+                        let image = name_dir
+                            .join("current")
+                            .join(format!("fsimage_{:019}", standby.checkpoint_txid()));
+                        let mut failures = 0usize;
+                        for target in &config.upload_to {
+                            match crate::standby::upload_image(
+                                target,
+                                &name_dir.join("current"),
+                                &image,
+                                standby.checkpoint_txid(),
+                                config.transfer_timeout,
+                            ) {
+                                Ok(crate::standby::UploadResult::Success) => {
+                                    tracing::info!(%target, "uploaded checkpoint");
+                                }
+                                Ok(crate::standby::UploadResult::OldTransaction) => {
+                                    tracing::info!(%target, "active already has this checkpoint");
+                                }
+                                Ok(crate::standby::UploadResult::NotActive) => {
+                                    tracing::info!(%target, "peer is not active; checkpoint stays local");
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%target, %err, "checkpoint upload failed");
+                                    failures += 1;
+                                }
+                            }
+                        }
+                        if !config.upload_to.is_empty() && failures > config.upload_to.len() / 2 {
+                            tracing::warn!("checkpoint upload failed for a majority of peers");
+                        }
                         if config.purge {
                             let current = name_dir.join("current");
                             if let Err(err) = purge_images(&current, config.retain) {
@@ -545,6 +611,10 @@ mod tests {
         assert_eq!(timed.select_timeout, Duration::from_secs(5));
         assert!(!config.purge);
         assert_eq!(config.retain, 2);
+        assert_eq!(config.transfer_timeout, Duration::from_millis(60_000));
+        extra.insert("dfs.image.transfer.timeout".into(), "10000".into());
+        let bounded = config_from_extra(&extra).unwrap();
+        assert_eq!(bounded.transfer_timeout, Duration::from_millis(10_000));
     }
 
     #[test]
