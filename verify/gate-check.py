@@ -59,6 +59,15 @@ HA_COVERAGE = {
     "volume-short": 20,
 }
 DURATION_CASES = 37
+MERGE_STEPS = 120
+MERGE_COVERAGE = {
+    "epoch": 20,
+    "health": 20,
+    "status": 20,
+    "to-active": 20,
+    "to-standby": 20,
+    "zkfc": 20,
+}
 STANDBY_STEPS = 140
 STANDBY_COVERAGE = {
     "checkpoint": 20,
@@ -234,6 +243,19 @@ def check_ha(steps: int, coverage: dict[str, int]) -> int:
     return 0
 
 
+def check_merge(steps: int, coverage: dict[str, int]) -> int:
+    print(f"merge steps={steps}")
+    if steps < MERGE_STEPS:
+        return fail(f"merge steps {steps} < {MERGE_STEPS}")
+    for name in sorted(MERGE_COVERAGE):
+        count = coverage.get(name, 0)
+        print(f"merge coverage {name}={count}")
+        floor = MERGE_COVERAGE[name]
+        if count < floor:
+            return fail(f"merge coverage {name} {count} < {floor}")
+    return 0
+
+
 def check_duration(cases: int) -> int:
     print(f"duration cases={cases}")
     if cases < DURATION_CASES:
@@ -395,6 +417,7 @@ def main() -> int:
             "long",
             "standby",
             "duration",
+            "merge",
             "classify",
         ),
     )
@@ -474,6 +497,12 @@ def main() -> int:
         return check_standby(args.steps if args.steps is not None else 0, coverage)
     if gate == "duration":
         return check_duration(args.tests if args.tests is not None else 0)
+    if gate == "merge":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        return check_merge(args.steps if args.steps is not None else 0, coverage)
     if gate == "client":
         coverage: dict[str, int] = {}
         for item in args.coverage:
