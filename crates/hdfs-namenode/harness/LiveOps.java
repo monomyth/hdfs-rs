@@ -4,6 +4,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 
+import org.apache.hadoop.fs.Options;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.fs.permission.PermissionStatus;
 import org.apache.hadoop.hdfs.protocol.Block;
@@ -25,6 +26,7 @@ public final class LiveOps {
         Files.createDirectories(dir);
         byte[] body = ops();
         Files.write(dir.resolve("live-ops.edits"), body);
+        Files.write(dir.resolve("client-ops.edits"), clientOps());
         Files.write(dir.resolve("start-only.edits"), segment(false, false));
         Files.write(dir.resolve("markers-42.edits"), segment(true, false));
         Files.write(dir.resolve("padded-1mb.edits"), segment(true, true));
@@ -163,6 +165,155 @@ public final class LiveOps {
         op.setTransactionId(txid);
         op.setPath("/data/file");
         op.setTimestamp(1_700_000_000_006L);
+        return op;
+    }
+
+    /** File operations the Java client logs that this journal history did not contain. */
+    private static byte[] clientOps() throws Exception {
+        DataOutputBuffer buf = new DataOutputBuffer();
+        buf.writeInt(-67);
+        buf.writeInt(0);
+        OpInstanceCache cache = new OpInstanceCache();
+        FSEditLogOp.Writer writer = new FSEditLogOp.Writer(buf);
+        long tx = 500;
+        writer.writeOp(segment(cache, true, tx++), -67);
+        writer.writeOp(mkdirPath(cache, tx++, 16400, "/work"), -67);
+        writer.writeOp(addPath(cache, tx++, 16401, "/work/a", 1073741900L, 10L, 2000L), -67);
+        writer.writeOp(closePath(cache, tx++, "/work/a", 1073741900L, 10L, 2000L), -67);
+        writer.writeOp(append(cache, tx++), -67);
+        writer.writeOp(permissions(cache, tx++), -67);
+        writer.writeOp(owner(cache, tx++), -67);
+        writer.writeOp(symlink(cache, tx++), -67);
+        writer.writeOp(addPath(cache, tx++, 16402, "/work/b", 1073741901L, 4L, 2001L), -67);
+        writer.writeOp(closePath(cache, tx++, "/work/b", 1073741901L, 4L, 2001L), -67);
+        writer.writeOp(concat(cache, tx++), -67);
+        writer.writeOp(rename2(cache, tx++), -67);
+        writer.writeOp(truncate(cache, tx++), -67);
+        writer.writeOp(storagePolicy(cache, tx++), -67);
+        writer.writeOp(segment(cache, false, tx), -67);
+        return Arrays.copyOf(buf.getData(), buf.getLength());
+    }
+
+    private static FSEditLogOp.MkdirOp mkdirPath(OpInstanceCache cache, long txid, long inode, String path) {
+        FSEditLogOp.MkdirOp op = FSEditLogOp.MkdirOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setInodeId(inode);
+        op.setPath(path);
+        op.setTimestamp(1_700_000_100_000L);
+        op.setPermissionStatus(perm());
+        return op;
+    }
+
+    private static FSEditLogOp addPath(
+            OpInstanceCache cache, long txid, long inode, String path, long blockId, long bytes, long stamp)
+            throws Exception {
+        FSEditLogOp.AddOp op = FSEditLogOp.AddOp.getInstance(cache).setInodeId(inode);
+        op.setTransactionId(txid);
+        op.setPath(path);
+        op.setReplication((short) 1);
+        op.setModificationTime(1_700_000_100_001L);
+        op.setAccessTime(1_700_000_100_001L);
+        op.setBlockSize(134217728);
+        op.setBlocks(new Block[] {new Block(blockId, bytes, stamp)});
+        op.setPermissionStatus(perm());
+        op.setClientName("client");
+        op.setClientMachine("chip");
+        op.setOverwrite(false);
+        op.setStoragePolicyId((byte) 0);
+        op.setErasureCodingPolicyId((byte) 0);
+        return op;
+    }
+
+    private static FSEditLogOp closePath(
+            OpInstanceCache cache, long txid, String path, long blockId, long bytes, long stamp)
+            throws Exception {
+        FSEditLogOp.CloseOp op = FSEditLogOp.CloseOp.getInstance(cache).setInodeId(0);
+        op.setTransactionId(txid);
+        op.setPath(path);
+        op.setReplication((short) 1);
+        op.setModificationTime(1_700_000_100_002L);
+        op.setAccessTime(1_700_000_100_002L);
+        op.setBlockSize(134217728);
+        op.setBlocks(new Block[] {new Block(blockId, bytes, stamp)});
+        op.setPermissionStatus(perm());
+        return op;
+    }
+
+    private static FSEditLogOp append(OpInstanceCache cache, long txid) {
+        FSEditLogOp.AppendOp op = FSEditLogOp.AppendOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setPath("/work/a");
+        op.setClientName("client");
+        op.setClientMachine("chip");
+        op.setNewBlock(false);
+        return op;
+    }
+
+    private static FSEditLogOp permissions(OpInstanceCache cache, long txid) {
+        FSEditLogOp.SetPermissionsOp op = FSEditLogOp.SetPermissionsOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setSource("/work/a");
+        op.setPermissions(new FsPermission((short) 0755));
+        return op;
+    }
+
+    private static FSEditLogOp owner(OpInstanceCache cache, long txid) {
+        FSEditLogOp.SetOwnerOp op = FSEditLogOp.SetOwnerOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setSource("/work/a");
+        op.setUser("bob");
+        op.setGroup("staff");
+        return op;
+    }
+
+    private static FSEditLogOp symlink(OpInstanceCache cache, long txid) {
+        FSEditLogOp.SymlinkOp op = FSEditLogOp.SymlinkOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setId(16403);
+        op.setPath("/work/link");
+        op.setValue("/work/a");
+        op.setModificationTime(1_700_000_100_003L);
+        op.setAccessTime(1_700_000_100_003L);
+        op.setPermissionStatus(perm());
+        return op;
+    }
+
+    private static FSEditLogOp concat(OpInstanceCache cache, long txid) {
+        FSEditLogOp.ConcatDeleteOp op = FSEditLogOp.ConcatDeleteOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setTarget("/work/a");
+        op.setSources(new String[] {"/work/b"});
+        op.setTimestamp(1_700_000_100_004L);
+        return op;
+    }
+
+    private static FSEditLogOp rename2(OpInstanceCache cache, long txid) {
+        FSEditLogOp.RenameOp op = FSEditLogOp.RenameOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setSource("/work/a");
+        op.setDestination("/work/c");
+        op.setTimestamp(1_700_000_100_005L);
+        op.setOptions(new Options.Rename[] {Options.Rename.OVERWRITE});
+        return op;
+    }
+
+    private static FSEditLogOp truncate(OpInstanceCache cache, long txid) {
+        FSEditLogOp.TruncateOp op = FSEditLogOp.TruncateOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setPath("/work/c");
+        op.setClientName("client");
+        op.setClientMachine("chip");
+        op.setNewLength(4);
+        op.setTimestamp(1_700_000_100_006L);
+        op.setTruncateBlock(new Block(1073741900L, 4L, 2000L));
+        return op;
+    }
+
+    private static FSEditLogOp storagePolicy(OpInstanceCache cache, long txid) {
+        FSEditLogOp.SetStoragePolicyOp op = FSEditLogOp.SetStoragePolicyOp.getInstance(cache);
+        op.setTransactionId(txid);
+        op.setPath("/work/c");
+        op.setPolicyId((byte) 5);
         return op;
     }
 

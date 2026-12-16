@@ -455,6 +455,8 @@ mod tests {
     const MARKERS_42: &[u8] = include_bytes!("../fixtures/markers-42.edits");
     const PADDED_1MB: &[u8] = include_bytes!("../fixtures/padded-1mb.edits");
     const LIVE_OEV: &str = include_str!("../fixtures/live-ops.xml");
+    const CLIENT_OPS: &[u8] = include_bytes!("../fixtures/client-ops.edits");
+    const CLIENT_OEV: &str = include_str!("../fixtures/client-ops.xml");
 
     /// Hadoop 3.5.0 `FSEditLogOp.Writer` bytes for the 13 opcodes in the live journal.
     #[test]
@@ -487,6 +489,57 @@ mod tests {
             apply(&mut namespace, frame.code, &frame.body).unwrap();
         }
         assert_eq!(namespace.full_path(16386).unwrap(), "/data");
+    }
+
+    /// File operations the Java client logs that were absent from the live journal.
+    ///
+    /// Bytes come from Hadoop 3.5.0 `FSEditLogOp.Writer`: append, chmod, chown,
+    /// symlink, concat, `rename2` (`OP_RENAME`), truncate, and storage policy.
+    #[test]
+    fn java_bytes_for_client_file_ops_replay() {
+        let frames = hdfs_journalnode::read_frames(CLIENT_OPS).unwrap();
+        let codes: Vec<u8> = frames.iter().map(|frame| frame.code).collect();
+        assert_eq!(
+            codes,
+            vec![24, 3, 0, 9, 47, 7, 8, 17, 0, 9, 16, 15, 46, 45, 23]
+        );
+        let oev_codes = oev_opcodes(CLIENT_OEV);
+        assert_eq!(
+            oev_codes,
+            vec![
+                "OP_START_LOG_SEGMENT",
+                "OP_MKDIR",
+                "OP_ADD",
+                "OP_CLOSE",
+                "OP_APPEND",
+                "OP_SET_PERMISSIONS",
+                "OP_SET_OWNER",
+                "OP_SYMLINK",
+                "OP_ADD",
+                "OP_CLOSE",
+                "OP_CONCAT_DELETE",
+                "OP_RENAME",
+                "OP_TRUNCATE",
+                "OP_SET_STORAGE_POLICY",
+                "OP_END_LOG_SEGMENT",
+            ]
+        );
+        assert_eq!(frames.len(), oev_codes.len());
+        let mut namespace = Namespace::new();
+        for frame in &frames {
+            apply(&mut namespace, frame.code, &frame.body).unwrap();
+        }
+        let file = namespace.node(16401).unwrap();
+        assert_eq!(namespace.full_path(16401).unwrap(), "/work/c");
+        assert_eq!(file.mode, 0o755);
+        assert_eq!(file.user, "bob");
+        assert_eq!(file.group, "staff");
+        assert_eq!(file.storage_policy, 5);
+        assert_eq!(file.client_name.as_deref(), Some("client"));
+        assert!(namespace.full_path(16402).is_err());
+        let link = namespace.node(16403).unwrap();
+        assert_eq!(namespace.full_path(16403).unwrap(), "/work/link");
+        assert_eq!(link.target, "/work/a");
     }
 
     #[test]
