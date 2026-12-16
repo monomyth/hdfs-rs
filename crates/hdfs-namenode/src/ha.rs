@@ -15,9 +15,11 @@ use std::time::Duration;
 use hdfs_journalnode::JournalFormat;
 use hdfs_proto::vendor::hadoop::common::{
     rpc_response_header_proto, GetServiceStatusRequestProto, GetServiceStatusResponseProto,
-    HaServiceStateProto, RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
-    TransitionToActiveRequestProto, TransitionToActiveResponseProto,
-    TransitionToStandbyRequestProto, TransitionToStandbyResponseProto,
+    HaServiceStateProto, MonitorHealthRequestProto, MonitorHealthResponseProto, RequestHeaderProto,
+    RpcRequestHeaderProto, RpcResponseHeaderProto, TransitionToActiveRequestProto,
+    TransitionToActiveResponseProto, TransitionToObserverRequestProto,
+    TransitionToObserverResponseProto, TransitionToStandbyRequestProto,
+    TransitionToStandbyResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -28,6 +30,13 @@ use crate::qwriter::{transition_to_active_qjournal, RemoteActiveWriter};
 const RPC_VERSION: u8 = 9;
 const PING_CALL_ID: i32 = -4;
 const CONNECTION_CONTEXT_CALL_ID: i32 = -3;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Standby,
+    Active,
+    Observer,
+}
 
 struct Service<C: FailoverController> {
     journals: Vec<std::path::PathBuf>,
@@ -40,6 +49,12 @@ struct Service<C: FailoverController> {
     qjournal: Option<String>,
     writer: Option<ActiveWriter<C>>,
     remote: Option<RemoteActiveWriter<C>>,
+    role: Role,
+    /// Standby in safemode is not ready to become active
+    /// (`NameNode.java` 2065-2067).
+    safemode: bool,
+    /// `nameNodeHasResourcesAvailable` (`NameNode.java` 2000-2003).
+    resources: bool,
 }
 
 /// Listen for Hadoop HA RPCs. `stop` ends the accept loop.
@@ -63,6 +78,39 @@ pub fn serve_ha<C: FailoverController + Clone + 'static>(
             qjournal: None,
             writer: None,
             remote: None,
+            role: Role::Standby,
+            safemode: false,
+            resources: true,
+        },
+        stop,
+    )
+}
+
+/// [`serve_ha`] that reports no disk resources, so `monitorHealth` throws
+/// `HealthCheckFailedException`.
+pub fn serve_ha_without_resources<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    journals: Vec<std::path::PathBuf>,
+    journal_id: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    serve_loop(
+        listener,
+        Service {
+            journals,
+            journal_id,
+            format,
+            last_applied,
+            controller,
+            qjournal: None,
+            writer: None,
+            remote: None,
+            role: Role::Standby,
+            safemode: false,
+            resources: false,
         },
         stop,
     )
@@ -88,6 +136,9 @@ pub fn serve_ha_qjournal<C: FailoverController + Clone + 'static>(
             qjournal: Some(uri),
             writer: None,
             remote: None,
+            role: Role::Standby,
+            safemode: false,
+            resources: true,
         },
         stop,
     )
@@ -165,7 +216,13 @@ fn handle_frame<C: FailoverController + Clone>(
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
     match dispatch(&request.method_name, &body, service) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
-        Err(err) => write_failure(stream, header.call_id, &err.to_string()),
+        Err(err) => {
+            let (class, message) = match err {
+                HdfsError::Remote { class, message } => (Some(class), message),
+                other => (None, other.to_string()),
+            };
+            write_failure(stream, header.call_id, class, &message)
+        }
     }
 }
 
@@ -178,25 +235,41 @@ fn dispatch<C: FailoverController + Clone>(
         "getServiceStatus" => {
             let _ = GetServiceStatusRequestProto::decode(body);
             let guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            let active = guard.writer.is_some() || guard.remote.is_some();
-            let state = if active {
-                HaServiceStateProto::Active
-            } else {
-                HaServiceStateProto::Standby
-            };
+            let (state, ready, reason) = service_status(&guard);
             let mut out = Vec::new();
             GetServiceStatusResponseProto {
                 state: state as i32,
-                ready_to_become_active: Some(!active),
-                not_ready_reason: None,
+                ready_to_become_active: Some(ready),
+                not_ready_reason: reason,
             }
             .encode(&mut out)
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
         }
+        "monitorHealth" => {
+            let _ = MonitorHealthRequestProto::decode(body);
+            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if !guard.resources {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.HealthCheckFailedException".into(),
+                    message: "The NameNode has no resources available".into(),
+                });
+            }
+            let mut out = Vec::new();
+            MonitorHealthResponseProto {}
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
         "transitionToActive" => {
             let _ = TransitionToActiveRequestProto::decode(body);
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.role == Role::Observer {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: "Cannot transition from 'observer' to 'active'".into(),
+                });
+            }
             if guard.writer.is_none() && guard.remote.is_none() {
                 if let Some(uri) = guard.qjournal.clone() {
                     let writer = transition_to_active_qjournal(
@@ -217,6 +290,7 @@ fn dispatch<C: FailoverController + Clone>(
                     guard.writer = Some(writer);
                 }
             }
+            guard.role = Role::Active;
             let mut out = Vec::new();
             TransitionToActiveResponseProto {}
                 .encode(&mut out)
@@ -229,13 +303,50 @@ fn dispatch<C: FailoverController + Clone>(
             guard.controller.release_lock();
             guard.writer = None;
             guard.remote = None;
+            guard.role = Role::Standby;
             let mut out = Vec::new();
             TransitionToStandbyResponseProto {}
                 .encode(&mut out)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
         }
+        "transitionToObserver" => {
+            let _ = TransitionToObserverRequestProto::decode(body);
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.role == Role::Active {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: "Cannot transition from 'active' to 'observer'".into(),
+                });
+            }
+            guard.role = Role::Observer;
+            let mut out = Vec::new();
+            TransitionToObserverResponseProto {}
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
         other => Err(HdfsError::Protocol(format!("no such method {other}"))),
+    }
+}
+
+/// `NameNode.getServiceStatus` (`NameNode.java` 2064-2074).
+fn service_status<C: FailoverController>(
+    guard: &Service<C>,
+) -> (HaServiceStateProto, bool, Option<String>) {
+    match guard.role {
+        Role::Active => (HaServiceStateProto::Active, true, None),
+        Role::Standby if guard.safemode => (
+            HaServiceStateProto::Standby,
+            false,
+            Some("The NameNode is in safemode. ".into()),
+        ),
+        Role::Standby => (HaServiceStateProto::Standby, true, None),
+        Role::Observer => (
+            HaServiceStateProto::Observer,
+            false,
+            Some("State is observer".into()),
+        ),
     }
 }
 
@@ -245,15 +356,22 @@ fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(
         call_id,
         rpc_response_header_proto::RpcStatusProto::Success as i32,
         None,
+        None,
         body,
     )
 }
 
-fn write_failure(stream: &mut impl Write, call_id: i32, message: &str) -> Result<(), HdfsError> {
+fn write_failure(
+    stream: &mut impl Write,
+    call_id: i32,
+    class_name: Option<String>,
+    message: &str,
+) -> Result<(), HdfsError> {
     write_rpc(
         stream,
         call_id,
         rpc_response_header_proto::RpcStatusProto::Error as i32,
+        class_name,
         Some(message.to_string()),
         &[],
     )
@@ -263,6 +381,7 @@ fn write_rpc(
     stream: &mut impl Write,
     call_id: i32,
     status: i32,
+    class_name: Option<String>,
     error_msg: Option<String>,
     body: &[u8],
 ) -> Result<(), HdfsError> {
@@ -271,7 +390,7 @@ fn write_rpc(
         call_id: u32::try_from(call_id).unwrap_or(0),
         status,
         server_ipc_version_num: Some(u32::from(RPC_VERSION)),
-        exception_class_name: None,
+        exception_class_name: class_name,
         error_msg,
         error_detail: None,
         client_id: None,
@@ -459,6 +578,7 @@ mod tests {
         client.write_all(&[9, 0, 0]).unwrap();
         let standby = call(&mut client, 0, "getServiceStatus", &[]);
         assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        assert_eq!(standby.ready, Some(true));
         let _ = call(
             &mut client,
             1,
@@ -472,6 +592,30 @@ mod tests {
         );
         let active = call(&mut client, 2, "getServiceStatus", &[]);
         assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        assert_eq!(active.ready, Some(true), "active is ready to become active");
+        let refused = rpc(&mut client, 3, "transitionToObserver", &[]);
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{refused:?}"
+        );
+        let _ = call(&mut client, 4, "transitionToStandby", &[]);
+        let _ = call(&mut client, 5, "transitionToObserver", &[]);
+        let observer = call(&mut client, 6, "getServiceStatus", &[]);
+        assert_eq!(observer.state, HaServiceStateProto::Observer as i32);
+        assert_eq!(observer.ready, Some(false));
+        assert_eq!(observer.reason.as_deref(), Some("State is observer"));
+        let blocked = rpc(&mut client, 7, "transitionToActive", &[]);
+        assert!(
+            blocked
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{blocked:?}"
+        );
+        let _ = call(&mut client, 8, "monitorHealth", &[]);
         drop(client);
         // The server loop stops when the process ends; detach by leaking the stop flag
         // is unnecessary because the test can end the thread by dropping the listener
@@ -489,8 +633,43 @@ mod tests {
         assert!(err.to_string().contains("failover lock"), "{err}");
     }
 
+    #[test]
+    fn monitor_health_fails_without_resources() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let _server = thread::spawn(move || {
+            serve_ha_without_resources(
+                listener,
+                Vec::new(),
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(0, "CID-health"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"hrpc").unwrap();
+        client.write_all(&[9, 0, 0]).unwrap();
+        let health = rpc(&mut client, 1, "monitorHealth", &[]);
+        assert!(
+            health
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("HealthCheckFailedException")),
+            "{health:?}"
+        );
+        let unknown = rpc(&mut client, 2, "noSuchMethod", &[]);
+        assert!(unknown.exception_class_name.is_none(), "{unknown:?}");
+    }
+
     struct Status {
         state: i32,
+        ready: Option<bool>,
+        reason: Option<String>,
     }
 
     fn call(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) -> Status {
@@ -534,10 +713,54 @@ mod tests {
         );
         if method == "getServiceStatus" {
             let msg = GetServiceStatusResponseProto::decode(split_body(&reply).as_slice()).unwrap();
-            Status { state: msg.state }
+            Status {
+                state: msg.state,
+                ready: msg.ready_to_become_active,
+                reason: msg.not_ready_reason,
+            }
         } else {
-            Status { state: 0 }
+            Status {
+                state: 0,
+                ready: None,
+                reason: None,
+            }
         }
+    }
+
+    fn rpc(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) -> RpcResponseHeaderProto {
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: id,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: method.into(),
+            declaring_class_protocol_name: "org.apache.hadoop.ha.HAServiceProtocol".into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        write_delimited(&mut frame, body);
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let n = u32::from_be_bytes(len_buf) as usize;
+        let mut reply = vec![0u8; n];
+        stream.read_exact(&mut reply).unwrap();
+        RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap()
     }
 
     fn split_body(frame: &[u8]) -> Vec<u8> {

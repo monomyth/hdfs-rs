@@ -38,6 +38,12 @@ struct Args {
     /// PUT the new image to this active NameNode, `http://host:port`.
     #[arg(long = "upload-to", value_name = "URL")]
     upload_to: Option<String>,
+    /// Listen for HA RPCs with disk resources available. Prints `ha-health-port`.
+    #[arg(long)]
+    health: bool,
+    /// Listen for HA RPCs that fail `monitorHealth` with no resources.
+    #[arg(long)]
+    health_unhealthy: bool,
 }
 
 #[tokio::main]
@@ -54,6 +60,9 @@ async fn main() -> ExitCode {
 }
 
 fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.health || args.health_unhealthy {
+        return health_listen(args.health_unhealthy);
+    }
     let loaded = load_from_flags(&ConfigFlags {
         config: args.config.clone(),
         core_site: args.core_site.clone(),
@@ -198,6 +207,30 @@ fn format_from_name_dir(
         ctime,
         layout_version,
     })
+}
+
+fn health_listen(unhealthy: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    println!("ha-health-port {port}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let stop = AtomicBool::new(false);
+    let format = hdfs_journalnode::JournalFormat::hadoop_3_5(0, "CID-health");
+    let lease = hdfs_namenode::FailoverLease::held();
+    if unhealthy {
+        hdfs_namenode::serve_ha_without_resources(
+            listener,
+            Vec::new(),
+            "ns1".into(),
+            format,
+            0,
+            lease,
+            &stop,
+        )?;
+    } else {
+        hdfs_namenode::serve_ha(listener, Vec::new(), "ns1".into(), format, 0, lease, &stop)?;
+    }
+    Ok(())
 }
 
 fn journal_id_of(path: &Path) -> String {

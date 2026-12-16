@@ -6,7 +6,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.TreeMap;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.hadoop.hdfs.protocol.HdfsConstants.SafeModeAction;
 import org.apache.hadoop.fs.permission.FsPermission;
 import org.apache.hadoop.fs.permission.PermissionStatus;
 import org.apache.hadoop.hdfs.DFSConfigKeys;
@@ -38,6 +43,10 @@ public final class HaRandom {
     }
 
     public static void main(String[] args) throws Exception {
+        if (args.length > 1 && args[1].equals("resource")) {
+            resourceMain(Path.of(args[0]));
+            return;
+        }
         Path root = Path.of(args[0]);
         Files.createDirectories(root);
         Path edits = root.resolve("edits");
@@ -71,21 +80,74 @@ public final class HaRandom {
             HdfsConfiguration conf = conf(name, jnRpc, nnRpc, nnHttp, root);
             NameNode.format(conf);
             NameNode nn = new NameNode(conf);
+            HaRandom walk = null;
             try {
-                HaRandom walk = new HaRandom(nn, edits, "http://127.0.0.1:" + nnHttp + "/jmx");
+                walk = new HaRandom(nn, edits, "http://127.0.0.1:" + nnHttp + "/jmx");
                 for (int seed = 1; seed <= 20; seed++) {
                     walk.play(seed);
                 }
-                for (var entry : walk.coverage.entrySet()) {
-                    System.out.println("ha coverage " + entry.getKey() + "=" + entry.getValue());
-                }
-                System.out.println("ha steps=" + walk.step);
             } finally {
                 nn.stop();
             }
+            if (walk == null) {
+                throw new IllegalStateException("walk did not start");
+            }
+            resourceLine(root);
+            for (var entry : walk.coverage.entrySet()) {
+                System.out.println("ha coverage " + entry.getKey() + "=" + entry.getValue());
+            }
+            System.out.println("ha steps=" + walk.step);
         } finally {
             jn.destroy();
             jn.waitFor();
+        }
+    }
+
+    private static void resourceLine(Path root) throws Exception {
+        String javaBin = System.getProperty("java.home") + "/bin/java";
+        String cp = System.getProperty("java.class.path");
+        ProcessBuilder builder = new ProcessBuilder(javaBin, "-cp", cp,
+            "-Djava.net.preferIPv4Stack=true",
+            "org.apache.hadoop.hdfs.server.namenode.HaRandom",
+            root.toString(), "resource");
+        builder.redirectErrorStream(true);
+        builder.redirectOutput(root.resolve("resource.log").toFile());
+        builder.environment().put("HADOOP_USER_NAME", "hdfs");
+        Process child = builder.start();
+        child.waitFor();
+        String log = Files.readString(root.resolve("resource.log"));
+        for (String line : log.split("\n")) {
+            if (line.startsWith("RESOURCE ")) {
+                System.out.println(line);
+                return;
+            }
+        }
+        System.out.println("RESOURCE monitorHealth missing");
+    }
+
+    private static void resourceMain(Path root) throws Exception {
+        Path dir = root.resolve("resource-name");
+        Files.createDirectories(dir);
+        HdfsConfiguration conf = conf(dir, 18685, 18320, 19370, root);
+        conf.set("dfs.nameservices", "low");
+        conf.set("dfs.ha.namenodes.low", "nn1,nn2");
+        conf.set("dfs.namenode.rpc-address.low.nn1", "127.0.0.1:18320");
+        conf.set("dfs.namenode.rpc-address.low.nn2", "127.0.0.1:18330");
+        conf.set("dfs.namenode.shared.edits.dir", "qjournal://127.0.0.1:18685/low");
+        conf.set("dfs.ha.namenode.id", "nn1");
+        conf.set("dfs.namenode.name.dir", dir.toAbsolutePath().toString());
+        conf.set("dfs.namenode.http-address.low.nn1", "127.0.0.1:19370");
+        conf.set("hadoop.tmp.dir", dir.toAbsolutePath().toString());
+        conf.setLong("dfs.namenode.resource.du.reserved", Long.MAX_VALUE / 4);
+        NameNode.format(conf);
+        NameNode low = new NameNode(conf);
+        try {
+            low.getRpcServer().monitorHealth();
+            System.out.println("RESOURCE monitorHealth ok");
+        } catch (HealthCheckFailedException err) {
+            System.out.println("RESOURCE monitorHealth HealthCheckFailedException");
+        } finally {
+            low.stop();
         }
     }
 
@@ -113,6 +175,45 @@ public final class HaRandom {
                 jmx();
             }
         }
+        // Every seed calls each HAServiceProtocol method and records the
+        // response or the exception class. Safemode standby, active, and
+        // observer are all visited.
+        surface();
+    }
+
+    private void surface() throws Exception {
+        toStandby();
+        nn.getNamesystem().setSafeMode(SafeModeAction.SAFEMODE_ENTER);
+        record("safemode", "enter", "ok");
+        status();
+        health();
+        nn.getNamesystem().setSafeMode(SafeModeAction.SAFEMODE_LEAVE);
+        record("safemode", "leave", "ok");
+        toObserver();
+        status();
+        String code = "ok";
+        try {
+            nn.getRpcServer().transitionToActive(req());
+            code = "ok";
+        } catch (Exception err) {
+            code = codeOf(err);
+        }
+        record("to-active", "from-observer", code);
+        toStandby();
+    }
+
+    private void toObserver() throws Exception {
+        String code = "ok";
+        try {
+            nn.getRpcServer().transitionToObserver(req());
+        } catch (Exception err) {
+            code = codeOf(err);
+        }
+        record("to-observer", "nn1", code);
+    }
+
+    private void status() throws Exception {
+        record("getServiceStatus", "nn1", "ok");
     }
 
     private void health() throws Exception {
@@ -190,13 +291,33 @@ public final class HaRandom {
         System.out.println("EVENT " + seed + " " + step + " " + kind + " " + detail);
         System.out.println("RESULT " + seed + " " + step + " " + kind + " " + code);
         System.out.println(stateLine());
+        String health = "ok";
+        try {
+            nn.getRpcServer().monitorHealth();
+        } catch (HealthCheckFailedException err) {
+            health = "HealthCheckFailedException";
+        } catch (Exception err) {
+            health = err.getClass().getSimpleName();
+        }
+        coverage.merge("monitorHealth", 1, Integer::sum);
+        System.out.println("RPC " + seed + " " + step + " monitorHealth " + health);
+        System.out.print(canonicalJmx());
     }
 
     private String stateLine() throws Exception {
         String status = fetch("?qry=Hadoop:service=NameNode,name=NameNodeStatus");
         String counts = fetch("?qry=Hadoop:service=NameNode,name=FSNamesystemState");
+        org.apache.hadoop.ha.HAServiceStatus service = nn.getRpcServer().getServiceStatus();
+        String reason = service.getNotReadyReason();
+        if (reason == null) {
+            reason = "";
+        } else if (reason.startsWith("The NameNode is in safemode.")) {
+            reason = "safemode";
+        }
         return "STATE " + seed + " " + step
-            + " ha=" + nn.getRpcServer().getServiceStatus().getState()
+            + " ha=" + service.getState()
+            + " ready=" + service.isReadyToBecomeActive()
+            + " reason=" + reason
             + " epoch=" + epoch()
             + " files=" + nn.getNamesystem().getFilesTotal()
             + " blocks=" + field(counts, "BlocksTotal")
@@ -207,6 +328,52 @@ public final class HaRandom {
             + " txid=" + nn.getNamesystem().getEditLog().getLastWrittenTxId()
             + " jmx=" + field(status, "State")
             + " jmxFiles=" + field(counts, "FilesTotal");
+    }
+
+    private String canonicalJmx() {
+        String body = fetch("");
+        if (body.startsWith("err")) {
+            return "JMX " + seed + " " + step + " err\n";
+        }
+        try {
+            JsonNode beans = new ObjectMapper().readTree(body).get("beans");
+            StringBuilder out = new StringBuilder();
+            for (JsonNode bean : beans) {
+                String name = bean.get("name").asText();
+                if (!name.endsWith("NameNodeStatus") && !name.endsWith("FSNamesystemState")) {
+                    continue;
+                }
+                String shortName = name.substring(name.lastIndexOf('=') + 1);
+                ArrayList<String> keys = new ArrayList<>();
+                bean.fieldNames().forEachRemaining(keys::add);
+                Collections.sort(keys);
+                out.append("JMX ").append(seed).append(' ').append(step).append(' ').append(shortName);
+                for (String key : keys) {
+                    if ("name".equals(key)) {
+                        continue;
+                    }
+                    String value = bean.get(key).isNull() ? "null" : bean.get(key).asText();
+                    if ("LastHATransitionTime".equals(key) || "BlockDeletionStartTime".equals(key)) {
+                        value = "0".equals(value) ? "0" : "time";
+                    }
+                    if ("HostAndPort".equals(key)) {
+                        value = "host";
+                    }
+                    if ("TotalSyncTimes".equals(key) || "TotalSyncCount".equals(key)
+                        || "FsLockQueueLength".equals(key)) {
+                        value = "metric";
+                    }
+                    if ("TopUserOpCounts".equals(key)) {
+                        value = value.replaceAll("\"timestamp\":\"[^\"]*\"", "\"timestamp\":\"time\"");
+                    }
+                    out.append(' ').append(key).append('=').append(value);
+                }
+                out.append('\n');
+            }
+            return out.toString();
+        } catch (Exception err) {
+            return "JMX " + seed + " " + step + " err\n";
+        }
     }
 
     private String fetch(String qry) {
@@ -259,6 +426,12 @@ public final class HaRandom {
         }
         if (name.contains("Already")) {
             return "already";
+        }
+        if (name.contains("ServiceFailed")) {
+            return "ServiceFailedException";
+        }
+        if (name.contains("HealthCheckFailed")) {
+            return "HealthCheckFailedException";
         }
         return "err:" + name;
     }

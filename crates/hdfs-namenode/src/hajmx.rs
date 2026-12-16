@@ -27,7 +27,8 @@ pub fn jmx_document(
             "    \"name\" : \"Hadoop:service=NameNode,name=NameNodeStatus\",\n",
             "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.NameNode\",\n",
             "    \"State\" : \"{state}\",\n",
-            "    \"SecurityEnabled\" : false\n",
+            "    \"SecurityEnabled\" : false,\n",
+            "    \"LastHATransitionTime\" : 0\n",
             "  }}, {{\n",
             "    \"name\" : \"Hadoop:service=NameNode,name=FSNamesystemState\",\n",
             "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n",
@@ -89,37 +90,37 @@ fn filter_beans(body: &str, qry: &str) -> String {
 }
 
 fn jmx_status_only(body: &str) -> String {
-    let start = body.find("\"name\" : \"Hadoop:service=NameNode,name=NameNodeStatus\"");
-    let end = body.find("\"name\" : \"Hadoop:service=NameNode,name=FSNamesystemState\"");
-    match (start, end) {
-        (Some(start), Some(end)) => {
-            let mut bean = body[start..end]
-                .trim()
-                .trim_end_matches(',')
-                .trim()
-                .to_string();
-            if bean.ends_with(',') {
-                bean.pop();
-            }
-            format!("{{\n  \"beans\" : [ {{ {bean} }} ]\n}}")
-        }
-        _ => body.to_string(),
-    }
+    one_bean(body, "Hadoop:service=NameNode,name=NameNodeStatus")
 }
 
 fn jmx_counts_only(body: &str) -> String {
-    let Some(start) = body.find("\"name\" : \"Hadoop:service=NameNode,name=FSNamesystemState\"")
-    else {
+    one_bean(body, "Hadoop:service=NameNode,name=FSNamesystemState")
+}
+
+/// One bean object. `JMXJsonServlet` writes a match and does not append an
+/// empty object after it (`JMXJsonServlet.java` 242-302).
+fn one_bean(body: &str, name: &str) -> String {
+    let marker = format!("\"name\" : \"{name}\"");
+    let Some(at) = body.find(&marker) else {
         return body.to_string();
     };
-    let bean = body[start..]
-        .trim()
-        .trim_end_matches('}')
-        .trim()
-        .trim_end_matches(']')
-        .trim();
-    let bean = bean.trim_end_matches('}').trim();
-    format!("{{\n  \"beans\" : [ {{ {bean} }} ]\n}}")
+    let Some(open) = body[..at].rfind('{') else {
+        return body.to_string();
+    };
+    let mut depth = 0i32;
+    let mut end = open;
+    for (index, byte) in body[open..].bytes().enumerate() {
+        if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                end = open + index + 1;
+                break;
+            }
+        }
+    }
+    format!("{{\n  \"beans\" : [ {} ]\n}}", &body[open..end])
 }
 
 #[cfg(test)]
@@ -131,6 +132,8 @@ struct HaSim {
     epoch: u64,
     files: u64,
     txid: u64,
+    safemode: bool,
+    transition: bool,
     dirs: BTreeSet<String>,
 }
 
@@ -142,26 +145,49 @@ impl HaSim {
             epoch: 0,
             files: 1,
             txid: 0,
+            safemode: false,
+            transition: false,
             dirs: BTreeSet::new(),
         }
     }
 
-    fn become_active(&mut self) -> bool {
+    /// `Ok(true)` fences a new epoch. `Err` is observer to active
+    /// (`NameNode.java` 2016-2019).
+    fn become_active(&mut self) -> Result<bool, ()> {
+        if self.state == "observer" {
+            return Err(());
+        }
         if self.state == "active" {
-            return false;
+            return Ok(false);
         }
         self.epoch += 1;
         self.txid += 1;
         self.state = "active";
-        true
+        self.transition = true;
+        Ok(true)
     }
 
     fn become_standby(&mut self) {
         if self.state == "standby" {
             return;
         }
-        self.txid += 1;
+        if self.state == "active" {
+            self.txid += 1;
+        }
         self.state = "standby";
+        self.transition = true;
+    }
+
+    /// Standby enters observer (`NameNode.java` 2036-2051). Active is refused.
+    fn become_observer(&mut self) -> Result<(), ()> {
+        if self.state == "active" {
+            return Err(());
+        }
+        if self.state != "observer" {
+            self.state = "observer";
+            self.transition = true;
+        }
+        Ok(())
     }
 
     /// New directories created. `None` when standby refuses the write.
@@ -183,11 +209,39 @@ impl HaSim {
         Some(created)
     }
 
+    fn ready(&self) -> (bool, &'static str) {
+        match self.state {
+            "active" => (true, ""),
+            "standby" if self.safemode => (false, "safemode"),
+            "standby" => (true, ""),
+            _ => (false, "State is observer"),
+        }
+    }
+
     fn line(&self, seed: u32, step: u32) -> String {
+        let (ready, reason) = self.ready();
         format!(
-            "STATE {seed} {step} ha={} epoch={} files={} blocks=0 cap=0 used=0 rem=0 live=0 txid={} jmx={} jmxFiles={}",
+            "STATE {seed} {step} ha={} ready={ready} reason={reason} epoch={} files={} blocks=0 cap=0 used=0 rem=0 live=0 txid={} jmx={} jmxFiles={}",
             self.state, self.epoch, self.files, self.txid, self.state, self.files
         )
+    }
+
+    fn jmx_lines(&self, seed: u32, step: u32) -> [String; 2] {
+        let when = if self.transition { "time" } else { "0" };
+        let status = format!(
+            "JMX {seed} {step} NameNodeStatus BytesWithFutureGenerationStamps=0 HostAndPort=host LastHATransitionTime={when} NNRole=NameNode SecurityEnabled=false SlowDisksReport=null SlowPeersReport=null State={} modelerType=org.apache.hadoop.hdfs.server.namenode.NameNode",
+            self.state
+        );
+        let fs_state = if self.safemode {
+            "safeMode"
+        } else {
+            "Operational"
+        };
+        let counts = format!(
+            "JMX {seed} {step} FSNamesystemState BlockDeletionStartTime=time BlocksTotal=0 CapacityRemaining=0 CapacityTotal=0 CapacityUsed=0 CurrentTokensCount=0 EstimatedCapacityLostTotal=0 FSState={fs_state} FilesTotal={} FsLockQueueLength=metric LowRedundancyBlocks=0 MaxObjects=0 NumDeadDataNodes=0 NumDecomDeadDataNodes=0 NumDecomLiveDataNodes=0 NumDecommissioningDataNodes=0 NumEncryptionZones=0 NumEnteringMaintenanceDataNodes=0 NumInMaintenanceDeadDataNodes=0 NumInMaintenanceLiveDataNodes=0 NumInServiceLiveDataNodes=0 NumLiveDataNodes=0 NumStaleDataNodes=0 NumStaleStorages=0 PendingDeletionBlocks=0 PendingReconstructionBlocks=0 PendingReplicationBlocks=0 PendingSPSPaths=0 ProvidedCapacityTotal=0 ReconstructionQueuesInitProgress=0.0 ScheduledReplicationBlocks=0 SnapshotStats={{\"SnapshottableDirectories\":0,\"Snapshots\":0}} TopUserOpCounts={{\"timestamp\":\"time\",\"windows\":[{{\"ops\":[{{\"opType\":\"*\",\"totalCount\":0,\"topUsers\":[],\"allUsers\":[]}}],\"windowLenMs\":60000}},{{\"ops\":[{{\"opType\":\"*\",\"totalCount\":0,\"topUsers\":[],\"allUsers\":[]}}],\"windowLenMs\":300000}},{{\"ops\":[{{\"opType\":\"*\",\"totalCount\":0,\"topUsers\":[],\"allUsers\":[]}}],\"windowLenMs\":1500000}}]}} TotalLoad=0 TotalSyncCount=metric TotalSyncTimes=metric UnderReplicatedBlocks=0 VolumeFailuresTotal=0 modelerType=org.apache.hadoop.hdfs.server.namenode.FSNamesystem",
+            self.files
+        );
+        [status, counts]
     }
 }
 
@@ -233,7 +287,17 @@ fn ha_random_trace() -> (String, u32, BTreeSet<(String, u32)>) {
                 jmx(&sim, seed, &mut step, &mut lines, &mut coverage);
             }
         }
+        surface(&mut sim, seed, &mut step, &mut lines, &mut coverage);
     }
+    let health_calls = lines
+        .iter()
+        .filter(|line| line.starts_with("RPC ") && line.contains("monitorHealth"))
+        .count();
+    coverage.insert(
+        "monitorHealth".into(),
+        u32::try_from(health_calls).unwrap_or(0),
+    );
+    lines.push("RESOURCE monitorHealth HealthCheckFailedException".into());
     for (name, count) in &coverage {
         lines.push(format!("ha coverage {name}={count}"));
     }
@@ -261,6 +325,10 @@ fn push(
     lines.push(format!("EVENT {seed} {} {kind} {detail}", *step));
     lines.push(format!("RESULT {seed} {} {kind} {code}", *step));
     lines.push(sim.line(seed, *step));
+    lines.push(format!("RPC {seed} {} monitorHealth ok", *step));
+    for line in sim.jmx_lines(seed, *step) {
+        lines.push(line);
+    }
 }
 
 #[cfg(test)]
@@ -283,12 +351,23 @@ fn to_active(
     lines: &mut Vec<String>,
     coverage: &mut std::collections::BTreeMap<String, u32>,
 ) {
-    let fenced = sim.become_active();
     cover(coverage, "to-active");
-    if fenced {
-        cover(coverage, "fence");
+    match sim.become_active() {
+        Ok(true) => {
+            cover(coverage, "fence");
+            push(sim, seed, step, "to-active", "nn1", "ok", lines);
+        }
+        Ok(false) => push(sim, seed, step, "to-active", "nn1", "ok", lines),
+        Err(()) => push(
+            sim,
+            seed,
+            step,
+            "to-active",
+            "from-observer",
+            "ServiceFailedException",
+            lines,
+        ),
     }
-    push(sim, seed, step, "to-active", "nn1", "ok", lines);
 }
 
 #[cfg(test)]
@@ -359,6 +438,38 @@ fn jmx(
 }
 
 #[cfg(test)]
+fn surface(
+    sim: &mut HaSim,
+    seed: u32,
+    step: &mut u32,
+    lines: &mut Vec<String>,
+    coverage: &mut std::collections::BTreeMap<String, u32>,
+) {
+    to_standby(sim, seed, step, lines, coverage);
+    sim.safemode = true;
+    cover(coverage, "safemode");
+    push(sim, seed, step, "safemode", "enter", "ok", lines);
+    cover(coverage, "getServiceStatus");
+    push(sim, seed, step, "getServiceStatus", "nn1", "ok", lines);
+    health(sim, seed, step, lines, coverage);
+    sim.safemode = false;
+    cover(coverage, "safemode");
+    push(sim, seed, step, "safemode", "leave", "ok", lines);
+    cover(coverage, "to-observer");
+    let observer = sim.become_observer();
+    let code = if observer.is_ok() {
+        "ok"
+    } else {
+        "ServiceFailedException"
+    };
+    push(sim, seed, step, "to-observer", "nn1", code, lines);
+    cover(coverage, "getServiceStatus");
+    push(sim, seed, step, "getServiceStatus", "nn1", "ok", lines);
+    to_active(sim, seed, step, lines, coverage);
+    to_standby(sim, seed, step, lines, coverage);
+}
+
+#[cfg(test)]
 fn lcg(state: &mut u32) -> u32 {
     *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
     *state
@@ -425,15 +536,19 @@ mod tests {
     #[test]
     fn ha_random_matches_java() {
         let (trace, steps, coverage) = ha_random_trace();
-        assert!(steps >= 240, "ha steps {steps}");
+        assert!(steps >= 420, "ha steps {steps}");
         for name in [
             "checkpoint",
             "fence",
+            "getServiceStatus",
             "health",
             "jmx",
             "mkdir",
+            "monitorHealth",
+            "safemode",
             "tail",
             "to-active",
+            "to-observer",
             "to-standby",
         ] {
             let count = coverage
@@ -452,6 +567,9 @@ mod tests {
                     line.starts_with("EVENT ")
                         || line.starts_with("RESULT ")
                         || line.starts_with("STATE ")
+                        || line.starts_with("RPC ")
+                        || line.starts_with("JMX ")
+                        || line.starts_with("RESOURCE ")
                         || line.starts_with("ha ")
                 })
                 .collect();
