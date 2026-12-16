@@ -344,6 +344,7 @@ inside_main() {
   [[ "${gate_crash_images:-0}" == "1" ]] && slow+=(crash-images)
   [[ "${gate_differential:-0}" == "1" ]] && slow+=(differential)
   [[ "${gate_qjm:-0}" == "1" ]] && slow+=(qjm)
+  [[ "${gate_namespace:-0}" == "1" ]] && slow+=(namespace)
   if [[ ${#slow[@]} -gt 0 && "$failed" == "0" ]]; then
     local name pid
     local -a pids=()
@@ -358,6 +359,9 @@ inside_main() {
           ;;
         qjm)
           run_qjm_pair "$root" "$logs" >"$logs/qjm.log" 2>&1 &
+          ;;
+        namespace)
+          "$root/crates/hdfs-namenode/harness/run-namespace-state.sh" "$logs/namespace-work" >"$logs/namespace.log" 2>&1 &
           ;;
         *)
           echo "run-gates: unknown gate $name" >&2
@@ -377,19 +381,26 @@ inside_main() {
       fi
       case "$name" in
         crash-images)
-          detail="$(grep -E '^(java|rust) images ' "$logs/crash-images.log" | tr '\n' ' ' | sed 's/ *$//')"
+          detail="$(grep -E '^(java|rust) images ' "$logs/crash-images.log" | tr '\n' ' ' | sed 's/ *$//' || true)"
           ;;
         differential)
-          detail="$(grep -E '^differential checks=' "$logs/differential.log" | tail -1)"
+          detail="$(grep -E '^differential checks=' "$logs/differential.log" | tail -1 || true)"
           ;;
         qjm)
-          detail="$(grep -E '^qjm counts ' "$logs/qjm.log" | tail -1)"
+          detail="$(grep -E '^qjm counts ' "$logs/qjm.log" | tail -1 || true)"
+          ;;
+        namespace)
+          detail="$(grep -E '^namespace fields=' "$logs/namespace.log" | tail -1 || true)"
           ;;
       esac
       if [[ "$status" == "0" && -n "$detail" ]]; then
         summary_line "$name PASS $detail log=$logs/${name}.log"
       else
-        summary_line "$name FAIL ${detail:-count=0} log=$logs/${name}.log"
+        # A missing count used to abort here under set -e, so the summary
+        # never named the slow gate. Keep the failure and the log tail.
+        local tail
+        tail="$(tail -n 8 "$logs/${name}.log" 2>/dev/null | tr '\n' '; ' || true)"
+        summary_line "$name FAIL ${detail:-count=0} ${tail} log=$logs/${name}.log"
         failed=1
       fi
     done

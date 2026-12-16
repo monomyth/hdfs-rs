@@ -11,7 +11,8 @@
 //! A section or an inode this standby cannot rebuild is an error, and no
 //! partial image is published over the previous checkpoint. `INODE_SUB`,
 //! `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` are refused.
-//! Storage-type quotas and cache pools are refused the same way.
+//! Storage-type quotas and cache pools are written when replay stored them.
+//! An empty `CACHE_MANAGER` section is written only when the loaded image already had one.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -25,7 +26,8 @@ use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_directory_section::DirEntr
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::i_node::Type;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::{
     AclFeatureProto, FileUnderConstructionFeature, INode, INodeDirectory, INodeFile, INodeSymlink,
-    XAttrCompactProto, XAttrFeatureProto,
+    QuotaByStorageTypeEntryProto, QuotaByStorageTypeFeatureProto, XAttrCompactProto,
+    XAttrFeatureProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::secret_manager_section::{
     DelegationKey, PersistToken,
@@ -38,7 +40,10 @@ use hdfs_proto::vendor::hadoop::hdfs::fsimage::{
     CacheManagerSection, ErasureCodingSection, FileSummary, INodeSection, NameSystemSection,
     SecretManagerSection, SnapshotSection, StringTableSection,
 };
-use hdfs_proto::vendor::hadoop::hdfs::{BlockProto, BlockTypeProto};
+use hdfs_proto::vendor::hadoop::hdfs::{
+    BlockProto, BlockTypeProto, CacheDirectiveInfoExpirationProto, CacheDirectiveInfoProto,
+    CachePoolInfoProto, StorageTypeProto,
+};
 use hdfs_proto::HdfsError;
 use prost::Message;
 
@@ -72,7 +77,7 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
     save_snapshot(namespace, &strings, file, &mut sections)?;
     save_empty(file, &mut sections, "INODE_REFERENCE")?;
     save_secret_manager(namespace, file, &mut sections)?;
-    save_cache_manager(file, &mut sections)?;
+    save_cache_manager(namespace, file, &mut sections)?;
     save_strings(&strings, file, &mut sections)?;
     let summary = FileSummary {
         ondisk_version: FILE_VERSION,
@@ -162,7 +167,7 @@ pub(crate) fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
             "FILES_UNDERCONSTRUCTION" => {}
             "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "INODE_REFERENCE"
             | "SECRET_MANAGER" => {}
-            "CACHE_MANAGER" => load_cache(&mut file, offset, section_len)?,
+            "CACHE_MANAGER" => load_cache(&mut file, &mut namespace, offset, section_len)?,
             "INODE_SUB" | "INODE_DIR_SUB" | "INODE_REFERENCE_SUB" | "EXTENDED_ACL" => {
                 tracing::error!(
                     section = name,
@@ -466,7 +471,7 @@ fn snapshot_message(
                 permission: Some(permission),
                 acl: acl_feature(node.id, &snap.acls, strings)?,
                 x_attrs: node_xattrs(node.id, snap.storage_policy, &snap.xattrs, strings)?,
-                type_quotas: None,
+                type_quotas: type_quota_feature(&[])?,
             }),
             symlink: None,
         }),
@@ -517,17 +522,71 @@ fn save_secret_manager(
     commit(file, sections, "SECRET_MANAGER", start)
 }
 
-fn save_cache_manager(file: &mut File, sections: &mut Vec<Section>) -> Result<(), HdfsError> {
+fn save_cache_manager(
+    namespace: &Namespace,
+    file: &mut File,
+    sections: &mut Vec<Section>,
+) -> Result<(), HdfsError> {
+    let pools = cache_pool_messages(namespace);
+    let directives = cache_directive_messages(namespace);
+    if pools.is_empty() && directives.is_empty() && !namespace.cache_image_present {
+        return Ok(());
+    }
     let start = position(file)?;
+    let num_pools = u32::try_from(pools.len())
+        .map_err(|_| HdfsError::Protocol("cache pool count does not fit a Java int".into()))?;
+    let num_directives = u32::try_from(directives.len())
+        .map_err(|_| HdfsError::Protocol("cache directive count does not fit a Java int".into()))?;
     write_message(
         file,
         &CacheManagerSection {
-            next_directive_id: 1,
-            num_pools: 0,
-            num_directives: 0,
+            next_directive_id: namespace.next_directive_id,
+            num_pools,
+            num_directives,
         },
     )?;
+    for pool in &pools {
+        write_message(file, pool)?;
+    }
+    for directive in &directives {
+        write_message(file, directive)?;
+    }
     commit(file, sections, "CACHE_MANAGER", start)
+}
+
+fn cache_pool_messages(namespace: &Namespace) -> Vec<CachePoolInfoProto> {
+    namespace
+        .cache_pools
+        .values()
+        .map(|pool| CachePoolInfoProto {
+            pool_name: Some(pool.name.clone()),
+            owner_name: pool.owner.clone(),
+            group_name: pool.group.clone(),
+            mode: pool.mode.map(i32::from),
+            limit: pool.limit,
+            max_relative_expiry: pool.max_relative_expiry_ms,
+            default_replication: pool.default_replication.map(u32::from),
+        })
+        .collect()
+}
+
+fn cache_directive_messages(namespace: &Namespace) -> Vec<CacheDirectiveInfoProto> {
+    namespace
+        .cache_directives
+        .values()
+        .map(|directive| CacheDirectiveInfoProto {
+            id: Some(directive.id),
+            path: directive.path.clone(),
+            replication: directive.replication.map(u32::from),
+            pool: directive.pool.clone(),
+            expiration: directive
+                .expiration
+                .map(|millis| CacheDirectiveInfoExpirationProto {
+                    millis,
+                    is_relative: false,
+                }),
+        })
+        .collect()
 }
 
 fn save_strings(
@@ -581,7 +640,7 @@ fn inode_message(node: &Node, strings: &StringIds) -> Result<INode, HdfsError> {
                 permission: Some(permission),
                 acl: acl_feature(node.id, &node.acls, strings)?,
                 x_attrs: node_xattrs(node.id, node.storage_policy, &node.xattrs, strings)?,
-                type_quotas: None,
+                type_quotas: type_quota_feature(&node.type_quotas)?,
             }),
             None,
         ),
@@ -644,7 +703,8 @@ fn file_message(node: &Node, permission: u64, strings: &StringIds) -> Result<INo
         blocks,
         file_uc,
         acl: acl_feature(node.id, &node.acls, strings)?,
-        x_attrs: node_xattrs(node.id, node.storage_policy, &node.xattrs, strings)?,
+        // A file's policy is `storagePolicyID`. The directory xattr is not written here.
+        x_attrs: node_xattrs(node.id, 0, &node.xattrs, strings)?,
         storage_policy_id: Some(node.storage_policy),
         // Java's `buildINodeFile` always `setBlockType`. Contiguous is 0, and
         // proto2 still writes that explicit value.
@@ -1188,16 +1248,150 @@ fn load_secret(
     expect_consumed(remaining, "SECRET_MANAGER")
 }
 
-fn load_cache(file: &mut File, offset: u64, length: u64) -> Result<(), HdfsError> {
+fn load_cache(
+    file: &mut File,
+    namespace: &mut Namespace,
+    offset: u64,
+    length: u64,
+) -> Result<(), HdfsError> {
     let mut remaining = length;
     seek(file, offset)?;
     let message = read_message::<CacheManagerSection>(file, &mut remaining)?;
-    if message.num_pools > 0 || message.num_directives > 0 {
-        return Err(HdfsError::Protocol(
-            "fsimage has cache pools this standby does not checkpoint".into(),
-        ));
+    namespace.cache_image_present = true;
+    namespace.next_directive_id = message.next_directive_id;
+    namespace.cache_pools.clear();
+    namespace.cache_directives.clear();
+    for _ in 0..message.num_pools {
+        let pool = read_message::<CachePoolInfoProto>(file, &mut remaining)?;
+        let name = pool.pool_name.unwrap_or_default();
+        namespace.cache_pools.insert(
+            name.clone(),
+            crate::namespace::CachePool {
+                name,
+                owner: pool.owner_name,
+                group: pool.group_name,
+                mode: pool.mode.and_then(|mode| u16::try_from(mode).ok()),
+                limit: pool.limit,
+                max_relative_expiry_ms: pool.max_relative_expiry,
+                default_replication: pool
+                    .default_replication
+                    .and_then(|value| u16::try_from(value).ok()),
+            },
+        );
+    }
+    for _ in 0..message.num_directives {
+        let directive = read_message::<CacheDirectiveInfoProto>(file, &mut remaining)?;
+        let id = directive.id.unwrap_or(0);
+        if directive
+            .expiration
+            .is_some_and(|expiry| expiry.is_relative)
+        {
+            return Err(HdfsError::Protocol(format!(
+                "cache directive {id} has a relative expiration"
+            )));
+        }
+        namespace.cache_directives.insert(
+            id,
+            crate::namespace::CacheDirective {
+                id,
+                path: directive.path,
+                replication: directive
+                    .replication
+                    .and_then(|value| u16::try_from(value).ok()),
+                pool: directive.pool,
+                expiration: directive.expiration.map(|expiry| expiry.millis),
+            },
+        );
     }
     expect_consumed(remaining, "CACHE_MANAGER")
+}
+
+fn load_type_quotas(
+    inode_id: u64,
+    feature: Option<&QuotaByStorageTypeFeatureProto>,
+) -> Result<Vec<(u32, i64)>, HdfsError> {
+    let Some(feature) = feature else {
+        return Ok(Vec::new());
+    };
+    let mut quotas = Vec::new();
+    for entry in &feature.quotas {
+        let ordinal = storage_type_ordinal(entry.storage_type)?;
+        let quota = i64::try_from(entry.quota).map_err(|_| {
+            HdfsError::Protocol(format!(
+                "inode {inode_id} storage-type quota does not fit a signed long"
+            ))
+        })?;
+        if quota >= 0 {
+            quotas.push((ordinal, quota));
+        }
+    }
+    Ok(quotas)
+}
+
+fn type_quota_feature(
+    quotas: &[(u32, i64)],
+) -> Result<Option<QuotaByStorageTypeFeatureProto>, HdfsError> {
+    // `StorageType.getTypesSupportingQuota` is the non-transient types, in
+    // enum order: SSD, DISK, ARCHIVE, PROVIDED.
+    let mut entries = Vec::new();
+    for ordinal in [1u32, 2, 3, 4] {
+        let Some((_, quota)) = quotas.iter().find(|(kind, _)| *kind == ordinal) else {
+            continue;
+        };
+        if *quota < 0 {
+            continue;
+        }
+        entries.push(QuotaByStorageTypeEntryProto {
+            storage_type: storage_type_proto(ordinal)?,
+            quota: u64::try_from(*quota).map_err(|_| {
+                HdfsError::Protocol(format!("storage-type quota {quota} is negative"))
+            })?,
+        });
+    }
+    for (ordinal, quota) in quotas {
+        if *quota >= 0 && !matches!(*ordinal, 1..=4) {
+            return Err(HdfsError::Protocol(format!(
+                "storage type {ordinal} does not support a quota in the image"
+            )));
+        }
+    }
+    if entries.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(QuotaByStorageTypeFeatureProto { quotas: entries }))
+    }
+}
+
+fn storage_type_proto(ordinal: u32) -> Result<i32, HdfsError> {
+    let proto = match ordinal {
+        1 => StorageTypeProto::Ssd,
+        2 => StorageTypeProto::Disk,
+        3 => StorageTypeProto::Archive,
+        4 => StorageTypeProto::Provided,
+        _ => {
+            return Err(HdfsError::Protocol(format!(
+                "storage type ordinal {ordinal} is not an image quota type"
+            )))
+        }
+    };
+    Ok(proto as i32)
+}
+
+fn storage_type_ordinal(proto: i32) -> Result<u32, HdfsError> {
+    let ordinal = match StorageTypeProto::try_from(proto) {
+        Ok(StorageTypeProto::RamDisk) => 0,
+        Ok(StorageTypeProto::Ssd) => 1,
+        Ok(StorageTypeProto::Disk) => 2,
+        Ok(StorageTypeProto::Archive) => 3,
+        Ok(StorageTypeProto::Provided) => 4,
+        Ok(StorageTypeProto::Nvdimm) => 5,
+        Err(_) => {
+            return Err(HdfsError::Protocol(format!(
+                "storage type proto {proto} is not a Hadoop type"
+            )))
+        }
+    };
+    Ok(ordinal)
 }
 
 struct LoadedStrings {
@@ -1285,12 +1479,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
             let dir = inode.directory.as_ref().ok_or_else(|| {
                 HdfsError::Protocol(format!("inode {} has no directory body", inode.id))
             })?;
-            if dir.type_quotas.is_some() {
-                return Err(HdfsError::Protocol(format!(
-                    "inode {} has storage-type quotas",
-                    inode.id
-                )));
-            }
+            let type_quotas = load_type_quotas(inode.id, dir.type_quotas.as_ref())?;
             let (policy, xattrs) = directory_xattrs(inode.id, dir, strings)?;
             let acls = unpack_acls(inode.id, dir.acl.as_ref(), strings)?;
             let (user, group, mode) = names(strings, dir.permission.unwrap_or(0))?;
@@ -1306,6 +1495,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
                     policy,
                     acls,
                     xattrs,
+                    type_quotas,
                 ),
             )
         }
@@ -1380,6 +1570,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
         xattrs: extra.xattrs,
         snapshottable: false,
         snapshots: Vec::new(),
+        type_quotas: extra.type_quotas,
     })
 }
 
@@ -1395,6 +1586,7 @@ struct Extra {
     target: String,
     acls: Vec<AclRecord>,
     xattrs: Vec<XAttrRecord>,
+    type_quotas: Vec<(u32, i64)>,
 }
 
 impl Extra {
@@ -1404,6 +1596,7 @@ impl Extra {
         storage_policy: u32,
         acls: Vec<AclRecord>,
         xattrs: Vec<XAttrRecord>,
+        type_quotas: Vec<(u32, i64)>,
     ) -> Self {
         Self {
             replication: 0,
@@ -1417,6 +1610,7 @@ impl Extra {
             target: String::new(),
             acls,
             xattrs,
+            type_quotas,
         }
     }
 
@@ -1449,6 +1643,7 @@ impl Extra {
             target: String::new(),
             acls,
             xattrs,
+            type_quotas: Vec::new(),
         })
     }
 
@@ -1465,6 +1660,7 @@ impl Extra {
             target,
             acls: Vec::new(),
             xattrs: Vec::new(),
+            type_quotas: Vec::new(),
         }
     }
 }
@@ -1817,6 +2013,64 @@ mod tests {
         assert!(rewritten
             .windows(secret.len())
             .any(|window| window == secret));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_and_storage_type_quotas_round_trip_and_an_empty_cache_section_is_omitted() {
+        let mut namespace = Namespace::fresh(7);
+        namespace
+            .mkdir(16_600, "/q", 1, "alice", "staff", 0o755)
+            .unwrap();
+        namespace.set_quota_by_storage_type("/q", 1, 30).unwrap();
+        namespace
+            .add_cache_pool(crate::namespace::CachePool {
+                name: "pool".into(),
+                owner: Some("alice".into()),
+                group: Some("staff".into()),
+                mode: Some(0o755),
+                limit: Some(1000),
+                max_relative_expiry_ms: None,
+                default_replication: None,
+            })
+            .unwrap();
+        namespace
+            .add_cache_directive(crate::namespace::CacheDirective {
+                id: 1,
+                path: Some("/q".into()),
+                replication: Some(1),
+                pool: Some("pool".into()),
+                expiration: Some(1_700_000_300_000),
+            })
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("hdfs-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fsimage");
+        let mut file = std::fs::File::create(&path).unwrap();
+        write_image(&namespace, &mut file).unwrap();
+        drop(file);
+        let loaded = read_image(&path).unwrap();
+        assert_eq!(loaded.node(16_600).unwrap().type_quotas, vec![(1, 30)]);
+        let pool = loaded.cache_pools.get("pool").unwrap();
+        assert_eq!(pool.owner.as_deref(), Some("alice"));
+        assert_eq!(pool.group.as_deref(), Some("staff"));
+        assert_eq!(pool.mode, Some(0o755));
+        assert_eq!(pool.limit, Some(1000));
+        let directive = loaded.cache_directives.get(&1).unwrap();
+        assert_eq!(directive.path.as_deref(), Some("/q"));
+        assert_eq!(directive.replication, Some(1));
+        assert_eq!(directive.pool.as_deref(), Some("pool"));
+        assert_eq!(directive.expiration, Some(1_700_000_300_000));
+        assert_eq!(loaded.next_directive_id, 2);
+        let empty = dir.join("empty");
+        let mut file = std::fs::File::create(&empty).unwrap();
+        write_image(&Namespace::fresh(7), &mut file).unwrap();
+        drop(file);
+        let bytes = std::fs::read(&empty).unwrap();
+        assert!(!bytes
+            .windows(b"CACHE_MANAGER".len())
+            .any(|window| window == b"CACHE_MANAGER"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

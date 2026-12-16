@@ -70,6 +70,8 @@ pub(crate) struct Node {
     pub snapshottable: bool,
     /// Snapshots of this directory, oldest first. The image writes them newest first.
     pub snapshots: Vec<TakenSnapshot>,
+    /// Storage-type quotas from `OP_SET_QUOTA_BY_STORAGETYPE`: type ordinal, quota.
+    pub type_quotas: Vec<(u32, i64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +86,13 @@ pub struct Namespace {
     pub(crate) last_inode_id: u64,
     pub(crate) snapshot_counter: u32,
     pub(crate) rolling_upgrade_start: Option<u64>,
+    pub(crate) rolling_upgrade_finalize: Option<u64>,
+    pub(crate) cache_directives: BTreeMap<i64, CacheDirective>,
+    pub(crate) cache_pools: BTreeMap<String, CachePool>,
+    /// `CacheManager.nextDirectiveId`. Starts at 1.
+    pub(crate) next_directive_id: u64,
+    /// The loaded image already had a `CACHE_MANAGER` section, even an empty one.
+    pub(crate) cache_image_present: bool,
     /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
@@ -119,6 +128,31 @@ pub(crate) struct XAttrRecord {
     pub namespace: u8,
     pub name: String,
     pub value: Vec<u8>,
+}
+
+/// One cache directive. Absent fields are the ones the edit left unset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CacheDirective {
+    pub id: i64,
+    pub path: Option<String>,
+    pub replication: Option<u16>,
+    pub pool: Option<String>,
+    pub expiration: Option<i64>,
+}
+
+/// `CachePoolInfo.RELATIVE_EXPIRY_NEVER`, `Expiration.MAX_RELATIVE_EXPIRY_MS`.
+pub(crate) const RELATIVE_EXPIRY_NEVER: i64 = 2_305_843_009_213_693_951;
+
+/// One cache pool. Absent fields are the ones the edit left unset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachePool {
+    pub name: String,
+    pub owner: Option<String>,
+    pub group: Option<String>,
+    pub mode: Option<u16>,
+    pub limit: Option<i64>,
+    pub max_relative_expiry_ms: Option<i64>,
+    pub default_replication: Option<u16>,
 }
 
 /// A snapshot as `Snapshot(id, name, dir)` records it.
@@ -214,6 +248,11 @@ impl Namespace {
             last_inode_id: ROOT_INODE_ID,
             snapshot_counter: 0,
             rolling_upgrade_start: None,
+            rolling_upgrade_finalize: None,
+            cache_directives: BTreeMap::new(),
+            cache_pools: BTreeMap::new(),
+            next_directive_id: 1,
+            cache_image_present: false,
             erasure_policies: Vec::new(),
             nodes,
             children: BTreeMap::new(),
@@ -285,6 +324,7 @@ impl Namespace {
                 xattrs: Vec::new(),
                 snapshottable: false,
                 snapshots: Vec::new(),
+                type_quotas: Vec::new(),
             },
         )
     }
@@ -347,6 +387,7 @@ impl Namespace {
                 xattrs: Vec::new(),
                 snapshottable: false,
                 snapshots: Vec::new(),
+                type_quotas: Vec::new(),
             },
         )
     }
@@ -371,7 +412,8 @@ impl Namespace {
         node.mode = file.mode;
         node.client_name = None;
         node.client_machine = None;
-        node.storage_policy = file.storage_policy;
+        // CloseOp does not carry a storage policy. FSEditLogLoader leaves the
+        // policy from create or setStoragePolicy.
         Ok(())
     }
 
@@ -624,11 +666,17 @@ impl Namespace {
                 xattrs: Vec::new(),
                 snapshottable: false,
                 snapshots: Vec::new(),
+                type_quotas: Vec::new(),
             },
         )
     }
 
-    pub(crate) fn concat(&mut self, target: &str, sources: &[String]) -> Result<(), HdfsError> {
+    pub(crate) fn concat(
+        &mut self,
+        target: &str,
+        sources: &[String],
+        timestamp: u64,
+    ) -> Result<(), HdfsError> {
         let target_id = self.file_id(target)?;
         let mut extra = Vec::new();
         let mut source_ids = Vec::new();
@@ -641,9 +689,15 @@ impl Namespace {
             source_ids.push(id);
         }
         self.note_blocks(&extra)?;
+        let parent = self.node(target_id)?.parent;
         self.node_mut(target_id)?.blocks.extend(extra);
         for id in source_ids {
             self.unlink(id)?;
+        }
+        // FSDirConcatOp.unprotectedConcat sets both clocks to the edit timestamp.
+        self.node_mut(target_id)?.mtime = timestamp;
+        if let Some(parent) = parent {
+            self.touch(parent, timestamp)?;
         }
         Ok(())
     }
@@ -727,9 +781,152 @@ impl Namespace {
         Ok(())
     }
 
-    pub(crate) fn reassign_lease(&mut self, path: &str, holder: &str) -> Result<(), HdfsError> {
+    pub(crate) fn reassign_lease(
+        &mut self,
+        path: &str,
+        lease_holder: &str,
+        new_holder: &str,
+    ) -> Result<(), HdfsError> {
         let id = self.file_id(path)?;
-        self.node_mut(id)?.client_name = Some(holder.to_string());
+        let current = self.node(id)?.client_name.clone();
+        let Some(current) = current else {
+            return Err(HdfsError::Protocol(format!(
+                "{path} reassign lease needs a file under construction"
+            )));
+        };
+        if current != lease_holder {
+            return Err(HdfsError::Protocol(format!(
+                "{path} lease is held by {current}"
+            )));
+        }
+        self.node_mut(id)?.client_name = Some(new_holder.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn set_quota_by_storage_type(
+        &mut self,
+        path: &str,
+        storage_type: u32,
+        ds_quota: i64,
+    ) -> Result<(), HdfsError> {
+        let id = self.directory_id(path)?;
+        let quotas = &mut self.node_mut(id)?.type_quotas;
+        if let Some(slot) = quotas.iter_mut().find(|(kind, _)| *kind == storage_type) {
+            slot.1 = ds_quota;
+        } else {
+            quotas.push((storage_type, ds_quota));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_rolling_upgrade(&mut self, time: u64) {
+        self.rolling_upgrade_start = Some(time);
+    }
+
+    pub(crate) fn finalize_rolling_upgrade(&mut self, time: u64) {
+        if self.rolling_upgrade_start.is_some() {
+            self.rolling_upgrade_start = None;
+        }
+        self.rolling_upgrade_finalize = Some(time);
+    }
+
+    pub(crate) fn add_cache_pool(&mut self, pool: CachePool) -> Result<(), HdfsError> {
+        if self.cache_pools.contains_key(&pool.name) {
+            return Err(HdfsError::AlreadyExists(pool.name));
+        }
+        let mut pool = pool;
+        // CachePool substitutes this when the edit omits the expiry.
+        // CachePoolInfo.DEFAULT_MAX_RELATIVE_EXPIRY / Expiration.MAX_RELATIVE_EXPIRY_MS.
+        if pool.max_relative_expiry_ms.is_none() {
+            pool.max_relative_expiry_ms = Some(RELATIVE_EXPIRY_NEVER);
+        }
+        self.cache_pools.insert(pool.name.clone(), pool);
+        Ok(())
+    }
+
+    pub(crate) fn modify_cache_pool(&mut self, pool: CachePool) -> Result<(), HdfsError> {
+        let current = self
+            .cache_pools
+            .get_mut(&pool.name)
+            .ok_or_else(|| HdfsError::NotFound(pool.name.clone()))?;
+        if let Some(owner) = pool.owner {
+            current.owner = Some(owner);
+        }
+        if let Some(group) = pool.group {
+            current.group = Some(group);
+        }
+        if let Some(mode) = pool.mode {
+            current.mode = Some(mode);
+        }
+        if let Some(limit) = pool.limit {
+            current.limit = Some(limit);
+        }
+        if let Some(expiry) = pool.max_relative_expiry_ms {
+            current.max_relative_expiry_ms = Some(expiry);
+        }
+        if let Some(replication) = pool.default_replication {
+            current.default_replication = Some(replication);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_cache_pool(&mut self, name: &str) -> Result<(), HdfsError> {
+        self.cache_pools
+            .remove(name)
+            .ok_or_else(|| HdfsError::NotFound(name.to_string()))?;
+        // CacheManager.removeCachePool drops every directive in the pool.
+        // The edit log records only this one op.
+        self.cache_directives
+            .retain(|_, directive| directive.pool.as_deref() != Some(name));
+        Ok(())
+    }
+
+    pub(crate) fn add_cache_directive(
+        &mut self,
+        directive: CacheDirective,
+    ) -> Result<(), HdfsError> {
+        if self.cache_directives.contains_key(&directive.id) {
+            return Err(HdfsError::AlreadyExists(directive.id.to_string()));
+        }
+        if directive.id >= 0 {
+            let next = u64::try_from(directive.id)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            if self.next_directive_id < next {
+                self.next_directive_id = next;
+            }
+        }
+        self.cache_directives.insert(directive.id, directive);
+        Ok(())
+    }
+
+    pub(crate) fn modify_cache_directive(
+        &mut self,
+        directive: CacheDirective,
+    ) -> Result<(), HdfsError> {
+        let current = self
+            .cache_directives
+            .get_mut(&directive.id)
+            .ok_or_else(|| HdfsError::NotFound(directive.id.to_string()))?;
+        if let Some(path) = directive.path {
+            current.path = Some(path);
+        }
+        if let Some(replication) = directive.replication {
+            current.replication = Some(replication);
+        }
+        if let Some(pool) = directive.pool {
+            current.pool = Some(pool);
+        }
+        if let Some(expiration) = directive.expiration {
+            current.expiration = Some(expiration);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_cache_directive(&mut self, id: i64) -> Result<(), HdfsError> {
+        self.cache_directives
+            .remove(&id)
+            .ok_or_else(|| HdfsError::NotFound(id.to_string()))?;
         Ok(())
     }
 
@@ -915,7 +1112,8 @@ impl Namespace {
                 block.id
             )));
         }
-        self.last_block_id = self.last_block_id.max(block.id);
+        // `OP_ALLOCATE_BLOCK_ID` is what moves the allocator. A block that
+        // appears in an add or a close does not.
         self.genstamp_v2 = self.genstamp_v2.max(block.gen_stamp);
         Ok(())
     }
@@ -962,6 +1160,7 @@ fn root_node() -> Node {
         xattrs: Vec::new(),
         snapshottable: false,
         snapshots: Vec::new(),
+        type_quotas: Vec::new(),
     }
 }
 

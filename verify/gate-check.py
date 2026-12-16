@@ -27,6 +27,7 @@ KILL_FLOORS = {2: 7, 5: 13, 8: 19}
 DIFF_CHECKS = 7
 DIFF_BYTES = 100 * 1024 * 1024
 QJM_TESTS = 32
+NAMESPACE_FIELDS = 282
 # Rust and Java image counts are not the same number. This is the only
 # accepted explanation. A difference without this line fails the gate.
 STOP_DIFF_REASON = (
@@ -104,6 +105,13 @@ def check_differential(checks: int, nbytes: int, epoch_absent: int) -> int:
     print(f"differential checks={checks} bytes={nbytes} epoch_absent={epoch_absent}")
     if checks < DIFF_CHECKS or nbytes < DIFF_BYTES or epoch_absent < 1:
         return fail(f"differential checks {checks} bytes {nbytes} epoch_absent {epoch_absent}")
+    return 0
+
+
+def check_namespace(fields: int) -> int:
+    print(f"namespace fields={fields}")
+    if fields < NAMESPACE_FIELDS:
+        return fail(f"namespace fields {fields} < {NAMESPACE_FIELDS}")
     return 0
 
 
@@ -205,6 +213,7 @@ def main() -> int:
             "crash",
             "differential",
             "qjm",
+            "namespace",
             "classify",
         ),
     )
@@ -224,6 +233,7 @@ def main() -> int:
     parser.add_argument("--status", type=int)
     parser.add_argument("--junit", type=Path)
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--fields", type=int)
     parser.add_argument("--line")
     args = parser.parse_args()
     gate = args.gate
@@ -248,6 +258,8 @@ def main() -> int:
             args.bytes if args.bytes is not None else 0,
             args.epoch_absent if args.epoch_absent is not None else 0,
         )
+    if gate == "namespace":
+        return check_namespace(args.fields if args.fields is not None else 0)
     if gate == "qjm":
         if args.junit is not None:
             junit = args.junit / "TEST-junit-jupiter.xml"
