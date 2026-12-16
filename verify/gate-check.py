@@ -58,6 +58,21 @@ HA_COVERAGE = {
     "volume-recover": 20,
     "volume-short": 20,
 }
+LONG_STEPS = 420
+LONG_COVERAGE = {
+    "delete": 20,
+    "failover": 20,
+    "mkdir": 20,
+    "quota-mkdir": 20,
+    "quota-set": 20,
+    "replay": 20,
+    "repl-safemode": 20,
+    "services-down": 20,
+    "services-up": 20,
+    "tail": 20,
+    "to-active": 20,
+    "to-standby": 20,
+}
 CLIENT_STEPS = 1027
 # One of each per seed. Counts above the floor are the extra random draws.
 CLIENT_COVERAGE = {
@@ -209,6 +224,19 @@ def check_ha(steps: int, coverage: dict[str, int]) -> int:
     return 0
 
 
+def check_long(steps: int, coverage: dict[str, int]) -> int:
+    print(f"long steps={steps}")
+    if steps < LONG_STEPS:
+        return fail(f"long steps {steps} < {LONG_STEPS}")
+    for name in sorted(LONG_COVERAGE):
+        count = coverage.get(name, 0)
+        print(f"long coverage {name}={count}")
+        floor = LONG_COVERAGE[name]
+        if count < floor:
+            return fail(f"long coverage {name} {count} < {floor}")
+    return 0
+
+
 def check_namespace(fields: int) -> int:
     print(f"namespace fields={fields}")
     if fields < NAMESPACE_FIELDS:
@@ -334,6 +362,7 @@ def main() -> int:
             "datanode",
             "client",
             "ha",
+            "long",
             "classify",
         ),
     )
@@ -399,6 +428,12 @@ def main() -> int:
             name, _, raw = item.partition("=")
             coverage[name] = int(raw or "0")
         return check_ha(args.steps if args.steps is not None else 0, coverage)
+    if gate == "long":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        return check_long(args.steps if args.steps is not None else 0, coverage)
     if gate == "client":
         coverage: dict[str, int] = {}
         for item in args.coverage:
