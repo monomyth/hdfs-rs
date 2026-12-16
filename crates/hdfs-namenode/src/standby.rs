@@ -792,13 +792,29 @@ fn sync_dir(path: &Path) -> Result<(), HdfsError> {
     Ok(())
 }
 
+/// `TransferFsImage.TransferResult` (`TransferFsImage.java` 73-95).
+/// 409 and 417 are not failures (`uploadImageFromStorage` 250-256).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UploadResult {
+    Success,
+    /// HTTP 409, the active already has this txid or a newer one.
+    OldTransaction,
+    /// HTTP 417, the peer is not the active NameNode.
+    NotActive,
+}
+
 /// PUT `image` to the active NameNode the way `TransferFsImage.uploadImage` does.
 ///
 /// The query is `txid`, `storageInfo` (`layout:namespace:cTime:cluster`),
 /// `File-Length`, and `imageFile=IMAGE`. `storageInfo` comes from this name
 /// directory's `VERSION`, which bootstrap copies from the active. The body is
 /// the image. `X-MD5-Digest` is the hex digest in the `.md5` sidecar.
-fn upload_image(target: &str, current: &Path, image: &Path, txid: u64) -> Result<(), HdfsError> {
+pub(crate) fn upload_image(
+    target: &str,
+    current: &Path,
+    image: &Path,
+    txid: u64,
+) -> Result<UploadResult, HdfsError> {
     let (host, port) = parse_http_host(target)?;
     let version = fs::read_to_string(current.join("VERSION"))
         .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
@@ -854,13 +870,17 @@ fn upload_image(target: &str, current: &Path, image: &Path, txid: u64) -> Result
             text.chars().take(200).collect::<String>()
         ))
     })?;
-    if status != 200 {
-        let snippet: String = text.chars().take(400).collect();
-        return Err(HdfsError::Protocol(format!(
-            "upload to {host}:{port} failed with HTTP {status}: {snippet}"
-        )));
+    match status {
+        200 => Ok(UploadResult::Success),
+        409 => Ok(UploadResult::OldTransaction),
+        417 => Ok(UploadResult::NotActive),
+        _ => {
+            let snippet: String = text.chars().take(400).collect();
+            Err(HdfsError::Protocol(format!(
+                "upload to {host}:{port} failed with HTTP {status}: {snippet}"
+            )))
+        }
     }
-    Ok(())
 }
 
 /// `StorageInfo.toColonSeparatedString` in Hadoop 3.5.0.
@@ -1052,6 +1072,7 @@ pub(crate) fn purge_images(current: &Path, keep: u32) -> Result<u32, HdfsError> 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1521,6 +1542,66 @@ storageType=NAME_NODE
         assert!(!dir.join("fsimage_0000000000000000001").exists());
         assert!(edits.is_file());
         assert!(super::purge_images(&dir, 0).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `TransferFsImage.uploadImageFromStorage` treats 409 and 417 as results,
+    /// not exceptions (`TransferFsImage.java` 250-256).
+    #[test]
+    fn upload_accepts_conflict_and_not_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-upload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("current")).unwrap();
+        fs::write(
+            dir.join("current/VERSION"),
+            "namespaceID=1\nclusterID=CID\ncTime=1\nlayoutVersion=-65\n",
+        )
+        .unwrap();
+        let image = dir.join("current/fsimage_0000000000000000001");
+        fs::write(&image, b"img").unwrap();
+        for (status, want) in [
+            (200, super::UploadResult::Success),
+            (409, super::UploadResult::OldTransaction),
+            (417, super::UploadResult::NotActive),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                sock.write_all(body.as_bytes()).unwrap();
+                sock.flush().unwrap();
+            });
+            let got = super::upload_image(
+                &format!("http://127.0.0.1:{port}"),
+                &dir.join("current"),
+                &image,
+                1,
+            )
+            .unwrap();
+            assert_eq!(got, want);
+            server.join().unwrap();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
