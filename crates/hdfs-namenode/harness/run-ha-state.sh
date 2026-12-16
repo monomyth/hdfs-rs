@@ -15,7 +15,7 @@ CP="$("$HADOOP_HOME/bin/hadoop" classpath --glob)"
 javac --release 17 -cp "$CP" -d "$ROOT/classes" "$HERE/HaRandom.java"
 java -cp "$ROOT/classes:$CP" org.apache.hadoop.hdfs.server.namenode.HaRandom \
   "$ROOT/nn" >"$ROOT/out.txt" 2>"$ROOT/java.err"
-grep -E '^(EVENT|RESULT|STATE|RPC|JMX|RESOURCE|ha )' "$ROOT/out.txt" >"$ROOT/java.txt"
+grep -E '^(EVENT|RESULT|STATE|RPC|JMX|RESOURCE|LEASE|ha )' "$ROOT/out.txt" >"$ROOT/java.txt"
 cd "$REPO"
 HDFS_HA_JAVA="$ROOT/java.txt" \
   cargo test -p hdfs-namenode --lib hajmx::tests::ha_random_matches_java -- --exact --nocapture

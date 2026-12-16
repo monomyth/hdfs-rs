@@ -53,7 +53,7 @@ for token in \
   "client coverage hard-inside 20" \
   "client coverage hard-past 20" \
   "client coverage second-writer 20" \
-  "ha steps 760" \
+  "ha steps 800" \
   "ha coverage to-active 20" \
   "ha coverage to-standby 20" \
   "ha coverage to-observer 20" \
@@ -66,6 +66,9 @@ for token in \
   "ha coverage safemode 20" \
   "ha coverage safemode-active 20" \
   "ha coverage lease-open 20" \
+  "ha coverage lease-clock 20" \
+  "ha coverage observer-write 20" \
+  "ha coverage superuser 20" \
   "ha coverage lease-failover 20" \
   "ha coverage lease-observer 20" \
   "ha coverage volume-short 20" \
@@ -140,6 +143,6 @@ expect_fail client client --lines 0
 expect_fail client-steps client --lines 20 --steps 0
 expect_fail client-coverage client --lines 20 --steps 1027
 expect_fail ha ha --steps 0
-expect_fail ha-coverage ha --steps 760
+expect_fail ha-coverage ha --steps 800
 
 exit "$fail"

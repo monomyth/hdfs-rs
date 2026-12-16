@@ -74,6 +74,19 @@ impl LeaseManager {
         Ok(())
     }
 
+    /// `LeaseManager.renewAllLeases` (`FSNamesystem.java` 1464-1469).
+    /// Becoming active gives every open lease a fresh `lastUpdate`.
+    pub fn renew_all(&mut self, now: u64) {
+        for lease in self.by_holder.values_mut() {
+            lease.last = now;
+        }
+    }
+
+    #[must_use]
+    pub fn last(&self, holder: &str) -> Option<u64> {
+        self.by_holder.get(holder).map(|lease| lease.last)
+    }
+
     pub fn renew(&mut self, holder: &str, now: u64) -> Result<(), HdfsError> {
         let lease = self
             .by_holder
@@ -166,5 +179,14 @@ mod tests {
         assert_eq!(leases.path_count(), 2);
         leases.release("/b");
         assert_eq!(leases.path_count(), 1);
+    }
+
+    /// `FSNamesystem.startActiveServices` renews every lease (`FSNamesystem.java` 1464-1469).
+    #[test]
+    fn renew_all_moves_the_lease_clock_forward() {
+        let mut leases = LeaseManager::new();
+        leases.grant("ha-client", "/clock", 10).unwrap();
+        leases.renew_all(25);
+        assert_eq!(leases.last("ha-client"), Some(25));
     }
 }

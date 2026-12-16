@@ -6,6 +6,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.PrivilegedExceptionAction;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -24,6 +25,7 @@ import org.apache.hadoop.ha.HAServiceProtocol;
 import org.apache.hadoop.ha.HAServiceProtocol.RequestSource;
 import org.apache.hadoop.ha.HAServiceProtocol.StateChangeRequestInfo;
 import org.apache.hadoop.ha.HealthCheckFailedException;
+import org.apache.hadoop.security.UserGroupInformation;
 
 /**
  * Twenty seeded HA sequences on one local NameNode and one local JournalNode.
@@ -50,6 +52,10 @@ public final class HaRandom {
     public static void main(String[] args) throws Exception {
         if (args.length > 1 && args[1].equals("resource")) {
             resourceMain(Path.of(args[0]));
+            return;
+        }
+        if (args.length > 2 && args[1].equals("lease-clock")) {
+            leaseClockMain(Path.of(args[0]), Integer.parseInt(args[2]));
             return;
         }
         Path root = Path.of(args[0]);
@@ -130,6 +136,114 @@ public final class HaRandom {
         System.out.println("RESOURCE monitorHealth missing");
     }
 
+    private static HdfsConfiguration leaseConf(
+        Path name, int jnRpc, int nnRpc, int nnHttp, Path root, String ns, String id) {
+        HdfsConfiguration conf = conf(name, jnRpc, nnRpc, nnHttp, root);
+        conf.set(DFSConfigKeys.DFS_NAMESERVICES, ns);
+        conf.set(DFSConfigKeys.DFS_HA_NAMENODES_KEY_PREFIX + "." + ns, "nn1,nn2");
+        conf.set(DFSConfigKeys.DFS_HA_NAMENODE_ID_KEY, id);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_RPC_ADDRESS_KEY + "." + ns + ".nn1", "127.0.0.1:" + nnRpc);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_RPC_ADDRESS_KEY + "." + ns + ".nn2", "127.0.0.1:" + (nnRpc + 10));
+        conf.set(DFSConfigKeys.DFS_NAMENODE_HTTP_ADDRESS_KEY + "." + ns + ".nn1", "127.0.0.1:" + nnHttp);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_HTTP_ADDRESS_KEY + "." + ns + ".nn2", "127.0.0.1:" + (nnHttp + 1));
+        conf.set(DFSConfigKeys.DFS_NAMENODE_SERVICE_RPC_ADDRESS_KEY + "." + ns + ".nn1",
+            "127.0.0.1:" + (nnRpc + 1));
+        conf.set(DFSConfigKeys.DFS_NAMENODE_LIFELINE_RPC_ADDRESS_KEY + "." + ns + ".nn1",
+            "127.0.0.1:" + (nnRpc + 2));
+        conf.set(DFSConfigKeys.DFS_NAMENODE_SHARED_EDITS_DIR_KEY, "qjournal://127.0.0.1:" + jnRpc + "/" + ns);
+        String dir = name.toAbsolutePath().toString();
+        conf.set(DFSConfigKeys.DFS_NAMENODE_NAME_DIR_KEY, dir);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_NAME_DIR_KEY + "." + ns + ".nn1", dir);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_NAME_DIR_KEY + "." + ns + ".nn2", dir);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_EDITS_DIR_KEY, dir);
+        conf.set("hadoop.tmp.dir", dir);
+        conf.setInt("dfs.ha.tail-edits.period", 1);
+        return conf;
+    }
+
+    private static void copyTree(Path from, Path to) throws Exception {
+        try (var paths = Files.walk(from)) {
+            for (Path src : paths.toList()) {
+                Path dest = to.resolve(from.relativize(src));
+                if (Files.isDirectory(src)) {
+                    Files.createDirectories(dest);
+                } else {
+                    Files.copy(src, dest);
+                }
+            }
+        }
+    }
+
+    private static long leaseTime(NameNode nn) {
+        LeaseManager.Lease lease = nn.getNamesystem().getLeaseManager().getLease("ha-client");
+        if (lease == null) {
+            return -1;
+        }
+        return lease.getLastUpdate();
+    }
+
+    private static void leaseClockMain(Path root, int seed) throws Exception {
+        int jn = 18685;
+        int rpc = 18800 + seed * 30;
+        int http = 19800 + seed * 5;
+        String ns = "lc" + seed;
+        Path nameA = root.resolve("lc-a-" + seed);
+        Path nameB = root.resolve("lc-b-" + seed);
+        Files.createDirectories(nameA);
+        Files.createDirectories(nameB);
+        HdfsConfiguration active = leaseConf(nameA, jn, rpc, http, root, ns, "nn1");
+        NameNode.format(active);
+        copyTree(nameA, nameB);
+        NameNode nnA = new NameNode(active);
+        NameNode nnB = null;
+        try {
+            nnA.getRpcServer().transitionToActive(req());
+            EnumSet<CreateFlag> flags = EnumSet.of(CreateFlag.CREATE);
+            nnA.getRpcServer().create(
+                "/clock",
+                perm().getPermission(),
+                "ha-client",
+                new EnumSetWritable<>(flags),
+                true,
+                (short) 1,
+                134217728L,
+                null,
+                null,
+                null);
+            long t0 = leaseTime(nnA);
+            nnA.getRpcServer().rollEditLog();
+            nnB = new NameNode(leaseConf(nameB, jn, rpc, http, root, ns, "nn2"));
+            long t1 = -1;
+            long deadline = System.currentTimeMillis() + 20000;
+            while (System.currentTimeMillis() < deadline) {
+                t1 = leaseTime(nnB);
+                if (t0 > 0 && t1 > t0) {
+                    break;
+                }
+                Thread.sleep(200);
+            }
+            Thread.sleep(5);
+            nnA.getRpcServer().transitionToStandby(req());
+            nnB.getRpcServer().transitionToActive(req());
+            long t2 = leaseTime(nnB);
+            if (t0 > 0 && t1 > t0 && t2 > t1) {
+                System.out.println("LEASE clock open");
+                System.out.println("LEASE clock tailed-newer");
+                System.out.println("LEASE clock renewed-newer");
+            } else {
+                System.out.println("LEASE clock fail t0=" + t0 + " t1=" + t1 + " t2=" + t2);
+            }
+        } catch (Exception err) {
+            System.out.println("LEASE clock fail " + err.getClass().getSimpleName()
+                + " " + err.getMessage());
+        } finally {
+            if (nnB != null) {
+                nnB.stop();
+            }
+            nnA.stop();
+        }
+    }
+
     private static void resourceMain(Path root) throws Exception {
         Path dir = root.resolve("resource-name");
         Files.createDirectories(dir);
@@ -195,6 +309,7 @@ public final class HaRandom {
         leaseRenew("lease-failover");
         toStandby();
         toObserver();
+        observerWrite(dir + "/obs");
         toStandby();
         toActive();
         leaseRenew("lease-observer");
@@ -207,6 +322,60 @@ public final class HaRandom {
         volumeShort();
         status();
         volumeRecover();
+        superuserDenied();
+        leaseClock(seed);
+    }
+
+    private void observerWrite(String path) throws Exception {
+        String code = "ok";
+        try {
+            nn.getNamesystem().mkdirs(path, perm(), true);
+        } catch (Exception err) {
+            code = codeOf(err);
+        }
+        record("observer-write", path, code);
+    }
+
+    private void superuserDenied() throws Exception {
+        String code = "ok";
+        try {
+            UserGroupInformation.createRemoteUser("alice").doAs(
+                (PrivilegedExceptionAction<Void>) () -> {
+                    nn.getRpcServer().monitorHealth();
+                    return null;
+                });
+        } catch (Exception err) {
+            Throwable cause = err.getCause() == null ? err : err.getCause();
+            code = codeOf(cause instanceof Exception ? (Exception) cause : err);
+        }
+        record("superuser", "alice", code);
+    }
+
+    private void leaseClock(int seed) throws Exception {
+        String javaBin = System.getProperty("java.home") + "/bin/java";
+        String cp = System.getProperty("java.class.path");
+        ProcessBuilder builder = new ProcessBuilder(javaBin, "-cp", cp,
+            "-Djava.net.preferIPv4Stack=true",
+            "org.apache.hadoop.hdfs.server.namenode.HaRandom",
+            edits.getParent().toString(), "lease-clock", Integer.toString(seed));
+        builder.redirectErrorStream(true);
+        builder.redirectOutput(edits.getParent().resolve("lease-" + seed + ".log").toFile());
+        builder.environment().put("HADOOP_USER_NAME", "hdfs");
+        Process child = builder.start();
+        child.waitFor();
+        String log = Files.readString(edits.getParent().resolve("lease-" + seed + ".log"));
+        boolean saw = false;
+        for (String line : log.split("\n")) {
+            if (line.startsWith("LEASE ")) {
+                System.out.println("LEASE " + seed + line.substring("LEASE".length()));
+                coverage.merge("lease-clock", 1, Integer::sum);
+                saw = true;
+            }
+        }
+        if (!saw) {
+            System.out.println("LEASE " + seed + " clock missing");
+            coverage.merge("lease-clock", 1, Integer::sum);
+        }
     }
 
     private void leaseOpen(String path) throws Exception {
@@ -526,6 +695,12 @@ public final class HaRandom {
         }
         if (name.contains("HealthCheckFailed")) {
             return "HealthCheckFailedException";
+        }
+        if (name.contains("ObserverRetry")) {
+            return "ObserverRetryOnActiveException";
+        }
+        if (name.contains("AccessControl")) {
+            return "AccessControlException";
         }
         return "err:" + name;
     }

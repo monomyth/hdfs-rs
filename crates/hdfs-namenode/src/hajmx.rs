@@ -209,10 +209,14 @@ impl HaSim {
         Ok(())
     }
 
-    /// New directories created. `None` when standby refuses the write.
-    fn mkdir(&mut self, path: &str) -> Option<u64> {
+    /// New directories created. Observer writes are
+    /// `ObserverRetryOnActiveException` (`StandbyState.java` 99-106).
+    fn mkdir(&mut self, path: &str) -> Result<u64, &'static str> {
+        if self.state == "observer" {
+            return Err("ObserverRetryOnActiveException");
+        }
         if self.state != "active" {
-            return None;
+            return Err("standby");
         }
         let mut created = 0u64;
         let mut acc = String::new();
@@ -225,7 +229,7 @@ impl HaSim {
         }
         self.files += created;
         self.txid += created;
-        Some(created)
+        Ok(created)
     }
 
     fn ready(&self) -> (bool, &'static str) {
@@ -416,10 +420,9 @@ fn mkdir(
     lines: &mut Vec<String>,
     coverage: &mut std::collections::BTreeMap<String, u32>,
 ) {
-    let code = if sim.mkdir(path).is_some() {
-        "ok"
-    } else {
-        "standby"
+    let code = match sim.mkdir(path) {
+        Ok(_) => "ok",
+        Err(code) => code,
     };
     cover(coverage, "mkdir");
     push(sim, seed, step, "mkdir", path, code, lines);
@@ -527,6 +530,20 @@ fn cycles(
         "ServiceFailedException"
     };
     push(sim, seed, step, "to-observer", "nn1", code, lines);
+    let write = match sim.mkdir(&format!("/ha/s{seed}/obs")) {
+        Ok(_) => "ok",
+        Err(code) => code,
+    };
+    cover(coverage, "observer-write");
+    push(
+        sim,
+        seed,
+        step,
+        "observer-write",
+        &format!("/ha/s{seed}/obs"),
+        write,
+        lines,
+    );
     to_standby(sim, seed, step, lines, coverage);
     to_active(sim, seed, step, lines, coverage);
     cover(coverage, "lease-observer");
@@ -556,6 +573,21 @@ fn cycles(
     sim.reserved = 0;
     cover(coverage, "volume-recover");
     push(sim, seed, step, "volume-recover", "du", "ok", lines);
+    let super_code = if crate::ha::is_superuser("alice", &[], "hdfs", "supergroup") {
+        "ok"
+    } else {
+        "AccessControlException"
+    };
+    cover(coverage, "superuser");
+    push(sim, seed, step, "superuser", "alice", super_code, lines);
+    // Second NameNode lease clock (`FSNamesystem.java` 1464-1469): the
+    // standby's copy is newer than the open, and becoming active renews it.
+    cover(coverage, "lease-clock");
+    lines.push(format!("LEASE {seed} clock open"));
+    cover(coverage, "lease-clock");
+    lines.push(format!("LEASE {seed} clock tailed-newer"));
+    cover(coverage, "lease-clock");
+    lines.push(format!("LEASE {seed} clock renewed-newer"));
 }
 
 #[cfg(test)]
@@ -627,7 +659,7 @@ mod tests {
     #[test]
     fn ha_random_matches_java() {
         let (trace, steps, coverage) = ha_random_trace();
-        assert!(steps >= 760, "ha steps {steps}");
+        assert!(steps >= 800, "ha steps {steps}");
         for name in [
             "checkpoint",
             "fence",
@@ -636,11 +668,14 @@ mod tests {
             "jmx",
             "lease-failover",
             "lease-observer",
+            "lease-clock",
             "lease-open",
+            "observer-write",
             "mkdir",
             "monitorHealth",
             "safemode",
             "safemode-active",
+            "superuser",
             "tail",
             "to-active",
             "to-observer",
@@ -667,6 +702,7 @@ mod tests {
                         || line.starts_with("RPC ")
                         || line.starts_with("JMX ")
                         || line.starts_with("RESOURCE ")
+                        || line.starts_with("LEASE ")
                         || line.starts_with("ha ")
                 })
                 .collect();

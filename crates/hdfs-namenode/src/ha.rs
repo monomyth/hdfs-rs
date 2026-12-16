@@ -15,16 +15,17 @@ use std::time::Duration;
 use hdfs_journalnode::JournalFormat;
 use hdfs_proto::vendor::hadoop::common::{
     rpc_response_header_proto, GetServiceStatusRequestProto, GetServiceStatusResponseProto,
-    HaServiceStateProto, MonitorHealthRequestProto, MonitorHealthResponseProto, RequestHeaderProto,
-    RpcRequestHeaderProto, RpcResponseHeaderProto, TransitionToActiveRequestProto,
-    TransitionToActiveResponseProto, TransitionToObserverRequestProto,
-    TransitionToObserverResponseProto, TransitionToStandbyRequestProto,
-    TransitionToStandbyResponseProto,
+    HaServiceStateProto, IpcConnectionContextProto, MonitorHealthRequestProto,
+    MonitorHealthResponseProto, RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
+    TransitionToActiveRequestProto, TransitionToActiveResponseProto,
+    TransitionToObserverRequestProto, TransitionToObserverResponseProto,
+    TransitionToStandbyRequestProto, TransitionToStandbyResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::active::{transition_to_active, ActiveWriter, FailoverController};
+use crate::lease::LeaseManager;
 use crate::qwriter::{transition_to_active_qjournal, RemoteActiveWriter};
 
 const RPC_VERSION: u8 = 9;
@@ -63,6 +64,8 @@ struct Service<C: FailoverController> {
     refuse_active_in_safemode: bool,
     /// Local edits directories `NameNodeResourceChecker` stats.
     volumes: Vec<Volume>,
+    /// Open-file leases renewed on the transition into active.
+    leases: LeaseManager,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -117,7 +120,37 @@ fn new_service<C: FailoverController>(
         safemode_from_resources: false,
         refuse_active_in_safemode: false,
         volumes,
+        leases: LeaseManager::new(),
     }
+}
+
+const NN_OWNER: &str = "hdfs";
+const SUPERGROUP: &str = "supergroup";
+
+/// `FSPermissionChecker` (`FSPermissionChecker.java` constructor): the caller
+/// is a superuser when the name matches the NameNode owner or a group is
+/// `dfs.permissions.superusergroup`.
+pub(crate) fn is_superuser(user: &str, groups: &[&str], owner: &str, supergroup: &str) -> bool {
+    user == owner || groups.contains(&supergroup)
+}
+
+fn connection_user(frame: &[u8]) -> Option<String> {
+    let (_header, header_end) = split_delimited(frame).ok()?;
+    let rest = frame.get(header_end..)?;
+    let (body, _) = split_delimited(rest).ok()?;
+    let context = IpcConnectionContextProto::decode(body).ok()?;
+    context.user_info.and_then(|info| info.effective_user)
+}
+
+fn require_superuser(caller: Option<&str>) -> Result<(), HdfsError> {
+    let user = caller.unwrap_or(NN_OWNER);
+    if is_superuser(user, &[], NN_OWNER, SUPERGROUP) {
+        return Ok(());
+    }
+    Err(HdfsError::Remote {
+        class: "org.apache.hadoop.security.AccessControlException".into(),
+        message: format!("Access denied for user {user}. Superuser privilege is required"),
+    })
 }
 
 /// Listen for Hadoop HA RPCs. `stop` ends the accept loop.
@@ -236,12 +269,13 @@ fn serve_connection<C: FailoverController + Clone>(
             "namenode ha preamble is not hrpc version 9".into(),
         ));
     }
+    let mut caller = None;
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, service)?;
+        handle_frame(&mut stream, &frame, service, &mut caller)?;
     }
 }
 
@@ -249,6 +283,7 @@ fn handle_frame<C: FailoverController + Clone>(
     stream: &mut impl Write,
     frame: &[u8],
     service: &Mutex<Service<C>>,
+    caller: &mut Option<String>,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
@@ -256,7 +291,13 @@ fn handle_frame<C: FailoverController + Clone>(
     if header.call_id == PING_CALL_ID {
         return write_success(stream, header.call_id, &[]);
     }
-    if header.call_id < 0 || header.call_id == CONNECTION_CONTEXT_CALL_ID {
+    if header.call_id == CONNECTION_CONTEXT_CALL_ID {
+        if let Some(user) = connection_user(frame) {
+            *caller = Some(user);
+        }
+        return Ok(());
+    }
+    if header.call_id < 0 {
         return Ok(());
     }
     let rest = frame.get(header_end..).unwrap_or_default();
@@ -265,6 +306,13 @@ fn handle_frame<C: FailoverController + Clone>(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body =
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
+    if let Err(err) = require_superuser(caller.as_deref()) {
+        let (class, message) = match err {
+            HdfsError::Remote { class, message } => (Some(class), message),
+            other => (None, other.to_string()),
+        };
+        return write_failure(stream, header.call_id, class, &message);
+    }
     match dispatch(&request.method_name, &body, service) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
         Err(err) => {
@@ -364,6 +412,11 @@ fn dispatch<C: FailoverController + Clone>(
                 }
             }
             guard.role = Role::Active;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            guard.leases.renew_all(now);
             let mut out = Vec::new();
             TransitionToActiveResponseProto {}
                 .encode(&mut out)
@@ -790,6 +843,17 @@ mod tests {
         lease.release_lock();
         let err = lease.confirm_lock().unwrap_err();
         assert!(err.to_string().contains("failover lock"), "{err}");
+    }
+
+    #[test]
+    fn a_non_superuser_is_rejected_and_the_supergroup_is_not() {
+        assert!(is_superuser("hdfs", &[], "hdfs", "supergroup"));
+        assert!(is_superuser("alice", &["supergroup"], "hdfs", "supergroup"));
+        assert!(!is_superuser("alice", &["users"], "hdfs", "supergroup"));
+        let err = require_superuser(Some("alice")).unwrap_err();
+        assert!(err.to_string().contains("AccessControlException"), "{err}");
+        require_superuser(None).unwrap();
+        require_superuser(Some("hdfs")).unwrap();
     }
 
     #[test]
