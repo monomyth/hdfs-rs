@@ -89,6 +89,10 @@ pub struct Namespace {
     pub(crate) rolling_upgrade_finalize: Option<u64>,
     pub(crate) cache_directives: BTreeMap<i64, CacheDirective>,
     pub(crate) cache_pools: BTreeMap<String, CachePool>,
+    /// `CacheManager.nextDirectiveId`. Starts at 1.
+    pub(crate) next_directive_id: u64,
+    /// The loaded image already had a `CACHE_MANAGER` section, even an empty one.
+    pub(crate) cache_image_present: bool,
     /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
@@ -244,6 +248,8 @@ impl Namespace {
             rolling_upgrade_finalize: None,
             cache_directives: BTreeMap::new(),
             cache_pools: BTreeMap::new(),
+            next_directive_id: 1,
+            cache_image_present: false,
             erasure_policies: Vec::new(),
             nodes,
             children: BTreeMap::new(),
@@ -859,6 +865,10 @@ impl Namespace {
         self.cache_pools
             .remove(name)
             .ok_or_else(|| HdfsError::NotFound(name.to_string()))?;
+        // CacheManager.removeCachePool drops every directive in the pool.
+        // The edit log records only this one op.
+        self.cache_directives
+            .retain(|_, directive| directive.pool.as_deref() != Some(name));
         Ok(())
     }
 
@@ -868,6 +878,14 @@ impl Namespace {
     ) -> Result<(), HdfsError> {
         if self.cache_directives.contains_key(&directive.id) {
             return Err(HdfsError::AlreadyExists(directive.id.to_string()));
+        }
+        if directive.id >= 0 {
+            let next = u64::try_from(directive.id)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            if self.next_directive_id < next {
+                self.next_directive_id = next;
+            }
         }
         self.cache_directives.insert(directive.id, directive);
         Ok(())

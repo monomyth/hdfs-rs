@@ -899,6 +899,28 @@ mod tests {
         }
     }
 
+    /// Removing a pool deletes its directives. The fixture's own
+    /// `OP_REMOVE_CACHE_DIRECTIVE` is not applied.
+    #[test]
+    fn remove_cache_pool_drops_directives_that_are_still_in_the_log() {
+        let frames = hdfs_journalnode::read_frames(REST_OPS).unwrap();
+        let mut namespace = Namespace::new();
+        let mut saw_directive = false;
+        for frame in &frames {
+            if frame.code == 35 {
+                continue;
+            }
+            apply(&mut namespace, frame.code, &frame.body).unwrap();
+            if frame.code == 34 {
+                saw_directive = true;
+                assert!(namespace.cache_directives.contains_key(&1));
+            }
+        }
+        assert!(saw_directive);
+        assert!(namespace.cache_pools.is_empty());
+        assert!(namespace.cache_directives.is_empty());
+    }
+
     /// `OP_DATANODE_ADD` and `OP_DATANODE_REMOVE` have no class.
     /// `FSEditLogOp.Reader.decodeOp` throws at line 5203. `OP_INVALID` is the
     /// 0xff terminator at line 5238, not a record.
