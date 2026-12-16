@@ -53,6 +53,8 @@ pub struct FollowConfig {
     pub http_read: Duration,
     /// HTTP addresses of the other NameNodes. Empty skips upload.
     pub upload_to: Vec<String>,
+    /// `dfs.image.transfer.timeout`. Bounds the checkpoint upload connect.
+    pub transfer_timeout: Duration,
     /// `dfs.namenode.retention.purge`. False deletes nothing.
     pub purge: bool,
     pub retain: u32,
@@ -72,6 +74,7 @@ impl Default for FollowConfig {
             http_open: Duration::from_millis(60_000),
             http_read: Duration::from_millis(60_000),
             upload_to: Vec::new(),
+            transfer_timeout: Duration::from_millis(60_000),
             purge: false,
             retain: RETAIN_DEFAULT,
             http: "0.0.0.0:0".into(),
@@ -216,6 +219,7 @@ pub fn config_from_extra(
             .cloned()
             .unwrap_or_else(|| "0.0.0.0:0".into()),
         upload_to: other_http(extra),
+        transfer_timeout: crate::standby::image_transfer_timeout(extra)?,
     })
 }
 
@@ -380,6 +384,7 @@ pub fn follow_with<R: JournalRead>(
                                 &name_dir.join("current"),
                                 &image,
                                 standby.checkpoint_txid(),
+                                config.transfer_timeout,
                             ) {
                                 Ok(crate::standby::UploadResult::Success) => {
                                     tracing::info!(%target, "uploaded checkpoint");
@@ -606,6 +611,10 @@ mod tests {
         assert_eq!(timed.select_timeout, Duration::from_secs(5));
         assert!(!config.purge);
         assert_eq!(config.retain, 2);
+        assert_eq!(config.transfer_timeout, Duration::from_millis(60_000));
+        extra.insert("dfs.image.transfer.timeout".into(), "10000".into());
+        let bounded = config_from_extra(&extra).unwrap();
+        assert_eq!(bounded.transfer_timeout, Duration::from_millis(10_000));
     }
 
     #[test]

@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,7 +37,7 @@ pub struct Checkpoint {
 }
 
 /// Options for one checkpoint. The defaults only write a local image.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CheckpointOptions {
     /// Print `txid=<n> op=<code>` for each applied edit, then one
     /// `checkpoint txid=<n> wrote=<0|1>` line, on stdout.
@@ -46,6 +46,20 @@ pub struct CheckpointOptions {
     /// published, PUT it to that node's `/imagetransfer` the way
     /// `StandbyCheckpointer` does.
     pub upload_to: Option<String>,
+    /// `dfs.image.transfer.timeout`. Zero leaves the connect unbounded,
+    /// which is `Util.setTimeout` when the value is not positive
+    /// (`Util.java` 355-358).
+    pub transfer_timeout: Duration,
+}
+
+impl Default for CheckpointOptions {
+    fn default() -> Self {
+        Self {
+            dump_tail: false,
+            upload_to: None,
+            transfer_timeout: IMAGE_TRANSFER_TIMEOUT_DEFAULT,
+        }
+    }
 }
 
 /// Tail `journals` and write one image under `name_dir/current`.
@@ -115,7 +129,7 @@ fn checkpoint_qjournal_io<R: JournalRead>(
     namespace.txid = tail.limit;
     let image = publish(&current, &namespace, tail.limit)?;
     if let Some(target) = &opts.upload_to {
-        upload_image(target, &current, &image, tail.limit)?;
+        upload_image(target, &current, &image, tail.limit, opts.transfer_timeout)?;
     }
     if opts.dump_tail {
         println!("checkpoint txid={} wrote=1", tail.limit);
@@ -252,7 +266,7 @@ pub fn checkpoint_with(
     namespace.txid = safe;
     let image = publish(&current, &namespace, safe)?;
     if let Some(target) = &opts.upload_to {
-        upload_image(target, &current, &image, safe)?;
+        upload_image(target, &current, &image, safe, opts.transfer_timeout)?;
     }
     if opts.dump_tail {
         println!("checkpoint txid={safe} wrote=1");
@@ -803,17 +817,49 @@ pub(crate) enum UploadResult {
     NotActive,
 }
 
+/// `dfs.image.transfer.timeout` default, 60 seconds (`DFSConfigKeys.java`).
+const IMAGE_TRANSFER_TIMEOUT_DEFAULT: Duration = Duration::from_millis(60_000);
+/// `dfs.image.transfer.chunksize` default (`TransferFsImage.java` 297-305).
+const IMAGE_TRANSFER_CHUNK: u64 = 64 * 1024;
+
+/// `Configuration.getInt("dfs.image.transfer.timeout")`.
+/// A missing key is 60 seconds. A non-positive value is a zero duration,
+/// and `Util.setTimeout` then does not set a connect timeout
+/// (`Util.java` 355-358).
+pub fn image_transfer_timeout(
+    extra: &std::collections::BTreeMap<String, String>,
+) -> Result<Duration, HdfsError> {
+    let Some(text) = extra.get("dfs.image.transfer.timeout") else {
+        return Ok(IMAGE_TRANSFER_TIMEOUT_DEFAULT);
+    };
+    let ms: i32 = text.trim().parse().map_err(|_| {
+        HdfsError::InvalidArgument(format!(
+            "dfs.image.transfer.timeout {text:?} is not an integer number of milliseconds"
+        ))
+    })?;
+    if ms <= 0 {
+        Ok(Duration::ZERO)
+    } else {
+        Ok(Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX)))
+    }
+}
+
 /// PUT `image` to the active NameNode the way `TransferFsImage.uploadImage` does.
 ///
 /// The query is `txid`, `storageInfo` (`layout:namespace:cTime:cluster`),
 /// `File-Length`, and `imageFile=IMAGE`. `storageInfo` comes from this name
 /// directory's `VERSION`, which bootstrap copies from the active. The body is
-/// the image. `X-MD5-Digest` is the hex digest in the `.md5` sidecar.
+/// the image, written in chunks (`TransferFsImage.java` 297-314, 332-346).
+/// An image larger than the chunk size uses chunked encoding so the file is
+/// not held in memory. `X-MD5-Digest` is the hex digest in the `.md5` sidecar.
+/// `timeout` is `dfs.image.transfer.timeout`: it bounds the connect and the
+/// read (`Util.java` 355-358).
 pub(crate) fn upload_image(
     target: &str,
     current: &Path,
     image: &Path,
     txid: u64,
+    timeout: Duration,
 ) -> Result<UploadResult, HdfsError> {
     let (host, port) = parse_http_host(target)?;
     let version = fs::read_to_string(current.join("VERSION"))
@@ -825,39 +871,31 @@ pub(crate) fn upload_image(
         .len();
     let digest = hash_file(image)?;
     let query = image_put_query(&storage, txid, len);
-    let mut body = Vec::new();
-    File::open(image)
-        .and_then(|mut file| file.read_to_end(&mut body))
-        .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
-    if u64::try_from(body.len()).unwrap_or(u64::MAX) != len {
-        return Err(HdfsError::Protocol(format!(
-            "{} changed length while it was read for upload",
-            image.display()
-        )));
+    let chunked = len > IMAGE_TRANSFER_CHUNK;
+    let head = upload_head(&host, port, &query, len, &digest, chunked);
+    let mut stream = connect_peer(&host, port, timeout)?;
+    if !timeout.is_zero() {
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|err| HdfsError::Protocol(format!("upload timeout: {err}")))?;
+        stream
+            .set_write_timeout(Some(timeout))
+            .map_err(|err| HdfsError::Protocol(format!("upload timeout: {err}")))?;
     }
-    let head = format!(
-        "PUT /imagetransfer?{query} HTTP/1.1\r\n\
-         Host: {host}:{port}\r\n\
-         Content-Type: application/octet-stream\r\n\
-         Content-Transfer-Encoding: binary\r\n\
-         Content-Length: {len}\r\n\
-         X-MD5-Digest: {digest}\r\n\
-         Connection: close\r\n\
-         \r\n"
-    );
-    let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|err| {
-        HdfsError::Protocol(format!("upload to {host}:{port} failed to connect: {err}"))
-    })?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .map_err(|err| HdfsError::Protocol(format!("upload timeout: {err}")))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(60)))
-        .map_err(|err| HdfsError::Protocol(format!("upload timeout: {err}")))?;
     stream
         .write_all(head.as_bytes())
-        .and_then(|()| stream.write_all(&body))
-        .and_then(|()| stream.flush())
+        .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
+    let mut file = File::open(image).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    write_image(
+        &mut stream,
+        &mut file,
+        len,
+        IMAGE_TRANSFER_CHUNK,
+        &host,
+        port,
+    )?;
+    stream
+        .flush()
         .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
     let mut response = Vec::new();
     stream
@@ -871,6 +909,104 @@ pub(crate) fn upload_image(
         ))
     })?;
     classify_upload(status, &host, port, &text)
+}
+
+fn upload_head(
+    host: &str,
+    port: u16,
+    query: &str,
+    len: u64,
+    digest: &str,
+    chunked: bool,
+) -> String {
+    let length = if chunked {
+        "Transfer-Encoding: chunked\r\n".to_string()
+    } else {
+        format!("Content-Length: {len}\r\n")
+    };
+    format!(
+        "PUT /imagetransfer?{query} HTTP/1.1\r\n\
+         Host: {host}:{port}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Content-Transfer-Encoding: binary\r\n\
+         {length}\
+         X-MD5-Digest: {digest}\r\n\
+         Connection: close\r\n\
+         \r\n"
+    )
+}
+
+fn connect_peer(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, HdfsError> {
+    if timeout.is_zero() {
+        return TcpStream::connect((host, port)).map_err(|err| {
+            HdfsError::Protocol(format!("upload to {host}:{port} failed to connect: {err}"))
+        });
+    }
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?
+        .next()
+        .ok_or_else(|| HdfsError::Protocol(format!("upload to {host}:{port} did not resolve")))?;
+    match TcpStream::connect_timeout(&addr, timeout) {
+        Ok(stream) => Ok(stream),
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            Err(HdfsError::Protocol(format!(
+                "upload to {host}:{port} timed out connecting after {} ms",
+                timeout.as_millis()
+            )))
+        }
+        Err(err) => Err(HdfsError::Protocol(format!(
+            "upload to {host}:{port} failed to connect: {err}"
+        ))),
+    }
+}
+
+/// Stream the image. A file larger than `chunk` is HTTP chunked
+/// (`TransferFsImage.java` 300-305) so the bytes are not buffered first.
+fn write_image(
+    stream: &mut TcpStream,
+    file: &mut File,
+    len: u64,
+    chunk: u64,
+    host: &str,
+    port: u16,
+) -> Result<(), HdfsError> {
+    let chunked = len > chunk;
+    let buf_len = usize::try_from(chunk.max(1)).unwrap_or(64 * 1024);
+    let mut buf = vec![0u8; buf_len];
+    let mut sent = 0u64;
+    loop {
+        let got = file
+            .read(&mut buf)
+            .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+        if got == 0 {
+            break;
+        }
+        if chunked {
+            write!(stream, "{got:x}\r\n")
+                .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
+        }
+        stream
+            .write_all(&buf[..got])
+            .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
+        if chunked {
+            stream
+                .write_all(b"\r\n")
+                .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
+        }
+        sent += u64::try_from(got).unwrap_or(u64::MAX);
+    }
+    if sent != len {
+        return Err(HdfsError::Protocol(
+            "image changed length while it was read for upload".into(),
+        ));
+    }
+    if chunked {
+        stream
+            .write_all(b"0\r\n\r\n")
+            .map_err(|err| HdfsError::Protocol(format!("upload to {host}:{port}: {err}")))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn classify_upload(
@@ -1626,6 +1762,7 @@ storageType=NAME_NODE
                         }
                         raw.extend_from_slice(&buf[..n]);
                     }
+                    assert_eq!(&raw[at + 4..at + 4 + length], b"img");
                 }
                 let body = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1638,11 +1775,164 @@ storageType=NAME_NODE
                 &dir.join("current"),
                 &image,
                 1,
+                std::time::Duration::from_secs(2),
             )
             .unwrap();
             assert_eq!(got, want);
             server.join().unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_transfer_timeout_matches_get_int() {
+        let mut extra = std::collections::BTreeMap::new();
+        assert_eq!(
+            super::image_transfer_timeout(&extra).unwrap(),
+            std::time::Duration::from_millis(60_000)
+        );
+        extra.insert("dfs.image.transfer.timeout".into(), "10000".into());
+        assert_eq!(
+            super::image_transfer_timeout(&extra).unwrap(),
+            std::time::Duration::from_millis(10_000)
+        );
+        extra.insert("dfs.image.transfer.timeout".into(), "0".into());
+        assert_eq!(
+            super::image_transfer_timeout(&extra).unwrap(),
+            std::time::Duration::ZERO
+        );
+        extra.insert("dfs.image.transfer.timeout".into(), "-1".into());
+        assert_eq!(
+            super::image_transfer_timeout(&extra).unwrap(),
+            std::time::Duration::ZERO
+        );
+        extra.insert("dfs.image.transfer.timeout".into(), "60s".into());
+        assert!(super::image_transfer_timeout(&extra).is_err());
+    }
+
+    /// An unreachable peer must stop at `dfs.image.transfer.timeout`
+    /// (`Util.java` 355-358), not at the kernel's connect retry.
+    #[test]
+    fn an_unreachable_upload_stops_at_the_transfer_timeout() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-upload-timeout-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("current")).unwrap();
+        fs::write(
+            dir.join("current/VERSION"),
+            "namespaceID=1\nclusterID=CID\ncTime=1\nlayoutVersion=-65\n",
+        )
+        .unwrap();
+        let image = dir.join("current/fsimage_0000000000000000001");
+        fs::write(&image, b"img").unwrap();
+        let timeout = std::time::Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let err = super::upload_image(
+            "http://192.0.2.1:9",
+            &dir.join("current"),
+            &image,
+            1,
+            timeout,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.to_string().contains("timed out connecting"), "{err}");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(250),
+            "{elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file larger than the chunk is streamed with chunked encoding
+    /// (`TransferFsImage.java` 300-305), and the peer receives every byte.
+    #[test]
+    fn a_large_image_is_streamed_in_chunks() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-upload-chunk-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("current")).unwrap();
+        fs::write(
+            dir.join("current/VERSION"),
+            "namespaceID=1\nclusterID=CID\ncTime=1\nlayoutVersion=-65\n",
+        )
+        .unwrap();
+        let image = dir.join("current/fsimage_0000000000000000001");
+        let payload = vec![0x5a_u8; (64 * 1024) + 3];
+        fs::write(&image, &payload).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let expect = payload.clone();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 8192];
+            let mut header_end = None;
+            while header_end.is_none() {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                header_end = raw.windows(4).position(|window| window == b"\r\n\r\n");
+            }
+            let at = header_end.expect("headers");
+            let header = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
+            assert!(header.contains("transfer-encoding: chunked"), "{header}");
+            assert!(!header.contains("content-length:"));
+            while decode_chunks(&raw[at + 4..]).len() < expect.len() {
+                let n = sock.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(decode_chunks(&raw[at + 4..]), expect);
+            let body = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(body.as_bytes()).unwrap();
+            sock.flush().unwrap();
+        });
+        let got = super::upload_image(
+            &format!("http://127.0.0.1:{port}"),
+            &dir.join("current"),
+            &image,
+            1,
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(got, super::UploadResult::Success);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn decode_chunks(buf: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut rest = buf;
+        while let Some(line_end) = rest.windows(2).position(|window| window == b"\r\n") {
+            let line = std::str::from_utf8(&rest[..line_end]).unwrap_or("");
+            let size = usize::from_str_radix(line.trim(), 16).unwrap_or(usize::MAX);
+            if size == usize::MAX || rest.len() < line_end + 2 + size + 2 {
+                break;
+            }
+            let start = line_end + 2;
+            if size == 0 {
+                break;
+            }
+            out.extend_from_slice(&rest[start..start + size]);
+            rest = &rest[start + size + 2..];
+        }
+        out
     }
 }
