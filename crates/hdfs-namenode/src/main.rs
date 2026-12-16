@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 
 use clap::Parser;
 use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
@@ -95,6 +96,21 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
     let config = hdfs_namenode::config_from_extra(&loaded.extra)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let rpc_addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
+        "0.0.0.0:0".to_string()
+    } else {
+        loaded.settings.dfs_namenode_rpc_address.clone()
+    };
+    let listener = TcpListener::bind(&rpc_addr)?;
+    let ha_port = listener.local_addr()?.port();
+    println!("ha-rpc-port {ha_port}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let stop_ha = Arc::clone(&stop);
+    let ha_dir = name_dir.clone();
+    let supergroup = configured_supergroup(&loaded.extra).to_string();
+    let ha_thread = thread::spawn(move || {
+        hdfs_namenode::serve_ha_tail_only(listener, ha_dir, &supergroup, &stop_ha)
+    });
     let stop_task = Arc::clone(&stop);
     let task = tokio::task::spawn_blocking(move || {
         hdfs_namenode::follow_qjournal(&shared, &name_dir, &config, &stop_task)
@@ -102,15 +118,21 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     tokio::pin!(task);
-    tokio::select! {
-        result = &mut task => {
-            return Ok(result??);
+    let outcome = tokio::select! {
+        result = &mut task => result,
+        _ = terminate.recv() => {
+            stop.store(true, Ordering::SeqCst);
+            task.await
         }
-        _ = terminate.recv() => {}
-        _ = interrupt.recv() => {}
-    }
+        _ = interrupt.recv() => {
+            stop.store(true, Ordering::SeqCst);
+            task.await
+        }
+    };
     stop.store(true, Ordering::SeqCst);
-    Ok(task.await??)
+    outcome??;
+    let _ = ha_thread.join();
+    Ok(())
 }
 
 fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -176,6 +198,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             loaded.settings.dfs_namenode_rpc_address.as_str()
         };
         let listener = TcpListener::bind(addr)?;
+        warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);
         hdfs_namenode::serve_ha_qjournal_with_supergroup(
@@ -206,6 +229,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             loaded.settings.dfs_namenode_rpc_address.as_str()
         };
         let listener = TcpListener::bind(addr)?;
+        warn_standalone_ha();
         tracing::info!(%addr, %journal_id, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);
         hdfs_namenode::serve_ha_with_supergroup(
@@ -222,6 +246,15 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     }
     hdfs_namenode::run(&loaded.settings)?;
     Ok(())
+}
+
+fn warn_standalone_ha() {
+    eprintln!(
+        "warning: this standalone HA service can take over the journals (newEpoch, fencing, startLogSegment, journal, finalize). A read-only standby is --standby --follow."
+    );
+    tracing::warn!(
+        "standalone HA service can take over the journals; use --standby --follow to stay read-only"
+    );
 }
 
 fn format_from_name_dir(

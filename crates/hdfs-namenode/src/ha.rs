@@ -68,6 +68,8 @@ struct Service<C: FailoverController> {
     leases: LeaseManager,
     /// `dfs.permissions.superusergroup` from the process config.
     supergroup: String,
+    /// Read-only tail. `transitionToActive` is refused and never opens a writer.
+    tail_only: bool,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -126,8 +128,38 @@ fn new_service<C: FailoverController>(
         volumes,
         leases: LeaseManager::new(),
         supergroup: supergroup.to_string(),
+        tail_only: false,
     }
 }
+
+/// HA RPC for a process that only tails. `transitionToActive` is
+/// `ServiceFailedException` and does not call the journal writer.
+pub fn serve_ha_tail_only(
+    listener: TcpListener,
+    name_dir: std::path::PathBuf,
+    supergroup: &str,
+    stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    let mut service = new_service(
+        Vec::new(),
+        String::new(),
+        JournalFormat::hadoop_3_5(0, "CID-tail"),
+        0,
+        FailoverLease::held(),
+        None,
+        DU_RESERVED_DEFAULT,
+        supergroup,
+    );
+    service.tail_only = true;
+    service.volumes = vec![Volume {
+        path: name_dir,
+        required: true,
+        reserved: DU_RESERVED_DEFAULT,
+    }];
+    serve_loop(listener, service, stop)
+}
+
+const CANNOT_BECOME_ACTIVE: &str = "The NameNode cannot become active.";
 
 /// Default `dfs.permissions.superusergroup`.
 const SUPERGROUP: &str = "supergroup";
@@ -531,6 +563,12 @@ fn dispatch<C: FailoverController + Clone>(
         "transitionToActive" => {
             let _ = TransitionToActiveRequestProto::decode(body);
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.tail_only {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                    message: CANNOT_BECOME_ACTIVE.into(),
+                });
+            }
             if guard.role == Role::Observer {
                 return Err(HdfsError::Remote {
                     class: "org.apache.hadoop.ha.ServiceFailedException".into(),
@@ -688,6 +726,13 @@ fn note_resources<C: FailoverController>(guard: &mut Service<C>) {
 fn service_status<C: FailoverController>(
     guard: &Service<C>,
 ) -> (HaServiceStateProto, bool, Option<String>) {
+    if guard.tail_only && matches!(guard.role, Role::Standby | Role::Observer) {
+        return (
+            HaServiceStateProto::Standby,
+            false,
+            Some(CANNOT_BECOME_ACTIVE.into()),
+        );
+    }
     match guard.role {
         Role::Active => (HaServiceStateProto::Active, true, None),
         Role::Standby if guard.safemode => (
@@ -754,7 +799,11 @@ fn write_rpc(
     }
     .encode_length_delimited(&mut payload)
     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    write_delimited(&mut payload, body);
+    // A success carries a delimited response. An error is the header alone.
+    // `Client.receiveRpcResponse` rejects leftover bytes (`Client.java` 1270-1272).
+    if status == rpc_response_header_proto::RpcStatusProto::Success as i32 {
+        write_delimited(&mut payload, body);
+    }
     write_frame(stream, &payload)?;
     stream
         .flush()
@@ -862,6 +911,56 @@ impl FailoverController for FailoverLease {
     fn release_lock(&self) {
         self.held.store(false, Ordering::SeqCst);
     }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct Boom;
+
+#[cfg(test)]
+impl FailoverController for Boom {
+    fn confirm_lock(&self) -> Result<(), HdfsError> {
+        panic!("tail-only standby called the failover controller");
+    }
+}
+
+/// Used by the tail test. `transitionToActive` must not touch a writer.
+#[cfg(test)]
+pub(crate) fn tail_only_active_is_refused() {
+    let service = Mutex::new({
+        let mut service = new_service(
+            Vec::new(),
+            String::new(),
+            JournalFormat::hadoop_3_5(0, "CID-tail"),
+            0,
+            Boom,
+            None,
+            DU_RESERVED_DEFAULT,
+            SUPERGROUP,
+        );
+        service.tail_only = true;
+        service
+    });
+    let status = GetServiceStatusResponseProto::decode(
+        dispatch("getServiceStatus", &[], &service)
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+    assert_eq!(status.ready_to_become_active, Some(false));
+    assert_eq!(
+        status.not_ready_reason.as_deref(),
+        Some(CANNOT_BECOME_ACTIVE)
+    );
+    let err = dispatch("transitionToActive", &[], &service).unwrap_err();
+    let HdfsError::Remote { class, message } = err else {
+        panic!("expected a remote failure, got {err}");
+    };
+    assert!(class.ends_with("ServiceFailedException"), "{class}");
+    assert_eq!(message, CANNOT_BECOME_ACTIVE);
+    dispatch("transitionToStandby", &[], &service).unwrap();
+    dispatch("monitorHealth", &[], &service).unwrap();
 }
 
 #[cfg(test)]

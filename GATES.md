@@ -43,6 +43,7 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | long | long steps 420, long coverage delete 20, long coverage failover 20, long coverage mkdir 20, long coverage quota-mkdir 20, long coverage quota-set 20, long coverage replay 20, long coverage repl-safemode 20, long coverage services-down 20, long coverage services-up 20, long coverage tail 20, long coverage to-active 20, long coverage to-standby 20 |
 | standby | standby steps 140, standby coverage checkpoint 20, standby coverage delete 20, standby coverage in-progress 20, standby coverage mkdir 20, standby coverage roll 20, standby coverage tail 20 |
 | duration | duration cases 37 |
+| merge | merge steps 120, merge coverage epoch 20, merge coverage health 20, merge coverage status 20, merge coverage to-active 20, merge coverage to-standby 20, merge coverage zkfc 20 |
 
 ## Selftest
 

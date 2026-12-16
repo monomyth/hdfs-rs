@@ -97,6 +97,13 @@ for token in \
   "standby coverage roll 20" \
   "standby coverage tail 20" \
   "duration cases 37" \
+  "merge steps 120" \
+  "merge coverage epoch 20" \
+  "merge coverage health 20" \
+  "merge coverage status 20" \
+  "merge coverage to-active 20" \
+  "merge coverage to-standby 20" \
+  "merge coverage zkfc 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -173,5 +180,7 @@ expect_fail long-coverage long --steps 420
 expect_fail standby standby --steps 0
 expect_fail standby-coverage standby --steps 140
 expect_fail duration duration --tests 0
+expect_fail merge merge --steps 0
+expect_fail merge-coverage merge --steps 120
 
 exit "$fail"

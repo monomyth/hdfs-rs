@@ -569,6 +569,9 @@ mod tests {
         assert!(failures >= 3, "failures {failures}");
         assert_eq!(loaded, 0);
         assert!(fake.methods.len() >= 200, "{}", fake.methods.len());
+        let before = fake.methods.len();
+        crate::ha::tail_only_active_is_refused();
+        assert_eq!(fake.methods.len(), before);
         for method in &fake.methods {
             assert!(
                 method == "getEditLogManifest" || method == "getJournaledEdits",
