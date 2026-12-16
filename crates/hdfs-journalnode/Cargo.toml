@@ -13,7 +13,7 @@ hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
 libc = "0.2"
 prost = { workspace = true }
-rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

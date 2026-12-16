@@ -10,6 +10,7 @@
 
 mod active;
 mod blockmap;
+mod client;
 mod editlog;
 mod edits;
 mod fsimage;

@@ -486,6 +486,15 @@ impl BlockManager {
     }
 
     #[must_use]
+    /// Uuids of registered nodes that are still alive, in order.
+    pub fn live_nodes(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|(_, node)| node.alive)
+            .map(|(uuid, _)| uuid.clone())
+            .collect()
+    }
+
     pub fn node_alive(&self, uuid: &str) -> Option<bool> {
         self.nodes.get(uuid).map(|node| node.alive)
     }

@@ -1,0 +1,1060 @@
+//! Client protocol operations on the in-memory namespace.
+//!
+//! This is not a socket server. `dfs.replication` is read as the server
+//! default and is never written. ACL, xattr, snapshot, delegation-token, and
+//! erasure-coding edits stay refused. The side-by-side test is what calls
+//! these operations until RPC serving is wired.
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+
+use hdfs_proto::HdfsError;
+
+use crate::blockmap::BlockManager;
+use crate::lease::LeaseManager;
+use crate::namespace::{BlockMeta, Kind, Namespace, NewFile};
+
+const DEFAULT_BLOCK: u64 = 134_217_728;
+const DEFAULT_CHECKSUM: u32 = 512;
+const OWNER: &str = "hdfs";
+const GROUP: &str = "supergroup";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileInfo {
+    pub path: String,
+    pub kind: &'static str,
+    pub len: u64,
+    pub replication: u32,
+    pub mode: u16,
+    pub owner: String,
+    pub group: String,
+    pub under_construction: bool,
+    pub lease: String,
+    pub blocks: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    pub id: u64,
+    pub offset: u64,
+    pub len: u64,
+    pub stamp: u64,
+    pub dns: Vec<String>,
+}
+
+pub struct ClientNamesystem {
+    namespace: Namespace,
+    leases: LeaseManager,
+    blocks: BlockManager,
+    now: u64,
+    default_replication: u32,
+    manual_safe: bool,
+    pipeline: BTreeMap<u64, Vec<String>>,
+    capacity: u64,
+    used: u64,
+    remaining: u64,
+}
+
+impl ClientNamesystem {
+    #[must_use]
+    pub fn new(default_replication: u32) -> Self {
+        Self::with_leases(default_replication, 60_000, 3_600_000)
+    }
+
+    #[must_use]
+    pub fn with_leases(default_replication: u32, soft_ms: u64, hard_ms: u64) -> Self {
+        Self {
+            namespace: Namespace::new(),
+            leases: LeaseManager::with_limits(soft_ms, hard_ms),
+            // The client harness sets the safe-mode threshold to 0, matching
+            // `ClientRandom`. A block that has not been reported must not
+            // refuse the next create or complete.
+            blocks: BlockManager::new(default_replication).with_safemode(0.0, 1),
+            now: 0,
+            default_replication,
+            manual_safe: false,
+            pipeline: BTreeMap::new(),
+            capacity: 0,
+            used: 0,
+            remaining: 0,
+        }
+    }
+
+    pub fn advance_ms(&mut self, ms: u64) {
+        self.now = self.now.saturating_add(ms);
+        self.blocks.advance_ms(ms);
+    }
+
+    pub fn register_datanode(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.blocks.register_datanode(uuid);
+        self.capacity = self.capacity.saturating_add(capacity);
+        self.used = self.used.saturating_add(used);
+        self.remaining = self.remaining.saturating_add(remaining);
+    }
+
+    #[must_use]
+    pub fn server_defaults(&self) -> (u32, u64, u32) {
+        (self.default_replication, DEFAULT_BLOCK, DEFAULT_CHECKSUM)
+    }
+
+    #[must_use]
+    pub fn in_safemode(&self) -> bool {
+        self.manual_safe || self.blocks.in_safemode()
+    }
+
+    pub fn set_safe_mode(&mut self, action: &str) -> Result<bool, HdfsError> {
+        match action {
+            "enter" => self.manual_safe = true,
+            "leave" => self.manual_safe = false,
+            "get" => {}
+            _ => {
+                return Err(HdfsError::InvalidArgument(action.to_string()));
+            }
+        }
+        Ok(self.in_safemode())
+    }
+
+    #[must_use]
+    pub fn lease_paths(&self, holder: &str) -> Vec<String> {
+        self.leases.paths(holder)
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> (u64, u64, u64) {
+        (self.capacity, self.used, self.remaining)
+    }
+
+    #[must_use]
+    pub fn datanode_report(&self) -> Vec<String> {
+        self.blocks.live_nodes()
+    }
+
+    pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        let id = self.namespace.alloc_inode();
+        self.namespace.mkdir(id, path, self.now, OWNER, GROUP, mode)
+    }
+
+    pub fn create(
+        &mut self,
+        path: &str,
+        client: &str,
+        machine: &str,
+        replication: u32,
+        mode: u16,
+    ) -> Result<(), HdfsError> {
+        self.open_file(path, client, machine, replication, mode, false)
+    }
+
+    /// `startFile`. `overwrite` replaces a file the way `CreateFlag.OVERWRITE`
+    /// does, including a file another client still has open. Without it, an
+    /// open file is `AlreadyBeingCreatedException` until the soft limit, and
+    /// a closed file is `FileAlreadyExistsException`.
+    pub fn open_file(
+        &mut self,
+        path: &str,
+        client: &str,
+        machine: &str,
+        replication: u32,
+        mode: u16,
+        overwrite: bool,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        let replication = if replication == 0 {
+            self.default_replication
+        } else {
+            replication
+        };
+        if let Some(info) = self.get_file_info(path)? {
+            if info.kind == "dir" {
+                return Err(HdfsError::AlreadyExists(path.to_string()));
+            }
+            if !overwrite {
+                if info.under_construction {
+                    let holder = info.lease.clone();
+                    // Same holder, or the soft limit has not passed:
+                    // `recoverLeaseInternal` (`FSNamesystem.java` 2950-3008).
+                    if holder == client || !self.leases.soft_expired(path, self.now) {
+                        return Err(HdfsError::Protocol(format!(
+                            "{path} lease is held by {holder}"
+                        )));
+                    }
+                    if info.blocks.is_empty() {
+                        // Empty file: `internalReleaseLease` closes it, then
+                        // `startFile` still throws `FileAlreadyExistsException`
+                        // (`FSDirWriteFileOp.java` 388-392).
+                        self.close_uc(path)?;
+                        return Err(HdfsError::AlreadyExists(path.to_string()));
+                    }
+                    return Err(HdfsError::Protocol(format!(
+                        "{path} lease recovery is in progress"
+                    )));
+                }
+                return Err(HdfsError::AlreadyExists(path.to_string()));
+            }
+            self.leases.release(path);
+        }
+        let id = self.namespace.alloc_inode();
+        self.namespace.add_file(NewFile {
+            inode_id: id,
+            path: path.to_string(),
+            replication,
+            mtime: self.now,
+            atime: self.now,
+            block_size: DEFAULT_BLOCK,
+            blocks: Vec::new(),
+            user: OWNER.to_string(),
+            group: GROUP.to_string(),
+            mode,
+            client_name: client.to_string(),
+            client_machine: machine.to_string(),
+            overwrite,
+            storage_policy: 0,
+            under_construction: true,
+        })?;
+        self.leases.grant(client, path, self.now)
+    }
+
+    pub fn add_block(
+        &mut self,
+        path: &str,
+        client: &str,
+    ) -> Result<(BlockMeta, Vec<String>), HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let replication = self.file_replication(path)?;
+        let targets = self.choose_targets(replication)?;
+        let block = self.namespace.alloc_block();
+        self.namespace.add_block(path, None, block.clone())?;
+        self.blocks.expect_meta(block.id, replication, 0, 0);
+        self.pipeline.insert(block.id, targets.clone());
+        Ok((block, targets))
+    }
+
+    /// `false` is a too-early complete: the last block is not minimally
+    /// replicated (`FSDirWriteFileOp.completeFileInternal` 732-740). The
+    /// committed length is kept and the file stays open.
+    pub fn complete(&mut self, path: &str, client: &str, len: u64) -> Result<bool, HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let id = self.namespace.file_id_of(path)?;
+        let blocks = self.namespace.node(id)?.blocks.clone();
+        if blocks.is_empty() {
+            self.close_uc(path)?;
+            return Ok(true);
+        }
+        if blocks.len() >= 2 {
+            let previous = &blocks[blocks.len() - 2];
+            if self.blocks.holders(previous.id).is_empty() {
+                return Ok(false);
+            }
+        }
+        let last_id = blocks.last().expect("last block").id;
+        let replicated = !self.blocks.holders(last_id).is_empty();
+        {
+            let node = self.namespace.node_mut_of(id)?;
+            if let Some(block) = node.blocks.last_mut() {
+                block.num_bytes = len;
+            }
+        }
+        if !replicated {
+            return Ok(false);
+        }
+        self.close_uc(path)?;
+        Ok(true)
+    }
+
+    pub fn renew_lease(&mut self, client: &str) -> Result<(), HdfsError> {
+        self.leases.renew(client, self.now)
+    }
+
+    pub fn fsync(&mut self, path: &str, client: &str, len: u64) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node_mut_of(id)?;
+        if let Some(last) = node.blocks.last_mut() {
+            last.num_bytes = len;
+        }
+        node.mtime = self.now;
+        Ok(())
+    }
+
+    pub fn update_block_for_pipeline(
+        &mut self,
+        path: &str,
+        client: &str,
+    ) -> Result<BlockMeta, HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let id = self.namespace.file_id_of(path)?;
+        let stamp = self.namespace.next_stamp();
+        let node = self.namespace.node_mut_of(id)?;
+        let last = node.blocks.last_mut().ok_or_else(|| {
+            HdfsError::Protocol(format!("{path} has no block for a pipeline update"))
+        })?;
+        last.gen_stamp = stamp;
+        Ok(last.clone())
+    }
+
+    pub fn update_pipeline(
+        &mut self,
+        path: &str,
+        client: &str,
+        stamp: u64,
+        targets: &[String],
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node_mut_of(id)?;
+        let last = node.blocks.last_mut().ok_or_else(|| {
+            HdfsError::Protocol(format!("{path} has no block for a pipeline update"))
+        })?;
+        last.gen_stamp = stamp;
+        let block_id = last.id;
+        self.pipeline.insert(block_id, targets.to_vec());
+        Ok(())
+    }
+
+    pub fn abandon_block(&mut self, path: &str, client: &str, block: u64) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node_mut_of(id)?;
+        let Some(pos) = node.blocks.iter().position(|item| item.id == block) else {
+            return Err(HdfsError::NotFound(block.to_string()));
+        };
+        node.blocks.remove(pos);
+        self.pipeline.remove(&block);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.leases.release(path);
+        self.namespace.delete(path, self.now)
+    }
+
+    pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
+        self.write_allowed(src)?;
+        if let Some(holder) = self.leases.holder(src).map(str::to_string) {
+            self.leases.release(src);
+            self.namespace.rename(src, dst, self.now, overwrite)?;
+            self.leases.grant(&holder, dst, self.now)?;
+            return Ok(());
+        }
+        self.namespace.rename(src, dst, self.now, overwrite)
+    }
+
+    pub fn set_permission(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_permission(path, mode)
+    }
+
+    pub fn set_owner(&mut self, path: &str, user: &str, group: &str) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_owner(path, Some(user), Some(group))
+    }
+
+    pub fn set_times(&mut self, path: &str, mtime: i64, atime: i64) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_times(path, mtime, atime)
+    }
+
+    pub fn get_file_info(&self, path: &str) -> Result<Option<FileInfo>, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.describe(id)?))
+    }
+
+    pub fn get_listing(&self, path: &str) -> Result<Vec<String>, HdfsError> {
+        self.namespace.list_names(path)
+    }
+
+    pub fn get_block_locations(&self, path: &str) -> Result<Vec<Located>, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        let mut offset = 0u64;
+        let mut out = Vec::new();
+        for block in &node.blocks {
+            let stored = self.blocks.holders(block.id);
+            let dns = if stored.is_empty() {
+                self.pipeline.get(&block.id).cloned().unwrap_or_default()
+            } else {
+                stored
+            };
+            out.push(Located {
+                id: block.id,
+                offset,
+                len: block.num_bytes,
+                stamp: block.gen_stamp,
+                dns,
+            });
+            offset = offset.saturating_add(block.num_bytes);
+        }
+        Ok(out)
+    }
+
+    /// `recoverLease` is forced (`FSNamesystem.java` 2910-2911). An empty
+    /// open file is closed. A file with a block stays open and the lease
+    /// moves to `holder`. `true` means the file is closed.
+    pub fn recover_lease(&mut self, path: &str, holder: &str) -> Result<bool, HdfsError> {
+        self.write_allowed(path)?;
+        let Some(info) = self.get_file_info(path)? else {
+            return Err(HdfsError::NotFound(path.to_string()));
+        };
+        if !info.under_construction {
+            return Ok(true);
+        }
+        if info.blocks.is_empty() {
+            self.close_uc(path)?;
+            return Ok(true);
+        }
+        if info.lease != holder {
+            self.leases.release(path);
+            self.leases.grant(holder, path, self.now)?;
+            let id = self.namespace.file_id_of(path)?;
+            self.namespace.node_mut_of(id)?.client_name = Some(holder.to_string());
+        }
+        Ok(false)
+    }
+
+    /// `LeaseManager.checkLeases` after the hard limit (`LeaseManager.java`
+    /// 575). An empty file is closed. A file that still has a block is left
+    /// for block recovery, which this port does not run.
+    pub fn release_hard_leases(&mut self) {
+        let expired = self.leases.hard_expired(self.now);
+        for (_holder, path) in expired {
+            let Ok(id) = self.namespace.file_id_of(&path) else {
+                continue;
+            };
+            let empty = self
+                .namespace
+                .node(id)
+                .map(|node| node.blocks.is_empty())
+                .unwrap_or(false);
+            if empty {
+                let _ = self.close_uc(&path);
+            }
+        }
+    }
+
+    fn close_uc(&mut self, path: &str) -> Result<(), HdfsError> {
+        self.leases.release(path);
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node_mut_of(id)?;
+        node.client_name = None;
+        node.client_machine = None;
+        Ok(())
+    }
+
+    pub fn block_received(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        block: u64,
+        len: u64,
+        stamp: u64,
+    ) -> Result<(), HdfsError> {
+        self.blocks.block_received_and_deleted(
+            uuid,
+            storage,
+            block,
+            len,
+            stamp,
+            crate::blockmap::BlockChange::Received,
+        )
+    }
+
+    fn describe(&self, id: u64) -> Result<FileInfo, HdfsError> {
+        let node = self.namespace.node(id)?;
+        let path = self.namespace.full_path(id)?;
+        let kind = match node.kind {
+            Kind::Directory => "dir",
+            Kind::File => "file",
+            Kind::Symlink => "symlink",
+        };
+        let len = node.blocks.iter().map(|block| block.num_bytes).sum();
+        Ok(FileInfo {
+            path,
+            kind,
+            len,
+            replication: node.replication,
+            mode: node.mode,
+            owner: node.user.clone(),
+            group: node.group.clone(),
+            under_construction: node.client_name.is_some(),
+            lease: node.client_name.clone().unwrap_or_default(),
+            blocks: node.blocks.iter().map(|block| block.id).collect(),
+        })
+    }
+
+    fn write_allowed(&self, path: &str) -> Result<(), HdfsError> {
+        if self.in_safemode() {
+            return Err(HdfsError::Protocol(format!(
+                "safe mode: refusing to change {path}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn require_holder(&self, path: &str, client: &str) -> Result<(), HdfsError> {
+        match self.leases.holder(path) {
+            Some(holder) if holder == client => Ok(()),
+            Some(holder) => Err(HdfsError::Protocol(format!(
+                "{path} lease is held by {holder}"
+            ))),
+            None => Err(HdfsError::Protocol(format!("{path} has no lease"))),
+        }
+    }
+
+    fn file_replication(&self, path: &str) -> Result<u32, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        Ok(self.namespace.node(id)?.replication)
+    }
+
+    fn choose_targets(&self, replication: u32) -> Result<Vec<String>, HdfsError> {
+        let live = self.blocks.live_nodes();
+        if live.is_empty() {
+            return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
+        }
+        let count = (replication as usize).min(live.len());
+        Ok(live.into_iter().take(count).collect())
+    }
+}
+
+#[cfg(test)]
+fn client_protocol_trace() -> String {
+    let mut ns = ClientNamesystem::with_leases(3, 500, 1_000);
+    let mut lines = Vec::new();
+    let (repl, block, checksum) = ns.server_defaults();
+    lines.push(format!(
+        "STATE defaults repl={repl} block={block} checksum={checksum}"
+    ));
+    ns.register_datanode("dn-a", 1_000_000_000, 10, 999_999_990);
+    lines.push(format!("STATE dns {}", ns.datanode_report().join(",")));
+    let (cap, used, rem) = ns.stats();
+    lines.push(format!("STATE stats cap={cap} used={used} rem={rem}"));
+    lines.push(format!("STATE fsstats cap={cap} used={used} rem={rem}"));
+    let mode = ns.set_safe_mode("get").unwrap();
+    lines.push(format!("STATE safemode {mode}"));
+    let mode = ns.set_safe_mode("enter").unwrap();
+    lines.push(format!("STATE safemode-enter {mode}"));
+    let mode = ns.set_safe_mode("leave").unwrap();
+    lines.push(format!("STATE safemode-leave {mode}"));
+    ns.mkdirs("/data", 0o755).unwrap();
+    push_info(&ns, "/data", &mut lines);
+    lines.push(format!(
+        "STATE list / {}",
+        ns.get_listing("/").unwrap().join(",")
+    ));
+    ns.create("/data/a", "client", "chip", 1, 0o644).unwrap();
+    let (block, targets) = ns.add_block("/data/a", "client").unwrap();
+    lines.push(format!(
+        "STATE add /data/a id={} stamp={} targets={}",
+        block.id,
+        block.gen_stamp,
+        targets.join(",")
+    ));
+    push_locs(&ns, "/data/a", &mut lines);
+    ns.renew_lease("client").unwrap();
+    lines.push(format!(
+        "STATE renew client {}",
+        ns.lease_paths("client").join(",")
+    ));
+    ns.fsync("/data/a", "client", 4).unwrap();
+    let updated = ns.update_block_for_pipeline("/data/a", "client").unwrap();
+    lines.push(format!(
+        "STATE pipeline /data/a id={} stamp={}",
+        updated.id, updated.gen_stamp
+    ));
+    ns.update_pipeline("/data/a", "client", updated.gen_stamp, &targets)
+        .unwrap();
+    ns.block_received("dn-a", "stor-a", updated.id, 5, updated.gen_stamp)
+        .unwrap();
+    ns.complete("/data/a", "client", 5).unwrap();
+    push_info(&ns, "/data/a", &mut lines);
+    ns.set_permission("/data/a", 0o777).unwrap();
+    ns.set_owner("/data/a", "alice", "staff").unwrap();
+    ns.set_times("/data/a", 10, 11).unwrap();
+    push_info(&ns, "/data/a", &mut lines);
+    ns.create("/data/b", "client", "chip", 1, 0o644).unwrap();
+    let (abandoned, _) = ns.add_block("/data/b", "client").unwrap();
+    ns.abandon_block("/data/b", "client", abandoned.id).unwrap();
+    push_info(&ns, "/data/b", &mut lines);
+    ns.rename("/data/b", "/data/c", false).unwrap();
+    push_info(&ns, "/data/c", &mut lines);
+    ns.create("/data/keep", "client", "chip", 1, 0o644).unwrap();
+    ns.complete("/data/keep", "client", 0).unwrap();
+    ns.rename("/data/c", "/data/keep", true).unwrap();
+    push_info(&ns, "/data/keep", &mut lines);
+    ns.delete("/data/keep").unwrap();
+    lines.push(match ns.get_file_info("/data/keep").unwrap() {
+        None => "STATE info /data/keep missing".into(),
+        Some(_) => "STATE info /data/keep present".into(),
+    });
+    ns.create("/data/e", "client", "chip", 1, 0o644).unwrap();
+    let _ = ns.add_block("/data/e", "client").unwrap();
+    ns.advance_ms(600);
+    ns.recover_lease("/data/e", "other").unwrap();
+    push_info(&ns, "/data/e", &mut lines);
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+fn push_info(ns: &ClientNamesystem, path: &str, lines: &mut Vec<String>) {
+    match ns.get_file_info(path).unwrap() {
+        None => lines.push(format!("STATE info {path} missing")),
+        Some(info) => lines.push(format!(
+            "STATE info {path} kind={} len={} repl={} mode={} owner={} group={} uc={} lease={} blocks={}",
+            info.kind,
+            info.len,
+            info.replication,
+            info.mode,
+            info.owner,
+            info.group,
+            info.under_construction,
+            info.lease,
+            info.blocks
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )),
+    }
+}
+
+#[cfg(test)]
+fn push_locs(ns: &ClientNamesystem, path: &str, lines: &mut Vec<String>) {
+    for loc in ns.get_block_locations(path).unwrap() {
+        lines.push(format!(
+            "STATE locs {path} id={} off={} len={} stamp={} dns={}",
+            loc.id,
+            loc.offset,
+            loc.len,
+            loc.stamp,
+            loc.dns.join(",")
+        ));
+    }
+}
+
+#[cfg(test)]
+fn client_random_trace() -> String {
+    let mut walk = RandomWalk::new();
+    for seed in 1u32..=20 {
+        walk.play(seed);
+    }
+    let mut names: Vec<&str> = walk.coverage.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    for name in names {
+        let count = walk.coverage[name];
+        walk.lines.push(format!("client coverage {name}={count}"));
+    }
+    walk.lines.push(format!("client steps={}", walk.step));
+    walk.lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+struct RandomWalk {
+    ns: ClientNamesystem,
+    lines: Vec<String>,
+    seen: std::collections::BTreeSet<String>,
+    coverage: std::collections::BTreeMap<String, u32>,
+    step: u32,
+    seed: u32,
+}
+
+#[cfg(test)]
+impl RandomWalk {
+    fn new() -> Self {
+        let mut ns = ClientNamesystem::with_leases(3, 4_000, 30_000);
+        ns.register_datanode("dn-a", 200_000_000_000, 10, 200_000_000_000);
+        Self {
+            ns,
+            lines: Vec::new(),
+            seen: std::collections::BTreeSet::new(),
+            coverage: std::collections::BTreeMap::new(),
+            step: 0,
+            seed: 0,
+        }
+    }
+
+    fn play(&mut self, seed: u32) {
+        self.seed = seed;
+        let base = format!("/s{seed}");
+        let closed = format!("{base}/closed");
+        let held = format!("{base}/held");
+        let m1 = format!("{base}/m1");
+        let m2 = format!("{base}/m2");
+        let other = format!("{base}/other");
+        let ren = format!("{base}/ren");
+        let ren2 = format!("{base}/ren2");
+        let del = format!("{base}/del");
+        let rec = format!("{base}/rec");
+        let soft = format!("{base}/soft");
+        let dead = format!("{base}/dead");
+        let mut rng = seed;
+
+        self.mkdir(&base);
+        self.open(&closed, "c0", false, "create", &[]);
+        self.finish(&closed, "c0", "complete");
+        self.open(&closed, "c0", false, "create-exists", &[]);
+        self.open(&closed, "c0", true, "create-overwrite", &[]);
+        self.finish(&closed, "c0", "complete");
+        self.open(&held, "c0", false, "create", &[]);
+        self.allocate(&held, "c0", "addblock");
+        self.drop_block(&held, "c0", "abandon");
+        self.allocate(&held, "c0", "addblock");
+        self.finish(&held, "c0", "complete-early");
+        self.receive(&held);
+        self.finish(&held, "c0", "complete");
+        self.open(&m1, "c0", false, "multi-file", &[]);
+        self.open(&m2, "c0", false, "multi-file", &[]);
+        self.open(&other, "c1", false, "multi-client", &[]);
+        self.renew("c0");
+        self.open(&ren, "c0", false, "create", &[]);
+        self.move_path(&ren, &ren2);
+        self.open(&ren, "c0", false, "create", &[]);
+        self.open(&del, "c0", false, "create", &[]);
+        self.remove(&del);
+        self.open(&rec, "c0", false, "create", &[]);
+        self.allocate(&rec, "c0", "addblock");
+        self.recover(&rec, "c1");
+        self.open(&soft, "c0", false, "create", &[]);
+        self.open(
+            &soft,
+            "c1",
+            false,
+            "second-writer",
+            &["soft-before", "hard-before"],
+        );
+        self.advance(1_000, "soft-inside", &[]);
+        self.advance(4_000, "soft-past", &["hard-inside"]);
+        self.open(&soft, "c1", false, "second-writer", &[]);
+        self.renew("c0");
+        self.renew("c1");
+        self.open(&dead, "dead", false, "create", &[]);
+        self.advance(20_000, "advance", &[]);
+        self.renew("c0");
+        self.renew("c1");
+        self.advance(15_000, "hard-past", &[]);
+        self.expire();
+        for i in 0..8 {
+            let roll = lcg(&mut rng) % 3;
+            if roll == 0 {
+                let path = format!("{base}/x{i}");
+                self.open(&path, "c0", false, "rand-create", &[]);
+                self.finish(&path, "c0", "complete");
+            } else if roll == 1 {
+                self.open(&closed, "c0", true, "rand-overwrite", &[]);
+                self.finish(&closed, "c0", "complete");
+            } else {
+                self.renew("c0");
+            }
+        }
+    }
+
+    fn mkdir(&mut self, path: &str) {
+        self.ns.mkdirs(path, 0o755).unwrap();
+        self.seen.insert(path.to_string());
+        self.record("mkdir", path, "ok", &[]);
+    }
+
+    fn open(&mut self, path: &str, client: &str, overwrite: bool, kind: &str, extra: &[&str]) {
+        let code = match self.ns.open_file(path, client, "chip", 1, 0o644, overwrite) {
+            Ok(()) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.seen.insert(path.to_string());
+        self.record(kind, &format!("{path} {client}"), &code, extra);
+    }
+
+    fn allocate(&mut self, path: &str, client: &str, kind: &str) {
+        let code = match self.ns.add_block(path, client) {
+            Ok(_) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record(kind, path, &code, &[]);
+    }
+
+    fn drop_block(&mut self, path: &str, client: &str, kind: &str) {
+        let id = self
+            .ns
+            .get_block_locations(path)
+            .unwrap()
+            .last()
+            .expect("block")
+            .id;
+        let code = match self.ns.abandon_block(path, client, id) {
+            Ok(()) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record(kind, path, &code, &[]);
+    }
+
+    fn finish(&mut self, path: &str, client: &str, kind: &str) {
+        let has_block = self
+            .ns
+            .get_block_locations(path)
+            .map(|locs| !locs.is_empty())
+            .unwrap_or(false);
+        let len = if has_block { 5 } else { 0 };
+        let code = match self.ns.complete(path, client, len) {
+            Ok(true) => "ok".to_string(),
+            Ok(false) => "early".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record(kind, path, &code, &[]);
+    }
+
+    fn receive(&mut self, path: &str) {
+        let loc = self
+            .ns
+            .get_block_locations(path)
+            .unwrap()
+            .last()
+            .expect("block")
+            .clone();
+        let code = match self
+            .ns
+            .block_received("dn-a", "stor-a", loc.id, 5, loc.stamp)
+        {
+            Ok(()) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record("received", path, &code, &[]);
+    }
+
+    fn renew(&mut self, client: &str) {
+        let code = match self.ns.renew_lease(client) {
+            Ok(()) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record("renew", client, &code, &[]);
+    }
+
+    fn move_path(&mut self, src: &str, dst: &str) {
+        let code = match self.ns.rename(src, dst, false) {
+            Ok(()) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.seen.insert(dst.to_string());
+        self.record("rename-open", &format!("{src} {dst}"), &code, &[]);
+    }
+
+    fn remove(&mut self, path: &str) {
+        let code = match self.ns.delete(path) {
+            Ok(()) => "ok".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record("delete-open", path, &code, &[]);
+    }
+
+    fn recover(&mut self, path: &str, client: &str) {
+        let code = match self.ns.recover_lease(path, client) {
+            Ok(true) => "closed".to_string(),
+            Ok(false) => "open".to_string(),
+            Err(err) => outcome(&err),
+        };
+        self.record("recover", &format!("{path} {client}"), &code, &[]);
+    }
+
+    fn advance(&mut self, ms: u64, kind: &str, extra: &[&str]) {
+        self.ns.advance_ms(ms);
+        self.record(kind, &ms.to_string(), "ok", extra);
+    }
+
+    fn expire(&mut self) {
+        self.ns.release_hard_leases();
+        self.record("client-death", "dead", "ok", &[]);
+    }
+
+    fn record(&mut self, kind: &str, detail: &str, code: &str, extra: &[&str]) {
+        self.step += 1;
+        *self.coverage.entry(kind.to_string()).or_insert(0) += 1;
+        for name in extra {
+            *self.coverage.entry((*name).to_string()).or_insert(0) += 1;
+        }
+        self.lines.push(format!(
+            "EVENT {} {} {} {}",
+            self.seed, self.step, kind, detail
+        ));
+        self.lines.push(format!(
+            "RESULT {} {} {} {}",
+            self.seed, self.step, kind, code
+        ));
+        for path in self.seen.iter().cloned().collect::<Vec<_>>() {
+            self.lines.push(self.snap(&path));
+        }
+    }
+
+    fn snap(&self, path: &str) -> String {
+        let prefix = format!("STATE {} {} {path}", self.seed, self.step);
+        match self.ns.get_file_info(path).unwrap() {
+            None => format!("{prefix} missing"),
+            Some(info) if info.kind == "dir" => format!("{prefix} dir"),
+            Some(info) => {
+                let locs = self.ns.get_block_locations(path).unwrap();
+                let len: u64 = locs.iter().map(|block| block.len).sum();
+                let blocks = locs
+                    .iter()
+                    .map(|block| format!("{}:{}", block.id, block.len))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{prefix} uc={} lease={} len={len} blocks={blocks}",
+                    info.under_construction, info.lease
+                )
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn outcome(err: &HdfsError) -> String {
+    match err {
+        HdfsError::AlreadyExists(_) => "exists".to_string(),
+        HdfsError::Protocol(message) if message.contains("lease is held") => "held".to_string(),
+        HdfsError::Protocol(message) if message.contains("recovery is in progress") => {
+            "progress".to_string()
+        }
+        other => format!("err:{other}"),
+    }
+}
+
+#[cfg(test)]
+fn lcg(state: &mut u32) -> u32 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    *state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_protocol_matches_java() {
+        let trace = client_protocol_trace();
+        let fixture = include_str!("../harness/client-state.txt");
+        assert_eq!(trace, fixture);
+        if let Ok(path) = std::env::var("HDFS_CLIENT_JAVA") {
+            let java = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(trace, java, "java client state in {path}");
+        }
+    }
+
+    #[test]
+    fn replication_default_is_only_read() {
+        let ns = ClientNamesystem::new(3);
+        assert_eq!(ns.server_defaults().0, 3);
+    }
+
+    /// `Lease.expiredSoftLimit` is strict (`LeaseManager.java` 472).
+    #[test]
+    fn soft_limit_is_strictly_after_the_period() {
+        let mut ns = ClientNamesystem::with_leases(3, 1_000, 3_000);
+        ns.mkdirs("/d", 0o755).unwrap();
+        ns.create("/d/a", "c", "m", 1, 0o644).unwrap();
+        ns.advance_ms(1_000);
+        let held = ns
+            .open_file("/d/a", "o", "m", 1, 0o644, false)
+            .expect_err("the soft limit has not passed");
+        assert!(held.to_string().contains("held"), "{held}");
+        ns.advance_ms(1);
+        let exists = ns
+            .open_file("/d/a", "o", "m", 1, 0o644, false)
+            .expect_err("the empty file is closed, then create fails");
+        assert!(matches!(exists, HdfsError::AlreadyExists(_)), "{exists}");
+    }
+
+    // Upstream lease tests at PIN dbcc7cd797100e6b32cd84f85b53a5193a5f9af0
+    // that this walk does not replay:
+    // TestLease.testLeaseAbort (TestLease.java 76): the DFSClient renewer
+    // and a stubbed renewLease RPC, not the NameNode lease table.
+    // TestLease.testFactory (TestLease.java 349): client UGI factory.
+    // TestLease.testLeaseAfterRename parent renames (TestLease.java 196-252):
+    // Java leases are inode ids, so an ancestor rename follows. This walk
+    // renames the open file itself.
+    // TestLeaseManager.testRemoveLeases (TestLeaseManager.java 63): the
+    // inode-id set, which this port keys by path.
+    // TestLeaseManager.testInternalLeaseHolder (TestLeaseManager.java 108):
+    // the holder string embeds Time.formatTime.
+    // TestLeaseManager.testLeaseRestorationOnRestart (TestLeaseManager.java
+    // 148): leases loaded back from an fsimage. This port does not.
+    // TestLeaseManager.testInodeWithLeases (TestLeaseManager.java 193),
+    // testInodeWithLeasesAtScale (236), and testInodeWithLeasesForAncestorDir
+    // (316): listOpenFiles on a mock directory.
+    // TestLeaseRecovery.testBlockSynchronization (TestLeaseRecovery.java 109),
+    // testBlockRecoveryWithLessMetafile (186), and
+    // testBlockRecoveryRetryAfterFailedRecovery (250): DataNode block
+    // metadata. No DataNode process is started.
+    // TestLeaseRecovery.testLeaseRecoveryAndAppend (293) and
+    // testLeaseRecoveryAndAppendWithViewDFS (302): append and ViewDFS.
+    // TestLeaseRecovery.testLeaseRecoveryEmptyCommittedLastBlock (354) and
+    // testLeaseManagerRecoversEmptyCommittedLastBlock (414): a committed
+    // zero-byte last block with no datanode registration. Block commit
+    // state is not modeled; client death closes an empty file instead.
+    // TestLeaseRecovery.testAbortedRecovery (445): a fake RBW report.
+    // TestLeaseRecovery.testLeaseManagerRecoversCommittedLastBlockWithContent
+    // (514): three datanodes and commitBlockSynchronization.
+    //
+    // Ported by the walk and count_path_matches_the_lease_manager_test:
+    // TestLease.testLease, the file rename in testLeaseAfterRename,
+    // testLeaseAfterRenameAndRecreate, TestLeaseManager.testCheckLease, and
+    // TestLeaseManager.testCountPath.
+    #[test]
+    fn client_random_matches_java() {
+        let trace = client_random_trace();
+        let steps: u32 = trace
+            .lines()
+            .find_map(|line| line.strip_prefix("client steps="))
+            .and_then(|value| value.parse().ok())
+            .unwrap();
+        assert!(steps >= 1_027, "client steps {steps}");
+        for name in [
+            "abandon",
+            "addblock",
+            "client-death",
+            "complete",
+            "complete-early",
+            "create",
+            "create-exists",
+            "create-overwrite",
+            "delete-open",
+            "hard-before",
+            "hard-inside",
+            "hard-past",
+            "multi-client",
+            "multi-file",
+            "received",
+            "recover",
+            "rename-open",
+            "renew",
+            "second-writer",
+            "soft-before",
+            "soft-inside",
+            "soft-past",
+        ] {
+            let count = trace
+                .lines()
+                .find_map(|line| line.strip_prefix(&format!("client coverage {name}=")))
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0);
+            assert!(count >= 20, "client coverage {name} {count}");
+        }
+        if let Ok(path) = std::env::var("HDFS_CLIENT_RANDOM") {
+            let java = std::fs::read_to_string(&path).unwrap();
+            let left: Vec<&str> = trace.lines().collect();
+            let right: Vec<&str> = java.lines().collect();
+            let width = left.len().max(right.len());
+            for index in 0..width {
+                let one = left.get(index).copied().unwrap_or("<missing>");
+                let two = right.get(index).copied().unwrap_or("<missing>");
+                assert_eq!(one, two, "line {index}");
+            }
+        }
+    }
+}
