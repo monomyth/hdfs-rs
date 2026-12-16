@@ -1,0 +1,57 @@
+STATE startup safemode=true under=0 excess=0
+STATE startup block 1073741825 replicas=0 dns=
+STATE startup block 1073741826 replicas=0 dns=
+STATE startup node dn-a alive=absent
+STATE startup node dn-b alive=absent
+STATE startup node dn-c alive=absent
+STATE registered safemode=true under=0 excess=0
+STATE registered block 1073741825 replicas=0 dns=
+STATE registered block 1073741826 replicas=0 dns=
+STATE registered node dn-a alive=true
+STATE registered node dn-b alive=true
+STATE registered node dn-c alive=true
+STATE one-replica safemode=false under=0 excess=0
+STATE one-replica block 1073741825 replicas=1 dns=dn-a
+STATE one-replica block 1073741826 replicas=1 dns=dn-a
+STATE one-replica node dn-a alive=true
+STATE one-replica node dn-b alive=true
+STATE one-replica node dn-c alive=true
+STATE one-replica cmd dn-a 1 1073741825 dn-b
+STATE one-replica cmd dn-a 1 1073741826 dn-b
+STATE replicated safemode=false under=0 excess=0
+STATE replicated block 1073741825 replicas=2 dns=dn-a,dn-b
+STATE replicated block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE replicated node dn-a alive=true
+STATE replicated node dn-b alive=true
+STATE replicated node dn-c alive=true
+STATE replicated cmd dn-a none
+STATE replicated cmd dn-b none
+STATE over safemode=false under=0 excess=1
+STATE over block 1073741825 replicas=2 dns=dn-a,dn-b,dn-c
+STATE over block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE over node dn-a alive=true
+STATE over node dn-b alive=true
+STATE over node dn-c alive=true
+STATE over cmd dn-a 2 1073741825 
+STATE over cmd dn-b none
+STATE over cmd dn-c none
+STATE deleted safemode=false under=0 excess=1
+STATE deleted block 1073741825 replicas=1 dns=dn-a,dn-b
+STATE deleted block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE deleted node dn-a alive=true
+STATE deleted node dn-b alive=true
+STATE deleted node dn-c alive=true
+STATE deleted cmd dn-c none
+STATE stray safemode=false under=0 excess=1
+STATE stray block 1073741825 replicas=1 dns=dn-a,dn-b
+STATE stray block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE stray node dn-a alive=true
+STATE stray node dn-b alive=true
+STATE stray node dn-c alive=true
+STATE stray cmd dn-a 2 1073741999 
+STATE errors safemode=false under=0 excess=1
+STATE errors block 1073741825 replicas=1 dns=dn-a,dn-b
+STATE errors block 1073741826 replicas=2 dns=dn-a,dn-b
+STATE errors node dn-a alive=true
+STATE errors node dn-b alive=true
+STATE errors node dn-c alive=false

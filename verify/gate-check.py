@@ -28,6 +28,7 @@ DIFF_CHECKS = 7
 DIFF_BYTES = 100 * 1024 * 1024
 QJM_TESTS = 32
 NAMESPACE_FIELDS = 282
+DATANODE_LINES = 57
 # Rust and Java image counts are not the same number. This is the only
 # accepted explanation. A difference without this line fails the gate.
 STOP_DIFF_REASON = (
@@ -112,6 +113,13 @@ def check_namespace(fields: int) -> int:
     print(f"namespace fields={fields}")
     if fields < NAMESPACE_FIELDS:
         return fail(f"namespace fields {fields} < {NAMESPACE_FIELDS}")
+    return 0
+
+
+def check_datanode(lines: int) -> int:
+    print(f"datanode lines={lines}")
+    if lines < DATANODE_LINES:
+        return fail(f"datanode lines {lines} < {DATANODE_LINES}")
     return 0
 
 
@@ -214,6 +222,7 @@ def main() -> int:
             "differential",
             "qjm",
             "namespace",
+            "datanode",
             "classify",
         ),
     )
@@ -234,6 +243,7 @@ def main() -> int:
     parser.add_argument("--junit", type=Path)
     parser.add_argument("--report", type=Path)
     parser.add_argument("--fields", type=int)
+    parser.add_argument("--lines", type=int)
     parser.add_argument("--line")
     args = parser.parse_args()
     gate = args.gate
@@ -260,6 +270,8 @@ def main() -> int:
         )
     if gate == "namespace":
         return check_namespace(args.fields if args.fields is not None else 0)
+    if gate == "datanode":
+        return check_datanode(args.lines if args.lines is not None else 0)
     if gate == "qjm":
         if args.junit is not None:
             junit = args.junit / "TEST-junit-jupiter.xml"

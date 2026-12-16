@@ -37,10 +37,11 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | differential | differential checks 7, differential bytes 104857600, and the staged `.epoch` file is absent |
 | qjm | qjm tests 32. Off: exit 1 and only `testCrashBetweenSyncLogAndPersistPaxosData` fails. Armed: exit 0 and 32 pass |
 | namespace | namespace fields 282 |
+| datanode | datanode lines 57 |
 
 ## Selftest
 
-`verify/gate-selftest.sh` does not edit the tree. For each gate it plants a failure: an empty fmt set, zero crates, zero packages, zero tests, three cross targets, an empty portcheck, a crash report with zero Rust images, a differential with no bytes, a QJM run of 31 tests, and a namespace comparison of 0 fields. Each planted failure must exit nonzero. It also checks that `classify` accepts the strace pid prefixes, and that a crash report at the floor is accepted.
+`verify/gate-selftest.sh` does not edit the tree. For each gate it plants a failure: an empty fmt set, zero crates, zero packages, zero tests, three cross targets, an empty portcheck, a crash report with zero Rust images, a differential with no bytes, a QJM run of 31 tests, a namespace comparison of 0 fields, and a datanode comparison of 0 lines. Each planted failure must exit nonzero. It also checks that `classify` accepts the strace pid prefixes, and that a crash report at the floor is accepted.
 
 `verify/run-gates.sh --all <commit>` runs this selftest before the gates.
 
