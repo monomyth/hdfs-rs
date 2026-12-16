@@ -2,9 +2,9 @@
 //!
 //! Replica targets are the file's replication, which edits store from
 //! `dfs.replication`. This module does not change that setting. Safe mode
-//! follows `BlockManagerSafeMode`: a block is safe once it has
-//! `dfs.namenode.replication.min` live replicas (default 1), and the
-//! threshold count is `(total as f64 * threshold) as u64`.
+//! follows `BlockManagerSafeMode` at Hadoop 3.5.0: the threshold is a
+//! `float`, startup does not re-enter after it has left, and a positive
+//! extension holds safe mode after the block count is met.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -16,7 +16,7 @@ pub const ERROR_NOTIFY: u32 = 0;
 pub const ERROR_DISK: u32 = 1;
 /// `DatanodeProtocol.INVALID_BLOCK`.
 pub const ERROR_INVALID_BLOCK: u32 = 2;
-/// `DatanodeProtocol.FATAL_DISK_ERROR`. No volume left; the node is not alive.
+/// `DatanodeProtocol.FATAL_DISK_ERROR`. No volume left. Replicas are removed.
 pub const ERROR_FATAL_DISK: u32 = 3;
 
 /// `DNA_TRANSFER`.
@@ -25,15 +25,26 @@ const ACTION_TRANSFER: u32 = 1;
 /// `DNA_INVALIDATE`.
 #[cfg(test)]
 const ACTION_INVALIDATE: u32 = 2;
+/// `DNA_REGISTER`.
+#[cfg(test)]
+const ACTION_REGISTER: u32 = 4;
 
 /// Default `dfs.namenode.replication.max-streams`.
 const MAX_STREAMS: usize = 2;
 /// Default `dfs.block.invalidate.limit`.
 const INVALIDATE_LIMIT: usize = 1000;
-/// Default `dfs.namenode.safemode.threshold-pct`.
-const DEFAULT_THRESHOLD: f64 = 0.999;
+/// Default `dfs.namenode.safemode.threshold-pct` (`0.999f`).
+const DEFAULT_THRESHOLD: f32 = 0.999;
 /// Default `dfs.namenode.replication.min`.
 const DEFAULT_MIN_REPLICAS: u32 = 1;
+/// Default `dfs.namenode.safemode.extension`, in milliseconds.
+const DEFAULT_EXTENSION_MS: u64 = 30_000;
+/// Default `dfs.namenode.reconstruction.pending.timeout-sec`, in milliseconds.
+const DEFAULT_PENDING_MS: u64 = 300_000;
+/// Default `dfs.namenode.heartbeat.recheck-interval`, in milliseconds.
+const DEFAULT_RECHECK_MS: u64 = 300_000;
+/// Default `dfs.heartbeat.interval`, in seconds.
+const DEFAULT_HEARTBEAT_SEC: u64 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockChange {
@@ -46,6 +57,7 @@ pub enum BlockChange {
 pub enum DatanodeCommand {
     Transfer { block: u64, target: String },
     Invalidate { block: u64 },
+    Register,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,24 +67,44 @@ pub struct DatanodeError {
     pub message: String,
 }
 
+/// One replica in a block report: id, length, generation stamp.
+pub type ReportedBlock = (u64, u64, u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Unset,
+    Pending,
+    Extension(u64),
+    Off,
+}
+
 #[derive(Debug)]
 struct Replica {
     storage: String,
+    corrupt: bool,
+}
+
+#[derive(Debug)]
+struct Pending {
+    target: String,
+    at: u64,
 }
 
 #[derive(Debug)]
 struct Tracked {
     replication: u32,
+    bytes: u64,
+    stamp: u64,
     replicas: BTreeMap<String, Replica>,
     excess: BTreeSet<String>,
-    /// Transfers already handed to a source. They count toward replication
-    /// until a live replica arrives, matching `pendingReconstruction`.
-    pending: usize,
+    pending: Vec<Pending>,
 }
 
 #[derive(Debug)]
 struct Node {
     alive: bool,
+    last: u64,
+    reported: BTreeSet<String>,
     transfers: VecDeque<DatanodeCommand>,
     invalidates: VecDeque<u64>,
 }
@@ -82,8 +114,15 @@ struct Node {
 pub struct BlockManager {
     /// `dfs.replication` as loaded. Never written back.
     default_replication: u32,
-    threshold: f64,
+    threshold: f32,
     min_replicas: u32,
+    extension_ms: u64,
+    pending_ms: u64,
+    recheck_ms: u64,
+    heartbeat_sec: u64,
+    now_ms: u64,
+    mode: Mode,
+    queues_ready: bool,
     blocks: BTreeMap<u64, Tracked>,
     nodes: BTreeMap<String, Node>,
     errors: Vec<DatanodeError>,
@@ -99,6 +138,13 @@ impl BlockManager {
             default_replication,
             threshold: DEFAULT_THRESHOLD,
             min_replicas: DEFAULT_MIN_REPLICAS,
+            extension_ms: DEFAULT_EXTENSION_MS,
+            pending_ms: DEFAULT_PENDING_MS,
+            recheck_ms: DEFAULT_RECHECK_MS,
+            heartbeat_sec: DEFAULT_HEARTBEAT_SEC,
+            now_ms: 0,
+            mode: Mode::Unset,
+            queues_ready: false,
             blocks: BTreeMap::new(),
             nodes: BTreeMap::new(),
             errors: Vec::new(),
@@ -107,10 +153,40 @@ impl BlockManager {
 
     /// Safe-mode threshold and the minimum live replicas that make a block safe.
     #[must_use]
-    pub fn with_safemode(mut self, threshold: f64, min_replicas: u32) -> Self {
+    pub fn with_safemode(mut self, threshold: f32, min_replicas: u32) -> Self {
         self.threshold = threshold;
         self.min_replicas = min_replicas;
         self
+    }
+
+    /// `dfs.namenode.safemode.extension`. Zero leaves as soon as the count is met.
+    #[must_use]
+    pub fn with_extension_ms(mut self, extension_ms: u64) -> Self {
+        self.extension_ms = extension_ms;
+        self
+    }
+
+    /// Pending-transfer timeout. The default is 300 seconds.
+    #[must_use]
+    pub fn with_pending_timeout_ms(mut self, pending_ms: u64) -> Self {
+        self.pending_ms = pending_ms;
+        self
+    }
+
+    /// Heartbeat recheck and `dfs.heartbeat.interval`.
+    /// Expire is `2 * recheck + 10s * interval`, the same formula as
+    /// `DatanodeManager`.
+    #[must_use]
+    pub fn with_heartbeat(mut self, recheck_ms: u64, heartbeat_sec: u64) -> Self {
+        self.recheck_ms = recheck_ms;
+        self.heartbeat_sec = heartbeat_sec;
+        self
+    }
+
+    /// Move the manual clock. The side-by-side sleeps the same amounts in Java.
+    pub fn advance_ms(&mut self, ms: u64) {
+        self.now_ms = self.now_ms.saturating_add(ms);
+        self.tick();
     }
 
     #[must_use]
@@ -118,13 +194,25 @@ impl BlockManager {
         self.default_replication
     }
 
+    /// `(long)(total * threshold)` with Java's `float` multiply.
+    #[must_use]
+    pub fn blocks_needed(total: u64, threshold: f32) -> u64 {
+        (total as f32 * threshold) as u64
+    }
+
     pub const fn note() -> &'static str {
         "block map tracks replicas from the datanode protocol"
     }
 
     /// A block the namespace already owns. `replication` is the file's factor.
-    /// Zero uses `dfs.replication`.
+    /// Zero uses `dfs.replication`. Length and stamp of 0 accept any report.
     pub fn expect(&mut self, block: u64, replication: u32) {
+        self.expect_meta(block, replication, 0, 0);
+    }
+
+    /// Same as [`expect`](Self::expect), with the length and generation stamp
+    /// a live replica must match.
+    pub fn expect_meta(&mut self, block: u64, replication: u32, bytes: u64, stamp: u64) {
         let replication = if replication == 0 {
             self.default_replication
         } else {
@@ -132,31 +220,47 @@ impl BlockManager {
         };
         self.blocks.entry(block).or_insert(Tracked {
             replication,
+            bytes,
+            stamp,
             replicas: BTreeMap::new(),
             excess: BTreeSet::new(),
-            pending: 0,
+            pending: Vec::new(),
         });
     }
 
-    /// `registerDatanode`. A second call keeps the node registered.
+    /// `registerDatanode`. A dead node is registered again and can report.
     pub fn register_datanode(&mut self, uuid: &str) {
-        self.nodes.entry(uuid.to_string()).or_insert(Node {
-            alive: true,
-            transfers: VecDeque::new(),
-            invalidates: VecDeque::new(),
-        });
+        if let Some(node) = self.nodes.get_mut(uuid) {
+            node.alive = true;
+            node.last = self.now_ms;
+            return;
+        }
+        self.nodes.insert(
+            uuid.to_string(),
+            Node {
+                alive: true,
+                last: self.now_ms,
+                reported: BTreeSet::new(),
+                transfers: VecDeque::new(),
+                invalidates: VecDeque::new(),
+            },
+        );
     }
 
-    /// `sendHeartbeat`. Transfers come first, then invalidations.
-    /// One heartbeat returns at most `MAX_STREAMS` transfers and
-    /// `INVALIDATE_LIMIT` invalidations, which is what `TestHeartbeatHandling`
-    /// drains.
+    /// `sendHeartbeat`. An unknown or dead node is told to register.
+    /// Safe mode returns no replication or invalidate commands and does not
+    /// drain queues that were already built.
     pub fn send_heartbeat(&mut self, uuid: &str) -> Result<Vec<DatanodeCommand>, HdfsError> {
-        let node = self
-            .nodes
-            .get_mut(uuid)
-            .ok_or_else(|| HdfsError::Protocol(format!("{uuid} is not registered")))?;
+        self.tick();
+        let safemode = self.in_safemode();
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return Ok(vec![DatanodeCommand::Register]);
+        };
         if !node.alive {
+            return Ok(vec![DatanodeCommand::Register]);
+        }
+        node.last = self.now_ms;
+        if safemode {
             return Ok(Vec::new());
         }
         let mut commands = Vec::new();
@@ -173,43 +277,53 @@ impl BlockManager {
         Ok(commands)
     }
 
-    /// `blockReport`. A full report replaces this storage's replicas.
-    /// A block the namespace does not own is invalidated.
+    /// `blockReport`. The first report from a storage drops blocks the
+    /// namespace does not own. A later report while safe mode is still on
+    /// is discarded. After safe mode, an unknown block is invalidated.
     pub fn block_report(
         &mut self,
         uuid: &str,
         storage: &str,
-        blocks: &[u64],
+        blocks: &[ReportedBlock],
     ) -> Result<(), HdfsError> {
+        self.tick();
         self.require_alive(uuid)?;
-        let reported: BTreeSet<u64> = blocks.iter().copied().collect();
-        let known: Vec<u64> = self.blocks.keys().copied().collect();
-        for id in known {
-            let Some(block) = self.blocks.get_mut(&id) else {
-                continue;
-            };
-            let on_storage = block
-                .replicas
-                .get(uuid)
-                .is_some_and(|replica| replica.storage == storage);
-            if on_storage && !reported.contains(&id) {
-                block.replicas.remove(uuid);
-                block.excess.remove(uuid);
+        let first = !self
+            .nodes
+            .get(uuid)
+            .is_some_and(|node| node.reported.contains(storage));
+        if !first && self.in_safemode() {
+            return Ok(());
+        }
+        if let Some(node) = self.nodes.get_mut(uuid) {
+            node.reported.insert(storage.to_string());
+        }
+        if first {
+            for &(id, bytes, stamp) in blocks {
+                self.add_replica(uuid, storage, id, bytes, stamp, false);
+            }
+        } else {
+            let reported: BTreeSet<u64> = blocks.iter().map(|item| item.0).collect();
+            let known: Vec<u64> = self.blocks.keys().copied().collect();
+            for id in known {
+                let Some(block) = self.blocks.get_mut(&id) else {
+                    continue;
+                };
+                let on_storage = block
+                    .replicas
+                    .get(uuid)
+                    .is_some_and(|replica| replica.storage == storage);
+                if on_storage && !reported.contains(&id) {
+                    block.replicas.remove(uuid);
+                    block.excess.remove(uuid);
+                }
+            }
+            for &(id, bytes, stamp) in blocks {
+                self.add_replica(uuid, storage, id, bytes, stamp, true);
             }
         }
-        for id in blocks {
-            if let Some(block) = self.blocks.get_mut(id) {
-                block.replicas.insert(
-                    uuid.to_string(),
-                    Replica {
-                        storage: storage.to_string(),
-                    },
-                );
-            } else {
-                self.queue_invalidate(uuid, *id);
-            }
-        }
-        self.settle_pending();
+        self.drop_satisfied_corrupt();
+        self.tick();
         Ok(())
     }
 
@@ -219,23 +333,18 @@ impl BlockManager {
         uuid: &str,
         storage: &str,
         block: u64,
+        bytes: u64,
+        stamp: u64,
         change: BlockChange,
     ) -> Result<(), HdfsError> {
+        self.tick();
         self.require_alive(uuid)?;
         match change {
             BlockChange::Receiving => Ok(()),
             BlockChange::Received => {
-                if let Some(tracked) = self.blocks.get_mut(&block) {
-                    tracked.replicas.insert(
-                        uuid.to_string(),
-                        Replica {
-                            storage: storage.to_string(),
-                        },
-                    );
-                } else {
-                    self.queue_invalidate(uuid, block);
-                }
-                self.settle_pending();
+                self.add_replica(uuid, storage, block, bytes, stamp, true);
+                self.drop_satisfied_corrupt();
+                self.tick();
                 Ok(())
             }
             BlockChange::Deleted => {
@@ -243,13 +352,13 @@ impl BlockManager {
                     tracked.replicas.remove(uuid);
                     tracked.excess.remove(uuid);
                 }
-                self.settle_pending();
                 Ok(())
             }
         }
     }
 
-    /// `errorReport`. `FATAL_DISK_ERROR` takes the node out of the live set.
+    /// `errorReport`. `FATAL_DISK_ERROR` removes the node's replicas so the
+    /// block can be reconstructed.
     pub fn error_report(&mut self, uuid: &str, code: u32, message: &str) {
         self.errors.push(DatanodeError {
             uuid: uuid.to_string(),
@@ -258,21 +367,17 @@ impl BlockManager {
         });
         match code {
             ERROR_NOTIFY | ERROR_DISK | ERROR_INVALID_BLOCK => {}
-            ERROR_FATAL_DISK => {
-                if let Some(node) = self.nodes.get_mut(uuid) {
-                    node.alive = false;
-                    node.transfers.clear();
-                    node.invalidates.clear();
-                }
-            }
+            ERROR_FATAL_DISK => self.kill_node(uuid),
             _ => {}
         }
     }
 
-    /// Move under-replicated blocks onto transfer queues and over-replicated
-    /// blocks onto invalidate queues. Safe mode leaves both queues empty,
-    /// matching a NameNode that has not initialized replication queues.
+    /// Drop pending transfers that have waited out the timeout, then queue
+    /// under- and over-replicated work. Safe mode does not hand commands to
+    /// datanodes; the under count is still recorded once queues are live.
     pub fn schedule(&mut self) {
+        self.tick();
+        self.expire_pending();
         if self.in_safemode() {
             return;
         }
@@ -282,31 +387,41 @@ impl BlockManager {
         }
     }
 
+    /// Remove nodes that missed the heartbeat expire interval, and their replicas.
+    pub fn expire_dead(&mut self) {
+        self.tick();
+        let expire = self.expire_ms();
+        let now = self.now_ms;
+        let dead: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.alive && now.saturating_sub(node.last) >= expire)
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        for uuid in dead {
+            self.kill_node(&uuid);
+        }
+    }
+
     #[must_use]
     pub fn in_safemode(&self) -> bool {
-        let total = self.blocks.len();
-        if total == 0 {
-            return false;
+        match self.mode {
+            Mode::Off => false,
+            Mode::Extension(until) => self.now_ms < until,
+            Mode::Pending | Mode::Unset => !self.thresholds_met(),
         }
-        let safe = self
-            .blocks
-            .values()
-            .filter(|block| block.live_count() >= self.min_replicas as usize)
-            .count();
-        let needed = (total as f64 * self.threshold) as u64;
-        (safe as u64) < needed
     }
 
     /// Blocks still short of the file's replication after pending transfers.
-    /// Zero while safe mode is on.
+    /// Zero until safe mode has initialized the queues.
     #[must_use]
     pub fn under_replicated(&self) -> usize {
-        if self.in_safemode() {
+        if !self.queues_ready {
             return 0;
         }
         self.blocks
             .values()
-            .filter(|block| block.live_count() + block.pending < block.replication as usize)
+            .filter(|block| block.live_count() + block.pending.len() < block.replication as usize)
             .count()
     }
 
@@ -319,7 +434,7 @@ impl BlockManager {
             .count()
     }
 
-    /// Live replicas. Excess replicas are stored but are not live.
+    /// Live replicas. Excess and corrupt replicas are stored but are not live.
     #[must_use]
     pub fn live_replicas(&self, block: u64) -> usize {
         self.blocks
@@ -328,7 +443,7 @@ impl BlockManager {
             .unwrap_or(0)
     }
 
-    /// Every node that still holds the block, excess included, in uuid order.
+    /// Every node that still holds the block, excess and corrupt included.
     #[must_use]
     pub fn holders(&self, block: u64) -> Vec<String> {
         self.blocks
@@ -358,12 +473,113 @@ impl BlockManager {
         }
     }
 
+    fn expire_ms(&self) -> u64 {
+        self.recheck_ms.saturating_mul(2) + 10 * 1000 * self.heartbeat_sec
+    }
+
+    fn thresholds_met(&self) -> bool {
+        let total = self.blocks.len() as u64;
+        let needed = Self::blocks_needed(total, self.threshold);
+        let safe = self
+            .blocks
+            .values()
+            .filter(|block| block.live_count() >= self.min_replicas as usize)
+            .count() as u64;
+        safe >= needed
+    }
+
+    fn tick(&mut self) {
+        if self.mode == Mode::Unset {
+            self.mode = if self.thresholds_met() {
+                Mode::Off
+            } else {
+                Mode::Pending
+            };
+            if self.mode == Mode::Off {
+                self.queues_ready = true;
+            }
+        }
+        if self.mode == Mode::Pending && self.thresholds_met() {
+            let total = self.blocks.len() as u64;
+            if total > 0 && self.extension_ms > 0 {
+                self.mode = Mode::Extension(self.now_ms.saturating_add(self.extension_ms));
+            } else {
+                self.mode = Mode::Off;
+            }
+            self.queues_ready = true;
+        }
+        if let Mode::Extension(until) = self.mode {
+            if self.now_ms >= until {
+                self.mode = Mode::Off;
+            }
+        }
+    }
+
+    fn add_replica(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        id: u64,
+        bytes: u64,
+        stamp: u64,
+        invalidate_unknown: bool,
+    ) {
+        let Some(block) = self.blocks.get_mut(&id) else {
+            if invalidate_unknown && !self.in_safemode() {
+                self.queue_invalidate(uuid, id);
+            }
+            return;
+        };
+        let corrupt = block.bytes != 0 && (block.bytes != bytes || block.stamp != stamp);
+        block.replicas.insert(
+            uuid.to_string(),
+            Replica {
+                storage: storage.to_string(),
+                corrupt,
+            },
+        );
+    }
+
+    fn drop_satisfied_corrupt(&mut self) {
+        for block in self.blocks.values_mut() {
+            if block.live_count() < block.replication as usize {
+                continue;
+            }
+            block.replicas.retain(|_, replica| !replica.corrupt);
+        }
+    }
+
+    fn kill_node(&mut self, uuid: &str) {
+        let ids: Vec<u64> = self.blocks.keys().copied().collect();
+        for id in ids {
+            if let Some(block) = self.blocks.get_mut(&id) {
+                block.replicas.remove(uuid);
+                block.excess.remove(uuid);
+            }
+        }
+        if let Some(node) = self.nodes.get_mut(uuid) {
+            node.alive = false;
+            node.transfers.clear();
+            node.invalidates.clear();
+        }
+    }
+
+    fn expire_pending(&mut self) {
+        let now = self.now_ms;
+        let timeout = self.pending_ms;
+        for block in self.blocks.values_mut() {
+            block
+                .pending
+                .retain(|pending| now.saturating_sub(pending.at) < timeout);
+        }
+    }
+
     fn schedule_one(&mut self, id: u64) {
         let Some(block) = self.blocks.get(&id) else {
             return;
         };
         let live = block.live_count();
-        let pending = block.pending;
+        let pending = block.pending.len();
         let replication = block.replication;
         if live + pending < replication as usize {
             if let Some(target) = self.transfer_target(id) {
@@ -387,16 +603,27 @@ impl BlockManager {
         let block = self.blocks.get(&id)?;
         block
             .replicas
-            .keys()
-            .find(|uuid| !block.excess.contains(*uuid) && self.is_alive(uuid))
-            .cloned()
+            .iter()
+            .find(|(uuid, replica)| {
+                !replica.corrupt && !block.excess.contains(*uuid) && self.is_alive(uuid)
+            })
+            .map(|(uuid, _)| uuid.clone())
     }
 
     fn transfer_target(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(&id)?;
+        let pending: BTreeSet<&str> = block
+            .pending
+            .iter()
+            .map(|item| item.target.as_str())
+            .collect();
         self.nodes
             .iter()
-            .find(|(uuid, node)| node.alive && !block.replicas.contains_key(*uuid))
+            .find(|(uuid, node)| {
+                node.alive
+                    && !block.replicas.contains_key(*uuid)
+                    && !pending.contains(uuid.as_str())
+            })
             .map(|(uuid, _)| uuid.clone())
     }
 
@@ -404,12 +631,15 @@ impl BlockManager {
         let block = self.blocks.get(&id)?;
         block
             .replicas
-            .keys()
-            .find(|uuid| !block.excess.contains(*uuid) && self.is_alive(uuid))
-            .cloned()
+            .iter()
+            .find(|(uuid, replica)| {
+                !replica.corrupt && !block.excess.contains(*uuid) && self.is_alive(uuid)
+            })
+            .map(|(uuid, _)| uuid.clone())
     }
 
     fn enqueue_transfer(&mut self, source: &str, block: u64, target: &str) {
+        let now = self.now_ms;
         let Some(node) = self.nodes.get_mut(source) else {
             return;
         };
@@ -418,7 +648,7 @@ impl BlockManager {
         }
         if node.transfers.iter().any(|command| match command {
             DatanodeCommand::Transfer { block: queued, .. } => *queued == block,
-            DatanodeCommand::Invalidate { .. } => false,
+            DatanodeCommand::Invalidate { .. } | DatanodeCommand::Register => false,
         }) {
             return;
         }
@@ -427,11 +657,17 @@ impl BlockManager {
             target: target.to_string(),
         });
         if let Some(tracked) = self.blocks.get_mut(&block) {
-            tracked.pending += 1;
+            tracked.pending.push(Pending {
+                target: target.to_string(),
+                at: now,
+            });
         }
     }
 
     fn queue_invalidate(&mut self, uuid: &str, block: u64) {
+        if self.in_safemode() {
+            return;
+        }
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
@@ -439,14 +675,6 @@ impl BlockManager {
             return;
         }
         node.invalidates.push_back(block);
-    }
-
-    fn settle_pending(&mut self) {
-        for block in self.blocks.values_mut() {
-            if block.live_count() >= block.replication as usize {
-                block.pending = 0;
-            }
-        }
     }
 
     fn require_alive(&self, uuid: &str) -> Result<(), HdfsError> {
@@ -465,8 +693,8 @@ impl BlockManager {
 impl Tracked {
     fn live_count(&self) -> usize {
         self.replicas
-            .keys()
-            .filter(|uuid| !self.excess.contains(*uuid))
+            .iter()
+            .filter(|(uuid, replica)| !replica.corrupt && !self.excess.contains(*uuid))
             .count()
     }
 }
@@ -474,53 +702,267 @@ impl Tracked {
 /// The same calls `DnState` makes against a local NameNode, as text lines.
 #[cfg(test)]
 fn datanode_protocol_trace() -> String {
-    const A: u64 = 1_073_741_825;
-    const B: u64 = 1_073_741_826;
-    const STRAY: u64 = 1_073_741_999;
-    let mut blocks = BlockManager::new(3).with_safemode(1.0, 1);
-    blocks.expect(A, 2);
-    blocks.expect(B, 2);
     let mut lines = Vec::new();
-    dump(&blocks, "startup", &mut lines);
-    blocks.register_datanode("dn-a");
-    blocks.register_datanode("dn-b");
-    blocks.register_datanode("dn-c");
-    dump(&blocks, "registered", &mut lines);
-    blocks.block_report("dn-a", "stor-a", &[A, B]).unwrap();
-    blocks.schedule();
-    dump(&blocks, "one-replica", &mut lines);
-    commands(&mut blocks, "one-replica", &["dn-a"], &mut lines);
-    blocks.block_report("dn-b", "stor-b", &[A, B]).unwrap();
-    blocks.schedule();
-    dump(&blocks, "replicated", &mut lines);
-    commands(&mut blocks, "replicated", &["dn-a", "dn-b"], &mut lines);
-    blocks.block_report("dn-c", "stor-c", &[A]).unwrap();
-    blocks.schedule();
-    dump(&blocks, "over", &mut lines);
-    commands(&mut blocks, "over", &["dn-a", "dn-b", "dn-c"], &mut lines);
-    blocks
-        .block_received_and_deleted("dn-c", "stor-c", A, BlockChange::Deleted)
-        .unwrap();
-    blocks.schedule();
-    dump(&blocks, "deleted", &mut lines);
-    commands(&mut blocks, "deleted", &["dn-c"], &mut lines);
-    blocks
-        .block_report("dn-a", "stor-a", &[A, B, STRAY])
-        .unwrap();
-    blocks.schedule();
-    dump(&blocks, "stray", &mut lines);
-    commands(&mut blocks, "stray", &["dn-a"], &mut lines);
-    blocks.error_report("dn-a", ERROR_NOTIFY, "notify-a");
-    blocks.error_report("dn-b", ERROR_DISK, "disk-b");
-    blocks.error_report("dn-c", ERROR_FATAL_DISK, "fatal-c");
-    dump(&blocks, "errors", &mut lines);
+    opening(&mut lines);
+    lifecycle(&mut lines);
     lines.join("\n") + "\n"
 }
 
 #[cfg(test)]
+fn opening(lines: &mut Vec<String>) {
+    const A: u64 = 1_073_741_825;
+    const B: u64 = 1_073_741_826;
+    const STRAY: u64 = 1_073_741_999;
+    let mut blocks = BlockManager::new(3)
+        .with_safemode(1.0, 1)
+        .with_extension_ms(0);
+    blocks.expect(A, 2);
+    blocks.expect(B, 2);
+    dump(
+        &blocks,
+        "startup",
+        &[A, B],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks.register_datanode("dn-a");
+    blocks.register_datanode("dn-b");
+    blocks.register_datanode("dn-c");
+    dump(
+        &blocks,
+        "registered",
+        &[A, B],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks
+        .block_report("dn-a", "stor-a", &[(A, 10, 1001), (B, 4, 1002)])
+        .unwrap();
+    blocks.schedule();
+    dump(
+        &blocks,
+        "one-replica",
+        &[A, B],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "one-replica", &["dn-a"], lines);
+    blocks
+        .block_report("dn-b", "stor-b", &[(A, 10, 1001), (B, 4, 1002)])
+        .unwrap();
+    blocks.schedule();
+    dump(
+        &blocks,
+        "replicated",
+        &[A, B],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "replicated", &["dn-a", "dn-b"], lines);
+    blocks
+        .block_report("dn-c", "stor-c", &[(A, 10, 1001)])
+        .unwrap();
+    blocks.schedule();
+    dump(&blocks, "over", &[A, B], &["dn-a", "dn-b", "dn-c"], lines);
+    commands(&mut blocks, "over", &["dn-a", "dn-b", "dn-c"], lines);
+    blocks
+        .block_received_and_deleted("dn-c", "stor-c", A, 10, 1001, BlockChange::Deleted)
+        .unwrap();
+    blocks.schedule();
+    dump(
+        &blocks,
+        "deleted",
+        &[A, B],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "deleted", &["dn-c"], lines);
+    blocks
+        .block_report(
+            "dn-a",
+            "stor-a",
+            &[(A, 10, 1001), (B, 4, 1002), (STRAY, 1, 1001)],
+        )
+        .unwrap();
+    blocks.schedule();
+    dump(&blocks, "stray", &[A, B], &["dn-a", "dn-b", "dn-c"], lines);
+    commands(&mut blocks, "stray", &["dn-a"], lines);
+    blocks.error_report("dn-a", ERROR_NOTIFY, "notify-a");
+    blocks.error_report("dn-b", ERROR_DISK, "disk-b");
+    blocks.error_report("dn-c", ERROR_FATAL_DISK, "fatal-c");
+    dump(&blocks, "errors", &[A, B], &["dn-a", "dn-b", "dn-c"], lines);
+}
+
+#[cfg(test)]
+fn lifecycle(lines: &mut Vec<String>) {
+    const C: u64 = 1_073_741_830;
+    const D: u64 = 1_073_741_831;
+    const STRAY: u64 = 1_073_741_990;
+    let mut blocks = BlockManager::new(3)
+        .with_safemode(1.0, 1)
+        .with_extension_ms(200)
+        .with_pending_timeout_ms(1000)
+        .with_heartbeat(200, 0);
+    blocks.expect_meta(C, 1, 10, 1001);
+    blocks.expect_meta(D, 2, 8, 2000);
+    lines.push(format!(
+        "STATE float-threshold total=17001 needed={}",
+        BlockManager::blocks_needed(17001, 0.999)
+    ));
+    commands(&mut blocks, "unregistered", &["dn-z"], lines);
+    blocks.register_datanode("dn-a");
+    blocks.register_datanode("dn-b");
+    blocks.register_datanode("dn-c");
+    dump(
+        &blocks,
+        "life-registered",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks
+        .block_report(
+            "dn-a",
+            "stor-a",
+            &[(C, 10, 1001), (D, 8, 2000), (STRAY, 1, 1)],
+        )
+        .unwrap();
+    blocks.schedule();
+    dump(
+        &blocks,
+        "life-extension",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "life-extension", &["dn-a"], lines);
+    blocks
+        .block_report("dn-a", "stor-a", &[(C, 10, 1001)])
+        .unwrap();
+    dump(
+        &blocks,
+        "life-discarded",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "life-discarded", &["dn-a"], lines);
+    blocks.advance_ms(800);
+    blocks.schedule();
+    dump(
+        &blocks,
+        "life-left",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks
+        .block_report(
+            "dn-a",
+            "stor-a",
+            &[(C, 10, 1001), (D, 8, 2000), (STRAY, 1, 1)],
+        )
+        .unwrap();
+    blocks.schedule();
+    dump(
+        &blocks,
+        "life-invalidate",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "life-invalidate", &["dn-a"], lines);
+    blocks.schedule();
+    commands(&mut blocks, "life-pending", &["dn-a"], lines);
+    blocks.advance_ms(1500);
+    blocks.schedule();
+    commands(&mut blocks, "life-retry", &["dn-a"], lines);
+    blocks
+        .block_report("dn-c", "stor-c", &[(D, 1, 2000)])
+        .unwrap();
+    dump(
+        &blocks,
+        "life-mismatch",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks
+        .block_report("dn-b", "stor-b", &[(D, 8, 2000)])
+        .unwrap();
+    dump(
+        &blocks,
+        "life-held",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks.error_report("dn-b", ERROR_FATAL_DISK, "fatal-b");
+    blocks.schedule();
+    dump(
+        &blocks,
+        "life-fatal",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    commands(&mut blocks, "life-fatal", &["dn-a"], lines);
+    blocks.register_datanode("dn-b");
+    dump(
+        &blocks,
+        "life-revive",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks
+        .block_report("dn-b", "stor-b", &[(D, 8, 2000)])
+        .unwrap();
+    dump(
+        &blocks,
+        "life-reregister",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks
+        .block_received_and_deleted("dn-a", "stor-a", C, 10, 1001, BlockChange::Deleted)
+        .unwrap();
+    blocks.schedule();
+    dump(
+        &blocks,
+        "life-stays-off",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    blocks.register_datanode("dn-x");
+    blocks
+        .block_report("dn-x", "stor-x", &[(C, 10, 1001)])
+        .unwrap();
+    blocks.advance_ms(600);
+    let _ = blocks.send_heartbeat("dn-a");
+    let _ = blocks.send_heartbeat("dn-b");
+    let _ = blocks.send_heartbeat("dn-c");
+    blocks.expire_dead();
+    dump(
+        &blocks,
+        "life-expire",
+        &[C, D],
+        &["dn-a", "dn-b", "dn-c"],
+        lines,
+    );
+    let alive = match blocks.node_alive("dn-x") {
+        None => "absent",
+        Some(true) => "true",
+        Some(false) => "false",
+    };
+    lines.push(format!("STATE life-expire node dn-x alive={alive}"));
+}
+
 /// Placement among equally good nodes is random in
-/// `BlockPlacementPolicyDefault`. The command's target is checked as "a node
-/// that does not already store the block" (`dn-b` or `dn-c` here).
+/// `BlockPlacementPolicyDefault`. A transfer target of `dn-b` or `dn-c` is
+/// a node that does not already store the block.
 #[cfg(test)]
 fn normalize_targets(text: &str) -> String {
     let mut lines = Vec::new();
@@ -542,21 +984,21 @@ fn normalize_targets(text: &str) -> String {
 }
 
 #[cfg(test)]
-fn dump(blocks: &BlockManager, step: &str, lines: &mut Vec<String>) {
+fn dump(blocks: &BlockManager, step: &str, ids: &[u64], nodes: &[&str], lines: &mut Vec<String>) {
     lines.push(format!(
         "STATE {step} safemode={} under={} excess={}",
         blocks.in_safemode(),
         blocks.under_replicated(),
         blocks.excess_blocks()
     ));
-    for id in [1_073_741_825_u64, 1_073_741_826] {
+    for id in ids {
         lines.push(format!(
             "STATE {step} block {id} replicas={} dns={}",
-            blocks.live_replicas(id),
-            blocks.holders(id).join(",")
+            blocks.live_replicas(*id),
+            blocks.holders(*id).join(",")
         ));
     }
-    for uuid in ["dn-a", "dn-b", "dn-c"] {
+    for uuid in nodes {
         let alive = match blocks.node_alive(uuid) {
             None => "absent".to_string(),
             Some(value) => value.to_string(),
@@ -568,9 +1010,6 @@ fn dump(blocks: &BlockManager, step: &str, lines: &mut Vec<String>) {
 #[cfg(test)]
 fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut Vec<String>) {
     for uuid in nodes {
-        // Java's heartbeat returned the queued transfers one block at a time
-        // in this placement. Drain until the node is idle so the lines match
-        // a loop of sendHeartbeat calls.
         let mut any = false;
         for _ in 0..4 {
             let queued = blocks.send_heartbeat(uuid).unwrap_or_default();
@@ -578,7 +1017,11 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
                 break;
             }
             any = true;
+            let mut registered = false;
             for command in queued {
+                if matches!(command, DatanodeCommand::Register) {
+                    registered = true;
+                }
                 lines.push(match command {
                     DatanodeCommand::Transfer { block, target } => {
                         format!("STATE {step} cmd {uuid} {ACTION_TRANSFER} {block} {target}")
@@ -586,7 +1029,13 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
                     DatanodeCommand::Invalidate { block } => {
                         format!("STATE {step} cmd {uuid} {ACTION_INVALIDATE} {block} ")
                     }
+                    DatanodeCommand::Register => {
+                        format!("STATE {step} cmd {uuid} {ACTION_REGISTER} register")
+                    }
                 });
+            }
+            if registered {
+                break;
             }
         }
         if !any {
@@ -619,42 +1068,47 @@ mod tests {
 
     #[test]
     fn one_block_at_the_default_threshold_is_already_met() {
-        // (1 * 0.999) as u64 == 0, so the block threshold is already met.
+        // (long)(1 * 0.999f) == 0, so the block threshold is already met.
         let mut blocks = BlockManager::new(3);
         blocks.expect(1, 3);
         assert!(!blocks.in_safemode());
+        assert_eq!(BlockManager::blocks_needed(17001, 0.999), 16984);
     }
 
     #[test]
-    fn a_received_replica_counts_and_a_deleted_one_does_not() {
-        let mut blocks = BlockManager::new(3).with_safemode(1.0, 1);
+    fn safe_mode_does_not_return_after_the_threshold() {
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
         blocks.expect(7, 1);
         assert!(blocks.in_safemode());
         blocks.register_datanode("dn-a");
         blocks
-            .block_received_and_deleted("dn-a", "stor", 7, BlockChange::Received)
+            .block_received_and_deleted("dn-a", "stor", 7, 1, 1, BlockChange::Received)
             .unwrap();
         assert_eq!(blocks.live_replicas(7), 1);
         assert!(!blocks.in_safemode());
         blocks
-            .block_received_and_deleted("dn-a", "stor", 7, BlockChange::Deleted)
+            .block_received_and_deleted("dn-a", "stor", 7, 1, 1, BlockChange::Deleted)
             .unwrap();
         assert_eq!(blocks.live_replicas(7), 0);
-        assert!(blocks.in_safemode());
+        assert!(!blocks.in_safemode());
+        assert_eq!(blocks.under_replicated(), 1);
     }
 
     #[test]
     fn heartbeat_returns_at_most_two_transfers() {
-        let mut blocks = BlockManager::new(3).with_safemode(1.0, 1);
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
         for id in 1..=3 {
             blocks.expect(id, 2);
         }
         blocks.register_datanode("dn-a");
         blocks.register_datanode("dn-b");
-        blocks.block_report("dn-a", "stor", &[1, 2, 3]).unwrap();
-        // One replica of each, min replicas 1, threshold 1.0 of 3 is 3.
-        // All three are safe, so scheduling may run. A source takes at most
-        // two transfers; the third waits for the next schedule.
+        blocks
+            .block_report("dn-a", "stor", &[(1, 1, 1), (2, 1, 1), (3, 1, 1)])
+            .unwrap();
         assert!(!blocks.in_safemode());
         blocks.schedule();
         let first = blocks.send_heartbeat("dn-a").unwrap();
@@ -663,5 +1117,28 @@ mod tests {
         blocks.schedule();
         let second = blocks.send_heartbeat("dn-a").unwrap();
         assert_eq!(second.len(), 1);
+    }
+
+    #[test]
+    fn fatal_disk_removes_replicas_and_register_revives_the_node() {
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
+        blocks.expect_meta(9, 2, 4, 3);
+        blocks.register_datanode("dn-a");
+        blocks.register_datanode("dn-b");
+        blocks.block_report("dn-a", "stor-a", &[(9, 4, 3)]).unwrap();
+        blocks.block_report("dn-b", "stor-b", &[(9, 4, 3)]).unwrap();
+        assert_eq!(blocks.live_replicas(9), 2);
+        blocks.error_report("dn-b", ERROR_FATAL_DISK, "gone");
+        assert_eq!(blocks.node_alive("dn-b"), Some(false));
+        assert_eq!(blocks.live_replicas(9), 1);
+        assert_eq!(blocks.holders(9), vec!["dn-a".to_string()]);
+        let again = blocks.send_heartbeat("dn-b").unwrap();
+        assert_eq!(again, vec![DatanodeCommand::Register]);
+        blocks.register_datanode("dn-b");
+        assert_eq!(blocks.node_alive("dn-b"), Some(true));
+        blocks.block_report("dn-b", "stor-b", &[(9, 4, 3)]).unwrap();
+        assert_eq!(blocks.live_replicas(9), 2);
     }
 }

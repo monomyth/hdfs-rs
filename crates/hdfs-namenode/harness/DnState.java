@@ -105,6 +105,102 @@ public final class DnState {
             nn.getRpcServer().errorReport(b, DatanodeProtocol.DISK_ERROR, "disk-b");
             nn.getRpcServer().errorReport(c, DatanodeProtocol.FATAL_DISK_ERROR, "fatal-c");
             dump(blocks, nodes, "errors");
+            life(root);
+        } finally {
+            nn.stop();
+        }
+    }
+
+    /**
+     * Timing and lifecycle cases the first script never reaches. Heartbeat
+     * recheck and the pending-transfer timeout are short so the run does not
+     * wait out the 300s and 630s defaults. dfs.replication is left at 3.
+     */
+    private static void life(Path root) throws Exception {
+        final long c = 1073741830L;
+        final long d = 1073741831L;
+        final long stray = 1073741990L;
+        Path nameDir = root.resolve("life");
+        SeedBlocks.seedLife(nameDir);
+        HdfsConfiguration conf = conf(nameDir, 18120, 19970);
+        conf.setLong("dfs.namenode.safemode.extension", 200L);
+        conf.setLong("dfs.namenode.safemode.recheck.interval", 200L);
+        conf.set("dfs.heartbeat.interval", "0s");
+        conf.setInt("dfs.namenode.heartbeat.recheck-interval", 200);
+        conf.setInt("dfs.namenode.reconstruction.pending.timeout-sec", 1);
+        NameNode nn = new NameNode(conf);
+        try {
+            FSNamesystem names = nn.getNamesystem();
+            BlockManager blocks = names.getBlockManager();
+            DatanodeManager nodes = blocks.getDatanodeManager();
+            String pool = names.getBlockPoolId();
+            StorageInfo info = names.getFSImage().getStorage();
+            DatanodeRegistration a = registration("dn-a", 50110, info);
+            DatanodeRegistration b = registration("dn-b", 50111, info);
+            DatanodeRegistration cNode = registration("dn-c", 50112, info);
+            DatanodeRegistration x = registration("dn-x", 50113, info);
+            float threshold = 0.999f;
+            int total = 17001;
+            System.out.println(
+                "STATE float-threshold total=" + total + " needed=" + (long) (total * threshold));
+            commands(nodes, registration("dn-z", 50119, info), pool, "unregistered");
+            nodes.registerDatanode(a);
+            nodes.registerDatanode(b);
+            nodes.registerDatanode(cNode);
+            refresh(nodes, a, pool);
+            refresh(nodes, b, pool);
+            refresh(nodes, cNode, pool);
+            dumpLife(blocks, nodes, "life-registered", c, d);
+            report(blocks, a, "stor-a", new long[] {3, 0, c, 10, 1001, d, 8, 2000, stray, 1, 1}, 11);
+            schedule(blocks);
+            dumpLife(blocks, nodes, "life-extension", c, d);
+            commands(nodes, a, pool, "life-extension");
+            report(blocks, a, "stor-a", new long[] {1, 0, c, 10, 1001}, 12);
+            dumpLife(blocks, nodes, "life-discarded", c, d);
+            commands(nodes, a, pool, "life-discarded");
+            Thread.sleep(800);
+            schedule(blocks);
+            dumpLife(blocks, nodes, "life-left", c, d);
+            report(blocks, a, "stor-a", new long[] {3, 0, c, 10, 1001, d, 8, 2000, stray, 1, 1}, 13);
+            schedule(blocks);
+            dumpLife(blocks, nodes, "life-invalidate", c, d);
+            commands(nodes, a, pool, "life-invalidate");
+            schedule(blocks);
+            commands(nodes, a, pool, "life-pending");
+            Thread.sleep(1500);
+            blocks.processPendingReconstructions();
+            schedule(blocks);
+            commands(nodes, a, pool, "life-retry");
+            report(blocks, cNode, "stor-c", new long[] {1, 0, d, 1, 2000}, 14);
+            dumpLife(blocks, nodes, "life-mismatch", c, d);
+            report(blocks, b, "stor-b", new long[] {1, 0, d, 8, 2000}, 15);
+            dumpLife(blocks, nodes, "life-held", c, d);
+            nn.getRpcServer().errorReport(b, DatanodeProtocol.FATAL_DISK_ERROR, "fatal-b");
+            schedule(blocks);
+            dumpLife(blocks, nodes, "life-fatal", c, d);
+            commands(nodes, a, pool, "life-fatal");
+            nodes.registerDatanode(b);
+            dumpLife(blocks, nodes, "life-revive", c, d);
+            report(blocks, b, "stor-b", new long[] {1, 0, d, 8, 2000}, 16);
+            dumpLife(blocks, nodes, "life-reregister", c, d);
+            deleted(blocks, a, "stor-a", c, 10, 1001);
+            schedule(blocks);
+            dumpLife(blocks, nodes, "life-stays-off", c, d);
+            nodes.registerDatanode(x);
+            report(blocks, x, "stor-x", new long[] {1, 0, c, 10, 1001}, 17);
+            java.lang.reflect.Field expireField = DatanodeManager.class.getDeclaredField("heartbeatExpireInterval");
+            expireField.setAccessible(true);
+            long expireMs = expireField.getLong(nodes);
+            Thread.sleep(expireMs + 200L);
+            refresh(nodes, a, pool);
+            refresh(nodes, b, pool);
+            refresh(nodes, cNode, pool);
+            nodes.getHeartbeatManager().restartHeartbeatStopWatch();
+            nodes.getHeartbeatManager().heartbeatCheck();
+            dumpLife(blocks, nodes, "life-expire", c, d);
+            DatanodeDescriptor expired = nodes.getDatanode(x);
+            String alive = expired == null ? "absent" : Boolean.toString(expired.isAlive());
+            System.out.println("STATE life-expire node dn-x alive=" + alive);
         } finally {
             nn.stop();
         }
@@ -187,14 +283,18 @@ public final class DnState {
                 break;
             }
             any = true;
-            printCommands(step, reg.getDatanodeUuid(), cmds);
+            boolean registered = printCommands(step, reg.getDatanodeUuid(), cmds);
+            if (registered) {
+                break;
+            }
         }
         if (!any) {
             System.out.println("STATE " + step + " cmd " + reg.getDatanodeUuid() + " none");
         }
     }
 
-    private static void printCommands(String step, String uuid, DatanodeCommand[] cmds) {
+    private static boolean printCommands(String step, String uuid, DatanodeCommand[] cmds) {
+        boolean register = false;
         for (DatanodeCommand cmd : cmds) {
             if (cmd instanceof BlockCommand block) {
                 List<String> ids = new ArrayList<>();
@@ -220,10 +320,28 @@ public final class DnState {
                 System.out.println(
                     "STATE " + step + " cmd " + uuid + " " + block.getAction()
                         + " " + String.join(",", ids) + " " + String.join(",", targets));
+            } else if (cmd.getAction() == DatanodeProtocol.DNA_REGISTER) {
+                register = true;
+                System.out.println("STATE " + step + " cmd " + uuid + " 4 register");
             } else {
                 System.out.println(
                     "STATE " + step + " cmd " + uuid + " " + cmd.getAction() + " other");
             }
+        }
+        return register;
+    }
+
+    private static void dumpLife(
+            BlockManager blocks, DatanodeManager nodes, String step, long c, long d) {
+        System.out.println(
+            "STATE " + step + " safemode=" + blocks.isInSafeMode()
+                + " under=" + blocks.numOfUnderReplicatedBlocks()
+                + " excess=" + blocks.getExcessBlocksCount());
+        for (long id : new long[] {c, d}) {
+            printBlock(blocks, step, id);
+        }
+        for (String uuid : new String[] {"dn-a", "dn-b", "dn-c"}) {
+            printNode(nodes, step, uuid);
         }
     }
 
@@ -233,29 +351,37 @@ public final class DnState {
                 + " under=" + blocks.numOfUnderReplicatedBlocks()
                 + " excess=" + blocks.getExcessBlocksCount());
         for (long id : new long[] {A, B}) {
-            BlockInfo stored = blocks.getStoredBlock(new Block(id));
-            if (stored == null) {
-                System.out.println("STATE " + step + " block " + id + " missing");
-                continue;
-            }
-            List<String> dns = new ArrayList<>();
-            for (int i = 0; i < stored.numNodes(); i++) {
-                DatanodeDescriptor node = stored.getDatanode(i);
-                if (node != null) {
-                    dns.add(node.getDatanodeUuid());
-                }
-            }
-            Collections.sort(dns);
-            NumberReplicas counted = blocks.countNodes(stored);
-            System.out.println(
-                "STATE " + step + " block " + id + " replicas=" + counted.liveReplicas()
-                    + " dns=" + String.join(",", dns));
+            printBlock(blocks, step, id);
         }
         for (String uuid : new String[] {"dn-a", "dn-b", "dn-c"}) {
-            DatanodeDescriptor node = nodes.getDatanode(uuid);
-            String alive = node == null ? "absent" : Boolean.toString(node.isAlive());
-            System.out.println("STATE " + step + " node " + uuid + " alive=" + alive);
+            printNode(nodes, step, uuid);
         }
+    }
+
+    private static void printBlock(BlockManager blocks, String step, long id) {
+        BlockInfo stored = blocks.getStoredBlock(new Block(id));
+        if (stored == null) {
+            System.out.println("STATE " + step + " block " + id + " missing");
+            return;
+        }
+        List<String> dns = new ArrayList<>();
+        for (int i = 0; i < stored.numNodes(); i++) {
+            DatanodeDescriptor node = stored.getDatanode(i);
+            if (node != null) {
+                dns.add(node.getDatanodeUuid());
+            }
+        }
+        Collections.sort(dns);
+        NumberReplicas counted = blocks.countNodes(stored);
+        System.out.println(
+            "STATE " + step + " block " + id + " replicas=" + counted.liveReplicas()
+                + " dns=" + String.join(",", dns));
+    }
+
+    private static void printNode(DatanodeManager nodes, String step, String uuid) {
+        DatanodeDescriptor node = nodes.getDatanode(uuid);
+        String alive = node == null ? "absent" : Boolean.toString(node.isAlive());
+        System.out.println("STATE " + step + " node " + uuid + " alive=" + alive);
     }
 
     private static DatanodeRegistration registration(String uuid, int xfer, StorageInfo nn) {

@@ -21,6 +21,15 @@ public final class SeedBlocks {
     private SeedBlocks() {}
 
     public static void seed(Path nameDir) throws Exception {
+        load(nameDir, edits());
+    }
+
+    /** One replication-1 file and one replication-2 file for the lifecycle checks. */
+    public static void seedLife(Path nameDir) throws Exception {
+        load(nameDir, lifeEdits());
+    }
+
+    private static void load(Path nameDir, byte[] body) throws Exception {
         FileSystem.enableSymlinks();
         Files.createDirectories(nameDir);
         HdfsConfiguration conf = new HdfsConfiguration(false);
@@ -30,7 +39,6 @@ public final class SeedBlocks {
         conf.setBoolean("dfs.namenode.edits.asynclogging", false);
         conf.set("hadoop.security.authentication", "simple");
         NameNode.format(conf);
-        byte[] body = edits();
         int end = txidEnd(body);
         Path current = nameDir.resolve("current");
         Files.write(current.resolve(String.format("edits_%020d-%020d", 1, end)), body);
@@ -62,6 +70,23 @@ public final class SeedBlocks {
         return Arrays.copyOf(buf.getData(), buf.getLength());
     }
 
+    private static byte[] lifeEdits() throws Exception {
+        DataOutputBuffer buf = new DataOutputBuffer();
+        buf.writeInt(-67);
+        buf.writeInt(0);
+        FSEditLogOp.OpInstanceCache cache = new FSEditLogOp.OpInstanceCache();
+        FSEditLogOp.Writer writer = new FSEditLogOp.Writer(buf);
+        long tx = 1;
+        writer.writeOp(marker(cache, true, tx++), -67);
+        writer.writeOp(mkdir(cache, tx++), -67);
+        writer.writeOp(add(cache, tx++, 16387, "/data/c", 1073741830L, 1001L, (short) 1), -67);
+        writer.writeOp(close(cache, tx++, "/data/c", 1073741830L, 10L, 1001L, (short) 1), -67);
+        writer.writeOp(add(cache, tx++, 16388, "/data/d", 1073741831L, 2000L, (short) 2), -67);
+        writer.writeOp(close(cache, tx++, "/data/d", 1073741831L, 8L, 2000L, (short) 2), -67);
+        writer.writeOp(marker(cache, false, tx), -67);
+        return Arrays.copyOf(buf.getData(), buf.getLength());
+    }
+
     private static FSEditLogOp marker(FSEditLogOp.OpInstanceCache cache, boolean start, long txid) {
         FSEditLogOp op = FSEditLogOp.LogSegmentOp.getInstance(
             cache,
@@ -83,10 +108,17 @@ public final class SeedBlocks {
     private static FSEditLogOp add(
             FSEditLogOp.OpInstanceCache cache, long txid, long inode, String path, long block, long stamp)
             throws Exception {
+        return add(cache, txid, inode, path, block, stamp, (short) 2);
+    }
+
+    private static FSEditLogOp add(
+            FSEditLogOp.OpInstanceCache cache, long txid, long inode, String path, long block, long stamp,
+            short replication)
+            throws Exception {
         FSEditLogOp.AddOp op = FSEditLogOp.AddOp.getInstance(cache).setInodeId(inode);
         op.setTransactionId(txid);
         op.setPath(path);
-        op.setReplication((short) 2);
+        op.setReplication(replication);
         op.setModificationTime(T0 + 1);
         op.setAccessTime(T0 + 1);
         op.setBlockSize(134217728);
@@ -103,10 +135,17 @@ public final class SeedBlocks {
     private static FSEditLogOp close(
             FSEditLogOp.OpInstanceCache cache, long txid, String path, long block, long bytes, long stamp)
             throws Exception {
+        return close(cache, txid, path, block, bytes, stamp, (short) 2);
+    }
+
+    private static FSEditLogOp close(
+            FSEditLogOp.OpInstanceCache cache, long txid, String path, long block, long bytes, long stamp,
+            short replication)
+            throws Exception {
         FSEditLogOp.CloseOp op = FSEditLogOp.CloseOp.getInstance(cache).setInodeId(0);
         op.setTransactionId(txid);
         op.setPath(path);
-        op.setReplication((short) 2);
+        op.setReplication(replication);
         op.setModificationTime(T0 + 2);
         op.setAccessTime(T0 + 2);
         op.setBlockSize(134217728);

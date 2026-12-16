@@ -35,7 +35,7 @@ for token in \
   "differential bytes 104857600" \
   "qjm tests 32" \
   "namespace fields 282" \
-  "datanode lines 57" \
+  "datanode lines 139" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
