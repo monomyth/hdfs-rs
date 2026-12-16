@@ -4,7 +4,8 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use clap::Parser;
 use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
@@ -12,7 +13,7 @@ use hdfs_config::{init_tracing, load_from_flags, report_warnings, ConfigFlags};
 #[derive(Parser)]
 #[command(
     name = "hdfs-namenode",
-    about = "hdfs-rs NameNode. --standby tails a journal and writes a checkpoint. Without --standby, --journal serves HA and becomes active on transitionToActive."
+    about = "hdfs-rs NameNode. --standby writes one checkpoint and exits. --standby --follow keeps tailing JournalNodes and never becomes active. Without --standby, --journal serves HA and becomes active on transitionToActive."
 )]
 struct Args {
     #[arg(long, value_name = "FILE")]
@@ -28,6 +29,10 @@ struct Args {
     /// Tail the journal quorum and write one fsimage. Does not become active.
     #[arg(long)]
     standby: bool,
+    /// With --standby, stay up and keep tailing. SIGTERM stops the process.
+    /// This does not serve HA and does not fence an active NameNode.
+    #[arg(long)]
+    follow: bool,
     /// Journal directory, repeated once per quorum member. The directory that
     /// contains `current/`, or `current` itself.
     #[arg(long = "journal", value_name = "DIR")]
@@ -50,13 +55,62 @@ struct Args {
 async fn main() -> ExitCode {
     init_tracing();
     let args = Args::parse();
-    match start(&args) {
+    let result = if args.follow {
+        follow_main(&args).await
+    } else {
+        start(&args)
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("hdfs-namenode: {err}");
             ExitCode::from(2)
         }
     }
+}
+
+async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    if !args.standby {
+        return Err("--follow is only the long-lived standby; pass --standby --follow".into());
+    }
+    let loaded = load_from_flags(&ConfigFlags {
+        config: args.config.clone(),
+        core_site: args.core_site.clone(),
+        hdfs_site: args.hdfs_site.clone(),
+        extra_xml: Vec::new(),
+        drop_in: !args.no_drop_in,
+        allow_xml: args.allow_xml,
+    })?;
+    report_warnings(&loaded.warnings);
+    let shared = loaded
+        .extra
+        .get("dfs.namenode.shared.edits.dir")
+        .cloned()
+        .unwrap_or_default();
+    if !shared.starts_with("qjournal://") {
+        return Err(
+            "a long-lived standby tails dfs.namenode.shared.edits.dir as qjournal://".into(),
+        );
+    }
+    let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
+    let config = hdfs_namenode::config_from_extra(&loaded.extra);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_task = Arc::clone(&stop);
+    let task = tokio::task::spawn_blocking(move || {
+        hdfs_namenode::follow_qjournal(&shared, &name_dir, &config, &stop_task)
+    });
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    tokio::pin!(task);
+    tokio::select! {
+        result = &mut task => {
+            return Ok(result??);
+        }
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+    stop.store(true, Ordering::SeqCst);
+    Ok(task.await??)
 }
 
 fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {

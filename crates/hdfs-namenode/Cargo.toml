@@ -15,7 +15,7 @@ hdfs-journalnode = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tracing = { workspace = true }
 
 [lints]

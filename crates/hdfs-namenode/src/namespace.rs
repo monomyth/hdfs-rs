@@ -234,6 +234,12 @@ impl Namespace {
         "standby namespace; it does not serve client RPC"
     }
 
+    /// Inodes in memory, including the root. Java's `getFilesTotal` starts at 1.
+    #[must_use]
+    pub fn inode_count(&self) -> u64 {
+        self.nodes.len() as u64
+    }
+
     pub(crate) fn fresh(namespace_id: i32) -> Self {
         let mut nodes = BTreeMap::new();
         nodes.insert(ROOT_INODE_ID, root_node());

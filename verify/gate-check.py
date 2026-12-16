@@ -58,6 +58,15 @@ HA_COVERAGE = {
     "volume-recover": 20,
     "volume-short": 20,
 }
+STANDBY_STEPS = 140
+STANDBY_COVERAGE = {
+    "checkpoint": 20,
+    "delete": 20,
+    "in-progress": 20,
+    "mkdir": 20,
+    "roll": 20,
+    "tail": 20,
+}
 LONG_STEPS = 420
 LONG_COVERAGE = {
     "delete": 20,
@@ -224,6 +233,19 @@ def check_ha(steps: int, coverage: dict[str, int]) -> int:
     return 0
 
 
+def check_standby(steps: int, coverage: dict[str, int]) -> int:
+    print(f"standby steps={steps}")
+    if steps < STANDBY_STEPS:
+        return fail(f"standby steps {steps} < {STANDBY_STEPS}")
+    for name in sorted(STANDBY_COVERAGE):
+        count = coverage.get(name, 0)
+        print(f"standby coverage {name}={count}")
+        floor = STANDBY_COVERAGE[name]
+        if count < floor:
+            return fail(f"standby coverage {name} {count} < {floor}")
+    return 0
+
+
 def check_long(steps: int, coverage: dict[str, int]) -> int:
     print(f"long steps={steps}")
     if steps < LONG_STEPS:
@@ -363,6 +385,7 @@ def main() -> int:
             "client",
             "ha",
             "long",
+            "standby",
             "classify",
         ),
     )
@@ -434,6 +457,12 @@ def main() -> int:
             name, _, raw = item.partition("=")
             coverage[name] = int(raw or "0")
         return check_long(args.steps if args.steps is not None else 0, coverage)
+    if gate == "standby":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        return check_standby(args.steps if args.steps is not None else 0, coverage)
     if gate == "client":
         coverage: dict[str, int] = {}
         for item in args.coverage:

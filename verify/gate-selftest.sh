@@ -89,6 +89,13 @@ for token in \
   "long coverage tail 20" \
   "long coverage to-active 20" \
   "long coverage to-standby 20" \
+  "standby steps 140" \
+  "standby coverage checkpoint 20" \
+  "standby coverage delete 20" \
+  "standby coverage in-progress 20" \
+  "standby coverage mkdir 20" \
+  "standby coverage roll 20" \
+  "standby coverage tail 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -162,5 +169,7 @@ expect_fail ha ha --steps 0
 expect_fail ha-coverage ha --steps 860
 expect_fail long long --steps 0
 expect_fail long-coverage long --steps 420
+expect_fail standby standby --steps 0
+expect_fail standby-coverage standby --steps 140
 
 exit "$fail"
