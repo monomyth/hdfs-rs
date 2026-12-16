@@ -76,6 +76,19 @@ for token in \
   "ha coverage lease-observer 20" \
   "ha coverage volume-short 20" \
   "ha coverage volume-recover 20" \
+  "long steps 420" \
+  "long coverage delete 20" \
+  "long coverage failover 20" \
+  "long coverage mkdir 20" \
+  "long coverage quota-mkdir 20" \
+  "long coverage quota-set 20" \
+  "long coverage replay 20" \
+  "long coverage repl-safemode 20" \
+  "long coverage services-down 20" \
+  "long coverage services-up 20" \
+  "long coverage tail 20" \
+  "long coverage to-active 20" \
+  "long coverage to-standby 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -147,5 +160,7 @@ expect_fail client-steps client --lines 20 --steps 0
 expect_fail client-coverage client --lines 20 --steps 1027
 expect_fail ha ha --steps 0
 expect_fail ha-coverage ha --steps 860
+expect_fail long long --steps 0
+expect_fail long-coverage long --steps 420
 
 exit "$fail"

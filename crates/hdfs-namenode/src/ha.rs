@@ -66,6 +66,8 @@ struct Service<C: FailoverController> {
     volumes: Vec<Volume>,
     /// Open-file leases renewed on the transition into active.
     leases: LeaseManager,
+    /// `dfs.permissions.superusergroup` from the process config.
+    supergroup: String,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -79,6 +81,7 @@ pub(crate) struct Volume {
 
 const DU_RESERVED_DEFAULT: u64 = 104_857_600;
 
+#[allow(clippy::too_many_arguments)]
 fn new_service<C: FailoverController>(
     journals: Vec<std::path::PathBuf>,
     journal_id: String,
@@ -87,6 +90,7 @@ fn new_service<C: FailoverController>(
     controller: C,
     qjournal: Option<String>,
     reserved: u64,
+    supergroup: &str,
 ) -> Service<C> {
     let volumes = if reserved == u64::MAX && journals.is_empty() {
         vec![Volume {
@@ -121,6 +125,7 @@ fn new_service<C: FailoverController>(
         refuse_active_in_safemode: false,
         volumes,
         leases: LeaseManager::new(),
+        supergroup: supergroup.to_string(),
     }
 }
 
@@ -234,8 +239,12 @@ fn connection_user(frame: &[u8]) -> Option<String> {
     context.user_info.and_then(|info| info.effective_user)
 }
 
-fn require_superuser(caller: Option<&str>, operation: &str) -> Result<(), HdfsError> {
-    if superuser_code(caller, SUPERGROUP) == "ok" {
+fn require_superuser(
+    caller: Option<&str>,
+    supergroup: &str,
+    operation: &str,
+) -> Result<(), HdfsError> {
+    if superuser_code(caller, supergroup) == "ok" {
         return Ok(());
     }
     let user = match caller {
@@ -251,6 +260,7 @@ fn require_superuser(caller: Option<&str>, operation: &str) -> Result<(), HdfsEr
 }
 
 /// Listen for Hadoop HA RPCs. `stop` ends the accept loop.
+/// The supergroup is the default `dfs.permissions.superusergroup`.
 pub fn serve_ha<C: FailoverController + Clone + 'static>(
     listener: TcpListener,
     journals: Vec<std::path::PathBuf>,
@@ -259,6 +269,30 @@ pub fn serve_ha<C: FailoverController + Clone + 'static>(
     last_applied: u64,
     controller: C,
     stop: &AtomicBool,
+) -> Result<(), HdfsError> {
+    serve_ha_with_supergroup(
+        listener,
+        journals,
+        journal_id,
+        format,
+        last_applied,
+        controller,
+        stop,
+        SUPERGROUP,
+    )
+}
+
+/// [`serve_ha`] using `dfs.permissions.superusergroup` from the process config.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_ha_with_supergroup<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    journals: Vec<std::path::PathBuf>,
+    journal_id: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    stop: &AtomicBool,
+    supergroup: &str,
 ) -> Result<(), HdfsError> {
     serve_loop(
         listener,
@@ -270,6 +304,7 @@ pub fn serve_ha<C: FailoverController + Clone + 'static>(
             controller,
             None,
             DU_RESERVED_DEFAULT,
+            supergroup,
         ),
         stop,
     )
@@ -296,6 +331,7 @@ pub fn serve_ha_without_resources<C: FailoverController + Clone + 'static>(
             controller,
             None,
             u64::MAX,
+            SUPERGROUP,
         ),
         stop,
     )
@@ -310,6 +346,27 @@ pub fn serve_ha_qjournal<C: FailoverController + Clone + 'static>(
     controller: C,
     stop: &AtomicBool,
 ) -> Result<(), HdfsError> {
+    serve_ha_qjournal_with_supergroup(
+        listener,
+        uri,
+        format,
+        last_applied,
+        controller,
+        stop,
+        SUPERGROUP,
+    )
+}
+
+/// [`serve_ha_qjournal`] using `dfs.permissions.superusergroup` from config.
+pub fn serve_ha_qjournal_with_supergroup<C: FailoverController + Clone + 'static>(
+    listener: TcpListener,
+    uri: String,
+    format: JournalFormat,
+    last_applied: u64,
+    controller: C,
+    stop: &AtomicBool,
+    supergroup: &str,
+) -> Result<(), HdfsError> {
     serve_loop(
         listener,
         new_service(
@@ -320,6 +377,7 @@ pub fn serve_ha_qjournal<C: FailoverController + Clone + 'static>(
             controller,
             Some(uri),
             DU_RESERVED_DEFAULT,
+            supergroup,
         ),
         stop,
     )
@@ -403,7 +461,11 @@ fn handle_frame<C: FailoverController + Clone>(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body =
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
-    if let Err(err) = require_superuser(caller.as_deref(), &request.method_name) {
+    let supergroup = {
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        guard.supergroup.clone()
+    };
+    if let Err(err) = require_superuser(caller.as_deref(), &supergroup, &request.method_name) {
         let (class, message) = match err {
             HdfsError::Remote { class, message } => (Some(class), message),
             other => (None, other.to_string()),
@@ -948,11 +1010,44 @@ mod tests {
         assert!(is_superuser(&owner, &[], &owner, "supergroup"));
         assert!(is_superuser("alice", &["supergroup"], &owner, "supergroup"));
         assert!(!is_superuser("alice", &["users"], &owner, "supergroup"));
-        let err = require_superuser(Some("alice"), "monitorHealth").unwrap_err();
+        let err = require_superuser(Some("alice"), SUPERGROUP, "monitorHealth").unwrap_err();
         assert!(err.to_string().contains("AccessControlException"), "{err}");
         assert!(err.to_string().contains("operation monitorHealth"), "{err}");
-        require_superuser(None, "monitorHealth").unwrap();
-        require_superuser(Some(owner.as_str()), "monitorHealth").unwrap();
+        require_superuser(None, SUPERGROUP, "monitorHealth").unwrap();
+        require_superuser(Some(owner.as_str()), SUPERGROUP, "monitorHealth").unwrap();
+    }
+
+    /// The running service stores `dfs.permissions.superusergroup` from
+    /// config. The default string is not what the check uses.
+    #[test]
+    fn the_service_reads_the_configured_supergroup() {
+        let (member, group) = supergroup_member();
+        let service = new_service(
+            Vec::new(),
+            "ns1".into(),
+            JournalFormat::hadoop_3_5(0, "CID-group"),
+            0,
+            FailoverLease::held(),
+            None,
+            DU_RESERVED_DEFAULT,
+            &group,
+        );
+        assert_eq!(service.supergroup, group);
+        require_superuser(Some(&member), &service.supergroup, "monitorHealth").unwrap();
+        let denied =
+            require_superuser(Some("alice"), &service.supergroup, "monitorHealth").unwrap_err();
+        assert!(
+            denied.to_string().contains("AccessControlException"),
+            "{denied}"
+        );
+        if group != SUPERGROUP {
+            let defaulted =
+                require_superuser(Some(&member), SUPERGROUP, "monitorHealth").unwrap_err();
+            assert!(
+                defaulted.to_string().contains("AccessControlException"),
+                "{defaulted}"
+            );
+        }
     }
 
     #[test]
@@ -974,6 +1069,7 @@ mod tests {
             FailoverLease::held(),
             None,
             DU_RESERVED_DEFAULT,
+            SUPERGROUP,
         ));
         {
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());

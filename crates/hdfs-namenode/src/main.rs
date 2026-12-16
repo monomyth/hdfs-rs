@@ -124,13 +124,14 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(addr)?;
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);
-        hdfs_namenode::serve_ha_qjournal(
+        hdfs_namenode::serve_ha_qjournal_with_supergroup(
             listener,
             shared.to_string(),
             format,
             last_applied,
             hdfs_namenode::FailoverLease::held(),
             &stop,
+            configured_supergroup(&loaded.extra),
         )?;
         return Ok(());
     }
@@ -153,7 +154,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let listener = TcpListener::bind(addr)?;
         tracing::info!(%addr, %journal_id, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);
-        hdfs_namenode::serve_ha(
+        hdfs_namenode::serve_ha_with_supergroup(
             listener,
             args.journal.clone(),
             journal_id,
@@ -161,6 +162,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             last_applied,
             hdfs_namenode::FailoverLease::held(),
             &stop,
+            configured_supergroup(&loaded.extra),
         )?;
         return Ok(());
     }
@@ -231,6 +233,14 @@ fn health_listen(unhealthy: bool) -> Result<(), Box<dyn std::error::Error>> {
         hdfs_namenode::serve_ha(listener, Vec::new(), "ns1".into(), format, 0, lease, &stop)?;
     }
     Ok(())
+}
+
+fn configured_supergroup(extra: &std::collections::BTreeMap<String, String>) -> &str {
+    extra
+        .get("dfs.permissions.superusergroup")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("supergroup")
 }
 
 fn journal_id_of(path: &Path) -> String {
