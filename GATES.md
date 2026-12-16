@@ -42,6 +42,7 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | ha | ha steps 860, ha coverage to-active 20, ha coverage to-standby 20, ha coverage to-observer 20, ha coverage fence 20, ha coverage tail 20, ha coverage checkpoint 20, ha coverage jmx 20, ha coverage health 20, ha coverage monitorHealth 20, ha coverage getServiceStatus 20, ha coverage safemode 20, ha coverage safemode-active 20, ha coverage mkdir 20, ha coverage observer-write 20, ha coverage lease-open 20, ha coverage lease-failover 20, ha coverage lease-observer 20, ha coverage lease-clock 20, ha coverage volume-short 20, ha coverage volume-recover 20, ha coverage superuser-owner 20, ha coverage superuser-member 20, ha coverage superuser-plain 20, ha coverage superuser-missing 20 |
 | long | long steps 420, long coverage delete 20, long coverage failover 20, long coverage mkdir 20, long coverage quota-mkdir 20, long coverage quota-set 20, long coverage replay 20, long coverage repl-safemode 20, long coverage services-down 20, long coverage services-up 20, long coverage tail 20, long coverage to-active 20, long coverage to-standby 20 |
 | standby | standby steps 140, standby coverage checkpoint 20, standby coverage delete 20, standby coverage in-progress 20, standby coverage mkdir 20, standby coverage roll 20, standby coverage tail 20 |
+| duration | duration cases 37 |
 
 ## Selftest
 

@@ -96,6 +96,7 @@ for token in \
   "standby coverage mkdir 20" \
   "standby coverage roll 20" \
   "standby coverage tail 20" \
+  "duration cases 37" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -171,5 +172,6 @@ expect_fail long long --steps 0
 expect_fail long-coverage long --steps 420
 expect_fail standby standby --steps 0
 expect_fail standby-coverage standby --steps 140
+expect_fail duration duration --tests 0
 
 exit "$fail"

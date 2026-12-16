@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use hdfs_proto::HdfsError;
 
+use crate::duration::{self, TimeUnit};
 use crate::qtail::{self, JournalRead, QuorumUri, TcpQuorum};
 use crate::standby::{purge_images, MemoryStandby};
 
@@ -44,6 +45,12 @@ pub struct FollowConfig {
     pub checkpoint_period: Duration,
     pub checkpoint_check: Duration,
     pub checkpoint_txns: u64,
+    /// `dfs.qjournal.select-input-streams.timeout.ms`. Bounds one tail quorum.
+    pub select_timeout: Duration,
+    /// `dfs.qjournal.http.open.timeout.ms`.
+    pub http_open: Duration,
+    /// `dfs.qjournal.http.read.timeout.ms`.
+    pub http_read: Duration,
     /// `dfs.namenode.retention.purge`. False deletes nothing.
     pub purge: bool,
     pub retain: u32,
@@ -59,6 +66,9 @@ impl Default for FollowConfig {
             checkpoint_period: Duration::from_secs(CHECKPOINT_PERIOD_DEFAULT),
             checkpoint_check: Duration::from_secs(CHECKPOINT_CHECK_DEFAULT),
             checkpoint_txns: CHECKPOINT_TXNS_DEFAULT,
+            select_timeout: Duration::from_millis(20_000),
+            http_open: Duration::from_millis(60_000),
+            http_read: Duration::from_millis(60_000),
             purge: false,
             retain: RETAIN_DEFAULT,
             http: "0.0.0.0:0".into(),
@@ -92,43 +102,105 @@ pub fn need_checkpoint(uncheckpointed: u64, secs_since: u64, txns: u64, period_s
     uncheckpointed >= txns || secs_since >= period_secs
 }
 
-pub fn config_from_extra(extra: &std::collections::BTreeMap<String, String>) -> FollowConfig {
-    let period = extra_secs(extra, "dfs.ha.tail-edits.period", TAIL_PERIOD_DEFAULT);
-    let mut max_sleep = extra_secs(
+pub fn config_from_extra(
+    extra: &std::collections::BTreeMap<String, String>,
+) -> Result<FollowConfig, HdfsError> {
+    let period_ms = duration::read_time(
+        extra,
+        "dfs.ha.tail-edits.period",
+        i64::try_from(TAIL_PERIOD_DEFAULT).unwrap_or(i64::MAX),
+        TimeUnit::Seconds,
+        TimeUnit::Millis,
+    )?;
+    let mut max_ms = duration::read_time(
         extra,
         "dfs.ha.tail-edits.period.backoff-max",
-        TAIL_BACKOFF_MAX_DEFAULT,
-    );
-    if max_sleep > 0 && max_sleep < period {
+        i64::try_from(TAIL_BACKOFF_MAX_DEFAULT).unwrap_or(0),
+        TimeUnit::Seconds,
+        TimeUnit::Millis,
+    )?;
+    if max_ms > 0 && max_ms < period_ms {
         tracing::warn!(
-            max_sleep,
-            period,
+            max_ms,
+            period_ms,
             "dfs.ha.tail-edits.period.backoff-max is below the tail period; backoff is off"
         );
-        max_sleep = 0;
+        max_ms = 0;
     }
-    let checkpoint_period = extra_secs(
+    let checkpoint_secs = duration::read_time(
         extra,
         "dfs.namenode.checkpoint.period",
-        CHECKPOINT_PERIOD_DEFAULT,
-    );
-    let check = extra_secs(
+        i64::try_from(CHECKPOINT_PERIOD_DEFAULT).unwrap_or(i64::MAX),
+        TimeUnit::Seconds,
+        TimeUnit::Seconds,
+    )?;
+    let check_secs = duration::read_time(
         extra,
         "dfs.namenode.checkpoint.check.period",
-        CHECKPOINT_CHECK_DEFAULT,
-    );
-    let checkpoint_check = check.min(checkpoint_period);
-    FollowConfig {
-        period: Duration::from_secs(period),
-        max_sleep: Duration::from_secs(max_sleep),
+        i64::try_from(CHECKPOINT_CHECK_DEFAULT).unwrap_or(i64::MAX),
+        TimeUnit::Seconds,
+        TimeUnit::Seconds,
+    )?;
+    let checkpoint_check = check_secs.min(checkpoint_secs);
+    // Parsed so a suffixed value is not ignored. The tail quorum uses the
+    // select-input-streams timeout, which is what Java waits on
+    // (`QuorumJournalManager.java` 169-171, 550-551). Roll RPCs are not sent.
+    let _roll_edit = duration::read_time(
+        extra,
+        "dfs.ha.tail-edits.rolledits.timeout",
+        60,
+        TimeUnit::Seconds,
+        TimeUnit::Millis,
+    )?;
+    let _roll_rpc = duration::read_time(
+        extra,
+        "dfs.ha.log-roll.rpc.timeout",
+        20_000,
+        TimeUnit::Millis,
+        TimeUnit::Millis,
+    )?;
+    let _operations = duration::read_time(
+        extra,
+        "dfs.qjm.operations.timeout",
+        60_000,
+        TimeUnit::Millis,
+        TimeUnit::Millis,
+    )?;
+    let select_ms = duration::read_time(
+        extra,
+        "dfs.qjournal.select-input-streams.timeout.ms",
+        20_000,
+        TimeUnit::Millis,
+        TimeUnit::Millis,
+    )?;
+    let http_open = duration::read_time(
+        extra,
+        "dfs.qjournal.http.open.timeout.ms",
+        60_000,
+        TimeUnit::Millis,
+        TimeUnit::Millis,
+    )?;
+    let http_read = duration::read_time(
+        extra,
+        "dfs.qjournal.http.read.timeout.ms",
+        60_000,
+        TimeUnit::Millis,
+        TimeUnit::Millis,
+    )?;
+    Ok(FollowConfig {
+        period: duration::as_duration(period_ms),
+        max_sleep: duration::as_duration(max_ms),
         in_progress: extra_bool(extra, "dfs.ha.tail-edits.in-progress"),
-        checkpoint_period: Duration::from_secs(checkpoint_period),
-        checkpoint_check: Duration::from_secs(checkpoint_check),
+        checkpoint_period: duration::as_duration(checkpoint_secs.saturating_mul(1000)),
+        checkpoint_check: duration::as_duration(checkpoint_check.saturating_mul(1000)),
         checkpoint_txns: extra_u64(
             extra,
             "dfs.namenode.checkpoint.txns",
             CHECKPOINT_TXNS_DEFAULT,
         ),
+        select_timeout: duration::as_duration(select_ms),
+        http_open: duration::as_duration(http_open),
+        http_read: duration::as_duration(http_read),
         purge: extra_bool(extra, "dfs.namenode.retention.purge"),
         retain: extra_u32(
             extra,
@@ -140,18 +212,14 @@ pub fn config_from_extra(extra: &std::collections::BTreeMap<String, String>) -> 
             .filter(|value| !value.is_empty())
             .cloned()
             .unwrap_or_else(|| "0.0.0.0:0".into()),
-    }
+    })
 }
 
-fn extra_secs(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u64) -> u64 {
+fn extra_u64(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u64) -> u64 {
     extra
         .get(key)
         .and_then(|value| value.parse().ok())
         .unwrap_or(default)
-}
-
-fn extra_u64(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u64) -> u64 {
-    extra_secs(extra, key, default)
 }
 
 fn extra_u32(extra: &std::collections::BTreeMap<String, String>, key: &str, default: u32) -> u32 {
@@ -208,7 +276,12 @@ pub fn follow_qjournal(
     stop: &AtomicBool,
 ) -> Result<(), HdfsError> {
     let uri = qtail::parse_quorum(shared_edits)?;
-    let mut io = TcpQuorum::new(&uri);
+    let mut io = TcpQuorum::with_limits(
+        &uri,
+        config.select_timeout,
+        config.http_open,
+        config.http_read,
+    );
     follow_with(&uri, name_dir, config, stop, &mut io)
 }
 
@@ -458,9 +531,18 @@ mod tests {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("dfs.ha.tail-edits.period".into(), "60".into());
         extra.insert("dfs.ha.tail-edits.period.backoff-max".into(), "1".into());
-        let config = config_from_extra(&extra);
+        let config = config_from_extra(&extra).unwrap();
         assert_eq!(config.period, Duration::from_secs(60));
         assert_eq!(config.max_sleep, Duration::from_secs(0));
+        extra.insert("dfs.ha.tail-edits.period".into(), "5s".into());
+        let live = config_from_extra(&extra).unwrap();
+        assert_eq!(live.period, Duration::from_secs(5));
+        extra.insert(
+            "dfs.qjournal.select-input-streams.timeout.ms".into(),
+            "5s".into(),
+        );
+        let timed = config_from_extra(&extra).unwrap();
+        assert_eq!(timed.select_timeout, Duration::from_secs(5));
         assert!(!config.purge);
         assert_eq!(config.retain, 2);
     }

@@ -72,6 +72,28 @@ pub(crate) struct SegmentBytes {
 pub(crate) trait JournalRead {
     fn rpc(&mut self, index: usize, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError>;
     fn http(&mut self, index: usize, port: u16, path: &str) -> Result<Vec<u8>, HdfsError>;
+
+    /// How long one `selectInputStreams` quorum may wait
+    /// (`QuorumJournalManager.java` 169-171, `AsyncLoggerSet.java` 124-140).
+    fn select_timeout(&self) -> Duration {
+        SELECT_TIMEOUT
+    }
+
+    /// Ask every logger. The default calls them in order. `TcpQuorum` returns
+    /// once a majority has answered, so one unreachable journal does not add
+    /// its own timeout on top of the others.
+    fn rpc_quorum(
+        &mut self,
+        n: usize,
+        method: &str,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Vec<(usize, Result<Vec<u8>, HdfsError>)> {
+        let _ = timeout;
+        (0..n)
+            .map(|index| (index, self.rpc(index, method, request)))
+            .collect()
+    }
 }
 
 pub(crate) fn parse_quorum(uri: &str) -> Result<QuorumUri, HdfsError> {
@@ -158,8 +180,13 @@ fn select_rpc<R: JournalRead>(uri: &QuorumUri, since: u64, io: &mut R) -> Result
     }
     .encode_to_vec();
     let mut responses = Vec::new();
-    for index in 0..uri.loggers.len() {
-        match read_rpc(io, index, "getJournaledEdits", &request) {
+    for (index, result) in io.rpc_quorum(
+        uri.loggers.len(),
+        "getJournaledEdits",
+        &request,
+        io.select_timeout(),
+    ) {
+        match result {
             Ok(bytes) => {
                 let response = GetJournaledEditsResponseProto::decode(bytes.as_slice())
                     .map_err(|err| HdfsError::Protocol(format!("getJournaledEdits: {err}")))?;
@@ -225,8 +252,13 @@ fn select_streaming<R: JournalRead>(
     }
     .encode_to_vec();
     let mut manifests = Vec::new();
-    for index in 0..uri.loggers.len() {
-        match read_rpc(io, index, "getEditLogManifest", &request) {
+    for (index, result) in io.rpc_quorum(
+        uri.loggers.len(),
+        "getEditLogManifest",
+        &request,
+        io.select_timeout(),
+    ) {
+        match result {
             Ok(bytes) => {
                 let response = GetEditLogManifestResponseProto::decode(bytes.as_slice())
                     .map_err(|err| HdfsError::Protocol(format!("getEditLogManifest: {err}")))?;
@@ -405,20 +437,6 @@ fn jid(journal_id: &str) -> JournalIdProto {
     }
 }
 
-fn read_rpc<R: JournalRead>(
-    io: &mut R,
-    index: usize,
-    method: &str,
-    request: &[u8],
-) -> Result<Vec<u8>, HdfsError> {
-    if !READ_RPC.contains(&method) {
-        return Err(HdfsError::Protocol(format!(
-            "standby refuses {method}; it is not a read of the edit log"
-        )));
-    }
-    io.rpc(index, method, request)
-}
-
 fn url_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
@@ -435,12 +453,32 @@ fn url_encode(value: &str) -> String {
 /// Dials each JournalNode. Only the two read methods are sent.
 pub(crate) struct TcpQuorum {
     loggers: Vec<Logger>,
+    select_timeout: Duration,
+    http_open: Duration,
+    http_read: Duration,
 }
 
 impl TcpQuorum {
     pub(crate) fn new(uri: &QuorumUri) -> Self {
+        Self::with_limits(
+            uri,
+            SELECT_TIMEOUT,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        )
+    }
+
+    pub(crate) fn with_limits(
+        uri: &QuorumUri,
+        select_timeout: Duration,
+        http_open: Duration,
+        http_read: Duration,
+    ) -> Self {
         Self {
             loggers: uri.loggers.clone(),
+            select_timeout,
+            http_open,
+            http_read,
         }
     }
 }
@@ -457,7 +495,7 @@ impl JournalRead for TcpQuorum {
             .get(index)
             .ok_or_else(|| HdfsError::Protocol(format!("journal {index} is not in the quorum")))?;
         let addr = format!("{}:{}", logger.host, logger.rpc_port);
-        let stream = connect_timeout(&addr)?;
+        let stream = connect_timeout(&addr, self.select_timeout)?;
         let mut id = [0x71u8; 16];
         id[..4].copy_from_slice(&std::process::id().to_le_bytes());
         let mut rpc = RpcClient::handshake(stream, "hdfs", id, PROTOCOL, PROTOCOL_VERSION)?;
@@ -470,7 +508,9 @@ impl JournalRead for TcpQuorum {
             .get(index)
             .ok_or_else(|| HdfsError::Protocol(format!("journal {index} is not in the quorum")))?;
         let authority = format!("{}:{port}", logger.host);
-        let mut stream = connect_timeout(&authority)?;
+        let mut stream = connect_timeout(&authority, self.http_open)?;
+        let _ = stream.set_read_timeout(Some(self.http_read));
+        let _ = stream.set_write_timeout(Some(self.http_open));
         let request =
             format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
         stream
@@ -493,9 +533,105 @@ impl JournalRead for TcpQuorum {
         }
         Ok(raw[split + 4..].to_vec())
     }
+
+    fn select_timeout(&self) -> Duration {
+        self.select_timeout
+    }
+
+    fn rpc_quorum(
+        &mut self,
+        n: usize,
+        method: &str,
+        request: &[u8],
+        timeout: Duration,
+    ) -> Vec<(usize, Result<Vec<u8>, HdfsError>)> {
+        if !READ_RPC.contains(&method) {
+            return (0..n)
+                .map(|index| {
+                    (
+                        index,
+                        Err(HdfsError::Protocol(format!(
+                            "standby refuses {method}; it is not a read of the edit log"
+                        ))),
+                    )
+                })
+                .collect();
+        }
+        let loggers = self.loggers.clone();
+        let request = request.to_vec();
+        let method = method.to_string();
+        collect_until_majority(n, majority(n), timeout, move |index| {
+            let Some(logger) = loggers.get(index) else {
+                return Err(HdfsError::Protocol(format!(
+                    "journal {index} is not in the quorum"
+                )));
+            };
+            rpc_one(logger, &method, &request, timeout)
+        })
+    }
 }
 
-fn connect_timeout(addr: &str) -> Result<TcpStream, HdfsError> {
+fn rpc_one(
+    logger: &Logger,
+    method: &str,
+    request: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, HdfsError> {
+    let addr = format!("{}:{}", logger.host, logger.rpc_port);
+    let stream = connect_timeout(&addr, timeout)?;
+    let mut id = [0x71u8; 16];
+    id[..4].copy_from_slice(&std::process::id().to_le_bytes());
+    let mut rpc = RpcClient::handshake(stream, "hdfs", id, PROTOCOL, PROTOCOL_VERSION)?;
+    rpc.call(method, request)
+}
+
+/// `AsyncLoggerSet.waitForWriteQuorum` (`AsyncLoggerSet.java` 124-140): return
+/// when a majority has succeeded, a majority has failed, or the timeout hits.
+pub(crate) fn collect_until_majority<T: Send + 'static>(
+    n: usize,
+    majority: usize,
+    timeout: Duration,
+    one: impl Fn(usize) -> Result<T, HdfsError> + Send + Sync + 'static,
+) -> Vec<(usize, Result<T, HdfsError>)> {
+    if n == 0 || majority == 0 {
+        return Vec::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let one = std::sync::Arc::new(one);
+    for index in 0..n {
+        let tx = tx.clone();
+        let one = std::sync::Arc::clone(&one);
+        std::thread::spawn(move || {
+            let _ = tx.send((index, one(index)));
+        });
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    while out.len() < n && ok < majority && failed < majority {
+        let rest = deadline.saturating_duration_since(std::time::Instant::now());
+        if rest.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rest) {
+            Ok((index, result)) => {
+                if result.is_ok() {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+                out.push((index, result));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    out
+}
+
+fn connect_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, HdfsError> {
     let mut addrs: Vec<_> = addr
         .to_socket_addrs()
         .map_err(|err| HdfsError::Protocol(format!("cannot resolve {addr}: {err}")))?
@@ -503,10 +639,10 @@ fn connect_timeout(addr: &str) -> Result<TcpStream, HdfsError> {
     addrs.sort_by_key(|item| !item.is_ipv4());
     let mut last = String::from("no address");
     for item in &addrs {
-        match TcpStream::connect_timeout(item, SELECT_TIMEOUT) {
+        match TcpStream::connect_timeout(item, timeout) {
             Ok(stream) => {
-                let _ = stream.set_read_timeout(Some(SELECT_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(SELECT_TIMEOUT));
+                let _ = stream.set_read_timeout(Some(timeout));
+                let _ = stream.set_write_timeout(Some(timeout));
                 return Ok(stream);
             }
             Err(err) => last = err.to_string(),
@@ -661,5 +797,32 @@ mod tests {
             .iter()
             .any(|method| method == "getEditLogManifest"));
         assert_eq!(tail.limit, 1);
+    }
+
+    /// One logger sleeps past the timeout. A majority of the others answer
+    /// immediately. `waitForWriteQuorum` returns on that majority
+    /// (`AsyncLoggerSet.java` 128-131), so the pass stays inside the timeout.
+    #[test]
+    fn an_unreachable_journal_does_not_stall_past_the_quorum_timeout() {
+        let timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let answers = collect_until_majority(3, 2, timeout, |index| {
+            if index == 0 {
+                std::thread::sleep(Duration::from_secs(1));
+                return Err(HdfsError::Protocol("journal down".into()));
+            }
+            Ok(index)
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "quorum waited {elapsed:?}, longer than a majority of live journals"
+        );
+        assert!(
+            elapsed < timeout,
+            "quorum waited {elapsed:?} past {timeout:?}"
+        );
+        let ok = answers.iter().filter(|(_, result)| result.is_ok()).count();
+        assert!(ok >= 2, "{answers:?}");
     }
 }

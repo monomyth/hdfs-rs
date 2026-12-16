@@ -93,7 +93,7 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
-    let config = hdfs_namenode::config_from_extra(&loaded.extra);
+    let config = hdfs_namenode::config_from_extra(&loaded.extra)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_task = Arc::clone(&stop);
     let task = tokio::task::spawn_blocking(move || {
