@@ -28,8 +28,8 @@ DIFF_CHECKS = 7
 DIFF_BYTES = 100 * 1024 * 1024
 QJM_TESTS = 32
 NAMESPACE_FIELDS = 282
-DATANODE_LINES = 149
-RANDOM_STEPS = 60
+DATANODE_LINES = 156
+RANDOM_STEPS = 4260
 # Rust and Java image counts are not the same number. This is the only
 # accepted explanation. A difference without this line fails the gate.
 STOP_DIFF_REASON = (

@@ -16,7 +16,7 @@ STATE one-replica block 1073741826 replicas=1 dns=dn-a
 STATE one-replica node dn-a alive=true
 STATE one-replica node dn-b alive=true
 STATE one-replica node dn-c alive=true
-STATE one-replica cmd dn-a 1 1073741825 dn-b
+STATE one-replica cmd dn-a 1 1073741825 dn-c
 STATE one-replica cmd dn-a 1 1073741826 dn-c
 STATE replicated safemode=false under=0 excess=0
 STATE replicated block 1073741825 replicas=2 dns=dn-a,dn-b
@@ -89,7 +89,7 @@ STATE life-invalidate block 1073741831 replicas=1 dns=dn-a
 STATE life-invalidate node dn-a alive=true
 STATE life-invalidate node dn-b alive=true
 STATE life-invalidate node dn-c alive=true
-STATE life-invalidate cmd dn-a 1 1073741831 dn-b
+STATE life-invalidate cmd dn-a 1 1073741831 dn-c
 STATE life-invalidate cmd dn-a 2 1073741990 
 STATE life-pending cmd dn-a none
 STATE life-retry cmd dn-a 1 1073741831 dn-c
@@ -146,4 +146,11 @@ STATE gap-received block 1073741841 replicas=2 dns=dn-a,dn-b
 STATE gap-received node dn-a alive=true
 STATE gap-received node dn-b alive=true
 STATE gap-received node dn-c alive=true
-STATE gap-received cmd dn-a 1 1073741841 dn-c
+STATE gap-received cmd SOURCE 1 1073741841 TARGET
+STATE gap-omit safemode=true under=1 excess=0
+STATE gap-omit block 1073741842 replicas=1 dns=dn-a
+STATE gap-omit block 1073741843 replicas=0 dns=
+STATE gap-omit node dn-a alive=true
+STATE same-dn second=0
+STATE no-source pending=0
+STATE received-cleared pending=0

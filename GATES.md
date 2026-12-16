@@ -37,7 +37,7 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | differential | differential checks 7, differential bytes 104857600, and the staged `.epoch` file is absent |
 | qjm | qjm tests 32. Off: exit 1 and only `testCrashBetweenSyncLogAndPersistPaxosData` fails. Armed: exit 0 and 32 pass |
 | namespace | namespace fields 282 |
-| datanode | datanode lines 149, random steps 60 |
+| datanode | datanode lines 156, random steps 4260 |
 
 ## Selftest
 

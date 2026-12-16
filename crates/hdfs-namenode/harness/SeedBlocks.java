@@ -40,6 +40,13 @@ public final class SeedBlocks {
         load(nameDir, manyEdits());
     }
 
+    /** Closed files whose replication is the value stored on each file. */
+    public static void seedListed(
+            Path nameDir, String[] paths, long[] blocks, long[] bytes, long[] stamps, short[] replication)
+            throws Exception {
+        load(nameDir, listedEdits(paths, blocks, bytes, stamps, replication));
+    }
+
     private static void load(Path nameDir, byte[] body) throws Exception {
         FileSystem.enableSymlinks();
         Files.createDirectories(nameDir);
@@ -110,6 +117,27 @@ public final class SeedBlocks {
         writer.writeOp(mkdir(cache, tx++), -67);
         writer.writeOp(add(cache, tx++, 16387, "/data/only", block, stamp, replication), -67);
         writer.writeOp(close(cache, tx++, "/data/only", block, bytes, stamp, replication), -67);
+        writer.writeOp(marker(cache, false, tx), -67);
+        return Arrays.copyOf(buf.getData(), buf.getLength());
+    }
+
+    private static byte[] listedEdits(
+            String[] paths, long[] blocks, long[] bytes, long[] stamps, short[] replication)
+            throws Exception {
+        DataOutputBuffer buf = new DataOutputBuffer();
+        buf.writeInt(-67);
+        buf.writeInt(0);
+        FSEditLogOp.OpInstanceCache cache = new FSEditLogOp.OpInstanceCache();
+        FSEditLogOp.Writer writer = new FSEditLogOp.Writer(buf);
+        long tx = 1;
+        writer.writeOp(marker(cache, true, tx++), -67);
+        writer.writeOp(mkdir(cache, tx++), -67);
+        for (int i = 0; i < paths.length; i++) {
+            writer.writeOp(
+                add(cache, tx++, 16387L + i, paths[i], blocks[i], stamps[i], replication[i]), -67);
+            writer.writeOp(
+                close(cache, tx++, paths[i], blocks[i], bytes[i], stamps[i], replication[i]), -67);
+        }
         writer.writeOp(marker(cache, false, tx), -67);
         return Arrays.copyOf(buf.getData(), buf.getLength());
     }
