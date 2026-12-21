@@ -399,7 +399,7 @@ inside_main() {
         # A missing count used to abort here under set -e, so the summary
         # never named the slow gate. Keep the failure and the log tail.
         local tail
-        tail="$(tail -n 8 "$logs/${name}.log" 2>/dev/null | tr '\n' '; ' || true)"
+        tail="$(tail -n 40 "$logs/${name}.log" 2>/dev/null | tr '\n' '; ' || true)"
         summary_line "$name FAIL ${detail:-count=0} ${tail} log=$logs/${name}.log"
         failed=1
       fi
