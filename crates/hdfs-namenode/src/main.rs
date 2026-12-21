@@ -199,6 +199,12 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             loaded.settings.dfs_namenode_rpc_address.as_str()
         };
         let listener = TcpListener::bind(addr)?;
+        let http = loaded
+            .extra
+            .get("dfs.namenode.http-address")
+            .cloned()
+            .unwrap_or_else(|| "0.0.0.0:9870".into());
+        hdfs_namenode::set_http_address(&http);
         warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);
@@ -230,6 +236,12 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             loaded.settings.dfs_namenode_rpc_address.as_str()
         };
         let listener = TcpListener::bind(addr)?;
+        let http = loaded
+            .extra
+            .get("dfs.namenode.http-address")
+            .cloned()
+            .unwrap_or_else(|| "0.0.0.0:9870".into());
+        hdfs_namenode::set_http_address(&http);
         warn_standalone_ha();
         tracing::info!(%addr, %journal_id, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);

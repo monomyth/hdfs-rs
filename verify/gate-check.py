@@ -60,6 +60,27 @@ HA_COVERAGE = {
 }
 DURATION_CASES = 37
 MERGE_STEPS = 120
+PROC_STEPS = 340
+PROC_COVERAGE = {
+    "addblock": 20,
+    "complete": 20,
+    "create": 20,
+    "heartbeat": 20,
+    "image": 20,
+    "jmx": 20,
+    "journal": 20,
+    "lease-monitor": 20,
+    "mkdir": 20,
+    "placement": 20,
+    "register": 20,
+    "report-applied": 20,
+    "report-full": 20,
+    "report-queued": 20,
+    "roll": 20,
+    "safemode": 20,
+    "standby-write": 20,
+    "to-active": 20,
+}
 MERGE_COVERAGE = {
     "epoch": 20,
     "health": 20,
@@ -418,6 +439,7 @@ def main() -> int:
             "standby",
             "duration",
             "merge",
+            "process",
             "classify",
         ),
     )
@@ -503,6 +525,21 @@ def main() -> int:
             name, _, raw = item.partition("=")
             coverage[name] = int(raw or "0")
         return check_merge(args.steps if args.steps is not None else 0, coverage)
+    if gate == "process":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        steps = args.steps if args.steps is not None else 0
+        print(f"proc steps={steps}")
+        if steps < PROC_STEPS:
+            return fail(f"proc steps {steps} < {PROC_STEPS}")
+        for name in sorted(PROC_COVERAGE):
+            count = coverage.get(name, 0)
+            print(f"proc coverage {name}={count}")
+            if count < PROC_COVERAGE[name]:
+                return fail(f"proc coverage {name} {count} < {PROC_COVERAGE[name]}")
+        return 0
     if gate == "client":
         coverage: dict[str, int] = {}
         for item in args.coverage:

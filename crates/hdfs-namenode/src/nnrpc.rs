@@ -1,0 +1,345 @@
+//! ClientProtocol and DatanodeProtocol on the NameNode RPC port.
+//!
+//! Writes run only while the process is active. A standby write is
+//! `org.apache.hadoop.ipc.StandbyException`.
+
+use hdfs_proto::vendor::hadoop::common::TokenProto;
+use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+    received_deleted_block_info_proto, BlockReceivedAndDeletedRequestProto,
+    BlockReceivedAndDeletedResponseProto, BlockReportRequestProto, BlockReportResponseProto,
+    HeartbeatRequestProto, HeartbeatResponseProto, RegisterDatanodeRequestProto,
+    RegisterDatanodeResponseProto,
+};
+use hdfs_proto::vendor::hadoop::hdfs::{
+    hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, CompleteRequestProto,
+    CompleteResponseProto, CreateRequestProto, CreateResponseProto, DatanodeIdProto,
+    DatanodeInfoProto, ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
+    GetFileInfoRequestProto, GetFileInfoResponseProto, GetServerDefaultsRequestProto,
+    GetServerDefaultsResponseProto, HdfsFileStatusProto, LocatedBlockProto, MkdirsRequestProto,
+    MkdirsResponseProto, NnhaStatusHeartbeatProto,
+};
+use hdfs_proto::HdfsError;
+use prost::Message;
+
+use crate::process::{NameNodeProcess, PendingEdit, ProcessRole};
+
+/// Methods that are not HAServiceProtocol. These do not require the superuser.
+#[must_use]
+pub fn is_namesystem_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getServerDefaults"
+            | "getFileInfo"
+            | "mkdirs"
+            | "create"
+            | "addBlock"
+            | "complete"
+            | "registerDatanode"
+            | "sendHeartbeat"
+            | "blockReport"
+            | "blockReceivedAndDeleted"
+            | "rollEditLog"
+    )
+}
+
+pub fn dispatch(
+    method: &str,
+    body: &[u8],
+    process: &mut NameNodeProcess,
+) -> Result<(Vec<u8>, Vec<PendingEdit>), HdfsError> {
+    match method {
+        "getServerDefaults" => {
+            let _ = GetServerDefaultsRequestProto::decode(body);
+            let mut out = Vec::new();
+            GetServerDefaultsResponseProto {
+                server_defaults: FsServerDefaultsProto {
+                    block_size: 134_217_728,
+                    bytes_per_checksum: 512,
+                    write_packet_size: 64 * 1024,
+                    replication: 1,
+                    file_buffer_size: 4096,
+                    encrypt_data_transfer: Some(false),
+                    trash_interval: Some(0),
+                    checksum_type: None,
+                    key_provider_uri: None,
+                    policy_id: Some(0),
+                    snapshot_trash_root_enabled: Some(false),
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "getFileInfo" => {
+            let request = GetFileInfoRequestProto::decode(body).map_err(proto)?;
+            let info = process.get_file_info(&request.src)?;
+            let mut out = Vec::new();
+            GetFileInfoResponseProto {
+                fs: info.map(|info| status(&info)),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "mkdirs" => {
+            let request = MkdirsRequestProto::decode(body).map_err(proto)?;
+            let mode = request.masked.perm as u16;
+            let edits = process.mkdirs(&request.src, mode)?;
+            let mut out = Vec::new();
+            MkdirsResponseProto { result: true }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "create" => {
+            let request = CreateRequestProto::decode(body).map_err(proto)?;
+            let mode = request.masked.perm as u16;
+            let edits = process.create(
+                &request.src,
+                &request.client_name,
+                request.replication,
+                mode,
+            )?;
+            let info = process
+                .get_file_info(&request.src)?
+                .ok_or_else(|| HdfsError::NotFound(request.src.clone()))?;
+            let mut out = Vec::new();
+            CreateResponseProto {
+                fs: Some(status(&info)),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "addBlock" => {
+            let request = AddBlockRequestProto::decode(body).map_err(proto)?;
+            let (block, targets, edits) = process.add_block(&request.src, &request.client_name)?;
+            let mut out = Vec::new();
+            AddBlockResponseProto {
+                block: LocatedBlockProto {
+                    b: ExtendedBlockProto {
+                        pool_id: "BP-1".into(),
+                        block_id: block.id,
+                        generation_stamp: block.gen_stamp,
+                        num_bytes: Some(block.num_bytes),
+                    },
+                    offset: 0,
+                    locs: targets.iter().map(|uuid| datanode(uuid)).collect(),
+                    corrupt: false,
+                    block_token: empty_token(),
+                    is_cached: Vec::new(),
+                    storage_types: Vec::new(),
+                    storage_i_ds: Vec::new(),
+                    block_indices: None,
+                    block_tokens: Vec::new(),
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "complete" => {
+            let request = CompleteRequestProto::decode(body).map_err(proto)?;
+            let len = request
+                .last
+                .as_ref()
+                .and_then(|block| block.num_bytes)
+                .unwrap_or(0);
+            let (closed, edits) = process.complete(&request.src, &request.client_name, len)?;
+            let mut out = Vec::new();
+            CompleteResponseProto { result: closed }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "registerDatanode" => {
+            let request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
+            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            process.register(&uuid);
+            let mut out = Vec::new();
+            RegisterDatanodeResponseProto {
+                registration: request.registration,
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "sendHeartbeat" => {
+            let request = HeartbeatRequestProto::decode(body).map_err(proto)?;
+            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            let mut capacity = 0u64;
+            let mut used = 0u64;
+            let mut remaining = 0u64;
+            for report in &request.reports {
+                capacity = capacity.saturating_add(report.capacity.unwrap_or(0));
+                used = used.saturating_add(report.dfs_used.unwrap_or(0));
+                remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
+            }
+            process.heartbeat(&uuid, capacity, used, remaining);
+            let state = match process.role() {
+                ProcessRole::Active => 0,
+                ProcessRole::Standby => 1,
+                ProcessRole::Observer => 2,
+            };
+            let mut out = Vec::new();
+            HeartbeatResponseProto {
+                cmds: Vec::new(),
+                ha_status: NnhaStatusHeartbeatProto {
+                    state,
+                    txid: process.last_txid(),
+                },
+                rolling_upgrade_status: None,
+                rolling_upgrade_status_v2: None,
+                full_block_report_lease_id: Some(0),
+                is_slownode: Some(false),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "blockReceivedAndDeleted" => {
+            let request = BlockReceivedAndDeletedRequestProto::decode(body).map_err(proto)?;
+            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            for storage in &request.blocks {
+                let storage_id = storage
+                    .storage
+                    .as_ref()
+                    .map(|item| item.storage_uuid.clone())
+                    .unwrap_or_else(|| {
+                        #[allow(deprecated)]
+                        {
+                            storage.storage_uuid.clone()
+                        }
+                    });
+                for block in &storage.blocks {
+                    if block.status
+                        == received_deleted_block_info_proto::BlockStatus::Received as i32
+                    {
+                        process.received(
+                            &uuid,
+                            &storage_id,
+                            block.block.block_id,
+                            block.block.num_bytes.unwrap_or(0),
+                            block.block.gen_stamp,
+                        )?;
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            BlockReceivedAndDeletedResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "blockReport" => {
+            let request = BlockReportRequestProto::decode(body).map_err(proto)?;
+            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            for report in &request.reports {
+                let storage = report.storage.storage_uuid.clone();
+                for chunk in report.blocks.chunks(3) {
+                    if chunk.len() < 3 {
+                        break;
+                    }
+                    process.received(&uuid, &storage, chunk[0], chunk[1], chunk[2])?;
+                }
+            }
+            let mut out = Vec::new();
+            BlockReportResponseProto { cmd: None }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "rollEditLog" => {
+            if process.role() != ProcessRole::Active {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ipc.StandbyException".into(),
+                    message: "Operation category WRITE is not supported in state standby".into(),
+                });
+            }
+            Ok((Vec::new(), Vec::new()))
+        }
+        other => Err(HdfsError::Protocol(format!("no such method {other}"))),
+    }
+}
+
+fn status(info: &crate::client::FileInfo) -> HdfsFileStatusProto {
+    let file_type = if info.kind == "dir" {
+        hdfs_file_status_proto::FileType::IsDir as i32
+    } else {
+        hdfs_file_status_proto::FileType::IsFile as i32
+    };
+    let name = info
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .as_bytes()
+        .to_vec();
+    HdfsFileStatusProto {
+        file_type,
+        path: name,
+        length: info.len,
+        permission: FsPermissionProto {
+            perm: u32::from(info.mode),
+        },
+        owner: info.owner.clone(),
+        group: info.group.clone(),
+        modification_time: 0,
+        access_time: 0,
+        symlink: None,
+        block_replication: Some(info.replication),
+        blocksize: Some(134_217_728),
+        locations: None,
+        file_id: Some(0),
+        children_num: Some(-1),
+        file_encryption_info: None,
+        storage_policy: Some(0),
+        ec_policy: None,
+        flags: None,
+        namespace: None,
+    }
+}
+
+fn datanode(uuid: &str) -> DatanodeInfoProto {
+    DatanodeInfoProto {
+        id: DatanodeIdProto {
+            ip_addr: "127.0.0.1".into(),
+            host_name: uuid.to_string(),
+            datanode_uuid: uuid.to_string(),
+            xfer_port: 0,
+            info_port: 0,
+            ipc_port: 0,
+            info_secure_port: Some(0),
+        },
+        capacity: Some(0),
+        dfs_used: Some(0),
+        remaining: Some(0),
+        block_pool_used: Some(0),
+        last_update: Some(0),
+        xceiver_count: Some(0),
+        location: Some("/default-rack".into()),
+        non_dfs_used: Some(0),
+        admin_state: Some(0),
+        cache_capacity: Some(0),
+        cache_used: Some(0),
+        last_update_monotonic: Some(0),
+        upgrade_domain: None,
+        last_block_report_time: Some(0),
+        last_block_report_monotonic: Some(0),
+        num_blocks: Some(0),
+        software_version: None,
+    }
+}
+
+fn empty_token() -> TokenProto {
+    TokenProto {
+        identifier: Vec::new(),
+        password: Vec::new(),
+        kind: String::new(),
+        service: String::new(),
+    }
+}
+
+fn proto(err: impl std::fmt::Display) -> HdfsError {
+    HdfsError::Protocol(err.to_string())
+}

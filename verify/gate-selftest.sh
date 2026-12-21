@@ -104,6 +104,8 @@ for token in \
   "merge coverage to-active 20" \
   "merge coverage to-standby 20" \
   "merge coverage zkfc 20" \
+  "proc steps 340" \
+  "proc coverage register 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -182,5 +184,7 @@ expect_fail standby-coverage standby --steps 140
 expect_fail duration duration --tests 0
 expect_fail merge merge --steps 0
 expect_fail merge-coverage merge --steps 120
+expect_fail process process --steps 0
+expect_fail process-coverage process --steps 340
 
 exit "$fail"

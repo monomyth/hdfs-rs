@@ -93,6 +93,48 @@ impl ClientNamesystem {
         self.remaining = self.remaining.saturating_add(remaining);
     }
 
+    /// Heartbeat storage. A second heartbeat replaces the earlier totals.
+    pub fn note_storage(&mut self, capacity: u64, used: u64, remaining: u64) {
+        self.capacity = capacity;
+        self.used = used;
+        self.remaining = remaining;
+    }
+
+    #[must_use]
+    pub fn generation_stamp(&self) -> u64 {
+        self.namespace.genstamp_v2
+    }
+
+    #[must_use]
+    pub fn last_block_id(&self) -> u64 {
+        self.namespace.last_block_id
+    }
+
+    pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {
+        Ok(self.namespace.lookup(path)?.is_some())
+    }
+
+    pub fn file_blocks(&self, path: &str) -> Result<Vec<BlockMeta>, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        Ok(self.namespace.node(id)?.blocks.clone())
+    }
+
+    pub fn inode_id(&self, path: &str) -> Result<u64, HdfsError> {
+        self.namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))
+    }
+
+    #[must_use]
+    pub fn file_count(&self) -> u64 {
+        self.namespace.file_count()
+    }
+
+    #[must_use]
+    pub fn block_count(&self) -> u64 {
+        self.namespace.block_count()
+    }
+
     #[must_use]
     pub fn server_defaults(&self) -> (u32, u64, u32) {
         (self.default_replication, DEFAULT_BLOCK, DEFAULT_CHECKSUM)
