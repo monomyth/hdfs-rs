@@ -101,6 +101,15 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         loaded.settings.dfs_namenode_rpc_address.clone()
     };
+    let http = loaded
+        .extra
+        .get("dfs.namenode.http-address")
+        .cloned()
+        .unwrap_or_else(|| "0.0.0.0:9870".into());
+    hdfs_namenode::set_http_address(&http);
+    if let Ok(process) = hdfs_namenode::NameNodeProcess::load(&name_dir, &[]) {
+        hdfs_namenode::install_served(process);
+    }
     let listener = TcpListener::bind(&rpc_addr)?;
     let ha_port = listener.local_addr()?.port();
     println!("ha-rpc-port {ha_port}");
@@ -193,6 +202,9 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let format = format_from_name_dir(&name_dir)?;
         let last_applied =
             hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
+        if let Ok(process) = hdfs_namenode::NameNodeProcess::load(&name_dir, &[]) {
+            hdfs_namenode::install_served(process);
+        }
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
@@ -230,6 +242,10 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let journal_id = journal_id_of(&args.journal[0]);
         let last_applied =
             hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
+        let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
+        if let Ok(process) = hdfs_namenode::NameNodeProcess::load(&name_dir, &args.journal) {
+            hdfs_namenode::install_served(process);
+        }
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {

@@ -18,6 +18,9 @@ grep -E '^(PROC |proc )' "$ROOT/java.txt" >"$ROOT/java-clean.txt"
 cd "$REPO"
 HDFS_PROCESS_JAVA="$ROOT/java-clean.txt" \
   cargo test -p hdfs-namenode --lib process::tests::process_random_matches_java -- --exact --nocapture
+HDFS_PROCESS_NAME="$ROOT/nn/name" \
+HDFS_PROCESS_JOURNAL="$ROOT/nn/edits/ns1" \
+  cargo test -p hdfs-namenode --lib process::tests::process_server_covers_the_review -- --exact --nocapture
 steps="$(grep -E '^proc steps=' "$ROOT/java-clean.txt" | tail -1 | cut -d= -f2)"
 coverage=()
 while IFS= read -r row; do

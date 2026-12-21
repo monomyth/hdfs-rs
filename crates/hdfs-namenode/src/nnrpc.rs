@@ -38,6 +38,7 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "sendHeartbeat"
             | "blockReport"
             | "blockReceivedAndDeleted"
+            | "versionRequest"
             | "rollEditLog"
     )
 }
@@ -99,6 +100,7 @@ pub fn dispatch(
                 &request.client_name,
                 request.replication,
                 mode,
+                request.create_parent,
             )?;
             let info = process
                 .get_file_info(&request.src)?
@@ -118,13 +120,16 @@ pub fn dispatch(
             AddBlockResponseProto {
                 block: LocatedBlockProto {
                     b: ExtendedBlockProto {
-                        pool_id: "BP-1".into(),
+                        pool_id: process.block_pool().to_string(),
                         block_id: block.id,
                         generation_stamp: block.gen_stamp,
                         num_bytes: Some(block.num_bytes),
                     },
                     offset: 0,
-                    locs: targets.iter().map(|uuid| datanode(uuid)).collect(),
+                    locs: targets
+                        .iter()
+                        .map(|uuid| datanode(uuid, process.node(uuid)))
+                        .collect(),
                     corrupt: false,
                     block_token: empty_token(),
                     is_cached: Vec::new(),
@@ -154,8 +159,8 @@ pub fn dispatch(
         }
         "registerDatanode" => {
             let request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
-            let uuid = request.registration.datanode_id.datanode_uuid.clone();
-            process.register(&uuid);
+            let id = &request.registration.datanode_id;
+            process.register_addr(&id.datanode_uuid, &id.ip_addr, &id.host_name, id.xfer_port);
             let mut out = Vec::new();
             RegisterDatanodeResponseProto {
                 registration: request.registration,
@@ -212,6 +217,7 @@ pub fn dispatch(
                         }
                     });
                 for block in &storage.blocks {
+                    let bytes = block.block.num_bytes.unwrap_or(0);
                     if block.status
                         == received_deleted_block_info_proto::BlockStatus::Received as i32
                     {
@@ -219,7 +225,17 @@ pub fn dispatch(
                             &uuid,
                             &storage_id,
                             block.block.block_id,
-                            block.block.num_bytes.unwrap_or(0),
+                            bytes,
+                            block.block.gen_stamp,
+                        )?;
+                    } else if block.status
+                        == received_deleted_block_info_proto::BlockStatus::Deleted as i32
+                    {
+                        process.deleted(
+                            &uuid,
+                            &storage_id,
+                            block.block.block_id,
+                            bytes,
                             block.block.gen_stamp,
                         )?;
                     }
@@ -236,17 +252,44 @@ pub fn dispatch(
             let uuid = request.registration.datanode_id.datanode_uuid.clone();
             for report in &request.reports {
                 let storage = report.storage.storage_uuid.clone();
-                for chunk in report.blocks.chunks(3) {
-                    if chunk.len() < 3 {
-                        break;
-                    }
-                    process.received(&uuid, &storage, chunk[0], chunk[1], chunk[2])?;
-                }
+                let blocks = if !report.blocks_buffers.is_empty() {
+                    decode_buffers(&report.blocks_buffers)?
+                } else {
+                    decode_legacy(&report.blocks)?
+                };
+                process.full_report(&uuid, &storage, &blocks)?;
             }
             let mut out = Vec::new();
             BlockReportResponseProto { cmd: None }
                 .encode(&mut out)
                 .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "versionRequest" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::VersionRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::VersionResponseProto {
+                info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
+                    build_version: "hdfs-rs".into(),
+                    unused: 0,
+                    block_pool_id: process.block_pool().to_string(),
+                    storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                        layout_version: (-67i32) as u32,
+                        namespce_id: 0,
+                        cluster_id: String::new(),
+                        c_time: 0,
+                    },
+                    software_version: "3.5.0".into(),
+                    capabilities: Some(0),
+                    state: Some(match process.role() {
+                        ProcessRole::Active => 0,
+                        ProcessRole::Standby => 1,
+                        ProcessRole::Observer => 2,
+                    }),
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "rollEditLog" => {
@@ -300,13 +343,17 @@ fn status(info: &crate::client::FileInfo) -> HdfsFileStatusProto {
     }
 }
 
-fn datanode(uuid: &str) -> DatanodeInfoProto {
+fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfoProto {
+    let (ip, host, xfer) = match addr {
+        Some(addr) => (addr.ip.clone(), addr.host.clone(), addr.xfer),
+        None => ("0.0.0.0".into(), uuid.to_string(), 0),
+    };
     DatanodeInfoProto {
         id: DatanodeIdProto {
-            ip_addr: "127.0.0.1".into(),
-            host_name: uuid.to_string(),
+            ip_addr: ip,
+            host_name: host,
             datanode_uuid: uuid.to_string(),
-            xfer_port: 0,
+            xfer_port: xfer,
             info_port: 0,
             ipc_port: 0,
             info_secure_port: Some(0),
@@ -342,4 +389,66 @@ fn empty_token() -> TokenProto {
 
 fn proto(err: impl std::fmt::Display) -> HdfsError {
     HdfsError::Protocol(err.to_string())
+}
+
+/// `BlockListAsLongs` buffer form: zigzag block id, length, stamp, state.
+fn decode_buffers(buffers: &[Vec<u8>]) -> Result<Vec<(u64, u64, u64)>, HdfsError> {
+    let mut out = Vec::new();
+    for buffer in buffers {
+        let mut at = 0usize;
+        while at < buffer.len() {
+            let id = read_varint(buffer, &mut at)?;
+            let id = ((id >> 1) as i64) ^ (-((id & 1) as i64));
+            let bytes = read_varint(buffer, &mut at)?;
+            let stamp = read_varint(buffer, &mut at)?;
+            let _state = read_varint(buffer, &mut at)?;
+            out.push((id as u64, bytes, stamp));
+        }
+    }
+    Ok(out)
+}
+
+/// Legacy `BlockListAsLongs`: finalized count, UC count, finalized triples,
+/// three -1s, then UC quadruples.
+fn decode_legacy(values: &[u64]) -> Result<Vec<(u64, u64, u64)>, HdfsError> {
+    if values.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let finalized = values[0] as usize;
+    let mut at = 2usize;
+    let mut out = Vec::new();
+    for _ in 0..finalized {
+        if at + 3 > values.len() {
+            return Err(HdfsError::Protocol("block report is truncated".into()));
+        }
+        out.push((values[at], values[at + 1], values[at + 2]));
+        at += 3;
+    }
+    if at + 3 <= values.len() && values[at] == u64::MAX {
+        at += 3;
+    }
+    while at + 4 <= values.len() {
+        out.push((values[at], values[at + 1], values[at + 2]));
+        at += 4;
+    }
+    Ok(out)
+}
+
+fn read_varint(data: &[u8], at: &mut usize) -> Result<u64, HdfsError> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let Some(byte) = data.get(*at).copied() else {
+            return Err(HdfsError::Protocol(
+                "block report varint is truncated".into(),
+            ));
+        };
+        *at += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    Err(HdfsError::Protocol(
+        "block report varint is too long".into(),
+    ))
 }

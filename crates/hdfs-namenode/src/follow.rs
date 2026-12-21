@@ -340,7 +340,10 @@ pub fn tail_pass<R: JournalRead>(
         .unwrap_or(standby.applied());
     match qtail::select_input_streams(uri, since, standby.storage(), in_progress, io) {
         Ok(tail) => match standby.apply_tail(&tail, dump) {
-            Ok(loaded) => loaded,
+            Ok(loaded) => {
+                crate::process::publish_namespace(standby.namespace().clone(), standby.applied());
+                loaded
+            }
             Err(err) => {
                 tracing::warn!(%err, "standby could not apply edits; will try again");
                 0

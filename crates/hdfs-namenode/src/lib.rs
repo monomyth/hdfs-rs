@@ -49,12 +49,12 @@ pub use ha::{
 };
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
-pub use process::{process_walk, NameNodeProcess};
+pub use process::{install_served, process_walk, NameNodeProcess};
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
 pub use standby::{
-    checkpoint, checkpoint_qjournal, checkpoint_with, image_transfer_timeout, local_name_dir,
-    Checkpoint, CheckpointOptions,
+    checkpoint, checkpoint_qjournal, checkpoint_with, image_transfer_timeout,
+    load_namespace_for_serve, local_name_dir, Checkpoint, CheckpointOptions,
 };
 
 /// Load-time check only. Does not open a socket.

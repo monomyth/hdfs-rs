@@ -222,14 +222,25 @@ public final class ProcessRandom {
         line(seed, "image", Integer.toString(status));
         cover("image");
 
+        Block closedBlock = new Block(last.getBlockId(), 10, last.getGenerationStamp());
+        BlockListAsLongs.Builder builder = BlockListAsLongs.builder();
+        builder.add(new org.apache.hadoop.hdfs.server.datanode.FinalizedReplica(
+            closedBlock, null, null));
+        StorageBlockReport full = new StorageBlockReport(
+            new DatanodeStorage("s" + seed), builder.build());
+        nn.getRpcServer().blockReport(
+            reg,
+            nn.getNamesystem().getBlockPoolId(),
+            new StorageBlockReport[] {full},
+            null);
         nn.getRpcServer().blockReceivedAndDeleted(
             reg,
             nn.getNamesystem().getBlockPoolId(),
             new StorageReceivedDeletedBlocks[] {new StorageReceivedDeletedBlocks(
                 new DatanodeStorage("s" + seed),
                 new ReceivedDeletedBlockInfo[] {new ReceivedDeletedBlockInfo(
-                    new Block(last.getBlockId(), last.getNumBytes(), last.getGenerationStamp()),
-                    ReceivedDeletedBlockInfo.BlockStatus.RECEIVED_BLOCK,
+                    closedBlock,
+                    ReceivedDeletedBlockInfo.BlockStatus.DELETED_BLOCK,
                     null)})});
         line(seed, "report-full", "ok");
         cover("report-full");

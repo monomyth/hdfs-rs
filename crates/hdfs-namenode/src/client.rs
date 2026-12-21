@@ -54,6 +54,7 @@ pub struct ClientNamesystem {
     capacity: u64,
     used: u64,
     remaining: u64,
+    storage: BTreeMap<String, (u64, u64, u64)>,
 }
 
 impl ClientNamesystem {
@@ -78,7 +79,17 @@ impl ClientNamesystem {
             capacity: 0,
             used: 0,
             remaining: 0,
+            storage: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.now
+    }
+
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
     }
 
     pub fn advance_ms(&mut self, ms: u64) {
@@ -93,11 +104,55 @@ impl ClientNamesystem {
         self.remaining = self.remaining.saturating_add(remaining);
     }
 
-    /// Heartbeat storage. A second heartbeat replaces the earlier totals.
-    pub fn note_storage(&mut self, capacity: u64, used: u64, remaining: u64) {
-        self.capacity = capacity;
-        self.used = used;
-        self.remaining = remaining;
+    /// Replace the namespace loaded from an fsimage and the edits after it.
+    pub fn install_namespace(&mut self, namespace: crate::namespace::Namespace) {
+        self.namespace = namespace;
+    }
+
+    /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
+    pub fn note_storage(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.storage
+            .insert(uuid.to_string(), (capacity, used, remaining));
+        self.capacity = 0;
+        self.used = 0;
+        self.remaining = 0;
+        for (cap, used_one, rem) in self.storage.values() {
+            self.capacity = self.capacity.saturating_add(*cap);
+            self.used = self.used.saturating_add(*used_one);
+            self.remaining = self.remaining.saturating_add(*rem);
+        }
+    }
+
+    pub fn block_deleted(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        block: u64,
+        len: u64,
+        stamp: u64,
+    ) -> Result<(), HdfsError> {
+        self.blocks.block_received_and_deleted(
+            uuid,
+            storage,
+            block,
+            len,
+            stamp,
+            crate::blockmap::BlockChange::Deleted,
+        )
+    }
+
+    pub fn block_report(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        blocks: &[(u64, u64, u64)],
+    ) -> Result<(), HdfsError> {
+        self.blocks.block_report(uuid, storage, blocks)
+    }
+
+    #[must_use]
+    pub fn holders(&self, block: u64) -> Vec<String> {
+        self.blocks.holders(block)
     }
 
     #[must_use]
