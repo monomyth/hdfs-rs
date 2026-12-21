@@ -92,6 +92,11 @@ impl ClientNamesystem {
         self.now = now;
     }
 
+    /// `LeaseManager.setLeasePeriod`. Grants and the monitor share `now`.
+    pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
+        self.leases = crate::lease::LeaseManager::with_limits(self.leases.soft_limit_ms(), hard_ms);
+    }
+
     pub fn advance_ms(&mut self, ms: u64) {
         self.now = self.now.saturating_add(ms);
         self.blocks.advance_ms(ms);
@@ -147,12 +152,22 @@ impl ClientNamesystem {
         storage: &str,
         blocks: &[(u64, u64, u64)],
     ) -> Result<(), HdfsError> {
+        for &(id, bytes, stamp) in blocks {
+            self.blocks.expect_meta(id, 1, bytes, stamp);
+        }
         self.blocks.block_report(uuid, storage, blocks)
     }
 
     #[must_use]
     pub fn holders(&self, block: u64) -> Vec<String> {
         self.blocks.holders(block)
+    }
+
+    /// A reported replica whose length or stamp disagrees with the block the
+    /// namespace already stored. Standby queues that report.
+    #[must_use]
+    pub fn stamp_conflicts(&self, block: u64, bytes: u64, stamp: u64) -> bool {
+        self.blocks.stamp_conflicts(block, bytes, stamp)
     }
 
     #[must_use]

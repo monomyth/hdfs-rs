@@ -272,15 +272,15 @@ pub fn dispatch(
                 info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
                     build_version: "hdfs-rs".into(),
                     unused: 0,
-                    block_pool_id: process.block_pool().to_string(),
+                    block_pool_id: process.identity().block_pool.clone(),
                     storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
-                        layout_version: (-67i32) as u32,
-                        namespce_id: 0,
-                        cluster_id: String::new(),
-                        c_time: 0,
+                        layout_version: process.identity().layout_version as u32,
+                        namespce_id: process.identity().namespace_id as u32,
+                        cluster_id: process.identity().cluster_id.clone(),
+                        c_time: process.identity().ctime as u64,
                     },
                     software_version: "3.5.0".into(),
-                    capabilities: Some(0),
+                    capabilities: Some(process.capabilities()),
                     state: Some(match process.role() {
                         ProcessRole::Active => 0,
                         ProcessRole::Standby => 1,

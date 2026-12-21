@@ -71,7 +71,7 @@ struct Service<C: FailoverController> {
     /// Read-only tail. `transitionToActive` is refused and never opens a writer.
     tail_only: bool,
     /// Client and DataNode protocol state.
-    process: crate::process::NameNodeProcess,
+    process: Arc<Mutex<crate::process::NameNodeProcess>>,
     /// HTTP address for `/jmx` and `/imagetransfer`. Empty means do not bind.
     http_addr: String,
 }
@@ -133,11 +133,17 @@ fn new_service<C: FailoverController>(
         leases: LeaseManager::new(),
         supergroup: supergroup.to_string(),
         tail_only: false,
-        process: crate::process::take_served().unwrap_or_default(),
+        process: crate::process::take_served(),
         http_addr: HTTP_ADDR
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone(),
+    }
+}
+
+impl<C: FailoverController> Service<C> {
+    fn namesystem(&self) -> std::sync::MutexGuard<'_, crate::process::NameNodeProcess> {
+        self.process.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -445,13 +451,9 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     let lease_service = Arc::clone(&service);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
-        let mut guard = lease_service.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.process.lease_monitor_running() {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            guard.process.tick_leases(now);
+        let guard = lease_service.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.namesystem().lease_monitor_running() {
+            guard.namesystem().tick_leases();
         }
     });
     listener
@@ -650,7 +652,7 @@ fn dispatch<C: FailoverController + Clone>(
                 .map(|writer| writer.segment_txid())
                 .or_else(|| guard.remote.as_ref().map(|writer| writer.segment_txid()))
                 .unwrap_or(1);
-            guard.process.become_active(start)?;
+            guard.namesystem().become_active(start)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -679,7 +681,7 @@ fn dispatch<C: FailoverController + Clone>(
                 guard.writer = None;
                 guard.remote = None;
                 guard.role = Role::Standby;
-                guard.process.become_standby();
+                guard.namesystem().become_standby();
                 if guard.safemode_from_resources {
                     guard.safemode_from_resources = false;
                     if !guard.manual_safemode {
@@ -719,8 +721,8 @@ fn dispatch<C: FailoverController + Clone>(
         }
         other if crate::nnrpc::is_namesystem_method(other) => {
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            guard.process.absorb_published();
-            let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut guard.process)?;
+            guard.namesystem().absorb_published();
+            let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut guard.namesystem())?;
             for edit in edits {
                 let txid = if let Some(writer) = guard.writer.as_mut() {
                     writer.log_edit(edit.code, &edit.body)?
@@ -729,7 +731,7 @@ fn dispatch<C: FailoverController + Clone>(
                 } else {
                     return Err(HdfsError::Protocol("active writer is not open".into()));
                 };
-                guard.process.note_txid(txid);
+                guard.namesystem().note_txid(txid);
                 guard.last_applied = txid;
             }
             if other == "rollEditLog" {
@@ -740,7 +742,7 @@ fn dispatch<C: FailoverController + Clone>(
                 } else {
                     return Err(HdfsError::Protocol("active writer is not open".into()));
                 };
-                guard.process.note_txid(txid);
+                guard.namesystem().note_txid(txid);
                 guard.last_applied = txid;
                 let mut out = Vec::new();
                 hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {
@@ -1033,22 +1035,23 @@ fn handle_http<C: FailoverController>(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
+        let body = read_http_body(stream, &head, rest)?;
         let status = {
-            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            guard.process.admit_upload(txid, now)
+            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            let status = guard.namesystem().admit_upload(txid, now);
+            status
         };
         if status != 200 {
             write_http(stream, status, b"")?;
             return Ok(());
         }
-        let body = read_http_body(stream, &head, rest)?;
         let saved = persist_image(service, txid, &head, &body);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-        guard.process.finish_upload(txid, now, saved.is_ok());
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        guard.namesystem().finish_upload(txid, now, saved.is_ok());
         match saved {
             Ok(()) => write_http(stream, 200, b"")?,
             Err(_) => write_http(stream, 500, b"")?,
@@ -1056,11 +1059,11 @@ fn handle_http<C: FailoverController>(
         return Ok(());
     }
     if line.starts_with("GET ") && path.starts_with("/jmx") {
-        let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-        guard.process.absorb_published();
-        let (files, blocks, cap, used, rem, live) = guard.process.stats();
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        guard.namesystem().absorb_published();
+        let (files, blocks, cap, used, rem, live) = guard.namesystem().stats();
         let payload = crate::hajmx::jmx_document(
-            guard.process.jmx_state(),
+            guard.namesystem().jmx_state(),
             files,
             blocks,
             cap,
@@ -1091,10 +1094,11 @@ fn persist_image<C: FailoverController>(
     body: &[u8],
 ) -> Result<(), HdfsError> {
     let guard = service.lock().unwrap_or_else(|err| err.into_inner());
-    let Some(dir) = guard.process.name_dir() else {
+    let namesystem = guard.namesystem();
+    let Some(dir) = namesystem.name_dir() else {
         return Err(HdfsError::Protocol("name directory is not set".into()));
     };
-    let current = dir.join("current");
+    let current = dir.to_path_buf().join("current");
     let name = format!("fsimage_{txid:019}");
     let image = current.join(&name);
     if image.is_file() {

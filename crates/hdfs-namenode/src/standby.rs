@@ -464,10 +464,20 @@ struct StoredImage {
 
 /// Load the newest fsimage and apply committed local journal edits after it.
 /// The served NameNode starts from this namespace.
+/// Identity from `current/VERSION`, the source `versionRequest` returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedIdentity {
+    pub namespace_id: i32,
+    pub cluster_id: String,
+    pub ctime: i64,
+    pub layout_version: i32,
+    pub block_pool: String,
+}
+
 pub fn load_namespace_for_serve(
     name_dir: &Path,
     journals: &[PathBuf],
-) -> Result<(Namespace, u64, String), HdfsError> {
+) -> Result<(Namespace, u64, ServedIdentity), HdfsError> {
     let current = name_dir.join("current");
     let version = fs::read_to_string(current.join("VERSION"))
         .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
@@ -475,7 +485,18 @@ pub fn load_namespace_for_serve(
         .unwrap_or("")
         .parse::<i32>()
         .map_err(|_| HdfsError::Protocol("VERSION namespaceID is not an int".into()))?;
-    let storage = storage_info_string(&version)?;
+    let _storage = storage_info_string(&version)?;
+    let cluster_id = property(&version, "clusterID")
+        .ok_or_else(|| HdfsError::Protocol("VERSION has no clusterID".into()))?
+        .to_string();
+    let ctime = property(&version, "cTime")
+        .unwrap_or("0")
+        .parse::<i64>()
+        .map_err(|_| HdfsError::Protocol("VERSION cTime is not a long".into()))?;
+    let layout_version = property(&version, "layoutVersion")
+        .unwrap_or("-67")
+        .parse::<i32>()
+        .map_err(|_| HdfsError::Protocol("VERSION layoutVersion is not an int".into()))?;
     let pool = property(&version, "blockpoolID").unwrap_or("").to_string();
     let mut image = newest_image(&current, namespace_id)?;
     let mut txid = image.txid;
@@ -502,8 +523,17 @@ pub fn load_namespace_for_serve(
     } else {
         pool
     };
-    let _ = storage;
-    Ok((image.namespace, txid, pool))
+    Ok((
+        image.namespace,
+        txid,
+        ServedIdentity {
+            namespace_id,
+            cluster_id,
+            ctime,
+            layout_version,
+            block_pool: pool,
+        },
+    ))
 }
 
 fn newest_image(current: &Path, namespace_id: i32) -> Result<StoredImage, HdfsError> {

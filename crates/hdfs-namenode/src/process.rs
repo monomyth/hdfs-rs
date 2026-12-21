@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use hdfs_proto::HdfsError;
 
@@ -59,9 +60,18 @@ pub struct NameNodeProcess {
     name_dir: Option<PathBuf>,
     nodes: BTreeMap<String, NodeAddr>,
     checkpoint_txid: u64,
+    /// Wall time of the stored fsimage. Zero means there is no image.
     checkpoint_ms: u64,
     upload_txid: Option<u64>,
+    identity: crate::standby::ServedIdentity,
 }
+
+/// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
+/// so its mask is `1 << 0`.
+const STORAGE_BLOCK_REPORT_BUFFERS: u64 = 1;
+/// `0.75 * dfs.namenode.checkpoint.period` (`ImageServlet.java` 109, 623).
+const RECENT_CHECKPOINT_SECS: u64 = 2700;
+const CHECKPOINT_TXNS: u64 = 1_000_000;
 
 /// Registered DataNode address returned by `addBlock`.
 #[derive(Clone, Debug)]
@@ -71,16 +81,42 @@ pub struct NodeAddr {
     pub xfer: u32,
 }
 
-static SERVED: Mutex<Option<NameNodeProcess>> = Mutex::new(None);
+static SERVED: Mutex<Option<Arc<Mutex<NameNodeProcess>>>> = Mutex::new(None);
 
 /// Install the process the HA server will serve.
 pub fn install_served(process: NameNodeProcess) {
-    *SERVED.lock().unwrap_or_else(|err| err.into_inner()) = Some(process);
+    *SERVED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::new(Mutex::new(process)));
 }
 
-/// Take the installed process, if `main` loaded one.
-pub fn take_served() -> Option<NameNodeProcess> {
-    SERVED.lock().unwrap_or_else(|err| err.into_inner()).take()
+/// Clone of the installed process, so a test can read it after the server starts.
+pub fn peek_served() -> Option<Arc<Mutex<NameNodeProcess>>> {
+    SERVED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .cloned()
+}
+
+/// Take the installed process, if `main` loaded one. Otherwise a fresh one.
+pub fn take_served() -> Arc<Mutex<NameNodeProcess>> {
+    SERVED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+        .unwrap_or_else(|| Arc::new(Mutex::new(NameNodeProcess::new())))
+}
+
+/// Load the name directory and install it. A missing or corrupt image is an
+/// error and leaves nothing installed.
+pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsError> {
+    let process = NameNodeProcess::load(name_dir, journals)?;
+    if process.block_pool() == "BP-0" || process.identity().namespace_id == 0 {
+        return Err(HdfsError::Protocol(
+            "refusing to serve a namespace that has no VERSION identity".into(),
+        ));
+    }
+    install_served(process);
+    Ok(())
 }
 
 static PUBLISHED: Mutex<Option<(Namespace, u64)>> = Mutex::new(None);
@@ -108,21 +144,57 @@ impl NameNodeProcess {
             name_dir: None,
             nodes: BTreeMap::new(),
             checkpoint_txid: 0,
+            // The in-memory walk models a NameNode that just formatted, so the
+            // recent-checkpoint window starts now. A loaded name directory
+            // replaces this with the fsimage mtime.
             checkpoint_ms: wall_ms(),
             upload_txid: None,
+            identity: crate::standby::ServedIdentity {
+                namespace_id: 0,
+                cluster_id: String::new(),
+                ctime: 0,
+                layout_version: -67,
+                block_pool: "BP-0".into(),
+            },
         }
     }
 
     /// Load the newest fsimage and the committed edits after it.
     pub fn load(name_dir: &Path, journals: &[PathBuf]) -> Result<Self, HdfsError> {
-        let (namespace, txid, pool) = crate::standby::load_namespace_for_serve(name_dir, journals)?;
+        let (namespace, txid, identity) =
+            crate::standby::load_namespace_for_serve(name_dir, journals)?;
         let mut process = Self::new();
+        process.touch_clock();
         process.ns.install_namespace(namespace);
         process.last_txid = txid;
         process.checkpoint_txid = txid;
-        process.block_pool = pool;
+        process.block_pool = identity.block_pool.clone();
+        process.identity = identity;
         process.name_dir = Some(name_dir.to_path_buf());
+        if let Some((image_tx, mtime)) = image_checkpoint(name_dir) {
+            process.checkpoint_txid = image_tx;
+            process.checkpoint_ms = mtime;
+        }
         Ok(process)
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &crate::standby::ServedIdentity {
+        &self.identity
+    }
+
+    /// Monotonic milliseconds, the same clock for grants and the monitor.
+    pub fn touch_clock(&mut self) {
+        self.ns.set_now(monotonic_ms());
+    }
+
+    pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
+        self.ns.set_hard_limit_ms(hard_ms);
+    }
+
+    #[must_use]
+    pub fn capabilities(&self) -> u64 {
+        STORAGE_BLOCK_REPORT_BUFFERS
     }
 
     #[must_use]
@@ -228,8 +300,7 @@ impl NameNodeProcess {
                 return 409;
             }
         }
-        let time_delta = wall_ms().saturating_sub(self.checkpoint_ms) / 1000;
-        if time_delta < 3600 && txid.saturating_sub(self.checkpoint_txid) < 1_000_000 {
+        if self.recent_checkpoint(txid) {
             return 409;
         }
         200
@@ -251,17 +322,27 @@ impl NameNodeProcess {
                 return 409;
             }
         }
-        // Defaults: checkpoint period 3600s, checkpoint txns 1_000_000
-        // (`DFSConfigKeys`). Both deltas must be small to reject.
-        let time_delta = now_ms.saturating_sub(self.checkpoint_ms) / 1000;
-        if self.checkpoint_ms != 0
-            && time_delta < 3600
-            && txid.saturating_sub(self.checkpoint_txid) < 1_000_000
-        {
+        let _ = now_ms;
+        if self.recent_checkpoint(txid) {
             return 409;
         }
         self.upload_txid = Some(txid);
         200
+    }
+
+    /// `ImageServlet.doPut` 637-640. The window is `0.75 * 3600s`. The clock
+    /// is the stored fsimage's mtime (`FSImage.java` 983), not process start.
+    fn recent_checkpoint(&self, txid: u64) -> bool {
+        let (checkpoint_tx, checkpoint_ms) = if let Some(dir) = &self.name_dir {
+            image_checkpoint(dir).unwrap_or((0, 0))
+        } else {
+            (self.checkpoint_txid, self.checkpoint_ms)
+        };
+        if checkpoint_ms == 0 {
+            return false;
+        }
+        let time_delta = wall_ms().saturating_sub(checkpoint_ms) / 1000;
+        time_delta < RECENT_CHECKPOINT_SECS && txid.saturating_sub(checkpoint_tx) < CHECKPOINT_TXNS
     }
 
     pub fn finish_upload(&mut self, txid: u64, now_ms: u64, ok: bool) {
@@ -358,21 +439,29 @@ impl NameNodeProcess {
         storage: &str,
         blocks: &[(u64, u64, u64)],
     ) -> Result<(), HdfsError> {
-        if self.role != ProcessRole::Active {
-            for &(block, bytes, stamp) in blocks {
-                if stamp > self.ns.generation_stamp() {
-                    self.pending.push(QueuedReport {
-                        uuid: uuid.to_string(),
-                        storage: storage.to_string(),
-                        block,
-                        bytes,
-                        stamp,
-                    });
-                }
-            }
-            return Ok(());
+        if self.role == ProcessRole::Active {
+            return self.ns.block_report(uuid, storage, blocks);
         }
-        self.ns.block_report(uuid, storage, blocks)
+        let mut apply = Vec::new();
+        for &(block, bytes, stamp) in blocks {
+            let future = stamp > self.ns.generation_stamp();
+            let inconsistent = self.ns.stamp_conflicts(block, bytes, stamp);
+            if future || inconsistent {
+                self.pending.push(QueuedReport {
+                    uuid: uuid.to_string(),
+                    storage: storage.to_string(),
+                    block,
+                    bytes,
+                    stamp,
+                });
+            } else {
+                apply.push((block, bytes, stamp));
+            }
+        }
+        if !apply.is_empty() {
+            self.ns.block_report(uuid, storage, &apply)?;
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -380,8 +469,8 @@ impl NameNodeProcess {
         self.ns.holders(block)
     }
 
-    pub fn tick_leases(&mut self, now_ms: u64) {
-        self.ns.set_now(now_ms);
+    pub fn tick_leases(&mut self) {
+        self.touch_clock();
         self.ns.release_hard_leases();
     }
 
@@ -435,6 +524,7 @@ impl NameNodeProcess {
         mode: u16,
         create_parent: bool,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.touch_clock();
         self.require_active("create")?;
         let mut edits = Vec::new();
         if let Some((parent, _)) = path.rsplit_once('/') {
@@ -814,6 +904,42 @@ pub fn process_walk() -> String {
     lines.join("\n")
 }
 
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn image_checkpoint(name_dir: &Path) -> Option<(u64, u64)> {
+    let current = name_dir.join("current");
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    let entries = std::fs::read_dir(&current).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("fsimage_") else {
+            continue;
+        };
+        if rest.len() != 19 || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let txid = rest.parse().ok()?;
+        if best.as_ref().is_some_and(|(have, _)| *have >= txid) {
+            continue;
+        }
+        best = Some((txid, entry.path()));
+    }
+    let (txid, path) = best?;
+    let modified = path.metadata().ok()?.modified().ok()?;
+    let ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    Some((txid, ms))
+}
+
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -875,6 +1001,31 @@ mod tests {
                 "served namespace missed the tailed edits"
             );
             assert_ne!(loaded.block_pool(), "BP-1");
+            assert_ne!(loaded.identity().namespace_id, 0);
+        }
+        let missing = std::env::temp_dir().join(format!("hdfs-missing-{}", wall_ms()));
+        let err = match NameNodeProcess::load(&missing, &[]) {
+            Err(err) => err,
+            Ok(_) => panic!("missing image loaded"),
+        };
+        assert!(
+            !err.to_string().contains("BP-0"),
+            "missing image must not fall back to an empty namespace: {err}"
+        );
+        assert!(prepare_served(&missing, &[]).is_err());
+        assert!(peek_served().is_none());
+        let corrupt = std::env::temp_dir().join(format!("hdfs-corrupt-{}", wall_ms()));
+        let _ = write_name_dir(&corrupt);
+        std::fs::write(
+            corrupt
+                .join("current")
+                .join("fsimage_0000000000000000000.md5"),
+            "00000000000000000000000000000000 *fsimage_0000000000000000000\n",
+        )
+        .unwrap();
+        match NameNodeProcess::load(&corrupt, &[]) {
+            Err(_) => {}
+            Ok(_) => panic!("corrupt image loaded"),
         }
 
         let mut nn = NameNodeProcess::new();
@@ -920,12 +1071,6 @@ mod tests {
             (stats.0, stats.1, (stats.2, stats.3, stats.4))
         };
         assert_eq!(cap_used_rem.0, 3_000_000_000, "jmx capacity was not summed");
-
-        // A checkpoint txid at or below the last edit is admitted once the
-        // recent-checkpoint window has passed.
-        nn.checkpoint_ms = 0;
-        nn.checkpoint_txid = 0;
-        assert_eq!(nn.image_status(1), 200);
 
         server_round_trip();
     }
@@ -980,6 +1125,13 @@ mod tests {
         let http = TcpListener::bind("127.0.0.1:0").unwrap();
         let http_port = http.local_addr().unwrap().port();
         drop(http);
+        let name = write_name_dir(&scratch.join("name"));
+        let mut loaded = NameNodeProcess::load(&name, &[]).expect("load");
+        loaded.set_hard_limit_ms(2_000);
+        loaded.set_name_dir(name.clone());
+        let expect = loaded.identity().clone();
+        install_served(loaded);
+        let served = peek_served().expect("served process");
         crate::ha::set_http_address(&format!("127.0.0.1:{http_port}"));
         let stop = AtomicBool::new(false);
         thread::spawn(move || {
@@ -1005,7 +1157,14 @@ mod tests {
             &VersionRequestProto {}.encode_to_vec(),
         );
         let version = VersionResponseProto::decode(version.as_slice()).expect("versionRequest");
-        assert!(!version.info.block_pool_id.is_empty());
+        assert_eq!(version.info.block_pool_id, expect.block_pool);
+        assert_eq!(
+            version.info.storage_info.namespce_id,
+            expect.namespace_id as u32
+        );
+        assert_eq!(version.info.storage_info.cluster_id, expect.cluster_id);
+        assert_eq!(version.info.storage_info.c_time, expect.ctime as u64);
+        assert_eq!(version.info.capabilities, Some(1));
 
         let refused = rpc_raw(
             &mut client,
@@ -1026,6 +1185,48 @@ mod tests {
                 .is_some_and(|name| name.ends_with("StandbyException")),
             "{refused:?}"
         );
+
+        let registration = registration_proto();
+        let _ = rpc_bytes(
+            &mut client,
+            8,
+            "registerDatanode",
+            &RegisterDatanodeRequestProto {
+                registration: registration.clone(),
+            }
+            .encode_to_vec(),
+        );
+        let _ = rpc_bytes(
+            &mut client,
+            9,
+            "blockReport",
+            &hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReportRequestProto {
+                registration: registration.clone(),
+                block_pool_id: expect.block_pool.clone(),
+                reports: vec![
+                    hdfs_proto::vendor::hadoop::hdfs::datanode::StorageBlockReportProto {
+                        storage: hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageProto {
+                            storage_uuid: "s1".into(),
+                            state: None,
+                            storage_type: None,
+                        },
+                        blocks: vec![2, 0, 50, 10, 1000, 51, 10, 5_000],
+                        number_of_blocks: None,
+                        blocks_buffers: Vec::new(),
+                    },
+                ],
+                context: None,
+            }
+            .encode_to_vec(),
+        );
+        {
+            let guard = served.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(
+                guard.holders(50).contains(&"dn-a".to_string()),
+                "standby dropped a non-future block"
+            );
+            assert_eq!(guard.pending_count(), 1, "future block was not queued");
+        }
 
         let _ = rpc_bytes(
             &mut client,
@@ -1125,6 +1326,169 @@ mod tests {
         assert!(jmx.contains("NameNodeStatus"), "{jmx}");
         let missing = http_get(http_port, "/not-a-page");
         assert!(missing.contains("404"), "{missing}");
+
+        let created = rpc_raw(
+            &mut client,
+            10,
+            "create",
+            &hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+                src: "/lease/empty".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 134_217_728,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(created.exception_class_name.is_none(), "{created:?}");
+        thread::sleep(Duration::from_millis(1_200));
+        let still = rpc_raw(
+            &mut client,
+            11,
+            "create",
+            &hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+                src: "/lease/empty".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 134_217_728,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        );
+        let still_msg = format!("{still:?}");
+        assert!(
+            still_msg.contains("lease is held"),
+            "empty file expired before the hard limit: {still_msg}"
+        );
+        thread::sleep(Duration::from_millis(2_500));
+        let later = rpc_raw(
+            &mut client,
+            12,
+            "create",
+            &hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+                src: "/lease/empty".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 134_217_728,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        );
+        let later_msg = format!("{later:?}");
+        assert!(
+            later_msg.contains("already exists"),
+            "file stayed open past the hard limit: {later_msg}"
+        );
+
+        let young = http_put(http_port, 9, b"young");
+        assert!(young.contains("409"), "fresh image must reject: {young}");
+        age_image(&name, 4_000);
+        let old = http_put(http_port, 10, b"old-checkpoint");
+        assert!(old.contains("200"), "old image must accept: {old}");
+        assert!(name
+            .join("current")
+            .join("fsimage_0000000000000000010")
+            .is_file());
+    }
+
+    fn registration_proto() -> hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto
+    {
+        use hdfs_proto::vendor::hadoop::hdfs::{
+            DatanodeIdProto, ExportedBlockKeysProto, StorageInfoProto,
+        };
+        hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+            datanode_id: DatanodeIdProto {
+                ip_addr: "10.0.0.8".into(),
+                host_name: "dn-a.example".into(),
+                datanode_uuid: "dn-a".into(),
+                xfer_port: 9866,
+                info_port: 9864,
+                ipc_port: 9867,
+                info_secure_port: Some(0),
+            },
+            storage_info: StorageInfoProto {
+                layout_version: (-67i32) as u32,
+                namespce_id: 671_032_138,
+                cluster_id: "CID-review".into(),
+                c_time: 1_797_886_878_179,
+            },
+            keys: ExportedBlockKeysProto {
+                is_block_token_enabled: false,
+                key_update_interval: 0,
+                token_life_time: 0,
+                current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                    key_id: 0,
+                    expiry_date: 0,
+                    key_bytes: None,
+                },
+                all_keys: Vec::new(),
+            },
+            software_version: "3.5.0".into(),
+        }
+    }
+
+    fn write_name_dir(dir: &std::path::Path) -> std::path::PathBuf {
+        let current = dir.join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(
+            current.join("VERSION"),
+            "namespaceID=671032138\nclusterID=CID-review\ncTime=1797886878179\nlayoutVersion=-67\nblockpoolID=BP-671032138-127.0.0.1-1797886878179\nstorageType=NAME_NODE\n",
+        )
+        .unwrap();
+        let image = current.join("fsimage_0000000000000000000");
+        let mut file = std::fs::File::create(&image).unwrap();
+        let namespace = crate::namespace::Namespace::fresh(671_032_138);
+        crate::fsimage::write_image(&namespace, &mut file).unwrap();
+        drop(file);
+        let bytes = std::fs::read(&image).unwrap();
+        let mut digest = crate::md5::Md5::new();
+        digest.update(&bytes);
+        let hex = crate::md5::hex(&digest.finish());
+        std::fs::write(
+            current.join("fsimage_0000000000000000000.md5"),
+            format!("{hex} *fsimage_0000000000000000000\n"),
+        )
+        .unwrap();
+        dir.to_path_buf()
+    }
+
+    fn age_image(dir: &std::path::Path, seconds: u64) {
+        let image = dir.join("current").join("fsimage_0000000000000000000");
+        let file = std::fs::File::options().write(true).open(&image).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        file.set_modified(when).unwrap();
+    }
+
+    fn http_put(port: u16, txid: u64, body: &[u8]) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "PUT /imagetransfer?txid={txid} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
     }
 
     fn rpc_bytes(stream: &mut std::net::TcpStream, id: i32, method: &str, body: &[u8]) -> Vec<u8> {
