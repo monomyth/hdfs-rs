@@ -101,12 +101,8 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         loaded.settings.dfs_namenode_rpc_address.clone()
     };
-    let http = loaded
-        .extra
-        .get("dfs.namenode.http-address")
-        .cloned()
-        .unwrap_or_else(|| "0.0.0.0:9870".into());
-    hdfs_namenode::set_http_address(&http);
+    // `follow_qjournal` binds this HTTP port itself. The HA accept loop must
+    // not bind it again: the second bind fails and the standby exits.
     hdfs_namenode::prepare_served(&name_dir, &[])?;
     let listener = TcpListener::bind(&rpc_addr)?;
     let ha_port = listener.local_addr()?.port();
