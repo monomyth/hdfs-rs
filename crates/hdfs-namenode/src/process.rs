@@ -712,6 +712,12 @@ impl NameNodeProcess {
         blocks: &[(u64, u64, u64)],
     ) -> Result<(), HdfsError> {
         if self.role == ProcessRole::Active {
+            tracing::info!(
+                datanode = uuid,
+                storage,
+                blocks = blocks.len(),
+                "full block report"
+            );
             return self.ns.block_report(uuid, storage, blocks);
         }
         let mut apply = Vec::new();

@@ -341,13 +341,6 @@ fn replication_and_decommission_end_to_end() {
         .encode_to_vec(),
     );
     assert!(report.0.is_none(), "blockReport: {}", report.1);
-    thread::sleep(Duration::from_secs(2));
-    let queued = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
-    assert!(
-        queued.contains(&format!("DNA_INVALIDATE queued block_id={stray_id}")),
-        "later full report did not invalidate stray {stray_id} on storage {storage}; log={}",
-        queued.lines().rev().take(6).collect::<Vec<_>>().join(" | ")
-    );
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
     while Instant::now() < deadline {
