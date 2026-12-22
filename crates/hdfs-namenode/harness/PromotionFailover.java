@@ -125,7 +125,19 @@ public final class PromotionFailover {
                 write++;
                 create(activeRpc, "/lease/s" + round);
                 long before = epoch();
-                failover(standby);
+                boolean crash = round == 10;
+                if (crash) {
+                    Process dying = active.equals("nn1") ? nn1 : nn2;
+                    dying.destroy();
+                    dying.waitFor();
+                    if (active.equals("nn1")) {
+                        nn1 = null;
+                    } else {
+                        nn2 = null;
+                    }
+                } else {
+                    failover(standby);
+                }
                 String next = waitActive(standby, 30_000);
                 if (!next.equals(standby)) {
                     throw new IllegalStateException("failover stayed on " + next);
@@ -149,6 +161,18 @@ public final class PromotionFailover {
                     throw new IllegalStateException("journal epoch did not advance: " + before + " -> " + after);
                 }
                 recover++;
+                if (crash) {
+                    Process again = startNamenode(active, rpc(active), http(active));
+                    waitPort(rpc(active));
+                    waitHealthy(rpc(active));
+                    Thread.sleep(2000);
+                    if (active.equals("nn1")) {
+                        nn1 = again;
+                    } else {
+                        nn2 = again;
+                    }
+                    System.out.println("promo unclosed=1");
+                }
                 heartbeat(rpc(next));
                 blockReport(rpc(next));
                 int cleared = staleStorages(http(next));
@@ -218,6 +242,18 @@ public final class PromotionFailover {
         Files.createDirectories(name1);
         HdfsConfiguration conf = new HdfsConfiguration(false);
         conf.set(DFSConfigKeys.DFS_NAMENODE_NAME_DIR_KEY, name1.toAbsolutePath().toString());
+        conf.set(DFSConfigKeys.DFS_NAMESERVICES, "promo");
+        conf.set("dfs.nameservice.id", "promo");
+        conf.set("dfs.ha.namenode.id", "nn1");
+        conf.set(DFSConfigKeys.DFS_HA_NAMENODES_KEY_PREFIX + ".promo", "nn1,nn2");
+        conf.set(DFSConfigKeys.DFS_NAMENODE_RPC_ADDRESS_KEY + ".promo.nn1",
+            "127.0.0.1:" + NN1_RPC);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_RPC_ADDRESS_KEY + ".promo.nn2",
+            "127.0.0.1:" + NN2_RPC);
+        conf.set(DFSConfigKeys.DFS_NAMENODE_SHARED_EDITS_DIR_KEY,
+            "qjournal://127.0.0.1:" + JN_RPC + "/promo");
+        conf.set("dfs.namenode.edits.journal-plugin.qjournal",
+            "org.apache.hadoop.hdfs.qjournal.client.QuorumJournalManager");
         NameNode.format(conf);
         copyTree(name1, name2);
     }
@@ -345,6 +381,19 @@ public final class PromotionFailover {
             Thread.sleep(200);
         }
         throw new IllegalStateException("no active NameNode");
+    }
+
+    private void waitHealthy(int port) throws Exception {
+        long deadline = System.currentTimeMillis() + 30_000;
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                ha(port).monitorHealth();
+                return;
+            } catch (IOException ignored) {
+                Thread.sleep(200);
+            }
+        }
+        throw new IllegalStateException("namenode " + port + " did not become healthy");
     }
 
     private boolean isActive(int port) {

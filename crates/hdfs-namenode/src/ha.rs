@@ -24,9 +24,39 @@ use hdfs_proto::vendor::hadoop::common::{
 use hdfs_proto::HdfsError;
 use prost::Message;
 
-use crate::active::{transition_to_active, ActiveWriter, FailoverController};
+use crate::active::{prepare_transition, ActiveWriter, FailoverController, PreparedLocal};
 use crate::lease::LeaseManager;
-use crate::qwriter::{transition_to_active_qjournal, RemoteActiveWriter};
+use crate::qwriter::{prepare_qjournal, PreparedRemote, RemoteActiveWriter};
+
+fn readable_journals(journals: &[std::path::PathBuf], journal_id: &str) -> Vec<std::path::PathBuf> {
+    journals
+        .iter()
+        .map(|dir| {
+            if dir.join("current").join("VERSION").is_file() || dir.join("VERSION").is_file() {
+                return dir.clone();
+            }
+            let nested = dir.join(journal_id);
+            if nested.join("current").join("VERSION").is_file() {
+                return nested;
+            }
+            dir.clone()
+        })
+        .collect()
+}
+
+enum Promotion<C: FailoverController> {
+    Local(PreparedLocal<C>),
+    Remote(PreparedRemote<C>),
+}
+
+impl<C: FailoverController> Promotion<C> {
+    fn next_txid(&self) -> u64 {
+        match self {
+            Promotion::Local(prepared) => prepared.next_txid(),
+            Promotion::Remote(prepared) => prepared.next_txid(),
+        }
+    }
+}
 
 const RPC_VERSION: u8 = 9;
 const PING_CALL_ID: i32 = -4;
@@ -625,43 +655,64 @@ fn dispatch<C: FailoverController + Clone>(
                     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
                 return Ok(out);
             }
-            if guard.writer.is_none() && guard.remote.is_none() {
-                if let Some(uri) = guard.qjournal.clone() {
-                    let writer = transition_to_active_qjournal(
-                        &uri,
-                        &guard.format,
-                        guard.last_applied,
-                        &guard.controller,
-                    )?;
-                    guard.remote = Some(writer);
-                } else {
-                    let writer = transition_to_active(
-                        &guard.journals,
-                        &guard.journal_id,
-                        &guard.format,
-                        guard.last_applied,
-                        &guard.controller,
-                    )?;
-                    guard.writer = Some(writer);
-                }
+            if guard.writer.is_some() || guard.remote.is_some() {
+                return Err(HdfsError::Protocol(
+                    "active writer is already open while the role is standby".into(),
+                ));
             }
-            guard.role = Role::Active;
-            let start = guard
-                .writer
-                .as_ref()
-                .map(|writer| writer.segment_txid())
-                .or_else(|| guard.remote.as_ref().map(|writer| writer.segment_txid()))
-                .unwrap_or(1);
-            let journals = guard.journals.clone();
+            // Fence and recover first. The segment stays closed until the
+            // namespace has caught up and active services are initialized.
+            let journals = readable_journals(&guard.journals, &guard.journal_id);
             let qjournal = guard.qjournal.clone();
+            let safemode = guard.safemode;
+            let prepared = if let Some(uri) = qjournal.clone() {
+                Promotion::Remote(prepare_qjournal(
+                    &uri,
+                    &guard.format,
+                    guard.last_applied,
+                    &guard.controller,
+                )?)
+            } else {
+                Promotion::Local(prepare_transition(
+                    &guard.journals,
+                    &guard.journal_id,
+                    &guard.format,
+                    guard.last_applied,
+                    &guard.controller,
+                )?)
+            };
+            let start = prepared.next_txid();
+            let tip = start.saturating_sub(1);
             let caught = guard
                 .namesystem()
-                .catch_up(&journals, qjournal.as_deref())?;
-            guard.last_applied = guard.last_applied.max(caught);
-            let safemode = guard.safemode;
-            guard.namesystem().start_active_services(start, safemode)?;
+                .catch_up_until(&journals, qjournal.as_deref(), tip)?;
+            if caught != tip {
+                return Err(HdfsError::Protocol(format!(
+                    "catch-up txid {caught} is not the recovered tip {tip}"
+                )));
+            }
+            let have = guard.namesystem().txid();
+            if have.saturating_add(1) != start {
+                return Err(HdfsError::Protocol(format!(
+                    "namespace txid {have} is not one behind segment {start}"
+                )));
+            }
+            guard.namesystem().prepare_active_services(safemode)?;
             let now = guard.namesystem().now_ms();
             guard.leases.renew_all(now);
+            match prepared {
+                Promotion::Local(prepared) => {
+                    let writer = prepared.open()?;
+                    guard.writer = Some(writer);
+                }
+                Promotion::Remote(prepared) => {
+                    let writer = prepared.open()?;
+                    guard.remote = Some(writer);
+                }
+            }
+            guard.namesystem().accept_segment_start(start)?;
+            guard.last_applied = start;
+            guard.role = Role::Active;
             let mut out = Vec::new();
             TransitionToActiveResponseProto {}
                 .encode(&mut out)
@@ -735,7 +786,7 @@ fn dispatch<C: FailoverController + Clone>(
                 } else {
                     return Err(HdfsError::Protocol("active writer is not open".into()));
                 };
-                guard.namesystem().note_txid(txid);
+                guard.namesystem().note_applied(txid)?;
                 guard.last_applied = txid;
             }
             if other == "rollEditLog" {
@@ -746,7 +797,10 @@ fn dispatch<C: FailoverController + Clone>(
                 } else {
                     return Err(HdfsError::Protocol("active writer is not open".into()));
                 };
-                guard.namesystem().note_txid(txid);
+                if txid > 0 {
+                    guard.namesystem().note_applied(txid - 1)?;
+                }
+                guard.namesystem().note_applied(txid)?;
                 guard.last_applied = txid;
                 let mut out = Vec::new();
                 hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {

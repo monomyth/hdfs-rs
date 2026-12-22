@@ -548,8 +548,16 @@ impl ClientNamesystem {
         }
     }
 
-    pub fn catch_up_local(&mut self, journals: &[std::path::PathBuf]) -> Result<u64, HdfsError> {
-        crate::standby::catch_up_local(&mut self.namespace, journals)
+    pub fn catch_up_local(
+        &mut self,
+        journals: &[std::path::PathBuf],
+        tip: u64,
+    ) -> Result<u64, HdfsError> {
+        crate::standby::catch_up_local(&mut self.namespace, journals, tip)
+    }
+
+    pub fn stand_down(&mut self) {
+        self.blocks.stand_down();
     }
 
     pub fn mark_storages_stale(&mut self) {

@@ -361,9 +361,20 @@ impl NameNodeProcess {
     pub fn note_txid(&mut self, txid: u64) {
         self.last_txid = self.last_txid.max(txid);
         self.next_txid = txid.saturating_add(1);
-        if txid > self.ns.txid() {
-            self.ns.set_txid(txid);
+    }
+
+    /// The active applied this edit in memory and synced it. The txid must be
+    /// the next one. A gap would skip an edit that is not in the namespace.
+    pub fn note_applied(&mut self, txid: u64) -> Result<(), HdfsError> {
+        let have = self.ns.txid();
+        if have.saturating_add(1) != txid {
+            return Err(HdfsError::Protocol(format!(
+                "applied txid {txid} is not one past namespace txid {have}"
+            )));
         }
+        self.ns.set_txid(txid);
+        self.note_txid(txid);
+        Ok(())
     }
 
     /// `StorageInfo.toColonSeparatedString` for journal HTTP fetches.
@@ -378,36 +389,40 @@ impl NameNodeProcess {
         )
     }
 
-    /// `EditLogTailer.catchupDuringFailover`. Finalized edits after the
-    /// in-memory txid are applied before the new active serves writes.
-    pub fn catch_up(
+    #[must_use]
+    pub fn txid(&self) -> u64 {
+        self.ns.txid()
+    }
+
+    /// `EditLogTailer.catchupDuringFailover`. Finalized edits through `tip`
+    /// are applied before the new segment is opened.
+    pub fn catch_up_until(
         &mut self,
         journals: &[std::path::PathBuf],
         qjournal: Option<&str>,
+        tip: u64,
     ) -> Result<u64, HdfsError> {
         if let Some(uri) = qjournal {
             let applied = self.ns.txid();
-            let segments = crate::qtail::catch_up(uri, &self.storage_info(), applied)?;
+            let segments = crate::qtail::catch_up(uri, &self.storage_info(), applied, tip)?;
             for bytes in segments {
                 self.ns.replay_segment(&bytes)?;
             }
+            if self.ns.txid() < tip {
+                return Err(HdfsError::Protocol(format!(
+                    "catch-up reached txid {}, recovered tip is {tip}",
+                    self.ns.txid()
+                )));
+            }
         } else {
-            self.ns.catch_up_local(journals)?;
+            self.ns.catch_up_local(journals, tip)?;
         }
         Ok(self.ns.txid())
     }
 
-    /// `FSNamesystem.startActiveServices` after the writer is open
-    /// (`FSNamesystem.java` 1428-1471).
-    pub fn start_active_services(
-        &mut self,
-        segment_txid: u64,
-        safemode: bool,
-    ) -> Result<(), HdfsError> {
-        self.role = ProcessRole::Active;
-        self.segment_open = true;
-        self.lease_monitor = true;
-        self.note_txid(segment_txid);
+    /// Stale storages, queues, generation stamp, and leases. The role stays
+    /// standby until the new segment is open (`FSNamesystem.java` 1428-1469).
+    pub fn prepare_active_services(&mut self, safemode: bool) -> Result<(), HdfsError> {
         self.ns.mark_storages_stale();
         self.ns.clear_command_queues();
         self.drain_pending()?;
@@ -417,6 +432,23 @@ impl NameNodeProcess {
         }
         self.touch_clock();
         self.ns.renew_open_leases();
+        Ok(())
+    }
+
+    /// The new segment starts at `namespace.txid + 1`. A larger gap is an
+    /// unapplied edit and is refused.
+    pub fn accept_segment_start(&mut self, start: u64) -> Result<(), HdfsError> {
+        let have = self.ns.txid();
+        if have.saturating_add(1) != start {
+            return Err(HdfsError::Protocol(format!(
+                "namespace txid {have} is not one behind segment {start}"
+            )));
+        }
+        self.ns.set_txid(start);
+        self.note_txid(start);
+        self.role = ProcessRole::Active;
+        self.segment_open = true;
+        self.lease_monitor = true;
         Ok(())
     }
 
@@ -468,6 +500,7 @@ impl NameNodeProcess {
         }
         self.role = ProcessRole::Standby;
         self.lease_monitor = false;
+        self.ns.stand_down();
     }
 
     pub fn become_observer(&mut self) {
@@ -1044,6 +1077,38 @@ fn bump(coverage: &mut std::collections::BTreeMap<&str, u32>, name: &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_applied_edit_must_be_the_next_txid() {
+        let mut nn = NameNodeProcess::new();
+        nn.note_applied(1).unwrap();
+        assert_eq!(nn.txid(), 1);
+        let err = nn.note_applied(3).unwrap_err();
+        assert!(err.to_string().contains("not one past"), "{err}");
+        assert_eq!(nn.txid(), 1);
+        assert_eq!(nn.role(), ProcessRole::Standby);
+    }
+
+    #[test]
+    fn a_segment_start_past_the_namespace_is_refused() {
+        let mut nn = NameNodeProcess::new();
+        let err = nn.accept_segment_start(5).unwrap_err();
+        assert!(err.to_string().contains("not one behind"), "{err}");
+        assert_eq!(nn.txid(), 0);
+        assert_eq!(nn.role(), ProcessRole::Standby);
+    }
+
+    #[test]
+    fn catch_up_errors_when_the_quorum_is_short() {
+        let mut nn = NameNodeProcess::new();
+        let missing = std::path::PathBuf::from("/tmp/hdfs-rs-missing-journal-promo");
+        let err = nn
+            .catch_up_until(&[missing.clone(), missing], None, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("catch-up"), "{err}");
+        assert_eq!(nn.txid(), 0);
+        assert_eq!(nn.role(), ProcessRole::Standby);
+    }
 
     #[test]
     fn process_random_matches_java() {

@@ -137,6 +137,76 @@ impl<C: FailoverController> ActiveWriter<C> {
     }
 }
 
+/// A fenced journal whose unclosed segment is recovered and whose new
+/// segment is not open yet. Dropping it leaves no `OP_START_LOG_SEGMENT`.
+pub struct PreparedLocal<C: FailoverController> {
+    quorum: Quorum,
+    epoch: Epoch,
+    next_txid: u64,
+    confirm: C,
+}
+
+impl<C: FailoverController> PreparedLocal<C> {
+    /// First txid of the segment that [`Self::open`] will start.
+    #[must_use]
+    pub fn next_txid(&self) -> u64 {
+        self.next_txid
+    }
+}
+
+impl<C: FailoverController + Clone> PreparedLocal<C> {
+    /// `FSEditLog.openForWrite` at `next_txid`, then `OP_START_LOG_SEGMENT`.
+    pub fn open(self) -> Result<ActiveWriter<C>, HdfsError> {
+        self.confirm.confirm_lock()?;
+        if let Err(err) = self.quorum.start_segment(self.epoch, self.next_txid) {
+            abort_quorum_write(err);
+        }
+        self.confirm.confirm_lock()?;
+        let records = encode_marker(SegmentMarker::Start, self.next_txid);
+        if let Err(err) = self
+            .quorum
+            .journal(self.epoch, self.next_txid, self.next_txid, &records)
+        {
+            abort_quorum_write(err);
+        }
+        let following = self.next_txid.checked_add(1).ok_or_else(|| {
+            HdfsError::InvalidArgument(format!("txid {} has no successor", self.next_txid))
+        })?;
+        tracing::info!(
+            epoch = self.epoch.get(),
+            segment = self.next_txid,
+            "namenode is the edit log writer"
+        );
+        Ok(ActiveWriter {
+            quorum: Some(self.quorum),
+            epoch: self.epoch,
+            segment_txid: self.next_txid,
+            next_txid: following,
+            confirm: self.confirm,
+        })
+    }
+}
+
+/// Fence and recover unclosed segments. Does not open the next segment.
+pub fn prepare_transition<C: FailoverController + Clone>(
+    journals: &[PathBuf],
+    journal_id: &str,
+    format: &JournalFormat,
+    last_applied: u64,
+    controller: &C,
+) -> Result<PreparedLocal<C>, HdfsError> {
+    controller.confirm_lock()?;
+    let quorum = Quorum::open_for_namenode(journals, journal_id, format)?;
+    let recovery = recover_unclosed_streams(&quorum, journal_id, last_applied, controller)?;
+    controller.confirm_lock()?;
+    Ok(PreparedLocal {
+        quorum,
+        epoch: Epoch::new(recovery.epoch),
+        next_txid: recovery.next_txid,
+        confirm: controller.clone(),
+    })
+}
+
 /// Become the edit-log writer for `journals`.
 ///
 /// Refuses when `controller` reports that the failover lock is gone. A
@@ -148,36 +218,7 @@ pub fn transition_to_active<C: FailoverController + Clone>(
     last_applied: u64,
     controller: &C,
 ) -> Result<ActiveWriter<C>, HdfsError> {
-    controller.confirm_lock()?;
-    let quorum = Quorum::open_for_namenode(journals, journal_id, format)?;
-    let recovery = recover_unclosed_streams(&quorum, journal_id, last_applied, controller)?;
-    controller.confirm_lock()?;
-    let epoch = Epoch::new(recovery.epoch);
-    if let Err(err) = quorum.start_segment(epoch, recovery.next_txid) {
-        abort_quorum_write(err);
-    }
-    // The sync that returns the writer is itself fenced. A lock lost after
-    // start_segment must not append OP_START_LOG_SEGMENT or hand back a writer.
-    controller.confirm_lock()?;
-    let records = encode_marker(SegmentMarker::Start, recovery.next_txid);
-    if let Err(err) = quorum.journal(epoch, recovery.next_txid, recovery.next_txid, &records) {
-        abort_quorum_write(err);
-    }
-    let next_txid = recovery.next_txid.checked_add(1).ok_or_else(|| {
-        HdfsError::InvalidArgument(format!("txid {} has no successor", recovery.next_txid))
-    })?;
-    tracing::info!(
-        epoch = recovery.epoch,
-        segment = recovery.next_txid,
-        "namenode is the edit log writer"
-    );
-    Ok(ActiveWriter {
-        quorum: Some(quorum),
-        epoch,
-        segment_txid: recovery.next_txid,
-        next_txid,
-        confirm: controller.clone(),
-    })
+    prepare_transition(journals, journal_id, format, last_applied, controller)?.open()
 }
 
 /// Fence the previous writer and finalize its newest unclosed segment.

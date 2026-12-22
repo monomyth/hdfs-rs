@@ -16,11 +16,11 @@ use std::time::Duration;
 use hdfs_datanode::RpcClient;
 use hdfs_journalnode::{choose_recovery, count_edits, JournalFormat, Quorum, RecoveryOffer};
 use hdfs_proto::vendor::hadoop::hdfs::qjournal::{
-    AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, FormatRequestProto,
-    GetEditLogManifestRequestProto, GetEditLogManifestResponseProto, GetJournalStateRequestProto,
-    GetJournalStateResponseProto, JournalIdProto, JournalRequestProto, NewEpochRequestProto,
-    NewEpochResponseProto, PrepareRecoveryRequestProto, PrepareRecoveryResponseProto,
-    RequestInfoProto, StartLogSegmentRequestProto,
+    AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, GetEditLogManifestRequestProto,
+    GetEditLogManifestResponseProto, GetJournalStateRequestProto, GetJournalStateResponseProto,
+    JournalIdProto, JournalRequestProto, NewEpochRequestProto, NewEpochResponseProto,
+    PrepareRecoveryRequestProto, PrepareRecoveryResponseProto, RequestInfoProto,
+    StartLogSegmentRequestProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{NamespaceInfoProto, StorageInfoProto};
 use hdfs_proto::HdfsError;
@@ -96,11 +96,11 @@ impl QJournal {
     /// The epoch is one above the highest `lastPromisedEpoch` from a write
     /// majority. An equal or lower epoch is not sent.
     pub fn fence(&mut self) -> Result<Fence, HdfsError> {
-        // `QuorumJournalManager.createNewUniqueEpoch` treats
-        // `JournalNotFormattedException` as promised epoch 0. `newEpoch` then
-        // formats that journal.
-        let mut unformatted = Vec::new();
-        let states = self.fanout("getJournalState", true, |journal, _index| {
+        // `Journal.getLastPromisedEpoch` and `Journal.newEpoch` call
+        // `checkFormatted`. An unformatted JournalNode is
+        // `JournalNotFormattedException`, not an epoch-0 vote, and this
+        // method does not format it.
+        let states = self.quorum("getJournalState", |journal, _index| {
             Ok(GetJournalStateRequestProto {
                 jid: jid(&journal.journal_id),
                 name_service_id: None,
@@ -108,32 +108,15 @@ impl QJournal {
             .encode_to_vec())
         })?;
         let mut promised = Vec::new();
-        for (index, result) in states.iter().enumerate() {
-            match result {
-                Ok(bytes) => {
-                    let response = GetJournalStateResponseProto::decode(bytes.as_slice())
-                        .map_err(|err| HdfsError::Protocol(format!("getJournalState: {err}")))?;
-                    let logger = &mut self.loggers[index];
-                    logger.http_port = Some(response.http_port);
-                    if response.from_url.is_some() {
-                        logger.from_url = response.from_url.clone();
-                    }
-                    promised.push(response.last_promised_epoch);
-                }
-                Err(err) if err.to_string().contains("not formatted") => {
-                    unformatted.push(index);
-                    promised.push(0);
-                }
-                Err(_) => {}
+        for (index, bytes) in &states {
+            let response = GetJournalStateResponseProto::decode(bytes.as_slice())
+                .map_err(|err| HdfsError::Protocol(format!("getJournalState: {err}")))?;
+            let logger = &mut self.loggers[*index];
+            logger.http_port = Some(response.http_port);
+            if response.from_url.is_some() {
+                logger.from_url = response.from_url.clone();
             }
-        }
-        let need = self.loggers.len() / 2 + 1;
-        if promised.len() < need {
-            return Err(HdfsError::Protocol(format!(
-                "getJournalState has {} of {} journals; need {need}",
-                promised.len(),
-                self.loggers.len()
-            )));
+            promised.push(response.last_promised_epoch);
         }
         let max_promised = promised
             .into_iter()
@@ -142,9 +125,6 @@ impl QJournal {
         let epoch = max_promised.checked_add(1).ok_or_else(|| {
             HdfsError::InvalidArgument(format!("promised epoch {max_promised} has no successor"))
         })?;
-        if !unformatted.is_empty() {
-            self.format_journals(&unformatted)?;
-        }
         if epoch == 0 || epoch > i64::MAX as u64 {
             return Err(HdfsError::InvalidArgument(format!(
                 "epoch {epoch} is outside Java's positive long range"
@@ -353,23 +333,6 @@ impl QJournal {
         Ok((committed, finalized))
     }
 
-    /// `Journal.format`. An unformatted shared journal is formatted before
-    /// `newEpoch`, which is what `FSEditLog.initJournalsForWrite` does.
-    fn format_journals(&self, indexes: &[usize]) -> Result<(), HdfsError> {
-        for &index in indexes {
-            let request = FormatRequestProto {
-                jid: jid(&self.journal_id),
-                ns_info: self.namespace.clone(),
-                name_service_id: None,
-                force: Some(false),
-            }
-            .encode_to_vec();
-            self.rpc(index, "format", &request)
-                .map_err(|err| HdfsError::Protocol(format!("format journal {index}: {err}")))?;
-        }
-        Ok(())
-    }
-
     fn require_epoch(&self) -> Result<u64, HdfsError> {
         self.epoch.ok_or_else(|| {
             HdfsError::Protocol("journal epoch is not established; fence first".into())
@@ -461,18 +424,63 @@ impl QJournal {
     }
 }
 
-/// Become the edit-log writer for `uri`.
-///
-/// The same steps as [`crate::transition_to_active`]: fence, recover the
-/// newest unclosed segment, start the next segment, and sync
-/// `OP_START_LOG_SEGMENT`. The journals are the hosts in `uri`. No local
-/// journal directory is opened.
-pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
+/// Fenced `qjournal://` writer whose next segment is not open yet.
+pub struct PreparedRemote<C: FailoverController> {
+    quorum: QJournal,
+    epoch: u64,
+    next_txid: u64,
+    confirm: C,
+}
+
+impl<C: FailoverController> PreparedRemote<C> {
+    /// First txid of the segment that [`Self::open`] will start.
+    #[must_use]
+    pub fn next_txid(&self) -> u64 {
+        self.next_txid
+    }
+}
+
+impl<C: FailoverController + Clone> PreparedRemote<C> {
+    /// Start the segment and sync `OP_START_LOG_SEGMENT`.
+    pub fn open(mut self) -> Result<RemoteActiveWriter<C>, HdfsError> {
+        self.confirm.confirm_lock()?;
+        if let Err(err) = self.quorum.start_segment(self.next_txid) {
+            abort_quorum_write(err);
+        }
+        self.confirm.confirm_lock()?;
+        let records =
+            hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, self.next_txid);
+        if let Err(err) = self
+            .quorum
+            .journal(self.next_txid, self.next_txid, &records)
+        {
+            abort_quorum_write(err);
+        }
+        let following = self.next_txid.checked_add(1).ok_or_else(|| {
+            HdfsError::InvalidArgument(format!("txid {} has no successor", self.next_txid))
+        })?;
+        tracing::info!(
+            epoch = self.epoch,
+            segment = self.next_txid,
+            "namenode is the edit log writer"
+        );
+        Ok(RemoteActiveWriter {
+            quorum: Some(self.quorum),
+            epoch: self.epoch,
+            segment_txid: self.next_txid,
+            next_txid: following,
+            confirm: self.confirm,
+        })
+    }
+}
+
+/// Fence and recover the newest unclosed segment. Does not open the next one.
+pub fn prepare_qjournal<C: FailoverController + Clone>(
     uri: &str,
     format: &JournalFormat,
     last_applied: u64,
     controller: &C,
-) -> Result<RemoteActiveWriter<C>, HdfsError> {
+) -> Result<PreparedRemote<C>, HdfsError> {
     controller.confirm_lock()?;
     let mut quorum = QJournal::open(uri, format)?;
     controller.confirm_lock()?;
@@ -482,7 +490,6 @@ pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
         None => None,
     };
     let (committed, finalized) = quorum.horizon()?;
-    let epoch = fence.epoch;
     let written = recovered
         .unwrap_or(0)
         .max(committed)
@@ -496,32 +503,27 @@ pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
             "refusing to open txid {next_txid} at or behind the checkpoint"
         )));
     }
-    controller.confirm_lock()?;
-    if let Err(err) = quorum.start_segment(next_txid) {
-        abort_quorum_write(err);
-    }
-    controller.confirm_lock()?;
-    let records =
-        hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, next_txid);
-    if let Err(err) = quorum.journal(next_txid, next_txid, &records) {
-        abort_quorum_write(err);
-    }
-    let following = next_txid
-        .checked_add(1)
-        .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {next_txid} has no successor")))?;
-    tracing::info!(
-        epoch,
-        segment = next_txid,
-        uri,
-        "namenode is the edit log writer"
-    );
-    Ok(RemoteActiveWriter {
-        quorum: Some(quorum),
-        epoch,
-        segment_txid: next_txid,
-        next_txid: following,
+    Ok(PreparedRemote {
+        quorum,
+        epoch: fence.epoch,
+        next_txid,
         confirm: controller.clone(),
     })
+}
+
+/// Become the edit-log writer for `uri`.
+///
+/// The same steps as [`crate::transition_to_active`]: fence, recover the
+/// newest unclosed segment, start the next segment, and sync
+/// `OP_START_LOG_SEGMENT`. The journals are the hosts in `uri`. No local
+/// journal directory is opened.
+pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
+    uri: &str,
+    format: &JournalFormat,
+    last_applied: u64,
+    controller: &C,
+) -> Result<RemoteActiveWriter<C>, HdfsError> {
+    prepare_qjournal(uri, format, last_applied, controller)?.open()
 }
 
 /// Writer returned by [`transition_to_active_qjournal`].
@@ -861,6 +863,22 @@ mod tests {
         fn confirm_lock(&self) -> Result<(), HdfsError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn an_unformatted_journal_does_not_count_as_epoch_zero() {
+        let scratch = Scratch::new("qwriter-unformatted");
+        let edits = scratch.0.join("jn0");
+        fs::create_dir_all(&edits).unwrap();
+        let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let uri = format!("qjournal://127.0.0.1:{}/ns1", rpc.port());
+        let mut writer = QJournal::open(&uri, &format).unwrap();
+        let Err(err) = writer.fence() else {
+            panic!("unformatted journal was fenced");
+        };
+        assert!(err.to_string().contains("not formatted"), "{err}");
+        assert!(!edits.join("current").join("VERSION").is_file());
     }
 
     #[test]

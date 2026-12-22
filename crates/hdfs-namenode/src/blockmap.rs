@@ -282,9 +282,6 @@ impl BlockManager {
     /// Every known storage is stale until it heartbeats and reports again.
     pub fn mark_all_storages_stale(&mut self) {
         for node in self.nodes.values_mut() {
-            if node.known.is_empty() {
-                node.known.insert(String::new());
-            }
             node.heartbeated.clear();
             node.contents_stale.clone_from(&node.known);
         }
@@ -319,6 +316,7 @@ impl BlockManager {
     }
 
     /// `DatanodeManager.clearPendingQueues` and `BlockManager.clearQueues`.
+    /// Excess replicas are part of the cleared queues.
     pub fn clear_command_queues(&mut self) {
         for node in self.nodes.values_mut() {
             node.transfers.clear();
@@ -326,7 +324,14 @@ impl BlockManager {
         }
         for block in self.blocks.values_mut() {
             block.pending.clear();
+            block.excess.clear();
         }
+    }
+
+    /// `FSNamesystem.stopActiveServices` drops the replication queues.
+    pub fn stand_down(&mut self) {
+        self.clear_command_queues();
+        self.queues_ready = false;
     }
 
     /// `BlockManager.initializeReplQueues`.
@@ -1570,6 +1575,32 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_mark_does_not_invent_a_storage() {
+        let mut blocks = BlockManager::new(1);
+        blocks.register_datanode("dn-a");
+        blocks.mark_all_storages_stale();
+        assert_eq!(blocks.stale_storage_count(), 0);
+        blocks.remember_storages("dn-a", &["DS-1".into()]);
+        blocks.mark_all_storages_stale();
+        assert_eq!(blocks.stale_storage_count(), 1);
+    }
+
+    #[test]
+    fn stand_down_clears_excess_and_stops_the_queues() {
+        let mut blocks = BlockManager::new(1).with_safemode(0.0, 1);
+        blocks.register_datanode("dn-a");
+        blocks.register_datanode("dn-b");
+        blocks.expect_meta(1, 1, 10, 1000);
+        blocks.block_report("dn-a", "s1", &[(1, 10, 1000)]).unwrap();
+        blocks.block_report("dn-b", "s1", &[(1, 10, 1000)]).unwrap();
+        blocks.initialize_repl_queues();
+        assert!(blocks.excess_blocks() >= 1);
+        blocks.stand_down();
+        assert_eq!(blocks.excess_blocks(), 0);
+        assert_eq!(blocks.under_replicated(), 0);
+    }
 
     // Upstream tests at PIN dbcc7cd797100e6b32cd84f85b53a5193a5f9af0 that
     // this port does not replay:

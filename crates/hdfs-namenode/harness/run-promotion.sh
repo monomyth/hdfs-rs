@@ -25,6 +25,7 @@ if ! java -cp "$ROOT/classes:$CP" org.apache.hadoop.hdfs.server.namenode.Promoti
   exit 1
 fi
 grep '^promo ' "$ROOT/out.txt"
+grep -qx 'promo unclosed=1' "$ROOT/out.txt"
 steps="$(grep -E '^promo steps=' "$ROOT/out.txt" | tail -1 | cut -d= -f2)"
 coverage=()
 while IFS= read -r row; do
