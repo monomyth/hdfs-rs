@@ -186,6 +186,24 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         Ok(self.beat(effects))
     }
 
+    /// A later full block report. The first report after registration is the
+    /// startup report; this one lets the NameNode invalidate unknown blocks.
+    pub fn send_full_report(
+        &mut self,
+        replicas: &crate::replica::ReplicaSet,
+    ) -> Result<ActorBeat, HdfsError> {
+        let reported = self.blocks_for_report(&replicas.block_report());
+        let report = encode_block_report(&self.registration, self.report_id, &reported)?;
+        self.report_id = self.report_id.saturating_add(1);
+        let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
+        replicas.note_block_report_sent();
+        let mut effects = Vec::new();
+        if let Some(cmd) = response.cmd {
+            effects.push(CommandHandler::new().dispatch(&cmd, reported.len() as u64));
+        }
+        Ok(self.beat(effects))
+    }
+
     fn refuse_copied_uuid(&self) -> Result<(), HdfsError> {
         if !self.guard_uuid || self.registration.uuid.is_empty() {
             return Ok(());

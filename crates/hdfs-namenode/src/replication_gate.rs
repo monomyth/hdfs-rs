@@ -22,6 +22,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 };
 use prost::Message;
 
+use crate::client::ClientNamesystem;
 use crate::fsimage;
 use crate::md5::{hex, Md5};
 use crate::namespace::Namespace;
@@ -123,8 +124,9 @@ fn replication_and_decommission_end_to_end() {
                 <property><name>dfs.datanode.address</name><value>127.0.0.1:{xfer}</value></property>\
                 <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{ipc}</value></property>\
                 <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{http}</value></property>\
-                <property><name>dfs.datanode.hostname</name><value>127.0.0.1</value></property>\
+                <property><name>dfs.datanode.hostname</name><value>{uuid}</value></property>\
                 <property><name>dfs.heartbeat.interval</name><value>1</value></property>\
+                <property><name>dfs.blockreport.intervalMsec</name><value>2000</value></property>\
                 </configuration>",
                 dir.display()
             ),
@@ -247,6 +249,36 @@ fn replication_and_decommission_end_to_end() {
     }
     assert!(trimmed, "excess replica was not invalidated");
 
+    let stray_id = 1_073_741_999_u64;
+    let stray_dir = nodes
+        .iter()
+        .find(|(id, dir, _)| {
+            id != &victim && dir.join("blocks").join(block_id.to_string()).is_file()
+        })
+        .unwrap()
+        .1
+        .clone();
+    let source = stray_dir.join("blocks").join(block_id.to_string());
+    fs::copy(&source, stray_dir.join("blocks").join(stray_id.to_string())).unwrap();
+    fs::copy(
+        stray_dir.join("blocks").join(format!("{block_id}.chk")),
+        stray_dir.join("blocks").join(format!("{stray_id}.chk")),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut stray_gone = false;
+    while Instant::now() < deadline {
+        let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
+        if log.contains(&format!("DNA_INVALIDATE queued block_id={stray_id}"))
+            && !stray_dir.join("blocks").join(stray_id.to_string()).exists()
+        {
+            stray_gone = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+    assert!(stray_gone, "stray block was not invalidated");
+
     // Put the factor back to 2 so decommission has a spare node to copy onto.
     let set = call(
         &mut rpc,
@@ -266,7 +298,8 @@ fn replication_and_decommission_end_to_end() {
         .find(|uuid| *uuid != &victim)
         .cloned()
         .expect("a live holder");
-    fs::write(&exclude, format!("{decom}\n")).unwrap();
+    // Hostname match, with a comment and a second token on the line.
+    fs::write(&exclude, format!("{decom} spare # hostname\n")).unwrap();
     let refresh = call(
         &mut rpc,
         52,
@@ -311,6 +344,20 @@ fn replication_and_decommission_end_to_end() {
     )
     .unwrap();
     assert_eq!(bytes, payload);
+
+    fs::write(&exclude, "").unwrap();
+    let refresh = call(
+        &mut rpc,
+        53,
+        "refreshNodes",
+        &RefreshNodesRequestProto {}.encode_to_vec(),
+    );
+    assert!(refresh.0.is_none(), "recommission: {}", refresh.1);
+    assert_eq!(
+        admin_state(&mut rpc, &decom),
+        0,
+        "NORMAL after recommission"
+    );
 
     let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
     let dead = log.matches("datanode dead").count();
@@ -646,6 +693,180 @@ fn varint(data: &[u8]) -> (usize, usize) {
         }
     }
     (0, 0)
+}
+
+#[test]
+fn reload_keeps_replication_and_leaves_an_open_block_incomplete() {
+    let mut namespace = Namespace::fresh(7);
+    namespace
+        .add_file(crate::namespace::NewFile {
+            inode_id: 16_386,
+            path: "/closed".into(),
+            replication: 3,
+            mtime: 1,
+            atime: 1,
+            block_size: 128,
+            blocks: vec![crate::namespace::BlockMeta {
+                id: 1_073_741_825,
+                num_bytes: 4,
+                gen_stamp: 1001,
+            }],
+            user: "hdfs".into(),
+            group: "supergroup".into(),
+            mode: 0o644,
+            client_name: String::new(),
+            client_machine: String::new(),
+            overwrite: false,
+            storage_policy: 0,
+            under_construction: false,
+        })
+        .unwrap();
+    namespace
+        .add_file(crate::namespace::NewFile {
+            inode_id: 16_387,
+            path: "/open".into(),
+            replication: 2,
+            mtime: 1,
+            atime: 1,
+            block_size: 128,
+            blocks: vec![crate::namespace::BlockMeta {
+                id: 1_073_741_826,
+                num_bytes: 0,
+                gen_stamp: 1002,
+            }],
+            user: "hdfs".into(),
+            group: "supergroup".into(),
+            mode: 0o644,
+            client_name: "writer".into(),
+            client_machine: "127.0.0.1".into(),
+            overwrite: false,
+            storage_policy: 0,
+            under_construction: true,
+        })
+        .unwrap();
+    let root = std::env::temp_dir().join(format!("hdfs-reload-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let current = root.join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(
+        current.join("VERSION"),
+        "namespaceID=7\nclusterID=CID-reload\ncTime=1\nlayoutVersion=-67\nblockpoolID=BP-7\nstorageType=NAME_NODE\n",
+    )
+    .unwrap();
+    let image = current.join("fsimage_0000000000000000000");
+    let mut file = fs::File::create(&image).unwrap();
+    crate::fsimage::write_image(&namespace, &mut file).unwrap();
+    drop(file);
+    let bytes = fs::read(&image).unwrap();
+    let mut digest = crate::md5::Md5::new();
+    digest.update(&bytes);
+    fs::write(
+        current.join("fsimage_0000000000000000000.md5"),
+        format!(
+            "{} *fsimage_0000000000000000000\n",
+            crate::md5::hex(&digest.finish())
+        ),
+    )
+    .unwrap();
+
+    let mut process = crate::process::NameNodeProcess::load(&root, &[]).unwrap();
+    process.become_active(1).unwrap();
+    assert_eq!(process_block_replication(&process, 1_073_741_825), Some(3));
+    assert_eq!(process_block_complete(&process, 1_073_741_825), Some(true));
+    assert_eq!(process_block_replication(&process, 1_073_741_826), Some(2));
+    assert_eq!(process_block_complete(&process, 1_073_741_826), Some(false));
+
+    process.register("dn-a");
+    process.register("dn-b");
+    process.register("dn-c");
+    process
+        .full_report("dn-a", "s", &[(1_073_741_825, 4, 1001)])
+        .unwrap();
+    process
+        .full_report("dn-b", "s", &[(1_073_741_825, 4, 1001)])
+        .unwrap();
+    process
+        .full_report("dn-c", "s", &[(1_073_741_825, 4, 1001)])
+        .unwrap();
+    process.redundancy_tick();
+    for uuid in ["dn-a", "dn-b", "dn-c"] {
+        let commands = process.take_datanode_commands(uuid);
+        assert!(
+            commands.iter().all(|command| !matches!(
+                command,
+                crate::blockmap::DatanodeCommand::Invalidate { .. }
+            )),
+            "{uuid} invalidated a replication-3 block: {commands:?}"
+        );
+    }
+    assert_eq!(process_block_replication(&process, 1_073_741_825), Some(3));
+}
+
+#[test]
+fn a_later_full_report_invalidates_an_unknown_block() {
+    let mut ns = ClientNamesystem::with_leases(1, 60_000, 3_600_000);
+    ns.register_datanode("dn-a", 1_000, 0, 1_000);
+    ns.block_report("dn-a", "stor", &[(99, 4, 1001)]).unwrap();
+    let first = ns.take_datanode_commands("dn-a");
+    assert!(
+        first.is_empty(),
+        "the first report must not invalidate an unknown block: {first:?}"
+    );
+    ns.block_report("dn-a", "stor", &[(99, 4, 1001)]).unwrap();
+    let second = ns.take_datanode_commands("dn-a");
+    assert!(
+        second.iter().any(|command| matches!(
+            command,
+            crate::blockmap::DatanodeCommand::Invalidate { block: 99 }
+        )),
+        "a later report must invalidate the unknown block: {second:?}"
+    );
+}
+
+#[test]
+fn refresh_nodes_matches_hostname_and_ip_and_standby_refuses() {
+    let mut process = crate::process::NameNodeProcess::new();
+    process.become_active(1).unwrap();
+    process.register_addr("dn-a", "127.0.0.2", "host-a", 1000);
+    process.register_addr("dn-b", "127.0.0.3", "host-b", 1001);
+    process.refresh_nodes(&["host-a".into()]).unwrap();
+    assert_eq!(process.admin_state("dn-a"), 1);
+    assert_eq!(process.admin_state("dn-b"), 0);
+    process.refresh_nodes(&["127.0.0.3".into()]).unwrap();
+    assert_eq!(process.admin_state("dn-a"), 0);
+    assert_eq!(process.admin_state("dn-b"), 1);
+    process.become_standby();
+    let err = process.refresh_nodes(&["host-a".into()]).unwrap_err();
+    assert!(err.to_string().contains("standby"), "{err}");
+}
+
+#[test]
+fn exclude_file_strips_comments_and_rejects_an_unreadable_file() {
+    let root = std::env::temp_dir().join(format!("hdfs-exclude-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("exclude");
+    fs::write(&path, "host-a other # comment\n# whole line\nhost-b\n").unwrap();
+    let mut process = crate::process::NameNodeProcess::new();
+    process.set_exclude_file(path.clone());
+    assert_eq!(
+        process.exclude_hosts().unwrap(),
+        vec![
+            "host-a".to_string(),
+            "other".to_string(),
+            "host-b".to_string()
+        ]
+    );
+    fs::remove_file(&path).unwrap();
+    assert!(process.exclude_hosts().is_err());
+}
+
+fn process_block_replication(process: &crate::process::NameNodeProcess, block: u64) -> Option<u32> {
+    process.block_replication(block)
+}
+
+fn process_block_complete(process: &crate::process::NameNodeProcess, block: u64) -> Option<bool> {
+    process.block_complete(block)
 }
 
 struct KillOnDrop<'a>(&'a mut Child);

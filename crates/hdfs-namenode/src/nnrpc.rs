@@ -139,8 +139,8 @@ pub fn dispatch(
         }
         "refreshNodes" => {
             let _ = RefreshNodesRequestProto::decode(body);
-            let exclude = process.exclude_hosts();
-            process.refresh_nodes(&exclude);
+            let exclude = process.exclude_hosts()?;
+            process.refresh_nodes(&exclude)?;
             let mut out = Vec::new();
             RefreshNodesResponseProto {}
                 .encode(&mut out)

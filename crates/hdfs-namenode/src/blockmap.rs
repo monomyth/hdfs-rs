@@ -286,6 +286,72 @@ impl BlockManager {
         }
     }
 
+    /// Record the namespace's replication, length, stamp, and completion.
+    /// Replicas already reported stay in place.
+    pub fn remember_block(
+        &mut self,
+        block: u64,
+        replication: u32,
+        bytes: u64,
+        stamp: u64,
+        complete: bool,
+    ) {
+        let replication = if replication == 0 {
+            self.default_replication
+        } else {
+            replication
+        };
+        match self.blocks.get_mut(&block) {
+            Some(tracked) => {
+                tracked.replication = replication;
+                tracked.bytes = bytes;
+                tracked.stamp = stamp;
+                tracked.complete = complete;
+            }
+            None => {
+                self.blocks.insert(
+                    block,
+                    Tracked {
+                        replication,
+                        bytes,
+                        stamp,
+                        complete,
+                        replicas: BTreeMap::new(),
+                        excess: BTreeSet::new(),
+                        pending: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Drop blocks the namespace no longer owns and invalidate their replicas.
+    pub fn retain_blocks(&mut self, keep: &BTreeSet<u64>) {
+        let gone: Vec<u64> = self
+            .blocks
+            .keys()
+            .copied()
+            .filter(|id| !keep.contains(id))
+            .collect();
+        for id in gone {
+            let holders = self.holders(id);
+            for uuid in holders {
+                self.queue_invalidate(&uuid, id);
+            }
+            self.blocks.remove(&id);
+        }
+    }
+
+    #[must_use]
+    pub fn block_replication(&self, block: u64) -> Option<u32> {
+        self.blocks.get(&block).map(|tracked| tracked.replication)
+    }
+
+    #[must_use]
+    pub fn block_complete(&self, block: u64) -> Option<bool> {
+        self.blocks.get(&block).map(|tracked| tracked.complete)
+    }
+
     /// `BlockManager.setReplication` updates the expected replica count.
     pub fn set_block_replication(&mut self, block: u64, replication: u32) {
         if let Some(tracked) = self.blocks.get_mut(&block) {

@@ -94,6 +94,8 @@ impl ReplicaSet {
     /// Finalized replicas plus `rbw` replicas still on disk. Startup loads
     /// both and does not delete `rbw`.
     pub fn block_report(&self) -> Vec<ReportedBlock> {
+        // A report has to see replicas written since the last scan.
+        self.clear_native_cache();
         self.report(true)
     }
 

@@ -623,23 +623,28 @@ impl NameNodeProcess {
         self.exclude_file = Some(path);
     }
 
-    /// Re-read `dfs.hosts.exclude`. A missing file means no excludes.
-    #[must_use]
-    pub fn exclude_hosts(&self) -> Vec<String> {
+    /// Re-read `dfs.hosts.exclude` the way `HostsFileReader.readFileToSet`
+    /// does: split on whitespace, and a `#` token starts a comment.
+    pub fn exclude_hosts(&self) -> Result<Vec<String>, HdfsError> {
         let Some(path) = &self.exclude_file else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return Vec::new();
-        };
-        text.lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('#'))
-            .map(str::to_string)
-            .collect()
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", path.display())))?;
+        let mut hosts = Vec::new();
+        for line in text.lines() {
+            for token in line.split_whitespace() {
+                if token.starts_with('#') {
+                    break;
+                }
+                hosts.push(token.to_string());
+            }
+        }
+        Ok(hosts)
     }
 
-    pub fn refresh_nodes(&mut self, exclude: &[String]) {
+    pub fn refresh_nodes(&mut self, exclude: &[String]) -> Result<(), HdfsError> {
+        self.require_active("refreshNodes")?;
         let uuids: Vec<String> = self.nodes.keys().cloned().collect();
         let mut matched = Vec::new();
         for uuid in &uuids {
@@ -653,6 +658,7 @@ impl NameNodeProcess {
             }
         }
         self.ns.refresh_nodes_for(&uuids, &matched);
+        Ok(())
     }
 
     pub fn admin_state(&self, uuid: &str) -> i32 {
@@ -668,6 +674,16 @@ impl NameNodeProcess {
 
     pub fn block_meta(&self, block: u64) -> (u64, u64) {
         self.ns.block_meta(block)
+    }
+
+    #[must_use]
+    pub fn block_replication(&self, block: u64) -> Option<u32> {
+        self.ns.block_replication(block)
+    }
+
+    #[must_use]
+    pub fn block_complete(&self, block: u64) -> Option<bool> {
+        self.ns.block_complete(block)
     }
 
     pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {

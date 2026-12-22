@@ -181,6 +181,35 @@ impl ClientNamesystem {
     /// Replace the namespace loaded from an fsimage and the edits after it.
     pub fn install_namespace(&mut self, namespace: crate::namespace::Namespace) {
         self.namespace = namespace;
+        self.seed_blocks_from_namespace();
+    }
+
+    /// Fill the block map from the namespace. A DataNode report does not
+    /// create blocks (`BlockManager.processFirstBlockReport`).
+    pub fn seed_blocks_from_namespace(&mut self) {
+        let mut keep = BTreeSet::new();
+        for node in self.namespace.nodes.values() {
+            if node.kind != Kind::File {
+                continue;
+            }
+            let open = node
+                .client_name
+                .as_ref()
+                .is_some_and(|client| !client.is_empty());
+            let last = node.blocks.len().saturating_sub(1);
+            for (index, block) in node.blocks.iter().enumerate() {
+                let complete = !(open && index == last);
+                self.blocks.remember_block(
+                    block.id,
+                    node.replication,
+                    block.num_bytes,
+                    block.gen_stamp,
+                    complete,
+                );
+                keep.insert(block.id);
+            }
+        }
+        self.blocks.retain_blocks(&keep);
     }
 
     /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
@@ -221,9 +250,6 @@ impl ClientNamesystem {
         storage: &str,
         blocks: &[(u64, u64, u64)],
     ) -> Result<(), HdfsError> {
-        for &(id, bytes, stamp) in blocks {
-            self.blocks.expect_meta(id, 1, bytes, stamp);
-        }
         self.blocks.block_report(uuid, storage, blocks)
     }
 
@@ -443,6 +469,7 @@ impl ClientNamesystem {
             return Ok(false);
         }
         self.close_uc(path)?;
+        self.seed_blocks_from_namespace();
         Ok(true)
     }
 
@@ -515,7 +542,9 @@ impl ClientNamesystem {
     pub fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
         self.leases.release(path);
-        self.namespace.delete(path, self.now)
+        self.namespace.delete(path, self.now)?;
+        self.seed_blocks_from_namespace();
+        Ok(())
     }
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
@@ -711,7 +740,9 @@ impl ClientNamesystem {
         journals: &[std::path::PathBuf],
         tip: u64,
     ) -> Result<u64, HdfsError> {
-        crate::standby::catch_up_local(&mut self.namespace, journals, tip)
+        let txid = crate::standby::catch_up_local(&mut self.namespace, journals, tip)?;
+        self.seed_blocks_from_namespace();
+        Ok(txid)
     }
 
     pub fn stand_down(&mut self) {
@@ -750,6 +781,7 @@ impl ClientNamesystem {
             crate::edits::apply(&mut self.namespace, frame.code, &frame.body)?;
             self.namespace.txid = frame.txid;
         }
+        self.seed_blocks_from_namespace();
         Ok(self.namespace.txid)
     }
 
@@ -1024,6 +1056,7 @@ impl ClientNamesystem {
         let node = self.namespace.node_mut_of(id)?;
         node.client_name = None;
         node.client_machine = None;
+        self.seed_blocks_from_namespace();
         Ok(())
     }
 
@@ -1048,10 +1081,21 @@ impl ClientNamesystem {
         for block in &blocks {
             self.blocks.set_block_replication(block.id, replication);
         }
+        self.seed_blocks_from_namespace();
         if !self.in_safemode() {
             self.blocks.schedule();
         }
         Ok(true)
+    }
+
+    #[must_use]
+    pub fn block_replication(&self, block: u64) -> Option<u32> {
+        self.blocks.block_replication(block)
+    }
+
+    #[must_use]
+    pub fn block_complete(&self, block: u64) -> Option<bool> {
+        self.blocks.block_complete(block)
     }
 
     /// `DatanodeManager.refreshNodes`. `exclude` is the re-read exclude list.
