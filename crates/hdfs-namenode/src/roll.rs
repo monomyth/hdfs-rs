@@ -105,10 +105,23 @@ fn roll_one(addr: &str, timeout: Duration) -> Result<(), HdfsError> {
 }
 
 fn login_user() -> String {
-    std::env::var("HADOOP_USER_NAME")
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    // The NameNode unit runs as `hdfs`. Prefer the process account so a
+    // missing `USER` still sends the superuser Java `rollEditLog` checks.
+    if let Ok(output) = std::process::Command::new("id").arg("-un").output() {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    std::env::var("USER")
         .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var("USER").ok())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "hdfs".into())
 }

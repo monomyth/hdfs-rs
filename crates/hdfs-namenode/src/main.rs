@@ -226,7 +226,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             roll_rpc_timeout: follow.roll_rpc_timeout,
             roll_timeout: follow.roll_timeout,
             roll_retries: follow.roll_retries,
-            roll_targets: follow.roll_targets,
+            roll_targets: hdfs_namenode::ha_roll_targets(&loaded.extra),
         });
         warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");

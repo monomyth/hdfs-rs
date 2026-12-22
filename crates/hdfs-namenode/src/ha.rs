@@ -112,6 +112,8 @@ struct Service<C: FailoverController> {
     promoting: bool,
     /// Set when the HA accept loop stops. The tailer exits on the next pass.
     halt: Arc<AtomicBool>,
+    /// A standby or observer transition arrived while promotion was in progress.
+    cancel_promotion: bool,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -178,6 +180,7 @@ fn new_service<C: FailoverController>(
             .clone(),
         promoting: false,
         halt: Arc::new(AtomicBool::new(false)),
+        cancel_promotion: false,
     }
 }
 
@@ -284,6 +287,131 @@ fn ha_tail_settings() -> HaTailSettings {
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .clone()
+}
+
+/// Other NameNodes' RPC addresses for `rollEditLog`.
+///
+/// Hadoop 3.5.0 `HAUtil.getNameNodeId` uses `dfs.ha.namenode.id` when it is
+/// set. Otherwise it matches this host against
+/// `dfs.namenode.rpc-address.<nameservice>.<id>` (`DFSUtil.getSuffixIDs`,
+/// `LOCAL_ADDRESS_MATCHER`). The live chip config omits the id, so the same
+/// match is required here. `--standby --follow` keeps its own lookup.
+#[must_use]
+pub fn ha_roll_targets(extra: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let Some(ns) = nameservice_id(extra) else {
+        return Vec::new();
+    };
+    let Some(mine) = local_namenode_id(extra, &ns) else {
+        tracing::warn!(
+            nameservice = %ns,
+            "could not determine this NameNode id; the standby will not ask the active to roll"
+        );
+        return Vec::new();
+    };
+    let Some(nodes) = extra.get(&format!("dfs.ha.namenodes.{ns}")) else {
+        return Vec::new();
+    };
+    nodes
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != mine)
+        .filter_map(|id| extra.get(&format!("dfs.namenode.rpc-address.{ns}.{id}")))
+        .filter(|addr| !addr.is_empty())
+        .cloned()
+        .collect()
+}
+
+fn nameservice_id(extra: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    if let Some(id) = extra
+        .get("dfs.nameservice.id")
+        .filter(|value| !value.is_empty())
+    {
+        return Some(id.clone());
+    }
+    let listed = extra.get("dfs.nameservices")?;
+    let ids: Vec<&str> = listed
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.len() == 1 {
+        Some(ids[0].to_string())
+    } else {
+        None
+    }
+}
+
+fn local_namenode_id(
+    extra: &std::collections::BTreeMap<String, String>,
+    ns: &str,
+) -> Option<String> {
+    if let Some(id) = extra
+        .get("dfs.ha.namenode.id")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    let nodes = extra.get(&format!("dfs.ha.namenodes.{ns}"))?;
+    let mut matched = None;
+    for id in nodes.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        let Some(addr) = extra.get(&format!("dfs.namenode.rpc-address.{ns}.{id}")) else {
+            continue;
+        };
+        let host = addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr);
+        if host_is_local(host) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(id.to_string());
+        }
+    }
+    matched
+}
+
+fn host_is_local(host: &str) -> bool {
+    let host = host.trim().trim_matches(|ch| ch == '[' || ch == ']');
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "0.0.0.0"
+    {
+        return true;
+    }
+    let mut names = local_host_names();
+    if names.iter().any(|name| name.eq_ignore_ascii_case(host)) {
+        return true;
+    }
+    let Ok(resolved) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)) else {
+        return false;
+    };
+    for addr in resolved {
+        let ip = addr.ip().to_string();
+        if names.iter().any(|name| name == &ip) {
+            return true;
+        }
+        names.push(ip);
+    }
+    false
+}
+
+fn local_host_names() -> Vec<String> {
+    let mut names = vec!["127.0.0.1".into(), "::1".into()];
+    if let Ok(output) = std::process::Command::new("hostname").output() {
+        let host = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !host.is_empty() {
+            names.push(host);
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output() {
+        for ip in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            names.push(ip.to_string());
+        }
+    }
+    names
 }
 
 /// `FSPermissionChecker.java` 115. The short user equals the filesystem owner,
@@ -566,6 +694,7 @@ fn promote_to_active<C: FailoverController + Clone>(
     let (journals, journal_id, format, mut last_applied, controller, qjournal, safemode, process) = {
         let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
         guard.promoting = true;
+        guard.cancel_promotion = false;
         (
             readable_journals(&guard.journals, &guard.journal_id),
             guard.journal_id.clone(),
@@ -577,6 +706,7 @@ fn promote_to_active<C: FailoverController + Clone>(
             Arc::clone(&guard.process),
         )
     };
+    wait_for_promotion_test();
     let outcome = (|| {
         if let Some(uri) = qjournal.as_deref() {
             let caught = process
@@ -604,6 +734,12 @@ fn promote_to_active<C: FailoverController + Clone>(
         let start = prepared.next_txid();
         let tip = start.saturating_sub(1);
         let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.cancel_promotion || guard.role != Role::Standby {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                message: "transition to active was cancelled".into(),
+            });
+        }
         let caught = guard.namesystem().catch_up_until_with_limits(
             &journals,
             qjournal.as_deref(),
@@ -636,6 +772,20 @@ fn promote_to_active<C: FailoverController + Clone>(
                 guard.remote = Some(writer);
             }
         }
+        if guard.cancel_promotion || guard.role != Role::Standby {
+            if let Some(writer) = guard.writer.as_mut() {
+                let _ = writer.finalize_open();
+            }
+            if let Some(writer) = guard.remote.as_mut() {
+                let _ = writer.finalize_open();
+            }
+            guard.writer = None;
+            guard.remote = None;
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                message: "transition to active was cancelled".into(),
+            });
+        }
         guard.namesystem().accept_segment_start(start)?;
         guard.last_applied = start;
         guard.role = Role::Active;
@@ -643,7 +793,18 @@ fn promote_to_active<C: FailoverController + Clone>(
     })();
     let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
     guard.promoting = false;
+    guard.cancel_promotion = false;
     outcome
+}
+
+#[cfg(test)]
+static PROMOTE_PAUSE: AtomicBool = AtomicBool::new(false);
+
+fn wait_for_promotion_test() {
+    #[cfg(test)]
+    while PROMOTE_PAUSE.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `EditLogTailer` while this process is standby or observer.
@@ -998,7 +1159,9 @@ fn dispatch<C: FailoverController + Clone>(
         "transitionToStandby" => {
             let _ = TransitionToStandbyRequestProto::decode(body);
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.role != Role::Standby {
+            if guard.promoting {
+                guard.cancel_promotion = true;
+            } else if guard.role != Role::Standby {
                 // The failover lock stays held. Java becomes active again
                 // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
                 if let Some(writer) = guard.writer.as_mut() {
@@ -1043,6 +1206,9 @@ fn dispatch<C: FailoverController + Clone>(
                     class: "org.apache.hadoop.ha.ServiceFailedException".into(),
                     message: "NameNode still not leave safemode".into(),
                 });
+            }
+            if guard.promoting {
+                guard.cancel_promotion = true;
             }
             if guard.role != Role::Observer {
                 guard.role = Role::Observer;
@@ -2609,5 +2775,212 @@ mod tests {
         let header = RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap();
         LAST_CLIENT_BODY.with(|slot| *slot.borrow_mut() = split_body(&reply));
         header
+    }
+
+    #[test]
+    fn roll_targets_follow_the_local_rpc_address_when_the_id_is_unset() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("dfs.nameservices".into(), "chip-hdfs".into());
+        extra.insert("dfs.ha.namenodes.chip-hdfs".into(), "nn1,nn2".into());
+        extra.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn1".into(),
+            "127.0.0.1:8020".into(),
+        );
+        extra.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn2".into(),
+            "192.168.1.42:8020".into(),
+        );
+        assert_eq!(
+            ha_roll_targets(&extra),
+            vec!["192.168.1.42:8020".to_string()]
+        );
+        extra.insert("dfs.ha.namenode.id".into(), "nn2".into());
+        assert_eq!(ha_roll_targets(&extra), vec!["127.0.0.1:8020".to_string()]);
+    }
+
+    #[test]
+    fn in_progress_tailing_reads_an_open_segment() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-inprog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        let mut writer =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        writer
+            .log_edit(3, &mkdir_edit(16_386, "/still-open"))
+            .unwrap();
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: true,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let serve_uri = uri.clone();
+        let serve_format = format.clone();
+        let _server = thread::spawn(move || {
+            serve_ha_qjournal(
+                listener,
+                serve_uri,
+                serve_format,
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if path_exists(port, "/still-open") {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not read the open segment with in-progress tailing on");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut ha = ha_client(port);
+        let standby = call(&mut ha, 1, "getServiceStatus", &[]);
+        assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        drop(writer);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_standby_transition_during_promotion_is_honoured() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dirs: Vec<_> = (0..3)
+            .map(|index| scratch.join(format!("jn{index}")))
+            .collect();
+        {
+            let quorum =
+                Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+            quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+            quorum.start_segment(Epoch::new(1), 1).unwrap();
+            quorum
+                .journal(
+                    Epoch::new(1),
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let _server = thread::spawn(move || {
+            serve_ha(
+                listener,
+                dirs,
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(7, "CID-test"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let promote = thread::spawn(move || {
+            let mut client = ha_client(port);
+            rpc(
+                &mut client,
+                1,
+                "transitionToActive",
+                &TransitionToActiveRequestProto {
+                    req_info: HaStateChangeRequestInfoProto {
+                        req_source: HaRequestSource::RequestByUser as i32,
+                    },
+                }
+                .encode_to_vec(),
+            )
+        });
+        thread::sleep(Duration::from_millis(100));
+        let mut client = ha_client(port);
+        let _ = call(&mut client, 2, "transitionToStandby", &[]);
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        let refused = promote.join().unwrap();
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{refused:?}"
+        );
+        let status = call(&mut client, 3, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let promote = thread::spawn(move || {
+            let mut client = ha_client(port);
+            rpc(
+                &mut client,
+                4,
+                "transitionToActive",
+                &TransitionToActiveRequestProto {
+                    req_info: HaStateChangeRequestInfoProto {
+                        req_source: HaRequestSource::RequestByUser as i32,
+                    },
+                }
+                .encode_to_vec(),
+            )
+        });
+        thread::sleep(Duration::from_millis(100));
+        let _ = call(&mut client, 5, "transitionToObserver", &[]);
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        let refused = promote.join().unwrap();
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{refused:?}"
+        );
+        let observer = call(&mut client, 6, "getServiceStatus", &[]);
+        assert_eq!(observer.state, HaServiceStateProto::Observer as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
