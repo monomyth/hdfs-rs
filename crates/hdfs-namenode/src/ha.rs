@@ -720,6 +720,11 @@ fn promote_to_active<C: FailoverController + Clone>(
         )
     };
     wait_for_promotion_test();
+    #[cfg(test)]
+    {
+        let txid = process.lock().unwrap_or_else(|err| err.into_inner()).txid();
+        PROMOTE_START_TXID.store(txid, Ordering::SeqCst);
+    }
     let fenced = AtomicBool::new(false);
     let outcome = (|| {
         if let Some(uri) = qjournal.as_deref() {
@@ -865,6 +870,8 @@ static PROMOTE_WAITING: AtomicBool = AtomicBool::new(false);
 static PROMOTE_WAITING_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static TAIL_HOLD: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_START_TXID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
 fn wait_for_promotion_test() {
     #[cfg(test)]
@@ -908,11 +915,6 @@ fn wait_until_promotion_paused(after_fence: bool) {
 }
 
 fn fail_after_fence_test() -> Result<(), HdfsError> {
-    if std::env::var_os("HDFS_NAMENODE_FAIL_AFTER_FENCE").is_some() {
-        return Err(HdfsError::Protocol(
-            "injected promotion failure after the fence".into(),
-        ));
-    }
     #[cfg(test)]
     if PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst) {
         return Err(HdfsError::Protocol(
@@ -3469,10 +3471,10 @@ mod tests {
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         let header = promote.join().unwrap();
         let elapsed = started.elapsed();
-        eprintln!("promotion with one blackholed journal: {elapsed:?}");
+        record_promotion_duration("blackhole", elapsed);
         assert_rpc_ok(&header);
         assert!(
-            elapsed < Duration::from_secs(60),
+            elapsed < Duration::from_secs(45),
             "promotion with one blackholed journal took {elapsed:?}"
         );
         let mut client = ha_client(port);
@@ -3480,6 +3482,17 @@ mod tests {
         assert_eq!(active.state, HaServiceStateProto::Active as i32);
         set_ha_tail(HaTailSettings::default());
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn record_promotion_duration(label: &str, elapsed: Duration) {
+        let path = std::env::temp_dir().join("hdfs-rs-promotion-durations.log");
+        let line = format!("{label} {elapsed:?}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+        eprintln!("{label} {elapsed:?} stored in {}", path.display());
     }
 
     fn boot_qjournal_ha(tag: &str) -> (std::path::PathBuf, u16) {
@@ -3647,22 +3660,35 @@ mod tests {
             !path_exists(port, &last),
             "standby had already applied {last} before promotion"
         );
-        TAIL_HOLD.store(false, Ordering::SeqCst);
+        PROMOTE_START_TXID.store(u64::MAX, Ordering::SeqCst);
         let started = std::time::Instant::now();
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let behind = loop {
+            let txid = PROMOTE_START_TXID.load(Ordering::SeqCst);
+            if txid != u64::MAX {
+                break txid;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("promotion did not record its starting txid");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            behind < 100,
+            "standby txid {behind} was not thousands behind when promotion began"
+        );
         let header = promote.join().unwrap();
         let elapsed = started.elapsed();
-        eprintln!(
-            "promotion thousands behind with one journal stopped: {elapsed:?}; transitionToActive timeout 60s"
-        );
+        record_promotion_duration("thousands-behind-stopped-journal", elapsed);
         assert_rpc_ok(&header);
-        // The timed call is transitionToActive. Its failover-controller timeout is 60s.
-        // Health checks use 45s and can run during promotion. Graceful standby uses 5s
-        // and is not this call.
+        // HealthMonitor uses ha.health.monitor.rpc.timeout, default 45s.
+        // A promotion that blocks the node past that timeout fails the health check.
         assert!(
-            elapsed < Duration::from_secs(60),
-            "promotion thousands behind took {elapsed:?}"
+            elapsed < Duration::from_secs(45),
+            "promotion thousands behind from txid {behind} took {elapsed:?}"
         );
+        TAIL_HOLD.store(false, Ordering::SeqCst);
         let mut client = ha_client(port);
         let active = call(&mut client, 2, "getServiceStatus", &[]);
         assert_eq!(active.state, HaServiceStateProto::Active as i32);

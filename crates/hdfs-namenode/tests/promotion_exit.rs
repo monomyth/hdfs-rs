@@ -35,7 +35,7 @@ fn namenode_exits_after_a_promotion_failure_past_the_fence() {
         std::fs::create_dir_all(&edits).unwrap();
         let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
         format_journal(rpc, &format);
-        ports.push(rpc.port());
+        ports.push(fail_after_new_epoch(rpc));
     }
     let uri = format!(
         "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
@@ -74,7 +74,6 @@ fn namenode_exits_after_a_promotion_failure_past_the_fence() {
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_hdfs-namenode"))
         .args(["--config", config.to_str().unwrap(), "--no-drop-in"])
-        .env("HDFS_NAMENODE_FAIL_AFTER_FENCE", "1")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -112,6 +111,48 @@ fn wait_exit(child: &mut std::process::Child, timeout: Duration) -> std::process
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn fail_after_new_epoch(target: std::net::SocketAddr) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    std::thread::spawn(move || {
+        for incoming in listener.incoming().flatten() {
+            if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                drop(incoming);
+                continue;
+            }
+            let seen = std::sync::Arc::clone(&seen);
+            std::thread::spawn(move || {
+                let Ok(mut upstream) = TcpStream::connect(target) else {
+                    return;
+                };
+                let mut downstream = incoming;
+                let mut client = downstream.try_clone().unwrap();
+                let mut server = upstream.try_clone().unwrap();
+                let flag = std::sync::Arc::clone(&seen);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let mut window = Vec::new();
+                    while let Ok(n) = client.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        window.extend_from_slice(&buf[..n]);
+                        if window.windows(8).any(|part| part == b"newEpoch") {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if server.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                });
+                let _ = std::io::copy(&mut upstream, &mut downstream);
+            });
+        }
+    });
+    port
 }
 
 fn format_journal(rpc: std::net::SocketAddr, format: &JournalFormat) {

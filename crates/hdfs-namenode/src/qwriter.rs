@@ -43,6 +43,17 @@ const INVALID_TXID: u64 = (-12345i64) as u64;
 /// `dfs.qjournal.queued-edits.limit.mb` default. A journal whose queued edits
 /// would pass this is treated as too far behind, matching `IPCLoggerChannel`.
 const QUEUED_EDITS_LIMIT: usize = 10 * 1024 * 1024;
+#[cfg(test)]
+static TEST_QUEUE_LIMIT: AtomicUsize = AtomicUsize::new(QUEUED_EDITS_LIMIT);
+
+fn queue_limit() -> usize {
+    #[cfg(test)]
+    {
+        TEST_QUEUE_LIMIT.load(Ordering::SeqCst)
+    }
+    #[cfg(not(test))]
+    QUEUED_EDITS_LIMIT
+}
 
 /// One logger from `qjournal://host:port;host:port/journalId`.
 struct Logger {
@@ -570,7 +581,7 @@ fn start_journal_worker(
 fn reserve_queue(queued: &AtomicUsize, size: usize) -> bool {
     loop {
         let current = queued.load(Ordering::SeqCst);
-        if current > 0 && current.saturating_add(size) > QUEUED_EDITS_LIMIT {
+        if current > 0 && current.saturating_add(size) > queue_limit() {
             return false;
         }
         if queued
@@ -1494,10 +1505,46 @@ mod tests {
 
     #[test]
     fn a_blackholed_journal_queue_stops_at_the_edit_limit() {
-        assert!(!reserve_queue(&AtomicUsize::new(QUEUED_EDITS_LIMIT), 1));
-        assert!(reserve_queue(&AtomicUsize::new(0), QUEUED_EDITS_LIMIT + 1));
-        let queued = AtomicUsize::new(QUEUED_EDITS_LIMIT - 4);
-        assert!(reserve_queue(&queued, 4));
-        assert!(!reserve_queue(&queued, 1));
+        TEST_QUEUE_LIMIT.store(200, Ordering::SeqCst);
+        let scratch = Scratch::new("qwriter-queue");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut rpc_ports = Vec::new();
+        for index in 0..2 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_port = blackhole.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in blackhole.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{blackhole_port}/ns1",
+            rpc_ports[0], rpc_ports[1]
+        );
+        let mut writer = QJournal::open(&uri, &format).unwrap();
+        writer.fence().unwrap();
+        writer.start_segment(1).unwrap();
+        let start = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1);
+        writer.journal(1, 1, &start).unwrap();
+        let mut txid = 2;
+        for _ in 0..8 {
+            let edit = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::End, txid);
+            writer.journal(1, txid, &edit).unwrap();
+            txid += 1;
+        }
+        assert!(
+            writer.loggers[2].out_of_sync,
+            "blackholed journal stayed in sync after its queue passed the limit"
+        );
+        let edit = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, txid);
+        writer.journal(1, txid, &edit).unwrap();
+        TEST_QUEUE_LIMIT.store(QUEUED_EDITS_LIMIT, Ordering::SeqCst);
     }
 }
