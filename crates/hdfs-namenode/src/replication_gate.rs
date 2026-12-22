@@ -273,6 +273,71 @@ fn replication_and_decommission_end_to_end() {
         b"stray-bytes",
     )
     .unwrap();
+    assert!(
+        stray.1.join("blocks").join(stray_id.to_string()).is_file(),
+        "stray block was not written"
+    );
+    let ids = fs::read_to_string(stray.1.join("dnid")).unwrap();
+    let storage = ids.lines().nth(1).unwrap_or("").trim().to_string();
+    let mut reported = vec![0, 0];
+    if stray.1.join("blocks").join(block_id.to_string()).is_file() {
+        reported[0] += 1;
+        reported.extend([block_id, payload.len() as u64, stamp]);
+    }
+    reported[0] += 1;
+    reported.extend([stray_id, 11, 1001]);
+    let report = call_dn(
+        &mut rpc,
+        60,
+        "blockReport",
+        &hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReportRequestProto {
+            registration: hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+                datanode_id: hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto {
+                    ip_addr: "127.0.0.1".into(),
+                    host_name: stray.0.clone(),
+                    datanode_uuid: stray.0.clone(),
+                    xfer_port: stray.2.xfer_port,
+                    info_port: stray.2.info_port,
+                    info_secure_port: Some(0),
+                    ipc_port: stray.2.ipc_port,
+                },
+                storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: (-57i32) as u32,
+                    namespce_id: 0,
+                    cluster_id: String::new(),
+                    c_time: 0,
+                },
+                keys: hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+                    is_block_token_enabled: false,
+                    key_update_interval: 0,
+                    token_life_time: 0,
+                    current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                        key_id: 0,
+                        expiry_date: 0,
+                        key_bytes: None,
+                    },
+                    all_keys: Vec::new(),
+                },
+                software_version: "3.5.0".into(),
+            },
+            block_pool_id: pool.clone(),
+            reports: vec![
+                hdfs_proto::vendor::hadoop::hdfs::datanode::StorageBlockReportProto {
+                    storage: hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageProto {
+                        storage_uuid: storage,
+                        state: None,
+                        storage_type: None,
+                    },
+                    blocks: reported,
+                    number_of_blocks: None,
+                    blocks_buffers: Vec::new(),
+                },
+            ],
+            context: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(report.0.is_none(), "blockReport: {}", report.1);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
     while Instant::now() < deadline {
@@ -622,11 +687,42 @@ fn transfer(xfer: u16, ipc: u16, http: u16) -> TransferNode {
     }
 }
 
+fn call_dn(
+    stream: &mut TcpStream,
+    id: i32,
+    method: &str,
+    body: &[u8],
+) -> (Option<String>, String, Vec<u8>) {
+    call_protocol(
+        stream,
+        id,
+        method,
+        body,
+        "org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol",
+    )
+}
+
 fn call(
     stream: &mut TcpStream,
     id: i32,
     method: &str,
     body: &[u8],
+) -> (Option<String>, String, Vec<u8>) {
+    call_protocol(
+        stream,
+        id,
+        method,
+        body,
+        "org.apache.hadoop.hdfs.protocol.ClientProtocol",
+    )
+}
+
+fn call_protocol(
+    stream: &mut TcpStream,
+    id: i32,
+    method: &str,
+    body: &[u8],
+    protocol: &str,
 ) -> (Option<String>, String, Vec<u8>) {
     let mut frame = Vec::new();
     RpcRequestHeaderProto {
@@ -645,7 +741,7 @@ fn call(
     .unwrap();
     RequestHeaderProto {
         method_name: method.into(),
-        declaring_class_protocol_name: "org.apache.hadoop.hdfs.protocol.ClientProtocol".into(),
+        declaring_class_protocol_name: protocol.into(),
         client_protocol_version: 1,
     }
     .encode_length_delimited(&mut frame)
