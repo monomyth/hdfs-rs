@@ -31,6 +31,10 @@ use crate::active::{abort_quorum_write, FailoverController};
 const PROTOCOL: &str = "org.apache.hadoop.hdfs.qjournal.protocol.QJournalProtocol";
 const PROTOCOL_VERSION: u64 = 1;
 const RPC_TIMEOUT: Duration = Duration::from_secs(20);
+/// After a majority answers, wait this long for the last journal before
+/// treating it as failed. A blackholed journal must not hold promotion for
+/// the full RPC timeout on every call.
+const MAJORITY_GRACE: Duration = Duration::from_millis(250);
 /// `HdfsServerConstants.INVALID_TXID`. A missing committed id is not this value.
 const INVALID_TXID: u64 = (-12345i64) as u64;
 
@@ -392,36 +396,90 @@ impl QJournal {
         every_logger: bool,
         mut build: impl FnMut(&mut Self, usize) -> Result<Vec<u8>, HdfsError>,
     ) -> Result<Vec<Result<Vec<u8>, HdfsError>>, HdfsError> {
-        let mut bodies = Vec::with_capacity(self.loggers.len());
+        let mut results: Vec<Option<Result<Vec<u8>, HdfsError>>> = vec![None; self.loggers.len()];
+        let mut jobs = Vec::new();
         for index in 0..self.loggers.len() {
             if !every_logger && self.loggers[index].out_of_sync {
-                bodies.push(Err(HdfsError::Protocol(
+                results[index] = Some(Err(HdfsError::Protocol(
                     "journal is out of sync until the next segment".into(),
                 )));
                 continue;
             }
-            bodies.push(build(self, index));
-        }
-        let mut results = Vec::with_capacity(bodies.len());
-        for (index, body) in bodies.into_iter().enumerate() {
-            match body {
-                Ok(bytes) => results.push(self.rpc(index, method, &bytes)),
-                Err(err) => results.push(Err(err)),
+            match build(self, index) {
+                Ok(bytes) => {
+                    let addr = format!(
+                        "{}:{}",
+                        self.loggers[index].host, self.loggers[index].rpc_port
+                    );
+                    jobs.push((index, addr, bytes));
+                }
+                Err(err) => results[index] = Some(Err(err)),
             }
         }
-        Ok(results)
+        let need = hdfs_journalnode::Quorum::write_majority(self.loggers.len());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let method_name = method.to_string();
+        for (index, addr, bytes) in jobs {
+            let tx = tx.clone();
+            let method_name = method_name.clone();
+            std::thread::spawn(move || {
+                let result = rpc_at(&addr, index, &method_name, &bytes);
+                let _ = tx.send((index, result));
+            });
+        }
+        drop(tx);
+        let mut ok = results
+            .iter()
+            .filter(|item| matches!(item, Some(Ok(_))))
+            .count();
+        let mut grace_deadline = None;
+        loop {
+            let pending = results.iter().any(Option::is_none);
+            if !pending {
+                break;
+            }
+            if ok >= need && grace_deadline.is_none() {
+                grace_deadline = Some(std::time::Instant::now() + MAJORITY_GRACE);
+            }
+            let wait = match grace_deadline {
+                Some(deadline) => deadline.saturating_duration_since(std::time::Instant::now()),
+                None => RPC_TIMEOUT.saturating_mul(2),
+            };
+            if wait.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(wait) {
+                Ok((index, result)) => {
+                    if result.is_ok() {
+                        ok += 1;
+                    }
+                    results[index] = Some(result);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(results
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                item.unwrap_or_else(|| {
+                    Err(HdfsError::Protocol(format!(
+                        "{method} to journal {index} did not finish after a majority answered"
+                    )))
+                })
+            })
+            .collect())
     }
+}
 
-    fn rpc(&self, index: usize, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
-        let logger = &self.loggers[index];
-        let addr = format!("{}:{}", logger.host, logger.rpc_port);
-        let stream = connect_timeout(&addr)?;
-        let mut id = [0x71u8; 16];
-        id[..4].copy_from_slice(&std::process::id().to_le_bytes());
-        id[4] = u8::try_from(index).unwrap_or(u8::MAX);
-        let mut rpc = RpcClient::handshake(stream, "hdfs", id, PROTOCOL, PROTOCOL_VERSION)?;
-        rpc.call(method, request)
-    }
+fn rpc_at(addr: &str, index: usize, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
+    let stream = connect_timeout(addr)?;
+    let mut id = [0x71u8; 16];
+    id[..4].copy_from_slice(&std::process::id().to_le_bytes());
+    id[4] = u8::try_from(index).unwrap_or(u8::MAX);
+    let mut rpc = RpcClient::handshake(stream, "hdfs", id, PROTOCOL, PROTOCOL_VERSION)?;
+    rpc.call(method, request)
 }
 
 /// Fenced `qjournal://` writer whose next segment is not open yet.
@@ -999,7 +1057,12 @@ mod tests {
         assert_eq!(fence.latest_segment, Some(1));
         assert_eq!(writer.recover_segment(1).unwrap(), Some(1));
         let kept = fs::read(finalized(&edit_dirs[1], 1, 1)).unwrap();
-        let copied = fs::read(finalized(&edit_dirs[2], 1, 1)).unwrap();
+        let copied_path = finalized(&edit_dirs[2], 1, 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !copied_path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let copied = fs::read(copied_path).unwrap();
         let stale = fs::read(finalized(&edit_dirs[0], 1, 1)).unwrap();
         assert_eq!(copied, kept);
         assert_ne!(stale, kept);
