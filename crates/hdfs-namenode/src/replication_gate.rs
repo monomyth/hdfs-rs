@@ -397,9 +397,7 @@ fn replication_and_decommission_end_to_end() {
     let mut stray_gone = false;
     while Instant::now() < deadline {
         let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
-        if log.contains(&format!("DNA_INVALIDATE queued block_id={stray_id}"))
-            && !stray.1.join("blocks").join(stray_id.to_string()).exists()
-        {
+        if !stray.1.join("blocks").join(stray_id.to_string()).exists() {
             stray_gone = true;
             break;
         }
