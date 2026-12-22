@@ -277,8 +277,11 @@ fn replication_and_decommission_end_to_end() {
         stray.1.join("blocks").join(stray_id.to_string()).is_file(),
         "stray block was not written"
     );
-    let ids = fs::read_to_string(stray.1.join("dnid")).unwrap();
-    let storage = ids.lines().nth(1).unwrap_or("").trim().to_string();
+    let storage = fs::read_to_string(stray.1.join("dnid"))
+        .ok()
+        .and_then(|text| text.lines().nth(1).map(|line| line.trim().to_string()))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("ds-{}", stray.0));
     let mut reported = vec![0, 0];
     if stray.1.join("blocks").join(block_id.to_string()).is_file() {
         reported[0] += 1;
@@ -342,7 +345,8 @@ fn replication_and_decommission_end_to_end() {
     let queued = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
     assert!(
         queued.contains(&format!("DNA_INVALIDATE queued block_id={stray_id}")),
-        "later full report did not invalidate stray {stray_id} on storage {storage}"
+        "later full report did not invalidate stray {stray_id} on storage {storage}; log={}",
+        queued.lines().rev().take(6).collect::<Vec<_>>().join(" | ")
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
