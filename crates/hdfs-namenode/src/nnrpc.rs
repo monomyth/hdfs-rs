@@ -35,9 +35,14 @@ pub fn is_namesystem_method(method: &str) -> bool {
         method,
         "getServerDefaults"
             | "getFileInfo"
+            | "getListing"
             | "getBlockLocations"
             | "setReplication"
             | "mkdirs"
+            | "rename"
+            | "rename2"
+            | "delete"
+            | "abandonBlock"
             | "create"
             | "addBlock"
             | "complete"
@@ -50,6 +55,9 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "versionRequest"
             | "getDatanodeReport"
             | "rollEditLog"
+            | "rollEdits"
+            | "setSafeMode"
+            | "saveNamespace"
     )
 }
 
@@ -105,8 +113,8 @@ pub fn dispatch(
                         corrupt: false,
                         block_token: empty_token(),
                         is_cached: Vec::new(),
-                        storage_types: Vec::new(),
-                        storage_i_ds: Vec::new(),
+                        storage_types: storage_types(holders.len()),
+                        storage_i_ds: storage_ids(process, holders),
                         block_indices: None,
                         block_tokens: Vec::new(),
                     }
@@ -147,6 +155,31 @@ pub fn dispatch(
                 .map_err(proto)?;
             Ok((out, Vec::new()))
         }
+        "getListing" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto::decode(body)
+                .map_err(proto)?;
+            let mut partial = Vec::new();
+            for name in process.list_names(&request.src)? {
+                let child = if request.src == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{}/{}", request.src.trim_end_matches('/'), name)
+                };
+                if let Some(info) = process.get_file_info(&child)? {
+                    partial.push(status(&info));
+                }
+            }
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto {
+                dir_list: Some(hdfs_proto::vendor::hadoop::hdfs::DirectoryListingProto {
+                    partial_listing: partial,
+                    remaining_entries: 0,
+                }),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
         "getFileInfo" => {
             let request = GetFileInfoRequestProto::decode(body).map_err(proto)?;
             let info = process.get_file_info(&request.src)?;
@@ -156,6 +189,46 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "rename" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::RenameRequestProto::decode(body)
+                .map_err(proto)?;
+            let edits = process.rename(&request.src, &request.dst, false, false)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::RenameResponseProto { result: true }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "rename2" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::Rename2RequestProto::decode(body)
+                .map_err(proto)?;
+            let edits = process.rename(&request.src, &request.dst, request.overwrite_dest, true)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::Rename2ResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "delete" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::DeleteRequestProto::decode(body)
+                .map_err(proto)?;
+            let (result, edits) = process.delete(&request.src, request.recursive)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::DeleteResponseProto { result }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "abandonBlock" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::AbandonBlockRequestProto::decode(body)
+                .map_err(proto)?;
+            process.abandon_block(&request.src, &request.holder, request.b.block_id)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::AbandonBlockResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "mkdirs" => {
@@ -177,6 +250,7 @@ pub fn dispatch(
                 request.replication,
                 mode,
                 request.create_parent,
+                request.block_size,
             )?;
             let info = process
                 .get_file_info(&request.src)?
@@ -209,8 +283,8 @@ pub fn dispatch(
                     corrupt: false,
                     block_token: empty_token(),
                     is_cached: Vec::new(),
-                    storage_types: Vec::new(),
-                    storage_i_ds: Vec::new(),
+                    storage_types: storage_types(targets.len()),
+                    storage_i_ds: storage_ids(process, &targets),
                     block_indices: None,
                     block_tokens: Vec::new(),
                 },
@@ -292,6 +366,11 @@ pub fn dispatch(
                 .reports
                 .iter()
                 .map(|report| {
+                    if let Some(storage) = &report.storage {
+                        if !storage.storage_uuid.is_empty() {
+                            return storage.storage_uuid.clone();
+                        }
+                    }
                     #[allow(deprecated)]
                     {
                         report.storage_uuid.clone()
@@ -330,8 +409,8 @@ pub fn dispatch(
                                     corrupt: false,
                                     block_token: empty_token(),
                                     is_cached: Vec::new(),
-                                    storage_types: Vec::new(),
-                                    storage_i_ds: Vec::new(),
+                                    storage_types: storage_types(recovery.locations.len()),
+                                    storage_i_ds: storage_ids(process, &recovery.locations),
                                     block_indices: None,
                                     block_tokens: Vec::new(),
                                 },
@@ -479,7 +558,34 @@ pub fn dispatch(
             .map_err(proto)?;
             Ok((out, Vec::new()))
         }
-        "rollEditLog" => {
+        "setSafeMode" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::SetSafeModeRequestProto::decode(body)
+                .map_err(proto)?;
+            let action = match request.action {
+                1 | 4 => "leave",
+                2 => "enter",
+                3 => "get",
+                other => {
+                    return Err(HdfsError::Protocol(format!("safe mode action {other}")));
+                }
+            };
+            let safe = process.set_safe_mode(action)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::SetSafeModeResponseProto { result: safe }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "saveNamespace" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceRequestProto::decode(body);
+            process.save_namespace()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceResponseProto { saved: Some(true) }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "rollEdits" | "rollEditLog" => {
             if process.role() != ProcessRole::Active {
                 return Err(HdfsError::Remote {
                     class: "org.apache.hadoop.ipc.StandbyException".into(),
@@ -636,6 +742,19 @@ fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoPro
         num_blocks: Some(0),
         software_version: None,
     }
+}
+
+/// `StorageType.DISK`. Hadoop 3.5.0 `LocatedBlock` requires one storage id
+/// and one storage type per location.
+fn storage_types(count: usize) -> Vec<i32> {
+    vec![1; count]
+}
+
+fn storage_ids(process: &crate::process::NameNodeProcess, holders: &[String]) -> Vec<String> {
+    holders
+        .iter()
+        .map(|uuid| process.storage_id(uuid).unwrap_or_else(|| uuid.clone()))
+        .collect()
 }
 
 fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfoProto {

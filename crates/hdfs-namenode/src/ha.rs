@@ -818,7 +818,7 @@ fn dispatch<C: FailoverController + Clone>(
                 guard.namesystem().note_applied(txid)?;
                 guard.last_applied = txid;
             }
-            if other == "rollEditLog" {
+            if other == "rollEditLog" || other == "rollEdits" {
                 let txid = if let Some(writer) = guard.writer.as_mut() {
                     writer.roll_segment()?
                 } else if let Some(writer) = guard.remote.as_mut() {
@@ -832,6 +832,14 @@ fn dispatch<C: FailoverController + Clone>(
                 guard.namesystem().note_applied(txid)?;
                 guard.last_applied = txid;
                 let mut out = Vec::new();
+                if other == "rollEdits" {
+                    hdfs_proto::vendor::hadoop::hdfs::RollEditsResponseProto {
+                        new_segment_tx_id: txid,
+                    }
+                    .encode(&mut out)
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                    return Ok(out);
+                }
                 hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {
                     block_pool_id: format!("BP-{}", guard.format.namespace_id),
                     most_recent_checkpoint_tx_id: 0,

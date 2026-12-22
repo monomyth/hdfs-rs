@@ -54,6 +54,7 @@ pub(crate) enum LeaseEdit {
         replication: u32,
         blocks: Vec<BlockMeta>,
         mode: u16,
+        block_size: u64,
     },
 }
 
@@ -549,13 +550,13 @@ impl ClientNamesystem {
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
         self.write_allowed(src)?;
-        if let Some(holder) = self.leases.holder(src).map(str::to_string) {
+        let holder = self.leases.holder(src).map(str::to_string);
+        self.namespace.rename(src, dst, self.now, overwrite)?;
+        if let Some(holder) = holder {
             self.leases.release(src);
-            self.namespace.rename(src, dst, self.now, overwrite)?;
             self.leases.grant(&holder, dst, self.now)?;
-            return Ok(());
         }
-        self.namespace.rename(src, dst, self.now, overwrite)
+        Ok(())
     }
 
     pub fn set_permission(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -571,6 +572,34 @@ impl ClientNamesystem {
     pub fn set_times(&mut self, path: &str, mtime: i64, atime: i64) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
         self.namespace.set_times(path, mtime, atime)
+    }
+
+    pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        Ok(self.namespace.node(id)?.block_size)
+    }
+
+    pub fn set_block_size(&mut self, path: &str, block_size: u64) -> Result<(), HdfsError> {
+        let size = if block_size == 0 {
+            DEFAULT_BLOCK
+        } else {
+            block_size
+        };
+        let id = self.namespace.file_id_of(path)?;
+        self.namespace.node_mut_of(id)?.block_size = size;
+        Ok(())
+    }
+
+    pub fn directory_not_empty(&self, path: &str) -> Result<bool, HdfsError> {
+        self.namespace.directory_not_empty(path)
+    }
+
+    pub(crate) fn namespace(&self) -> &crate::namespace::Namespace {
+        &self.namespace
+    }
+
+    pub fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {
+        self.namespace.list_names(path)
     }
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<FileInfo>, HdfsError> {
@@ -1042,6 +1071,7 @@ impl ClientNamesystem {
             replication: node.replication,
             blocks: node.blocks.clone(),
             mode: node.mode,
+            block_size: node.block_size,
         })
     }
 
@@ -1086,6 +1116,11 @@ impl ClientNamesystem {
             self.blocks.schedule();
         }
         Ok(true)
+    }
+
+    #[must_use]
+    pub fn storage_id(&self, uuid: &str) -> Option<String> {
+        self.blocks.storage_id(uuid)
     }
 
     #[must_use]

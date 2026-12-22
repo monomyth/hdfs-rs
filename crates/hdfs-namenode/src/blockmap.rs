@@ -410,6 +410,14 @@ impl BlockManager {
         );
     }
 
+    /// Storage id reported by this DataNode, if a heartbeat has named one.
+    #[must_use]
+    pub fn storage_id(&self, uuid: &str) -> Option<String> {
+        self.nodes
+            .get(uuid)
+            .and_then(|node| node.known.iter().next().cloned())
+    }
+
     /// Remember storages from a heartbeat or registration.
     pub fn remember_storages(&mut self, uuid: &str, storages: &[String]) {
         self.register_datanode(uuid);

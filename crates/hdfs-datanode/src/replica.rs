@@ -48,6 +48,8 @@ struct Queues {
     /// after which a NameNode invalidate may delete them.
     fresh_adopted: BTreeMap<u64, u32>,
     reports_sent: u32,
+    /// Invalidates deferred while the replica was still in the fresh window.
+    deferred_invalidates: BTreeSet<u64>,
     /// One adoption worker for this volume, shared across actor reconnects.
     adopting: bool,
 }
@@ -69,6 +71,7 @@ impl ReplicaSet {
                 native_cache: None,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
+                deferred_invalidates: BTreeSet::new(),
                 adopting: false,
             })),
         }
@@ -316,6 +319,28 @@ impl ReplicaSet {
         choose_pair(&self.storage.root(), block_id, generation, len).map(|pair| pair.data)
     }
 
+    /// Delete replicas whose deferred invalidate is no longer inside the
+    /// fresh-adoption window.
+    pub fn flush_deferred_invalidates(&self) {
+        let ready: Vec<u64> = {
+            let queues = self.lock();
+            queues
+                .deferred_invalidates
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !queues
+                        .fresh_adopted
+                        .get(id)
+                        .is_some_and(|until| queues.reports_sent < *until)
+                })
+                .collect()
+        };
+        for id in ready {
+            self.invalidate(id);
+        }
+    }
+
     /// A full block report has been sent. Invalidates of replicas adopted
     /// into the previous report stay deferred until this one.
     pub fn note_block_report_sent(&self) {
@@ -360,8 +385,10 @@ impl ReplicaSet {
 
     pub fn invalidate(&self, block_id: u64) -> bool {
         if self.fresh_invalidate(block_id) {
+            self.lock().deferred_invalidates.insert(block_id);
             return false;
         }
+        self.lock().deferred_invalidates.remove(&block_id);
         if self.storage.is_protected(block_id) {
             tracing::warn!(block_id, "leaving an adopted Java block file in place");
             return false;

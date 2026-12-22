@@ -18,7 +18,10 @@ use crate::namespace::{BlockMeta, Namespace};
 
 const OP_ADD: u8 = 0;
 const OP_MKDIR: u8 = 3;
+const OP_DELETE: u8 = 2;
 const OP_SET_REPLICATION: u8 = 4;
+const OP_RENAME_OLD: u8 = 1;
+const OP_RENAME: u8 = 15;
 const OP_CLOSE: u8 = 9;
 const OP_REASSIGN_LEASE: u8 = 22;
 const OP_UPDATE_BLOCKS: u8 = 25;
@@ -400,6 +403,35 @@ impl NameNodeProcess {
         }
     }
 
+    pub fn save_namespace(&mut self) -> Result<(), HdfsError> {
+        self.require_active("saveNamespace")?;
+        let Some(dir) = self.name_dir.clone() else {
+            return Err(HdfsError::Protocol("name directory is not set".into()));
+        };
+        let txid = self.ns.txid();
+        let current = dir.join("current");
+        let name = format!("fsimage_{txid:019}");
+        let image = current.join(&name);
+        let mut file = std::fs::File::create(&image)
+            .map_err(|err| HdfsError::Protocol(format!("fsimage: {err}")))?;
+        crate::fsimage::write_image(self.ns.namespace(), &mut file)?;
+        drop(file);
+        let bytes = std::fs::read(&image).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let mut digest = crate::md5::Md5::new();
+        digest.update(&bytes);
+        std::fs::write(
+            current.join(format!("{name}.md5")),
+            format!("{} *{name}\n", crate::md5::hex(&digest.finish())),
+        )
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        self.checkpoint_txid = txid;
+        Ok(())
+    }
+
+    pub fn set_safe_mode(&mut self, action: &str) -> Result<bool, HdfsError> {
+        self.ns.set_safe_mode(action)
+    }
+
     #[must_use]
     pub fn name_dir(&self) -> Option<&Path> {
         self.name_dir.as_deref()
@@ -677,6 +709,11 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub fn storage_id(&self, uuid: &str) -> Option<String> {
+        self.ns.storage_id(uuid)
+    }
+
+    #[must_use]
     pub fn block_replication(&self, block: u64) -> Option<u32> {
         self.ns.block_replication(block)
     }
@@ -824,6 +861,76 @@ impl NameNodeProcess {
         self.ns.block_received(uuid, storage, block, bytes, stamp)
     }
 
+    pub fn rename(
+        &mut self,
+        src: &str,
+        dst: &str,
+        overwrite: bool,
+        options: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("rename")?;
+        self.ns.rename(src, dst, overwrite)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, src);
+        put_utf8(&mut body, dst);
+        body.extend_from_slice(&0u64.to_be_bytes());
+        if options {
+            body.extend_from_slice(&u32::from(overwrite).to_be_bytes());
+            if overwrite {
+                body.push(1);
+            }
+        }
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        Ok(vec![PendingEdit {
+            code: if options { OP_RENAME } else { OP_RENAME_OLD },
+            body,
+        }])
+    }
+
+    pub fn delete(
+        &mut self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
+        self.require_active("delete")?;
+        if !self.ns.path_exists(path)? {
+            return Ok((false, Vec::new()));
+        }
+        if !recursive && self.ns.directory_not_empty(path)? {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.fs.PathIsNotEmptyDirectoryException".into(),
+                message: format!("{path} is non empty"),
+            });
+        }
+        self.ns.delete(path)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        Ok((
+            true,
+            vec![PendingEdit {
+                code: OP_DELETE,
+                body,
+            }],
+        ))
+    }
+
+    pub fn abandon_block(&mut self, path: &str, client: &str, block: u64) -> Result<(), HdfsError> {
+        self.require_active("abandonBlock")?;
+        self.ns.abandon_block(path, client, block)
+    }
+
+    pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {
+        self.ns.path_exists(path)
+    }
+
+    pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
+        self.ns.file_block_size(path)
+    }
+
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("mkdirs")?;
         let mut edits = Vec::new();
@@ -851,6 +958,7 @@ impl NameNodeProcess {
         replication: u32,
         mode: u16,
         create_parent: bool,
+        block_size: u64,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.touch_clock();
         self.require_active("create")?;
@@ -867,11 +975,13 @@ impl NameNodeProcess {
             }
         }
         self.ns
-            .create(path, client, "127.0.0.1", replication, mode)?;
+            .open_file(path, client, "127.0.0.1", replication, mode, false)?;
+        self.ns.set_block_size(path, block_size)?;
         let id = self.ns.inode_id(path)?;
+        let block_size = self.ns.file_block_size(path)?;
         edits.push(PendingEdit {
             code: OP_ADD,
-            body: add_body(id, path, replication, mode, client),
+            body: add_body(id, path, replication, mode, client, block_size),
         });
         Ok(edits)
     }
@@ -924,9 +1034,19 @@ impl NameNodeProcess {
             true,
             vec![PendingEdit {
                 code: OP_CLOSE,
-                body: close_body(path, info.replication, &blocks, info.mode),
+                body: close_body(
+                    path,
+                    info.replication,
+                    &blocks,
+                    info.mode,
+                    self.ns.file_block_size(path)?,
+                ),
             }],
         ))
+    }
+
+    pub fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {
+        self.ns.list_names(path)
     }
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<crate::client::FileInfo>, HdfsError> {
@@ -980,14 +1100,21 @@ fn mkdir_body(id: u64, path: &str, mode: u16) -> Vec<u8> {
     body
 }
 
-fn add_body(id: u64, path: &str, replication: u32, mode: u16, client: &str) -> Vec<u8> {
+fn add_body(
+    id: u64,
+    path: &str,
+    replication: u32,
+    mode: u16,
+    client: &str,
+    block_size: u64,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
     put_utf8(&mut body, path);
     body.extend_from_slice(&(replication as u16).to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
-    body.extend_from_slice(&134_217_728u64.to_be_bytes());
+    body.extend_from_slice(&block_size.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
     put_perm(&mut body, mode);
     body.extend_from_slice(&0u32.to_be_bytes());
@@ -1031,9 +1158,10 @@ fn lease_edit(edit: crate::client::LeaseEdit) -> PendingEdit {
             replication,
             blocks,
             mode,
+            block_size,
         } => PendingEdit {
             code: OP_CLOSE,
-            body: close_body(&path, replication, &blocks, mode),
+            body: close_body(&path, replication, &blocks, mode, block_size),
         },
     }
 }
@@ -1056,14 +1184,20 @@ fn update_blocks_body(path: &str, blocks: &[BlockMeta]) -> Vec<u8> {
     body
 }
 
-fn close_body(path: &str, replication: u32, blocks: &[BlockMeta], mode: u16) -> Vec<u8> {
+fn close_body(
+    path: &str,
+    replication: u32,
+    blocks: &[BlockMeta],
+    mode: u16,
+    block_size: u64,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&0u64.to_be_bytes());
     put_utf8(&mut body, path);
     body.extend_from_slice(&(replication as u16).to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
-    body.extend_from_slice(&134_217_728u64.to_be_bytes());
+    body.extend_from_slice(&block_size.to_be_bytes());
     body.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
     for block in blocks {
         body.extend_from_slice(&block.id.to_be_bytes());
@@ -1209,7 +1343,9 @@ pub fn process_walk() -> String {
         bump(&mut coverage, "mkdir");
 
         let file = format!("{path}/f");
-        let edits = nn.create(&file, "client", 1, 0o644, true).expect("create");
+        let edits = nn
+            .create(&file, "client", 1, 0o644, true, 134_217_728)
+            .expect("create");
         note_edits(&mut nn, edits.len());
         push(&mut lines, &mut step, seed, "create", "ok");
         bump(&mut coverage, "create");
@@ -1447,8 +1583,9 @@ mod tests {
         nn.register_addr("dn-a", "10.0.0.8", "dn-a.example", 9866);
         nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
         nn.mkdirs("/three", 0o755).unwrap();
-        nn.create("/three/f", "client", 1, 0o644, true).unwrap();
-        let missing = nn.create("/no/such/f", "client", 1, 0o644, false);
+        nn.create("/three/f", "client", 1, 0o644, true, 134_217_728)
+            .unwrap();
+        let missing = nn.create("/no/such/f", "client", 1, 0o644, false, 134_217_728);
         assert!(
             missing.is_err(),
             "createParent false must not invent parents"
