@@ -72,6 +72,34 @@ pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, H
     checkpoint_with(journals, name_dir, &CheckpointOptions::default())
 }
 
+/// Write a fresh `fsimage_0` and `VERSION` for namespace 7, cluster `CID-tail-ha`.
+pub fn write_fresh_name_dir(name_dir: &Path) -> Result<(), HdfsError> {
+    let current = name_dir.join("current");
+    fs::create_dir_all(&current).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    fs::write(
+        current.join("VERSION"),
+        "namespaceID=7\nclusterID=CID-tail-ha\ncTime=0\nlayoutVersion=-67\nblockpoolID=BP-7\nstorageType=NAME_NODE\n",
+    )
+    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let namespace = crate::namespace::Namespace::fresh(7);
+    let image = current.join("fsimage_0000000000000000000");
+    let mut file = File::create(&image).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    crate::fsimage::write_image(&namespace, &mut file)?;
+    file.sync_all()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    drop(file);
+    let bytes = fs::read(&image).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let mut hasher = crate::md5::Md5::new();
+    hasher.update(&bytes);
+    let digest = crate::md5::hex(&hasher.finish());
+    fs::write(
+        current.join("fsimage_0000000000000000000.md5"),
+        format!("{digest} *fsimage_0000000000000000000\n"),
+    )
+    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(())
+}
+
 /// [`checkpoint`] for `dfs.namenode.shared.edits.dir` when it is `qjournal://`.
 ///
 /// The journals are read over the network. No write RPC is sent.

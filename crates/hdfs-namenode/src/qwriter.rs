@@ -11,7 +11,7 @@
 //! the local quorum uses for `recoverUnclosedSegment`.
 
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +40,9 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 const MAJORITY_GRACE: Duration = Duration::from_millis(250);
 /// `HdfsServerConstants.INVALID_TXID`. A missing committed id is not this value.
 const INVALID_TXID: u64 = (-12345i64) as u64;
+/// `dfs.qjournal.queued-edits.limit.mb` default. A journal whose queued edits
+/// would pass this is treated as too far behind, matching `IPCLoggerChannel`.
+const QUEUED_EDITS_LIMIT: usize = 10 * 1024 * 1024;
 
 /// One logger from `qjournal://host:port;host:port/journalId`.
 struct Logger {
@@ -51,6 +54,8 @@ struct Logger {
     out_of_sync: bool,
     /// Set by this journal's worker when a request actually fails.
     failed: Arc<AtomicBool>,
+    /// Bytes of journal edits queued for this journal and not yet finished.
+    queued_bytes: Arc<AtomicUsize>,
     /// One queue per journal. Requests are sent in call order, matching
     /// Hadoop `IPCLoggerChannel`'s single-thread executor.
     jobs: Sender<JournalJob>,
@@ -59,6 +64,7 @@ struct Logger {
 struct JournalJob {
     method: String,
     request: Vec<u8>,
+    queued: usize,
     done: Sender<JournalAnswer>,
 }
 
@@ -101,6 +107,7 @@ impl QJournal {
                 format!("{}:{}", logger.host, logger.rpc_port),
                 index,
                 Arc::clone(&logger.failed),
+                Arc::clone(&logger.queued_bytes),
             );
         }
         Ok(Self {
@@ -128,6 +135,11 @@ impl QJournal {
     /// The epoch is one above the highest `lastPromisedEpoch` from a write
     /// majority. An equal or lower epoch is not sent.
     pub fn fence(&mut self) -> Result<Fence, HdfsError> {
+        self.fence_tracking(&AtomicBool::new(false))
+    }
+
+    /// [`Self::fence`], setting `fenced` as soon as `newEpoch` reaches a majority.
+    pub fn fence_tracking(&mut self, fenced: &AtomicBool) -> Result<Fence, HdfsError> {
         // `Journal.getLastPromisedEpoch` and `Journal.newEpoch` call
         // `checkFormatted`. An unformatted JournalNode is
         // `JournalNotFormattedException`, not an epoch-0 vote, and this
@@ -173,6 +185,9 @@ impl QJournal {
             }
             .encode_to_vec())
         })?;
+        // A majority accepted the new epoch. A later decode failure must still
+        // count as fenced: the previous writer can no longer journal.
+        fenced.store(true, Ordering::SeqCst);
         self.epoch = Some(epoch);
         let mut latest = None;
         for (_, bytes) in &responses {
@@ -444,12 +459,21 @@ impl QJournal {
             }
             match build(self, index) {
                 Ok(bytes) => {
+                    let queued = if method == "journal" { bytes.len() } else { 0 };
+                    if queued > 0 && !reserve_queue(&self.loggers[index].queued_bytes, queued) {
+                        self.loggers[index].out_of_sync = true;
+                        results[index] = Some(JournalAnswer::Failed(HdfsError::Protocol(format!(
+                            "journal {index} is too far behind"
+                        ))));
+                        continue;
+                    }
                     let (done, reply) = mpsc::channel();
                     self.loggers[index]
                         .jobs
                         .send(JournalJob {
                             method: method.to_string(),
                             request: bytes,
+                            queued,
                             done,
                         })
                         .map_err(|_| {
@@ -518,7 +542,12 @@ impl QJournal {
     }
 }
 
-fn start_journal_worker(addr: String, index: usize, failed: Arc<AtomicBool>) -> Sender<JournalJob> {
+fn start_journal_worker(
+    addr: String,
+    index: usize,
+    failed: Arc<AtomicBool>,
+    queued_bytes: Arc<AtomicUsize>,
+) -> Sender<JournalJob> {
     let (tx, rx) = mpsc::channel::<JournalJob>();
     std::thread::spawn(move || {
         while let Ok(job) = rx.recv() {
@@ -529,10 +558,33 @@ fn start_journal_worker(addr: String, index: usize, failed: Arc<AtomicBool>) -> 
                     JournalAnswer::Failed(err)
                 }
             };
+            if job.queued > 0 {
+                queued_bytes.fetch_sub(job.queued, Ordering::SeqCst);
+            }
             let _ = job.done.send(answer);
         }
     });
     tx
+}
+
+fn reserve_queue(queued: &AtomicUsize, size: usize) -> bool {
+    loop {
+        let current = queued.load(Ordering::SeqCst);
+        if current > 0 && current.saturating_add(size) > QUEUED_EDITS_LIMIT {
+            return false;
+        }
+        if queued
+            .compare_exchange(
+                current,
+                current.saturating_add(size),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return true;
+        }
+    }
 }
 
 fn rpc_at(addr: &str, index: usize, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
@@ -621,8 +673,7 @@ pub fn prepare_qjournal_tracking_fence<C: FailoverController + Clone>(
     controller.confirm_lock()?;
     let mut quorum = QJournal::open(uri, format)?;
     controller.confirm_lock()?;
-    let fence = quorum.fence()?;
-    fenced.store(true, Ordering::SeqCst);
+    let fence = quorum.fence_tracking(fenced)?;
     let recovered = match fence.latest_segment {
         Some(start) => quorum.recover_segment(start)?,
         None => None,
@@ -925,6 +976,7 @@ fn parse_quorum(uri: &str) -> Result<(Vec<Logger>, String), HdfsError> {
             serial: 0,
             out_of_sync: false,
             failed: Arc::new(AtomicBool::new(false)),
+            queued_bytes: Arc::new(AtomicUsize::new(0)),
             jobs: mpsc::channel().0,
         });
     }
@@ -1438,5 +1490,14 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn a_blackholed_journal_queue_stops_at_the_edit_limit() {
+        assert!(!reserve_queue(&AtomicUsize::new(QUEUED_EDITS_LIMIT), 1));
+        assert!(reserve_queue(&AtomicUsize::new(0), QUEUED_EDITS_LIMIT + 1));
+        let queued = AtomicUsize::new(QUEUED_EDITS_LIMIT - 4);
+        assert!(reserve_queue(&queued, 4));
+        assert!(!reserve_queue(&queued, 1));
     }
 }

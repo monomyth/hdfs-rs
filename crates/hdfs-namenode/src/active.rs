@@ -13,12 +13,19 @@
 //! epoch and the edit files as they were. A no before the sync does not
 //! append that marker and does not return a writer.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use hdfs_journalnode::{encode_marker, Epoch, JournalFormat, Quorum, SegmentMarker};
 use hdfs_proto::HdfsError;
+
+thread_local! {
+    static FENCED_LOCAL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
 
 /// Re-reads whether this NameNode still holds the failover lock.
 ///
@@ -195,9 +202,31 @@ pub fn prepare_transition<C: FailoverController + Clone>(
     last_applied: u64,
     controller: &C,
 ) -> Result<PreparedLocal<C>, HdfsError> {
+    prepare_transition_tracking_fence(
+        journals,
+        journal_id,
+        format,
+        last_applied,
+        controller,
+        &Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// [`prepare_transition`], setting `fenced` once the local journals accept the new epoch.
+pub fn prepare_transition_tracking_fence<C: FailoverController + Clone>(
+    journals: &[PathBuf],
+    journal_id: &str,
+    format: &JournalFormat,
+    last_applied: u64,
+    controller: &C,
+    fenced: &Arc<AtomicBool>,
+) -> Result<PreparedLocal<C>, HdfsError> {
     controller.confirm_lock()?;
     let quorum = Quorum::open_for_namenode(journals, journal_id, format)?;
-    let recovery = recover_unclosed_streams(&quorum, journal_id, last_applied, controller)?;
+    FENCED_LOCAL.with(|slot| *slot.borrow_mut() = Some(Arc::clone(fenced)));
+    let recovery = recover_unclosed_streams(&quorum, journal_id, last_applied, controller);
+    FENCED_LOCAL.with(|slot| *slot.borrow_mut() = None);
+    let recovery = recovery?;
     controller.confirm_lock()?;
     Ok(PreparedLocal {
         quorum,
@@ -241,6 +270,11 @@ pub fn recover_unclosed_streams(
         HdfsError::InvalidArgument(format!("promised epoch {max_promised} has no successor"))
     })?;
     claim_epoch(quorum, namespace, epoch, controller)?;
+    FENCED_LOCAL.with(|flag| {
+        if let Some(flag) = flag.borrow().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    });
     let recovered =
         quorum.recover_latest_segment(Epoch::new(epoch), &|| controller.confirm_lock())?;
     let committed = quorum.max_committed_txid()?;
