@@ -109,11 +109,11 @@ struct Service<C: FailoverController> {
     /// HTTP address for `/jmx` and `/imagetransfer`. Empty means do not bind.
     http_addr: String,
     /// `transitionToActive` is in progress. The tailer does not apply edits.
+    /// Other HA role changes wait until this clears, matching Hadoop 3.5.0's
+    /// `synchronized` `transitionTo*` methods (`NameNode.java` 2010-2051).
     promoting: bool,
     /// Set when the HA accept loop stops. The tailer exits on the next pass.
     halt: Arc<AtomicBool>,
-    /// A standby or observer transition arrived while promotion was in progress.
-    cancel_promotion: bool,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -180,7 +180,6 @@ fn new_service<C: FailoverController>(
             .clone(),
         promoting: false,
         halt: Arc::new(AtomicBool::new(false)),
-        cancel_promotion: false,
     }
 }
 
@@ -687,6 +686,16 @@ fn journal_lease_edits<C: FailoverController>(
 
 /// Promote a standby. Finalized catch-up runs before the fence so a failed
 /// read does not leave the journals fenced with no active writer.
+///
+/// Hadoop 3.5.0 fences in ZKFC before `transitionToActive`
+/// (`ActiveStandbyElector.java` 935-948). `NameNode.transitionToActive` is
+/// `synchronized`, so a concurrent `transitionToStandby` waits and then
+/// demotes the node that just became active (`NameNode.java` 2010-2033,
+/// `HAState.java` 56-66). If `startActiveServices` fails, the NameNode
+/// shuts down rather than staying standby on fenced journals
+/// (`NameNode.java` 2192-2198). This process fences inside
+/// `transitionToActive`. Once that fence has run, promotion finishes to
+/// active. A waiting demotion then runs against the active node.
 fn promote_to_active<C: FailoverController + Clone>(
     service: &Mutex<Service<C>>,
 ) -> Result<(), HdfsError> {
@@ -694,7 +703,6 @@ fn promote_to_active<C: FailoverController + Clone>(
     let (journals, journal_id, format, mut last_applied, controller, qjournal, safemode, process) = {
         let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
         guard.promoting = true;
-        guard.cancel_promotion = false;
         (
             readable_journals(&guard.journals, &guard.journal_id),
             guard.journal_id.clone(),
@@ -731,15 +739,11 @@ fn promote_to_active<C: FailoverController + Clone>(
                 &controller,
             )?)
         };
+        wait_after_fence_test();
+        fail_after_fence_test()?;
         let start = prepared.next_txid();
         let tip = start.saturating_sub(1);
         let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-        if guard.cancel_promotion || guard.role != Role::Standby {
-            return Err(HdfsError::Remote {
-                class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                message: "transition to active was cancelled".into(),
-            });
-        }
         let caught = guard.namesystem().catch_up_until_with_limits(
             &journals,
             qjournal.as_deref(),
@@ -772,39 +776,81 @@ fn promote_to_active<C: FailoverController + Clone>(
                 guard.remote = Some(writer);
             }
         }
-        if guard.cancel_promotion || guard.role != Role::Standby {
-            if let Some(writer) = guard.writer.as_mut() {
-                let _ = writer.finalize_open();
-            }
-            if let Some(writer) = guard.remote.as_mut() {
-                let _ = writer.finalize_open();
-            }
-            guard.writer = None;
-            guard.remote = None;
-            return Err(HdfsError::Remote {
-                class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                message: "transition to active was cancelled".into(),
-            });
+        let accepted = guard.namesystem().accept_segment_start(start);
+        if let Err(err) = accepted {
+            abandon_open_writer(&mut guard);
+            return Err(err);
         }
-        guard.namesystem().accept_segment_start(start)?;
         guard.last_applied = start;
         guard.role = Role::Active;
         Ok(())
     })();
     let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+    if outcome.is_err() && guard.role != Role::Active {
+        abandon_open_writer(&mut guard);
+    }
     guard.promoting = false;
-    guard.cancel_promotion = false;
     outcome
 }
 
+/// Drop a writer opened by a promotion that did not become active.
+fn abandon_open_writer<C: FailoverController>(guard: &mut Service<C>) {
+    if let Some(writer) = guard.writer.as_mut() {
+        let _ = writer.finalize_open();
+    }
+    if let Some(writer) = guard.remote.as_mut() {
+        let _ = writer.finalize_open();
+    }
+    guard.writer = None;
+    guard.remote = None;
+}
+
+/// Hadoop serializes `transitionToStandby` behind an in-flight
+/// `transitionToActive`. Wait until that promotion finishes.
+fn wait_while_promoting<C: FailoverController>(service: &Mutex<Service<C>>) {
+    loop {
+        let promoting = service
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .promoting;
+        if !promoting {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+static PROMOTE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 static PROMOTE_PAUSE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_PAUSE_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_FAIL_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
 
 fn wait_for_promotion_test() {
     #[cfg(test)]
     while PROMOTE_PAUSE.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn wait_after_fence_test() {
+    #[cfg(test)]
+    while PROMOTE_PAUSE_AFTER_FENCE.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fail_after_fence_test() -> Result<(), HdfsError> {
+    #[cfg(test)]
+    if PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst) {
+        return Err(HdfsError::Protocol(
+            "injected promotion failure after the fence".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `EditLogTailer` while this process is standby or observer.
@@ -1101,123 +1147,155 @@ fn dispatch<C: FailoverController + Clone>(
         }
         "transitionToActive" => {
             let _ = TransitionToActiveRequestProto::decode(body);
-            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.tail_only {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: CANNOT_BECOME_ACTIVE.into(),
-                });
-            }
-            if guard.role == Role::Observer {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "Cannot transition from 'observer' to 'active'".into(),
-                });
-            }
-            if guard.safemode && guard.refuse_active_in_safemode {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "NameNode still not leave safemode".into(),
-                });
-            }
-            if guard.role == Role::Active {
+            // A second call waits for the in-flight promotion, then returns
+            // success if that promotion made this node active. Hadoop's
+            // methods are `synchronized`, and `transitionToActive` is a
+            // no-op when the node is already active (`HAServiceProtocol`).
+            loop {
+                let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.tail_only {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: CANNOT_BECOME_ACTIVE.into(),
+                    });
+                }
+                if guard.role == Role::Observer {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "Cannot transition from 'observer' to 'active'".into(),
+                    });
+                }
+                if guard.safemode && guard.refuse_active_in_safemode {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "NameNode still not leave safemode".into(),
+                    });
+                }
+                if guard.role == Role::Active {
+                    let mut out = Vec::new();
+                    TransitionToActiveResponseProto {}
+                        .encode(&mut out)
+                        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                    return Ok(out);
+                }
+                if guard.promoting {
+                    drop(guard);
+                    wait_while_promoting(service);
+                    continue;
+                }
+                if guard.writer.is_some() || guard.remote.is_some() {
+                    return Err(HdfsError::Protocol(
+                        "active writer is already open while the role is standby".into(),
+                    ));
+                }
+                // Catch up the finalized streams before fencing. Hadoop 3.5.0's
+                // ZKFC fences before `transitionToActive`, and
+                // `FSNamesystem.startActiveServices` then recovers unclosed
+                // streams and runs `catchupDuringFailover` (`FSNamesystem.java`
+                // 1417-1425, `EditLogTailer.java` 296-327). This process fences
+                // inside `transitionToActive`. If that fence ran first and the
+                // later catch-up failed, the old writer would already be fenced
+                // and the cluster could have no active NameNode. Reading the
+                // finalized log first leaves the old writer in place when
+                // catch-up cannot finish. After the fence, recovery finalizes
+                // the in-progress segment and a second catch-up applies it.
+                drop(guard);
+                {
+                    let mut starting = service.lock().unwrap_or_else(|err| err.into_inner());
+                    if starting.promoting {
+                        drop(starting);
+                        wait_while_promoting(service);
+                        continue;
+                    }
+                    if starting.role == Role::Active {
+                        continue;
+                    }
+                    starting.promoting = true;
+                }
+                promote_to_active(service)?;
                 let mut out = Vec::new();
                 TransitionToActiveResponseProto {}
                     .encode(&mut out)
                     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
                 return Ok(out);
             }
-            if guard.writer.is_some() || guard.remote.is_some() {
-                return Err(HdfsError::Protocol(
-                    "active writer is already open while the role is standby".into(),
-                ));
-            }
-            // Catch up the finalized streams before fencing. Hadoop 3.5.0's
-            // ZKFC fences before `transitionToActive`, and
-            // `FSNamesystem.startActiveServices` then recovers unclosed
-            // streams and runs `catchupDuringFailover` (`FSNamesystem.java`
-            // 1417-1425, `EditLogTailer.java` 296-327). This process fences
-            // inside `transitionToActive`. If that fence ran first and the
-            // later catch-up failed, the old writer would already be fenced
-            // and the cluster could have no active NameNode. Reading the
-            // finalized log first leaves the old writer in place when
-            // catch-up cannot finish. After the fence, recovery finalizes
-            // the in-progress segment and a second catch-up applies it.
-            if guard.promoting {
-                return Err(HdfsError::Protocol(
-                    "transitionToActive is already in progress".into(),
-                ));
-            }
-            drop(guard);
-            promote_to_active(service)?;
-            let mut out = Vec::new();
-            TransitionToActiveResponseProto {}
-                .encode(&mut out)
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            Ok(out)
         }
         "transitionToStandby" => {
             let _ = TransitionToStandbyRequestProto::decode(body);
-            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.promoting {
-                guard.cancel_promotion = true;
-            } else if guard.role != Role::Standby {
-                // The failover lock stays held. Java becomes active again
-                // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
-                if let Some(writer) = guard.writer.as_mut() {
-                    let end = writer.finalize_open()?;
-                    guard.last_applied = end;
+            // Wait out an in-flight promotion. If that promotion fenced the
+            // journals, it finishes to active first, and this call then
+            // demotes that active node and finalizes its segment.
+            loop {
+                wait_while_promoting(service);
+                let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.promoting {
+                    drop(guard);
+                    continue;
                 }
-                if let Some(writer) = guard.remote.as_mut() {
-                    let end = writer.finalize_open()?;
-                    guard.last_applied = end;
-                }
-                guard.writer = None;
-                guard.remote = None;
-                guard.role = Role::Standby;
-                guard.promoting = false;
-                guard.namesystem().become_standby();
-                let applied = guard.namesystem().txid();
-                guard.last_applied = applied;
-                if guard.safemode_from_resources {
-                    guard.safemode_from_resources = false;
-                    if !guard.manual_safemode {
-                        guard.safemode = false;
+                if guard.role != Role::Standby {
+                    // The failover lock stays held. Java becomes active again
+                    // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
+                    if let Some(writer) = guard.writer.as_mut() {
+                        let end = writer.finalize_open()?;
+                        guard.last_applied = end;
+                    }
+                    if let Some(writer) = guard.remote.as_mut() {
+                        let end = writer.finalize_open()?;
+                        guard.last_applied = end;
+                    }
+                    guard.writer = None;
+                    guard.remote = None;
+                    guard.role = Role::Standby;
+                    guard.namesystem().become_standby();
+                    let applied = guard.namesystem().txid();
+                    guard.last_applied = applied;
+                    if guard.safemode_from_resources {
+                        guard.safemode_from_resources = false;
+                        if !guard.manual_safemode {
+                            guard.safemode = false;
+                        }
                     }
                 }
+                let mut out = Vec::new();
+                TransitionToStandbyResponseProto {}
+                    .encode(&mut out)
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                return Ok(out);
             }
-            let mut out = Vec::new();
-            TransitionToStandbyResponseProto {}
-                .encode(&mut out)
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            Ok(out)
         }
         "transitionToObserver" => {
             let _ = TransitionToObserverRequestProto::decode(body);
-            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.role == Role::Active {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "Cannot transition from 'active' to 'observer'".into(),
-                });
+            // Same serialization as standby. After a promotion that reached
+            // active, observer is refused: Hadoop forbids active to observer
+            // (`NameNode.java` 2045-2049).
+            loop {
+                wait_while_promoting(service);
+                let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.promoting {
+                    drop(guard);
+                    continue;
+                }
+                if guard.role == Role::Active {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "Cannot transition from 'active' to 'observer'".into(),
+                    });
+                }
+                if guard.safemode && guard.refuse_active_in_safemode {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "NameNode still not leave safemode".into(),
+                    });
+                }
+                if guard.role != Role::Observer {
+                    guard.role = Role::Observer;
+                }
+                let mut out = Vec::new();
+                TransitionToObserverResponseProto {}
+                    .encode(&mut out)
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                return Ok(out);
             }
-            if guard.safemode && guard.refuse_active_in_safemode {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "NameNode still not leave safemode".into(),
-                });
-            }
-            if guard.promoting {
-                guard.cancel_promotion = true;
-            }
-            if guard.role != Role::Observer {
-                guard.role = Role::Observer;
-            }
-            let mut out = Vec::new();
-            TransitionToObserverResponseProto {}
-                .encode(&mut out)
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            Ok(out)
         }
         "refreshNodes" => {
             let guard = service.lock().unwrap_or_else(|err| err.into_inner());
@@ -2878,10 +2956,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
-    #[test]
-    fn a_standby_transition_during_promotion_is_honoured() {
+    fn active_request() -> Vec<u8> {
+        TransitionToActiveRequestProto {
+            req_info: HaStateChangeRequestInfoProto {
+                req_source: HaRequestSource::RequestByUser as i32,
+            },
+        }
+        .encode_to_vec()
+    }
+
+    fn boot_local_ha(tag: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>, u16) {
         let scratch = std::env::temp_dir().join(format!(
-            "hdfs-ha-cancel-{}-{}",
+            "hdfs-ha-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2909,11 +2995,12 @@ mod tests {
         }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let stop = AtomicBool::new(false);
-        let _server = thread::spawn(move || {
+        let serve_dirs = dirs.clone();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
             serve_ha(
                 listener,
-                dirs,
+                serve_dirs,
                 "ns1".into(),
                 JournalFormat::hadoop_3_5(7, "CID-test"),
                 0,
@@ -2923,55 +3010,135 @@ mod tests {
             .unwrap();
         });
         thread::sleep(Duration::from_millis(50));
-        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
-        let promote = thread::spawn(move || {
+        (scratch, dirs, port)
+    }
+
+    fn spawn_ha_call(
+        port: u16,
+        id: i32,
+        method: &'static str,
+        body: Vec<u8>,
+    ) -> thread::JoinHandle<RpcResponseHeaderProto> {
+        thread::spawn(move || {
             let mut client = ha_client(port);
-            rpc(
-                &mut client,
-                1,
-                "transitionToActive",
-                &TransitionToActiveRequestProto {
-                    req_info: HaStateChangeRequestInfoProto {
-                        req_source: HaRequestSource::RequestByUser as i32,
-                    },
-                }
-                .encode_to_vec(),
-            )
-        });
+            rpc(&mut client, id, method, &body)
+        })
+    }
+
+    fn assert_rpc_ok(header: &RpcResponseHeaderProto) {
+        assert!(header.exception_class_name.is_none(), "{header:?}");
+    }
+
+    struct PromoteTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for PromoteTestGuard {
+        fn drop(&mut self) {
+            PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+            PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+            PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn promote_test_guard() -> PromoteTestGuard {
+        let lock = PROMOTE_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+        PromoteTestGuard { _lock: lock }
+    }
+
+    /// Before the fence, role changes wait. Promotion then finishes to active,
+    /// and the waiting standby call demotes that active node.
+    #[test]
+    fn ha_transitions_before_promotion_catch_up_wait_and_then_apply() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("before");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         thread::sleep(Duration::from_millis(100));
         let mut client = ha_client(port);
-        let _ = call(&mut client, 2, "transitionToStandby", &[]);
-        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
-        let refused = promote.join().unwrap();
-        assert!(
-            refused
-                .exception_class_name
-                .as_deref()
-                .is_some_and(|name| name.ends_with("ServiceFailedException")),
-            "{refused:?}"
-        );
-        let status = call(&mut client, 3, "getServiceStatus", &[]);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
         assert_eq!(status.state, HaServiceStateProto::Standby as i32);
-
-        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
-        let promote = thread::spawn(move || {
-            let mut client = ha_client(port);
-            rpc(
-                &mut client,
-                4,
-                "transitionToActive",
-                &TransitionToActiveRequestProto {
-                    req_info: HaStateChangeRequestInfoProto {
-                        req_source: HaRequestSource::RequestByUser as i32,
-                    },
-                }
-                .encode_to_vec(),
-            )
-        });
-        thread::sleep(Duration::from_millis(100));
-        let _ = call(&mut client, 5, "transitionToObserver", &[]);
+        let _ = call(&mut client, 3, "monitorHealth", &[]);
+        assert_eq!(promised_epoch(&dirs[0]), epoch_before);
+        let standby = spawn_ha_call(port, 4, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(50));
         PROMOTE_PAUSE.store(false, Ordering::SeqCst);
-        let refused = promote.join().unwrap();
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&standby.join().unwrap());
+        let status = call(&mut client, 5, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let again = spawn_ha_call(port, 6, "transitionToActive", active_request());
+        assert_rpc_ok(&again.join().unwrap());
+        let active = call(&mut client, 7, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_second_transition_to_active_waits_for_the_promotion_in_progress() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let (scratch, _dirs, port) = boot_local_ha("second-active");
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        thread::sleep(Duration::from_millis(100));
+        let second = spawn_ha_call(port, 2, "transitionToActive", active_request());
+        thread::sleep(Duration::from_millis(50));
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&second.join().unwrap());
+        let mut client = ha_client(port);
+        let active = call(&mut client, 3, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// After the fence, a standby transition waits, promotion becomes active,
+    /// and the demotion then finalizes that writer. A later promotion can write.
+    #[test]
+    fn a_standby_transition_after_the_fence_does_not_leave_the_cluster_writerless() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("after-fence");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        thread::sleep(Duration::from_millis(150));
+        let mut client = ha_client(port);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let _ = call(&mut client, 3, "monitorHealth", &[]);
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let standby = spawn_ha_call(port, 4, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&standby.join().unwrap());
+        let status = call(&mut client, 5, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let again = spawn_ha_call(port, 6, "transitionToActive", active_request());
+        assert_rpc_ok(&again.join().unwrap());
+        let active = call(&mut client, 7, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Observer cannot follow a promotion that has already become active.
+    #[test]
+    fn an_observer_transition_during_promotion_waits_and_is_refused_once_active() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let (scratch, _dirs, port) = boot_local_ha("observer");
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        thread::sleep(Duration::from_millis(100));
+        let observer = spawn_ha_call(port, 2, "transitionToObserver", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        let refused = observer.join().unwrap();
         assert!(
             refused
                 .exception_class_name
@@ -2979,8 +3146,36 @@ mod tests {
                 .is_some_and(|name| name.ends_with("ServiceFailedException")),
             "{refused:?}"
         );
-        let observer = call(&mut client, 6, "getServiceStatus", &[]);
-        assert_eq!(observer.state, HaServiceStateProto::Observer as i32);
+        let mut client = ha_client(port);
+        let active = call(&mut client, 3, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A failure after the fence leaves this node standby. The journals stay
+    /// fenced until a later promotion recovers them and becomes the writer.
+    #[test]
+    fn a_promotion_failure_after_the_fence_can_be_retried() {
+        let _guard = promote_test_guard();
+        PROMOTE_FAIL_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("fail-fence");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let failed = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let header = failed.join().unwrap();
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32,
+            "{header:?}"
+        );
+        PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+        let mut client = ha_client(port);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let again = spawn_ha_call(port, 3, "transitionToActive", active_request());
+        assert_rpc_ok(&again.join().unwrap());
+        let active = call(&mut client, 4, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
