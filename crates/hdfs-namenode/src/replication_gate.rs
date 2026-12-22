@@ -396,7 +396,6 @@ fn replication_and_decommission_end_to_end() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
     while Instant::now() < deadline {
-        let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
         if !stray.1.join("blocks").join(stray_id.to_string()).exists() {
             stray_gone = true;
             break;
