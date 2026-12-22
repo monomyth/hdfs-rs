@@ -11,6 +11,9 @@
 //! the local quorum uses for `recoverUnclosedSegment`.
 
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hdfs_datanode::RpcClient;
@@ -46,6 +49,24 @@ struct Logger {
     from_url: Option<String>,
     serial: u64,
     out_of_sync: bool,
+    /// Set by this journal's worker when a request actually fails.
+    failed: Arc<AtomicBool>,
+    /// One queue per journal. Requests are sent in call order, matching
+    /// Hadoop `IPCLoggerChannel`'s single-thread executor.
+    jobs: Sender<JournalJob>,
+}
+
+struct JournalJob {
+    method: String,
+    request: Vec<u8>,
+    done: Sender<JournalAnswer>,
+}
+
+#[derive(Debug)]
+enum JournalAnswer {
+    Ok(Vec<u8>),
+    Failed(HdfsError),
+    Pending,
 }
 
 /// Active writer aimed at a `qjournal://` quorum.
@@ -69,11 +90,18 @@ pub struct Fence {
 impl QJournal {
     /// Parse `uri`. Does not connect and does not create a directory.
     pub fn open(uri: &str, format: &JournalFormat) -> Result<Self, HdfsError> {
-        let (loggers, journal_id) = parse_quorum(uri)?;
+        let (mut loggers, journal_id) = parse_quorum(uri)?;
         if loggers.is_empty() {
             return Err(HdfsError::InvalidArgument(
                 "a quorum journal needs a logger".into(),
             ));
+        }
+        for (index, logger) in loggers.iter_mut().enumerate() {
+            logger.jobs = start_journal_worker(
+                format!("{}:{}", logger.host, logger.rpc_port),
+                index,
+                Arc::clone(&logger.failed),
+            );
         }
         Ok(Self {
             loggers,
@@ -250,6 +278,7 @@ impl QJournal {
         let stored = require_majority("startLogSegment", self.loggers.len(), &results)?;
         for (index, _) in &stored {
             self.loggers[*index].out_of_sync = false;
+            self.loggers[*index].failed.store(false, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -269,6 +298,11 @@ impl QJournal {
             HdfsError::InvalidArgument(format!("edit batch has more than {} ops", u32::MAX))
         })?;
         let owned = records.to_vec();
+        for logger in &mut self.loggers {
+            if logger.failed.load(Ordering::SeqCst) {
+                logger.out_of_sync = true;
+            }
+        }
         let results = self.fanout("journal", false, move |journal, index| {
             Ok(JournalRequestProto {
                 req_info: journal.request_info(index)?,
@@ -281,8 +315,9 @@ impl QJournal {
             .encode_to_vec())
         })?;
         for (index, result) in results.iter().enumerate() {
-            if result.is_err() {
+            if matches!(result, JournalAnswer::Failed(_)) {
                 self.loggers[index].out_of_sync = true;
+                self.loggers[index].failed.store(true, Ordering::SeqCst);
             }
         }
         require_majority("journal", self.loggers.len(), &results)?;
@@ -395,46 +430,44 @@ impl QJournal {
         method: &str,
         every_logger: bool,
         mut build: impl FnMut(&mut Self, usize) -> Result<Vec<u8>, HdfsError>,
-    ) -> Result<Vec<Result<Vec<u8>, HdfsError>>, HdfsError> {
-        let mut results: Vec<Option<Result<Vec<u8>, HdfsError>>> = vec![None; self.loggers.len()];
-        let mut jobs = Vec::new();
+    ) -> Result<Vec<JournalAnswer>, HdfsError> {
+        let mut results: Vec<Option<JournalAnswer>> =
+            (0..self.loggers.len()).map(|_| None).collect();
+        let mut waiting: Vec<Option<Receiver<JournalAnswer>>> =
+            (0..self.loggers.len()).map(|_| None).collect();
         for index in 0..self.loggers.len() {
             if !every_logger && self.loggers[index].out_of_sync {
-                results[index] = Some(Err(HdfsError::Protocol(
+                results[index] = Some(JournalAnswer::Failed(HdfsError::Protocol(
                     "journal is out of sync until the next segment".into(),
                 )));
                 continue;
             }
             match build(self, index) {
                 Ok(bytes) => {
-                    let addr = format!(
-                        "{}:{}",
-                        self.loggers[index].host, self.loggers[index].rpc_port
-                    );
-                    jobs.push((index, addr, bytes));
+                    let (done, reply) = mpsc::channel();
+                    self.loggers[index]
+                        .jobs
+                        .send(JournalJob {
+                            method: method.to_string(),
+                            request: bytes,
+                            done,
+                        })
+                        .map_err(|_| {
+                            HdfsError::Protocol(format!("journal {index} worker stopped"))
+                        })?;
+                    waiting[index] = Some(reply);
                 }
-                Err(err) => results[index] = Some(Err(err)),
+                Err(err) => results[index] = Some(JournalAnswer::Failed(err)),
             }
         }
         let need = hdfs_journalnode::Quorum::write_majority(self.loggers.len());
-        let (tx, rx) = std::sync::mpsc::channel();
-        let method_name = method.to_string();
-        for (index, addr, bytes) in jobs {
-            let tx = tx.clone();
-            let method_name = method_name.clone();
-            std::thread::spawn(move || {
-                let result = rpc_at(&addr, index, &method_name, &bytes);
-                let _ = tx.send((index, result));
-            });
-        }
-        drop(tx);
         let mut ok = results
             .iter()
-            .filter(|item| matches!(item, Some(Ok(_))))
+            .filter(|item| matches!(item, Some(JournalAnswer::Ok(_))))
             .count();
         let mut grace_deadline = None;
         loop {
-            let pending = results.iter().any(Option::is_none);
+            let pending = waiting.iter().any(Option::is_some);
             if !pending {
                 break;
             }
@@ -448,29 +481,58 @@ impl QJournal {
             if wait.is_zero() {
                 break;
             }
-            match rx.recv_timeout(wait) {
-                Ok((index, result)) => {
-                    if result.is_ok() {
-                        ok += 1;
+            let mut progressed = false;
+            for index in 0..waiting.len() {
+                let Some(reply) = waiting[index].as_ref() else {
+                    continue;
+                };
+                match reply.recv_timeout(Duration::from_millis(5).min(wait)) {
+                    Ok(answer) => {
+                        if matches!(answer, JournalAnswer::Ok(_)) {
+                            ok += 1;
+                        }
+                        results[index] = Some(answer);
+                        waiting[index] = None;
+                        progressed = true;
                     }
-                    results[index] = Some(result);
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        results[index] = Some(JournalAnswer::Failed(HdfsError::Protocol(format!(
+                            "journal {index} worker stopped"
+                        ))));
+                        waiting[index] = None;
+                        progressed = true;
+                    }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if !progressed
+                && grace_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                break;
             }
         }
         Ok(results
             .into_iter()
-            .enumerate()
-            .map(|(index, item)| {
-                item.unwrap_or_else(|| {
-                    Err(HdfsError::Protocol(format!(
-                        "{method} to journal {index} did not finish after a majority answered"
-                    )))
-                })
-            })
+            .map(|item| item.unwrap_or(JournalAnswer::Pending))
             .collect())
     }
+}
+
+fn start_journal_worker(addr: String, index: usize, failed: Arc<AtomicBool>) -> Sender<JournalJob> {
+    let (tx, rx) = mpsc::channel::<JournalJob>();
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let answer = match rpc_at(&addr, index, &job.method, &job.request) {
+                Ok(bytes) => JournalAnswer::Ok(bytes),
+                Err(err) => {
+                    failed.store(true, Ordering::SeqCst);
+                    JournalAnswer::Failed(err)
+                }
+            };
+            let _ = job.done.send(answer);
+        }
+    });
+    tx
 }
 
 fn rpc_at(addr: &str, index: usize, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
@@ -539,10 +601,28 @@ pub fn prepare_qjournal<C: FailoverController + Clone>(
     last_applied: u64,
     controller: &C,
 ) -> Result<PreparedRemote<C>, HdfsError> {
+    prepare_qjournal_tracking_fence(
+        uri,
+        format,
+        last_applied,
+        controller,
+        &AtomicBool::new(false),
+    )
+}
+
+/// [`prepare_qjournal`], recording whether `newEpoch` reached a majority.
+pub fn prepare_qjournal_tracking_fence<C: FailoverController + Clone>(
+    uri: &str,
+    format: &JournalFormat,
+    last_applied: u64,
+    controller: &C,
+    fenced: &AtomicBool,
+) -> Result<PreparedRemote<C>, HdfsError> {
     controller.confirm_lock()?;
     let mut quorum = QJournal::open(uri, format)?;
     controller.confirm_lock()?;
     let fence = quorum.fence()?;
+    fenced.store(true, Ordering::SeqCst);
     let recovered = match fence.latest_segment {
         Some(start) => quorum.recover_segment(start)?,
         None => None,
@@ -734,19 +814,20 @@ fn scheme_and_port(url: &str) -> Result<(String, Option<u32>), HdfsError> {
 fn require_majority(
     what: &str,
     members: usize,
-    results: &[Result<Vec<u8>, HdfsError>],
+    results: &[JournalAnswer],
 ) -> Result<Vec<(usize, Vec<u8>)>, HdfsError> {
     let need = write_majority(members);
     let mut ok = Vec::new();
     let mut first_err = None;
     for (index, result) in results.iter().enumerate() {
         match result {
-            Ok(bytes) => ok.push((index, bytes.clone())),
-            Err(err) => {
+            JournalAnswer::Ok(bytes) => ok.push((index, bytes.clone())),
+            JournalAnswer::Failed(err) => {
                 if first_err.is_none() {
                     first_err = Some(err.clone());
                 }
             }
+            JournalAnswer::Pending => {}
         }
     }
     if ok.len() < need {
@@ -843,6 +924,8 @@ fn parse_quorum(uri: &str) -> Result<(Vec<Logger>, String), HdfsError> {
             from_url: None,
             serial: 0,
             out_of_sync: false,
+            failed: Arc::new(AtomicBool::new(false)),
+            jobs: mpsc::channel().0,
         });
     }
     if loggers.is_empty() {
@@ -1250,6 +1333,110 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn delay_proxy(target: std::net::SocketAddr, delay: std::time::Duration) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().flatten() {
+                let target = target;
+                std::thread::spawn(move || {
+                    std::thread::sleep(delay);
+                    let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
+                        return;
+                    };
+                    let mut downstream = incoming;
+                    let mut up = upstream.try_clone().unwrap();
+                    let mut down = downstream.try_clone().unwrap();
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut down, &mut up);
+                    });
+                    let _ = std::io::copy(&mut upstream, &mut downstream);
+                });
+            }
+        });
+        port
+    }
+
+    /// A slow journal must see requests in call order, and a majority return
+    /// must not mark that journal out of sync.
+    #[test]
+    fn a_slow_journal_keeps_call_order_and_stays_in_sync() {
+        let scratch = Scratch::new("qwriter-slow");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut rpc_ports = Vec::new();
+        let mut edit_dirs = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            edit_dirs.push(edits);
+            if index == 2 {
+                rpc_ports.push(delay_proxy(rpc, std::time::Duration::from_millis(400)));
+            } else {
+                rpc_ports.push(rpc.port());
+            }
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        let mut writer = QJournal::open(&uri, &format).unwrap();
+        writer.fence().unwrap();
+        writer.start_segment(1).unwrap();
+        let start = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1);
+        writer.journal(1, 1, &start).unwrap();
+        let first = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::End, 2);
+        let second = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 3);
+        writer.journal(1, 2, &first).unwrap();
+        writer.journal(1, 3, &second).unwrap();
+        let path = in_progress(&edit_dirs[2], 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = loop {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes
+                    .windows(second.len())
+                    .any(|window| window == second.as_slice())
+                {
+                    break bytes;
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("slow journal did not apply the later edit in order");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let first_at = bytes
+            .windows(first.len())
+            .position(|window| window == first.as_slice())
+            .expect("first edit missing");
+        let second_at = bytes
+            .windows(second.len())
+            .position(|window| window == second.as_slice())
+            .expect("second edit missing");
+        assert!(
+            first_at < second_at,
+            "slow journal applied edits out of order"
+        );
+        let third = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::End, 4);
+        writer.journal(1, 4, &third).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Ok(bytes) = fs::read(&path) {
+                if bytes
+                    .windows(third.len())
+                    .any(|window| window == third.as_slice())
+                {
+                    break;
+                }
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("slow journal was skipped after a majority answered first");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }

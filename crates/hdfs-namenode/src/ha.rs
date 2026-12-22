@@ -30,7 +30,7 @@ use prost::Message;
 
 use crate::active::{prepare_transition, ActiveWriter, FailoverController, PreparedLocal};
 use crate::lease::LeaseManager;
-use crate::qwriter::{prepare_qjournal, PreparedRemote, RemoteActiveWriter};
+use crate::qwriter::{prepare_qjournal_tracking_fence, PreparedRemote, RemoteActiveWriter};
 
 fn readable_journals(journals: &[std::path::PathBuf], journal_id: &str) -> Vec<std::path::PathBuf> {
     journals
@@ -734,19 +734,23 @@ fn promote_to_active<C: FailoverController + Clone>(
                 )?;
             last_applied = caught;
         }
-        // From this call on, a failure may have fenced the previous writer.
-        // Hadoop exits if starting active services fails after that point.
-        fenced.store(true, Ordering::SeqCst);
+        // `fenced` is set only after `newEpoch` reaches a majority. A failure
+        // before that leaves the previous writer able to write, so this node
+        // stays standby. Hadoop fences in ZKFC before `transitionToActive`;
+        // a NameNode that never became active does not exit.
         let prepared = if let Some(uri) = qjournal.as_deref() {
-            Promotion::Remote(prepare_qjournal(uri, &format, last_applied, &controller)?)
-        } else {
-            Promotion::Local(prepare_transition(
-                &journals,
-                &journal_id,
+            Promotion::Remote(prepare_qjournal_tracking_fence(
+                uri,
                 &format,
                 last_applied,
                 &controller,
+                &fenced,
             )?)
+        } else {
+            let prepared =
+                prepare_transition(&journals, &journal_id, &format, last_applied, &controller)?;
+            fenced.store(true, Ordering::SeqCst);
+            Promotion::Local(prepared)
         };
         wait_after_fence_test();
         fail_after_fence_test()?;
@@ -846,17 +850,48 @@ static PROMOTE_PAUSE: AtomicBool = AtomicBool::new(false);
 static PROMOTE_PAUSE_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static PROMOTE_FAIL_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_WAITING: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_WAITING_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
 
 fn wait_for_promotion_test() {
     #[cfg(test)]
-    while PROMOTE_PAUSE.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(10));
+    {
+        PROMOTE_WAITING.store(true, Ordering::SeqCst);
+        while PROMOTE_PAUSE.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        PROMOTE_WAITING.store(false, Ordering::SeqCst);
     }
 }
 
 fn wait_after_fence_test() {
     #[cfg(test)]
-    while PROMOTE_PAUSE_AFTER_FENCE.load(Ordering::SeqCst) {
+    {
+        PROMOTE_WAITING_AFTER_FENCE.store(true, Ordering::SeqCst);
+        while PROMOTE_PAUSE_AFTER_FENCE.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        PROMOTE_WAITING_AFTER_FENCE.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+fn wait_until_promotion_paused(after_fence: bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting = if after_fence {
+            PROMOTE_WAITING_AFTER_FENCE.load(Ordering::SeqCst)
+        } else {
+            PROMOTE_WAITING.load(Ordering::SeqCst)
+        };
+        if waiting {
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("promotion did not reach the test pause");
+        }
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -3029,7 +3064,7 @@ mod tests {
         let serve_dirs = dirs.clone();
         thread::spawn(move || {
             let stop = AtomicBool::new(false);
-            serve_ha(
+            let _ = serve_ha(
                 listener,
                 serve_dirs,
                 "ns1".into(),
@@ -3037,8 +3072,7 @@ mod tests {
                 0,
                 FailoverLease::held(),
                 &stop,
-            )
-            .unwrap();
+            );
         });
         thread::sleep(Duration::from_millis(50));
         (scratch, dirs, port)
@@ -3074,6 +3108,8 @@ mod tests {
             PROMOTE_PAUSE.store(false, Ordering::SeqCst);
             PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
             PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+            PROMOTE_WAITING.store(false, Ordering::SeqCst);
+            PROMOTE_WAITING_AFTER_FENCE.store(false, Ordering::SeqCst);
         }
     }
 
@@ -3082,6 +3118,8 @@ mod tests {
         PROMOTE_PAUSE.store(false, Ordering::SeqCst);
         PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
         PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+        PROMOTE_WAITING.store(false, Ordering::SeqCst);
+        PROMOTE_WAITING_AFTER_FENCE.store(false, Ordering::SeqCst);
         PromoteTestGuard { _lock: lock }
     }
 
@@ -3094,7 +3132,7 @@ mod tests {
         let (scratch, dirs, port) = boot_local_ha("before");
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
-        thread::sleep(Duration::from_millis(100));
+        wait_until_promotion_paused(false);
         let mut client = ha_client(port);
         let status = call(&mut client, 2, "getServiceStatus", &[]);
         assert_eq!(status.state, HaServiceStateProto::Standby as i32);
@@ -3129,7 +3167,7 @@ mod tests {
         PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let (scratch, _dirs, port) = boot_local_ha("second-active");
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
-        thread::sleep(Duration::from_millis(100));
+        wait_until_promotion_paused(false);
         let second = spawn_ha_call(port, 2, "transitionToActive", active_request());
         thread::sleep(Duration::from_millis(50));
         assert!(
@@ -3155,7 +3193,7 @@ mod tests {
         let (scratch, dirs, port) = boot_local_ha("after-fence");
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
-        thread::sleep(Duration::from_millis(150));
+        wait_until_promotion_paused(true);
         let mut client = ha_client(port);
         let status = call(&mut client, 2, "getServiceStatus", &[]);
         assert_eq!(status.state, HaServiceStateProto::Standby as i32);
@@ -3187,7 +3225,7 @@ mod tests {
         PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let (scratch, _dirs, port) = boot_local_ha("observer");
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
-        thread::sleep(Duration::from_millis(100));
+        wait_until_promotion_paused(false);
         let observer = spawn_ha_call(port, 2, "transitionToObserver", Vec::new());
         thread::sleep(Duration::from_millis(50));
         assert!(
@@ -3220,7 +3258,7 @@ mod tests {
         let (scratch, dirs, port) = boot_local_ha("observer-after-fence");
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
-        thread::sleep(Duration::from_millis(150));
+        wait_until_promotion_paused(true);
         assert_ne!(promised_epoch(&dirs[0]), epoch_before);
         let observer = spawn_ha_call(port, 2, "transitionToObserver", Vec::new());
         thread::sleep(Duration::from_millis(50));
@@ -3252,6 +3290,19 @@ mod tests {
     /// up as a healthy standby on journals it has already fenced.
     #[test]
     fn a_promotion_failure_after_the_fence_stops_the_service() {
+        if std::env::var_os("HDFS_RS_FENCE_FAIL_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env("HDFS_RS_FENCE_FAIL_CHILD", "1")
+                .args([
+                    "--exact",
+                    "ha::tests::a_promotion_failure_after_the_fence_stops_the_service",
+                    "--nocapture",
+                ])
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(2), "{status:?}");
+            return;
+        }
         let _guard = promote_test_guard();
         PROMOTE_FAIL_AFTER_FENCE.store(true, Ordering::SeqCst);
         let (scratch, dirs, port) = boot_local_ha("fail-fence");
@@ -3274,6 +3325,56 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::process::exit(2);
+    }
+
+    /// A fence that never lands leaves the node serving as standby.
+    #[test]
+    fn a_promotion_failure_before_the_fence_keeps_serving() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-nofence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let uri = format!(
+            "qjournal://127.0.0.1:{closed_port};127.0.0.1:{closed_port};127.0.0.1:{closed_port}/ns1"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let _ = serve_ha_qjournal(
+                listener,
+                uri,
+                JournalFormat::hadoop_3_5(7, "CID-tail-ha"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            );
+        });
+        thread::sleep(Duration::from_millis(80));
+        let failed = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let header = failed.join().unwrap();
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32,
+            "{header:?}"
+        );
+        let mut client = ha_client(port);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
@@ -3366,6 +3467,190 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(20),
             "promotion with one blackholed journal took {elapsed:?}"
+        );
+        let mut client = ha_client(port);
+        let active = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn boot_qjournal_ha(tag: &str) -> (std::path::PathBuf, u16) {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        {
+            let mut writer = crate::qwriter::QJournal::open(&uri, &format).unwrap();
+            writer.fence().unwrap();
+            writer.start_segment(1).unwrap();
+            writer
+                .journal(
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+            writer.finalize_segment(1, 1).unwrap();
+        }
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            serve_ha_qjournal(listener, uri, format, 0, FailoverLease::held(), &stop).unwrap();
+        });
+        thread::sleep(Duration::from_millis(80));
+        (scratch, port)
+    }
+
+    #[test]
+    fn a_qjournal_standby_transition_after_the_fence_waits_for_promotion() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, port) = boot_qjournal_ha("qjournal-after-fence");
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(true);
+        let standby = spawn_ha_call(port, 2, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !standby.is_finished(),
+            "qjournal transitionToStandby returned while promotion was paused after the fence"
+        );
+        assert!(!promote.is_finished());
+        let mut client = ha_client(port);
+        let _ = call(&mut client, 3, "monitorHealth", &[]);
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&standby.join().unwrap());
+        let status = call(&mut client, 4, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Promotion after the standby has fallen thousands of transactions behind,
+    /// with one of three journals not answering.
+    #[test]
+    fn promotion_thousands_behind_with_one_journal_down_is_bounded() {
+        const EDITS: u64 = 2000;
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-behind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..2 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_port = blackhole.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in blackhole.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{blackhole_port}/ns1",
+            rpc_ports[0], rpc_ports[1]
+        );
+        let mut writer =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        for index in 0..EDITS {
+            writer
+                .log_edit(3, &mkdir_edit(16_386 + index, &format!("/behind{index}")))
+                .unwrap();
+        }
+        writer.finalize_open().unwrap();
+        drop(writer);
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve_uri = uri.clone();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            serve_ha_qjournal(listener, serve_uri, format, 0, FailoverLease::held(), &stop)
+                .unwrap();
+        });
+        let last = format!("/behind{}", EDITS - 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            if path_exists(port, &last) {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not catch up before promotion");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let started = std::time::Instant::now();
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let header = promote.join().unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("promotion thousands behind with one journal down: {elapsed:?}");
+        assert_rpc_ok(&header);
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "promotion thousands behind took {elapsed:?}"
         );
         let mut client = ha_client(port);
         let active = call(&mut client, 2, "getServiceStatus", &[]);
