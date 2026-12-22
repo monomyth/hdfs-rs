@@ -1863,7 +1863,30 @@ mod tests {
         .unwrap();
         let image = current.join("fsimage_0000000000000000000");
         let mut file = std::fs::File::create(&image).unwrap();
-        let namespace = crate::namespace::Namespace::fresh(671_032_138);
+        let mut namespace = crate::namespace::Namespace::fresh(671_032_138);
+        namespace
+            .add_file(crate::namespace::NewFile {
+                inode_id: 16_386,
+                path: "/standby-block".into(),
+                replication: 1,
+                mtime: 1,
+                atime: 1,
+                block_size: 128,
+                blocks: vec![crate::namespace::BlockMeta {
+                    id: 50,
+                    num_bytes: 10,
+                    gen_stamp: 1000,
+                }],
+                user: "hdfs".into(),
+                group: "supergroup".into(),
+                mode: 0o644,
+                client_name: String::new(),
+                client_machine: String::new(),
+                overwrite: false,
+                storage_policy: 0,
+                under_construction: false,
+            })
+            .unwrap();
         crate::fsimage::write_image(&namespace, &mut file).unwrap();
         drop(file);
         let bytes = std::fs::read(&image).unwrap();
