@@ -55,6 +55,8 @@ pub struct ClientNamesystem {
     used: u64,
     remaining: u64,
     storage: BTreeMap<String, (u64, u64, u64)>,
+    /// Highest generation stamp reserved while standby. Applied on promotion.
+    impending_genstamp: u64,
 }
 
 impl ClientNamesystem {
@@ -80,6 +82,7 @@ impl ClientNamesystem {
             used: 0,
             remaining: 0,
             storage: BTreeMap::new(),
+            impending_genstamp: 0,
         }
     }
 
@@ -532,6 +535,102 @@ impl ClientNamesystem {
             self.namespace.node_mut_of(id)?.client_name = Some(holder.to_string());
         }
         Ok(false)
+    }
+
+    #[must_use]
+    pub fn txid(&self) -> u64 {
+        self.namespace.txid
+    }
+
+    pub fn set_txid(&mut self, txid: u64) {
+        if txid > self.namespace.txid {
+            self.namespace.txid = txid;
+        }
+    }
+
+    pub fn catch_up_local(
+        &mut self,
+        journals: &[std::path::PathBuf],
+        tip: u64,
+    ) -> Result<u64, HdfsError> {
+        crate::standby::catch_up_local(&mut self.namespace, journals, tip)
+    }
+
+    pub fn stand_down(&mut self) {
+        self.blocks.stand_down();
+    }
+
+    pub fn mark_storages_stale(&mut self) {
+        self.blocks.mark_all_storages_stale();
+    }
+
+    pub fn note_impending_stamp(&mut self, stamp: u64) {
+        if stamp > self.impending_genstamp {
+            self.impending_genstamp = stamp;
+        }
+    }
+
+    /// `BlockIdManager.applyImpendingGenerationStamp`.
+    pub fn apply_impending_generation_stamp(&mut self) {
+        if self.impending_genstamp > self.namespace.genstamp_v2 {
+            self.namespace.genstamp_v2 = self.impending_genstamp;
+        }
+    }
+
+    /// Apply a finalized segment. Frames at or behind the namespace txid are
+    /// skipped, so a later promotion can read the same segment again.
+    pub fn replay_segment(&mut self, bytes: &[u8]) -> Result<u64, HdfsError> {
+        if bytes.is_empty() {
+            return Ok(self.namespace.txid);
+        }
+        let frames = hdfs_journalnode::read_frames(bytes)?;
+        for frame in &frames {
+            if frame.txid <= self.namespace.txid {
+                continue;
+            }
+            crate::edits::apply(&mut self.namespace, frame.code, &frame.body)?;
+            self.namespace.txid = frame.txid;
+        }
+        Ok(self.namespace.txid)
+    }
+
+    /// Open files learned from the edit log become leases, then
+    /// `LeaseManager.renewAllLeases` stamps them with the current clock.
+    pub fn renew_open_leases(&mut self) {
+        for (path, client) in self.namespace.open_files() {
+            let _ = self.leases.grant(&client, &path, self.now);
+        }
+        self.leases.renew_all(self.now);
+    }
+
+    pub fn remember_storages(&mut self, uuid: &str, storages: &[String]) {
+        self.blocks.remember_storages(uuid, storages);
+    }
+
+    pub fn note_failover_heartbeat(&mut self, uuid: &str) {
+        self.blocks.note_failover_heartbeat(uuid);
+    }
+
+    pub fn note_failover_block_report(&mut self, uuid: &str, storage: &str) {
+        self.blocks.note_failover_block_report(uuid, storage);
+    }
+
+    #[must_use]
+    pub fn stale_storage_count(&self) -> usize {
+        self.blocks.stale_storage_count()
+    }
+
+    pub fn clear_command_queues(&mut self) {
+        self.blocks.clear_command_queues();
+    }
+
+    pub fn initialize_repl_queues(&mut self) {
+        self.blocks.initialize_repl_queues();
+    }
+
+    #[must_use]
+    pub fn block_safemode(&self) -> bool {
+        self.blocks.in_safemode()
     }
 
     /// `LeaseManager.checkLeases` after the hard limit (`LeaseManager.java`

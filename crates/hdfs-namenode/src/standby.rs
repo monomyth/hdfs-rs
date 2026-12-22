@@ -342,6 +342,58 @@ fn safe_txid(voters: &[&JournalTail], majority: usize) -> u64 {
     committed.get(majority - 1).copied().unwrap_or(0)
 }
 
+/// Apply committed edits through `tip`. A short quorum is an error. This is
+/// `EditLogTailer.catchupDuringFailover` for local journal directories:
+/// finalized streams only, no in-progress tail.
+pub(crate) fn catch_up_local(
+    namespace: &mut crate::namespace::Namespace,
+    journals: &[PathBuf],
+    tip: u64,
+) -> Result<u64, HdfsError> {
+    if namespace.txid >= tip {
+        return Ok(namespace.txid);
+    }
+    if journals.is_empty() {
+        return Err(HdfsError::Protocol(
+            "catch-up has no journals; need a quorum".into(),
+        ));
+    }
+    let majority = journals.len() / 2 + 1;
+    let mut tails = Vec::new();
+    for journal in journals {
+        match inspect_journal(journal) {
+            Ok(tail) => tails.push(tail),
+            Err(err) => {
+                tracing::warn!(
+                    journal = %journal.display(),
+                    error = %err,
+                    "journal is not voting for catch-up"
+                );
+            }
+        }
+    }
+    let voters: Vec<&JournalTail> = tails.iter().filter(|tail| !tail.out_of_sync).collect();
+    if voters.len() < majority {
+        return Err(HdfsError::Protocol(format!(
+            "catch-up has {} of {} journals; need {majority}",
+            voters.len(),
+            journals.len()
+        )));
+    }
+    let safe = safe_txid(&voters, majority);
+    if safe > namespace.txid {
+        apply_edits(&voters, majority, namespace.txid, safe, namespace, false)?;
+        namespace.txid = safe;
+    }
+    if namespace.txid < tip {
+        return Err(HdfsError::Protocol(format!(
+            "catch-up reached txid {}, recovered tip is {tip}",
+            namespace.txid
+        )));
+    }
+    Ok(namespace.txid)
+}
+
 fn apply_edits(
     voters: &[&JournalTail],
     majority: usize,

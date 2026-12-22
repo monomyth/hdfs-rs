@@ -149,6 +149,50 @@ pub(crate) fn majority(n: usize) -> usize {
     n / 2 + 1
 }
 
+/// `EditLogTailer.catchupDuringFailover`: finalized streams only
+/// (`doTailEdits(false)`), repeated until `tip` is covered. A pass that adds
+/// nothing before `tip` is an error. There is no attempt cap.
+pub(crate) fn catch_up(
+    uri: &str,
+    storage_info: &str,
+    applied: u64,
+    tip: u64,
+) -> Result<Vec<Vec<u8>>, HdfsError> {
+    if applied >= tip {
+        return Ok(Vec::new());
+    }
+    let parsed = parse_quorum(uri)?;
+    let mut io = TcpQuorum::new(&parsed);
+    let mut since = applied.saturating_add(1);
+    let mut reached = applied;
+    let mut segments = Vec::new();
+    loop {
+        let tail = select_input_streams(&parsed, since, storage_info, false, &mut io)?;
+        if tail.segments.is_empty() || tail.limit < since {
+            break;
+        }
+        let mut end = reached;
+        for segment in tail.segments {
+            end = end.max(segment.end);
+            segments.push(segment.bytes);
+        }
+        if end < since {
+            break;
+        }
+        reached = end;
+        since = end.saturating_add(1);
+        if reached >= tip {
+            break;
+        }
+    }
+    if reached < tip {
+        return Err(HdfsError::Protocol(format!(
+            "catch-up stopped at txid {reached}, recovered tip is {tip}"
+        )));
+    }
+    Ok(segments)
+}
+
 /// `EditLogTailer.doTailEdits` for one pass, starting at `since` (the first
 /// txid to read, which is `lastApplied + 1`).
 pub(crate) fn select_input_streams<R: JournalRead>(

@@ -234,6 +234,26 @@ impl Namespace {
         "standby namespace; it does not serve client RPC"
     }
 
+    /// Open files and the client that holds each one.
+    pub(crate) fn open_files(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for node in self.nodes.values() {
+            if node.kind != Kind::File {
+                continue;
+            }
+            let Some(client) = node.client_name.clone() else {
+                continue;
+            };
+            if client.is_empty() {
+                continue;
+            }
+            if let Ok(path) = self.full_path(node.id) {
+                out.push((path, client));
+            }
+        }
+        out
+    }
+
     /// Inodes in memory, including the root. Java's `getFilesTotal` starts at 1.
     #[must_use]
     pub fn inode_count(&self) -> u64 {

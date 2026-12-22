@@ -96,6 +96,10 @@ impl QJournal {
     /// The epoch is one above the highest `lastPromisedEpoch` from a write
     /// majority. An equal or lower epoch is not sent.
     pub fn fence(&mut self) -> Result<Fence, HdfsError> {
+        // `Journal.getLastPromisedEpoch` and `Journal.newEpoch` call
+        // `checkFormatted`. An unformatted JournalNode is
+        // `JournalNotFormattedException`, not an epoch-0 vote, and this
+        // method does not format it.
         let states = self.quorum("getJournalState", |journal, _index| {
             Ok(GetJournalStateRequestProto {
                 jid: jid(&journal.journal_id),
@@ -110,7 +114,7 @@ impl QJournal {
             let logger = &mut self.loggers[*index];
             logger.http_port = Some(response.http_port);
             if response.from_url.is_some() {
-                logger.from_url = response.from_url;
+                logger.from_url = response.from_url.clone();
             }
             promised.push(response.last_promised_epoch);
         }
@@ -420,18 +424,63 @@ impl QJournal {
     }
 }
 
-/// Become the edit-log writer for `uri`.
-///
-/// The same steps as [`crate::transition_to_active`]: fence, recover the
-/// newest unclosed segment, start the next segment, and sync
-/// `OP_START_LOG_SEGMENT`. The journals are the hosts in `uri`. No local
-/// journal directory is opened.
-pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
+/// Fenced `qjournal://` writer whose next segment is not open yet.
+pub struct PreparedRemote<C: FailoverController> {
+    quorum: QJournal,
+    epoch: u64,
+    next_txid: u64,
+    confirm: C,
+}
+
+impl<C: FailoverController> PreparedRemote<C> {
+    /// First txid of the segment that [`Self::open`] will start.
+    #[must_use]
+    pub fn next_txid(&self) -> u64 {
+        self.next_txid
+    }
+}
+
+impl<C: FailoverController + Clone> PreparedRemote<C> {
+    /// Start the segment and sync `OP_START_LOG_SEGMENT`.
+    pub fn open(mut self) -> Result<RemoteActiveWriter<C>, HdfsError> {
+        self.confirm.confirm_lock()?;
+        if let Err(err) = self.quorum.start_segment(self.next_txid) {
+            abort_quorum_write(err);
+        }
+        self.confirm.confirm_lock()?;
+        let records =
+            hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, self.next_txid);
+        if let Err(err) = self
+            .quorum
+            .journal(self.next_txid, self.next_txid, &records)
+        {
+            abort_quorum_write(err);
+        }
+        let following = self.next_txid.checked_add(1).ok_or_else(|| {
+            HdfsError::InvalidArgument(format!("txid {} has no successor", self.next_txid))
+        })?;
+        tracing::info!(
+            epoch = self.epoch,
+            segment = self.next_txid,
+            "namenode is the edit log writer"
+        );
+        Ok(RemoteActiveWriter {
+            quorum: Some(self.quorum),
+            epoch: self.epoch,
+            segment_txid: self.next_txid,
+            next_txid: following,
+            confirm: self.confirm,
+        })
+    }
+}
+
+/// Fence and recover the newest unclosed segment. Does not open the next one.
+pub fn prepare_qjournal<C: FailoverController + Clone>(
     uri: &str,
     format: &JournalFormat,
     last_applied: u64,
     controller: &C,
-) -> Result<RemoteActiveWriter<C>, HdfsError> {
+) -> Result<PreparedRemote<C>, HdfsError> {
     controller.confirm_lock()?;
     let mut quorum = QJournal::open(uri, format)?;
     controller.confirm_lock()?;
@@ -441,7 +490,6 @@ pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
         None => None,
     };
     let (committed, finalized) = quorum.horizon()?;
-    let epoch = fence.epoch;
     let written = recovered
         .unwrap_or(0)
         .max(committed)
@@ -455,32 +503,27 @@ pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
             "refusing to open txid {next_txid} at or behind the checkpoint"
         )));
     }
-    controller.confirm_lock()?;
-    if let Err(err) = quorum.start_segment(next_txid) {
-        abort_quorum_write(err);
-    }
-    controller.confirm_lock()?;
-    let records =
-        hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, next_txid);
-    if let Err(err) = quorum.journal(next_txid, next_txid, &records) {
-        abort_quorum_write(err);
-    }
-    let following = next_txid
-        .checked_add(1)
-        .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {next_txid} has no successor")))?;
-    tracing::info!(
-        epoch,
-        segment = next_txid,
-        uri,
-        "namenode is the edit log writer"
-    );
-    Ok(RemoteActiveWriter {
-        quorum: Some(quorum),
-        epoch,
-        segment_txid: next_txid,
-        next_txid: following,
+    Ok(PreparedRemote {
+        quorum,
+        epoch: fence.epoch,
+        next_txid,
         confirm: controller.clone(),
     })
+}
+
+/// Become the edit-log writer for `uri`.
+///
+/// The same steps as [`crate::transition_to_active`]: fence, recover the
+/// newest unclosed segment, start the next segment, and sync
+/// `OP_START_LOG_SEGMENT`. The journals are the hosts in `uri`. No local
+/// journal directory is opened.
+pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
+    uri: &str,
+    format: &JournalFormat,
+    last_applied: u64,
+    controller: &C,
+) -> Result<RemoteActiveWriter<C>, HdfsError> {
+    prepare_qjournal(uri, format, last_applied, controller)?.open()
 }
 
 /// Writer returned by [`transition_to_active_qjournal`].
@@ -820,6 +863,22 @@ mod tests {
         fn confirm_lock(&self) -> Result<(), HdfsError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn an_unformatted_journal_does_not_count_as_epoch_zero() {
+        let scratch = Scratch::new("qwriter-unformatted");
+        let edits = scratch.0.join("jn0");
+        fs::create_dir_all(&edits).unwrap();
+        let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let uri = format!("qjournal://127.0.0.1:{}/ns1", rpc.port());
+        let mut writer = QJournal::open(&uri, &format).unwrap();
+        let Err(err) = writer.fence() else {
+            panic!("unformatted journal was fenced");
+        };
+        assert!(err.to_string().contains("not formatted"), "{err}");
+        assert!(!edits.join("current").join("VERSION").is_file());
     }
 
     #[test]

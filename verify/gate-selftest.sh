@@ -106,6 +106,12 @@ for token in \
   "merge coverage zkfc 20" \
   "proc steps 340" \
   "proc coverage register 20" \
+  "promo steps 20" \
+  "promo coverage write 20" \
+  "promo coverage catchup 20" \
+  "promo coverage stale 20" \
+  "promo coverage lease 20" \
+  "promo coverage recover 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -186,5 +192,7 @@ expect_fail merge merge --steps 0
 expect_fail merge-coverage merge --steps 120
 expect_fail process process --steps 0
 expect_fail process-coverage process --steps 340
+expect_fail promotion promotion --steps 0
+expect_fail promotion-coverage promotion --steps 20
 
 exit "$fail"

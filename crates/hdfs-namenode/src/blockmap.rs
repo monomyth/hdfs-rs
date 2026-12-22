@@ -113,6 +113,12 @@ struct Node {
     open_reports: BTreeSet<String>,
     transfers: VecDeque<DatanodeCommand>,
     invalidates: VecDeque<u64>,
+    /// Storage ids this DataNode has reported.
+    known: BTreeSet<String>,
+    /// `DatanodeStorageInfo.blockContentsStale` after failover.
+    contents_stale: BTreeSet<String>,
+    /// `heartbeatedSinceFailover`. A block report clears stale only after one.
+    heartbeated: BTreeSet<String>,
 }
 
 /// Block map, replica queues, and the DataNode protocol handlers.
@@ -254,8 +260,84 @@ impl BlockManager {
                 open_reports: BTreeSet::new(),
                 transfers: VecDeque::new(),
                 invalidates: VecDeque::new(),
+                known: BTreeSet::new(),
+                contents_stale: BTreeSet::new(),
+                heartbeated: BTreeSet::new(),
             },
         );
+    }
+
+    /// Remember storages from a heartbeat or registration.
+    pub fn remember_storages(&mut self, uuid: &str, storages: &[String]) {
+        self.register_datanode(uuid);
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        for storage in storages {
+            node.known.insert(storage.clone());
+        }
+    }
+
+    /// `DatanodeManager.markAllDatanodesStaleAndSetKeyUpdateIfNeed`.
+    /// Every known storage is stale until it heartbeats and reports again.
+    pub fn mark_all_storages_stale(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.heartbeated.clear();
+            node.contents_stale.clone_from(&node.known);
+        }
+    }
+
+    /// `DatanodeStorageInfo.receivedHeartbeat`.
+    pub fn note_failover_heartbeat(&mut self, uuid: &str) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        node.heartbeated.clone_from(&node.known);
+    }
+
+    /// `DatanodeStorageInfo.receivedBlockReport`. Stale clears only after a
+    /// heartbeat since the failover.
+    pub fn note_failover_block_report(&mut self, uuid: &str, storage: &str) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        node.known.insert(storage.to_string());
+        if node.heartbeated.contains(storage) {
+            node.contents_stale.remove(storage);
+        }
+    }
+
+    #[must_use]
+    pub fn stale_storage_count(&self) -> usize {
+        self.nodes
+            .values()
+            .map(|node| node.contents_stale.len())
+            .sum()
+    }
+
+    /// `DatanodeManager.clearPendingQueues` and `BlockManager.clearQueues`.
+    /// Excess replicas are part of the cleared queues.
+    pub fn clear_command_queues(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.transfers.clear();
+            node.invalidates.clear();
+        }
+        for block in self.blocks.values_mut() {
+            block.pending.clear();
+            block.excess.clear();
+        }
+    }
+
+    /// `FSNamesystem.stopActiveServices` drops the replication queues.
+    pub fn stand_down(&mut self) {
+        self.clear_command_queues();
+        self.queues_ready = false;
+    }
+
+    /// `BlockManager.initializeReplQueues`.
+    pub fn initialize_repl_queues(&mut self) {
+        self.queues_ready = true;
+        self.schedule();
     }
 
     /// `sendHeartbeat`. An unknown or dead node is told to register.
@@ -1493,6 +1575,32 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_mark_does_not_invent_a_storage() {
+        let mut blocks = BlockManager::new(1);
+        blocks.register_datanode("dn-a");
+        blocks.mark_all_storages_stale();
+        assert_eq!(blocks.stale_storage_count(), 0);
+        blocks.remember_storages("dn-a", &["DS-1".into()]);
+        blocks.mark_all_storages_stale();
+        assert_eq!(blocks.stale_storage_count(), 1);
+    }
+
+    #[test]
+    fn stand_down_clears_excess_and_stops_the_queues() {
+        let mut blocks = BlockManager::new(1).with_safemode(0.0, 1);
+        blocks.register_datanode("dn-a");
+        blocks.register_datanode("dn-b");
+        blocks.expect_meta(1, 1, 10, 1000);
+        blocks.block_report("dn-a", "s1", &[(1, 10, 1000)]).unwrap();
+        blocks.block_report("dn-b", "s1", &[(1, 10, 1000)]).unwrap();
+        blocks.initialize_repl_queues();
+        assert!(blocks.excess_blocks() >= 1);
+        blocks.stand_down();
+        assert_eq!(blocks.excess_blocks(), 0);
+        assert_eq!(blocks.under_replicated(), 0);
+    }
 
     // Upstream tests at PIN dbcc7cd797100e6b32cd84f85b53a5193a5f9af0 that
     // this port does not replay:
