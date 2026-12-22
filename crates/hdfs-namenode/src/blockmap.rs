@@ -588,6 +588,34 @@ impl BlockManager {
         self.nodes.get(uuid).map(|node| node.alive)
     }
 
+    /// `DatanodeDescriptor.getLastUpdateMonotonic`.
+    #[must_use]
+    pub fn node_last(&self, uuid: &str) -> u64 {
+        self.nodes.get(uuid).map(|node| node.last).unwrap_or(0)
+    }
+
+    /// Failover `blockContentsStale` on every known storage. A node with no
+    /// storage is not stale.
+    #[must_use]
+    pub fn node_stale(&self, uuid: &str) -> bool {
+        self.nodes.get(uuid).is_some_and(|node| {
+            !node.known.is_empty()
+                && node
+                    .known
+                    .iter()
+                    .all(|storage| node.contents_stale.contains(storage))
+        })
+    }
+
+    pub fn note_heartbeat_at(&mut self, uuid: &str, at: u64) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        if node.alive {
+            node.last = at;
+        }
+    }
+
     /// Pending reconstruction targets for one block.
     #[must_use]
     pub fn pending_count(&self, block: u64) -> usize {

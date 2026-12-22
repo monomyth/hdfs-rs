@@ -7,13 +7,60 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hdfs_proto::HdfsError;
 
 use crate::blockmap::BlockManager;
 use crate::lease::LeaseManager;
 use crate::namespace::{BlockMeta, Kind, Namespace, NewFile};
+
+/// `HdfsServerConstants.NAMENODE_LEASE_HOLDER`. The hard-limit monitor
+/// reassigns the open file to this holder before block recovery.
+pub const NAMENODE_LEASE_HOLDER: &str = "HDFS_NameNode";
+
+/// One `DNA_RECOVERBLOCK` / `BlockRecoveryCommand` for the primary datanode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockRecovery {
+    pub block_id: u64,
+    pub bytes: u64,
+    pub old_stamp: u64,
+    pub new_stamp: u64,
+    /// Live expected replicas. The primary is one of these.
+    pub locations: Vec<String>,
+}
+
+struct RecoveryAttempt {
+    id: u64,
+    timeout_at: u64,
+    tried: BTreeSet<String>,
+}
+
+/// Edits `internalReleaseLease` and `commitBlockSynchronization` sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseEdit {
+    GenStamp(u64),
+    Reassign {
+        holder: String,
+        path: String,
+        new_holder: String,
+    },
+    UpdateBlocks {
+        path: String,
+        blocks: Vec<BlockMeta>,
+    },
+    Close {
+        path: String,
+        replication: u32,
+        blocks: Vec<BlockMeta>,
+        mode: u16,
+    },
+}
+
+struct LeaseRelease {
+    closed: bool,
+    edits: Vec<LeaseEdit>,
+}
 
 const DEFAULT_BLOCK: u64 = 134_217_728;
 const DEFAULT_CHECKSUM: u32 = 512;
@@ -57,6 +104,12 @@ pub struct ClientNamesystem {
     storage: BTreeMap<String, (u64, u64, u64)>,
     /// Highest generation stamp reserved while standby. Applied on promotion.
     impending_genstamp: u64,
+    /// `PendingRecoveryBlocks`. A new attempt waits until the previous timeout.
+    recovery: BTreeMap<u64, RecoveryAttempt>,
+    /// Heartbeat interval times 30, `BlockManager.getBlockRecoveryTimeout`.
+    recovery_timeout_ms: u64,
+    /// `DatanodeDescriptor.recoverBlocks`, keyed by the primary datanode.
+    recover_queue: BTreeMap<String, Vec<BlockRecovery>>,
 }
 
 impl ClientNamesystem {
@@ -83,7 +136,20 @@ impl ClientNamesystem {
             remaining: 0,
             storage: BTreeMap::new(),
             impending_genstamp: 0,
+            recovery: BTreeMap::new(),
+            recovery_timeout_ms: 3_000 * 30,
+            recover_queue: BTreeMap::new(),
         }
+    }
+
+    /// `BlockManager.setBlockRecoveryTimeout`. Tests use a short interval.
+    pub fn set_recovery_timeout_ms(&mut self, timeout_ms: u64) {
+        self.recovery_timeout_ms = timeout_ms;
+    }
+
+    /// `sendHeartbeat` updates `lastUpdateMonotonic` used to pick a primary.
+    pub fn datanode_heartbeat(&mut self, uuid: &str) {
+        self.blocks.note_heartbeat_at(uuid, self.now);
     }
 
     #[must_use]
@@ -97,7 +163,7 @@ impl ClientNamesystem {
 
     /// `LeaseManager.setLeasePeriod`. Grants and the monitor share `now`.
     pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
-        self.leases = crate::lease::LeaseManager::with_limits(self.leases.soft_limit_ms(), hard_ms);
+        self.leases.set_hard_limit_ms(hard_ms);
     }
 
     pub fn advance_ms(&mut self, ms: u64) {
@@ -513,28 +579,120 @@ impl ClientNamesystem {
         Ok(out)
     }
 
-    /// `recoverLease` is forced (`FSNamesystem.java` 2910-2911). An empty
-    /// open file is closed. A file with a block stays open and the lease
-    /// moves to `holder`. `true` means the file is closed.
-    pub fn recover_lease(&mut self, path: &str, holder: &str) -> Result<bool, HdfsError> {
+    /// `recoverLease` is forced (`FSNamesystem.java` 2910-2911). It calls
+    /// `internalReleaseLease` for this path. `true` means the file is closed.
+    pub fn recover_lease(
+        &mut self,
+        path: &str,
+        holder: &str,
+    ) -> Result<(bool, Vec<LeaseEdit>), HdfsError> {
         self.write_allowed(path)?;
-        let Some(info) = self.get_file_info(path)? else {
-            return Err(HdfsError::NotFound(path.to_string()));
+        let release = self.internal_release_lease(path, Some(holder))?;
+        Ok((release.closed, release.edits))
+    }
+
+    /// `LeaseManager.checkLeases` (`LeaseManager.java` 575). The hard limit
+    /// releases every expired file, including ones that still have a block.
+    pub fn check_hard_leases(&mut self) -> Result<Vec<LeaseEdit>, HdfsError> {
+        let expired = self.leases.hard_expired(self.now);
+        let mut edits = Vec::new();
+        for (_holder, path) in expired {
+            match self.internal_release_lease(&path, Some(NAMENODE_LEASE_HOLDER)) {
+                Ok(release) => edits.extend(release.edits),
+                Err(err) => {
+                    tracing::warn!(%path, %err, "hard-limit lease release failed");
+                }
+            }
+        }
+        Ok(edits)
+    }
+
+    /// Commands waiting for this datanode's next heartbeat.
+    pub fn take_block_recoveries(&mut self, uuid: &str) -> Vec<BlockRecovery> {
+        self.recover_queue.remove(uuid).unwrap_or_default()
+    }
+
+    /// `FSNamesystem.commitBlockSynchronization` (`FSNamesystem.java` 4025).
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_block_synchronization(
+        &mut self,
+        block_id: u64,
+        new_stamp: u64,
+        new_length: u64,
+        close_file: bool,
+        delete_block: bool,
+        new_targets: &[String],
+        new_storages: &[String],
+    ) -> Result<Vec<LeaseEdit>, HdfsError> {
+        self.write_allowed(&format!("block {block_id}"))?;
+        let Some(path) = self.path_of_block(block_id)? else {
+            if delete_block {
+                return Ok(Vec::new());
+            }
+            return Err(HdfsError::Protocol(format!("block {block_id} not found")));
         };
-        if !info.under_construction {
-            return Ok(true);
+        let id = self.namespace.file_id_of(&path)?;
+        let under = self.namespace.node(id)?.client_name.is_some();
+        if !under {
+            return Ok(Vec::new());
         }
-        if info.blocks.is_empty() {
-            self.close_uc(path)?;
-            return Ok(true);
+        let expected = self
+            .recovery
+            .get(&block_id)
+            .map(|attempt| attempt.id)
+            .unwrap_or(0);
+        if expected != new_stamp {
+            return Err(HdfsError::Protocol(format!(
+                "recovery id {new_stamp} does not match current recovery id {expected} for block {block_id}"
+            )));
         }
-        if info.lease != holder {
-            self.leases.release(path);
-            self.leases.grant(holder, path, self.now)?;
-            let id = self.namespace.file_id_of(path)?;
-            self.namespace.node_mut_of(id)?.client_name = Some(holder.to_string());
+        if delete_block {
+            self.remove_block(&path, block_id)?;
+        } else if let Some(block) = self
+            .namespace
+            .node_mut_of(id)?
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+        {
+            block.gen_stamp = new_stamp;
+            block.num_bytes = new_length;
+        } else {
+            return Err(HdfsError::Protocol(format!(
+                "{path} has no block {block_id} to synchronize"
+            )));
         }
-        Ok(false)
+        for (index, uuid) in new_targets.iter().enumerate() {
+            if let Some(storage) = new_storages.get(index) {
+                self.blocks
+                    .remember_storages(uuid, std::slice::from_ref(storage));
+            }
+        }
+        if !new_targets.is_empty() && !delete_block {
+            self.pipeline.insert(block_id, new_targets.to_vec());
+        }
+        self.recovery.remove(&block_id);
+        self.dequeue_block(block_id);
+        tracing::info!(
+            block_id,
+            new_length,
+            close_file,
+            delete_block,
+            "commitBlockSynchronization applied"
+        );
+        let mut edits = Vec::new();
+        // `persistBlocks` logs OP_UPDATE_BLOCKS while the file is still open,
+        // including after `removeLastBlock` (`FSNamesystem.java` 4105-4111).
+        let blocks = self.namespace.node(id)?.blocks.clone();
+        edits.push(LeaseEdit::UpdateBlocks {
+            path: path.clone(),
+            blocks,
+        });
+        if close_file {
+            edits.push(self.close_edit(&path)?);
+            self.close_uc(&path)?;
+        }
+        Ok(edits)
     }
 
     #[must_use]
@@ -558,6 +716,7 @@ impl ClientNamesystem {
 
     pub fn stand_down(&mut self) {
         self.blocks.stand_down();
+        self.recover_queue.clear();
     }
 
     pub fn mark_storages_stale(&mut self) {
@@ -653,6 +812,207 @@ impl ClientNamesystem {
         }
     }
 
+    /// `FSNamesystem.internalReleaseLease` (`FSNamesystem.java` 3744).
+    fn internal_release_lease(
+        &mut self,
+        path: &str,
+        recovery_holder: Option<&str>,
+    ) -> Result<LeaseRelease, HdfsError> {
+        let Some(info) = self.get_file_info(path)? else {
+            return Err(HdfsError::NotFound(path.to_string()));
+        };
+        if !info.under_construction {
+            return Ok(LeaseRelease {
+                closed: true,
+                edits: Vec::new(),
+            });
+        }
+        let id = self.namespace.file_id_of(path)?;
+        let blocks = self.namespace.node(id)?.blocks.clone();
+        if blocks.is_empty() {
+            let edit = self.close_edit(path)?;
+            self.close_uc(path)?;
+            return Ok(LeaseRelease {
+                closed: true,
+                edits: vec![edit],
+            });
+        }
+        let last = blocks.last().expect("last block").clone();
+        let locations = self.pipeline.get(&last.id).cloned().unwrap_or_default();
+        if locations.is_empty() && last.num_bytes == 0 {
+            self.remove_block(path, last.id)?;
+            let edit = self.close_edit(path)?;
+            self.close_uc(path)?;
+            return Ok(LeaseRelease {
+                closed: true,
+                edits: vec![edit],
+            });
+        }
+        let mut edits = Vec::new();
+        if self.recovery_attempt_allowed(last.id) {
+            let new_stamp = self.namespace.next_stamp();
+            edits.push(LeaseEdit::GenStamp(new_stamp));
+            let command_locations = self.recovery_locations(&locations);
+            let primary = self.rotate_primary(last.id, &locations);
+            if let Some(primary) = &primary {
+                self.dequeue_block(last.id);
+                self.recover_queue
+                    .entry(primary.clone())
+                    .or_default()
+                    .push(BlockRecovery {
+                        block_id: last.id,
+                        bytes: last.num_bytes,
+                        old_stamp: last.gen_stamp,
+                        new_stamp,
+                        locations: command_locations.clone(),
+                    });
+                tracing::info!(
+                    block_id = last.id,
+                    %primary,
+                    locations = command_locations.len(),
+                    "DNA_RECOVERBLOCK queued"
+                );
+            }
+            let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
+            if let Some(attempt) = self.recovery.get_mut(&last.id) {
+                attempt.id = new_stamp;
+                attempt.timeout_at = timeout_at;
+            }
+        }
+        if let Some(holder) = recovery_holder {
+            let current = info.lease.clone();
+            if current != holder {
+                self.leases.release(path);
+                self.leases.grant(holder, path, self.now)?;
+                self.namespace.node_mut_of(id)?.client_name = Some(holder.to_string());
+            }
+            edits.push(LeaseEdit::Reassign {
+                holder: current,
+                path: path.to_string(),
+                new_holder: holder.to_string(),
+            });
+        }
+        Ok(LeaseRelease {
+            closed: false,
+            edits,
+        })
+    }
+
+    fn recovery_attempt_allowed(&self, block_id: u64) -> bool {
+        match self.recovery.get(&block_id) {
+            None => true,
+            Some(attempt) => self.now > attempt.timeout_at,
+        }
+    }
+
+    /// `DatanodeManager.getBlockRecoveryCommand`: non-stale live replicas, or
+    /// every live replica when that set is one or empty.
+    fn recovery_locations(&self, expected: &[String]) -> Vec<String> {
+        let alive = |uuid: &String| self.blocks.node_alive(uuid) == Some(true);
+        let fresh: Vec<String> = expected
+            .iter()
+            .filter(|uuid| alive(uuid) && !self.blocks.node_stale(uuid))
+            .cloned()
+            .collect();
+        if fresh.len() > 1 {
+            fresh
+        } else {
+            expected
+                .iter()
+                .filter(|uuid| alive(uuid))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// `initializeBlockRecovery`: the most recently heartbeated live replica
+    /// that has not been primary yet. After every live replica has been
+    /// tried, the tried set is cleared and selection starts again.
+    fn rotate_primary(&mut self, block_id: u64, expected: &[String]) -> Option<String> {
+        let mut tried = self
+            .recovery
+            .get(&block_id)
+            .map(|attempt| attempt.tried.clone())
+            .unwrap_or_default();
+        let live: Vec<String> = expected
+            .iter()
+            .filter(|uuid| self.blocks.node_alive(uuid) == Some(true))
+            .cloned()
+            .collect();
+        let mut untried: Vec<String> = live
+            .iter()
+            .filter(|uuid| !tried.contains(*uuid))
+            .cloned()
+            .collect();
+        if untried.is_empty() {
+            tried.clear();
+            untried.clone_from(&live);
+        }
+        let primary = untried
+            .into_iter()
+            .max_by_key(|uuid| self.blocks.node_last(uuid));
+        if let Some(primary) = &primary {
+            tried.insert(primary.clone());
+        }
+        if let Some(attempt) = self.recovery.get_mut(&block_id) {
+            attempt.tried = tried;
+        } else {
+            self.recovery.insert(
+                block_id,
+                RecoveryAttempt {
+                    id: 0,
+                    timeout_at: 0,
+                    tried,
+                },
+            );
+        }
+        primary
+    }
+
+    fn dequeue_block(&mut self, block_id: u64) {
+        for queue in self.recover_queue.values_mut() {
+            queue.retain(|item| item.block_id != block_id);
+        }
+        self.recover_queue.retain(|_, queue| !queue.is_empty());
+    }
+
+    fn path_of_block(&self, block_id: u64) -> Result<Option<String>, HdfsError> {
+        for (path, _) in self.namespace.open_files() {
+            let id = self.namespace.file_id_of(&path)?;
+            if self
+                .namespace
+                .node(id)?
+                .blocks
+                .iter()
+                .any(|block| block.id == block_id)
+            {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
+    fn remove_block(&mut self, path: &str, block_id: u64) -> Result<(), HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node_mut_of(id)?;
+        node.blocks.retain(|block| block.id != block_id);
+        self.pipeline.remove(&block_id);
+        self.recovery.remove(&block_id);
+        self.dequeue_block(block_id);
+        Ok(())
+    }
+
+    fn close_edit(&self, path: &str) -> Result<LeaseEdit, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        Ok(LeaseEdit::Close {
+            path: path.to_string(),
+            replication: node.replication,
+            blocks: node.blocks.clone(),
+            mode: node.mode,
+        })
+    }
+
     fn close_uc(&mut self, path: &str) -> Result<(), HdfsError> {
         self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
@@ -670,14 +1030,21 @@ impl ClientNamesystem {
         len: u64,
         stamp: u64,
     ) -> Result<(), HdfsError> {
-        self.blocks.block_received_and_deleted(
+        let result = self.blocks.block_received_and_deleted(
             uuid,
             storage,
             block,
             len,
             stamp,
             crate::blockmap::BlockChange::Received,
-        )
+        );
+        if result.is_ok() {
+            let locations = self.pipeline.entry(block).or_default();
+            if !locations.iter().any(|known| known == uuid) {
+                locations.push(uuid.to_string());
+            }
+        }
+        result
     }
 
     fn describe(&self, id: u64) -> Result<FileInfo, HdfsError> {
@@ -1066,8 +1433,8 @@ impl RandomWalk {
 
     fn recover(&mut self, path: &str, client: &str) {
         let code = match self.ns.recover_lease(path, client) {
-            Ok(true) => "closed".to_string(),
-            Ok(false) => "open".to_string(),
+            Ok((true, _)) => "closed".to_string(),
+            Ok((false, _)) => "open".to_string(),
             Err(err) => outcome(&err),
         };
         self.record("recover", &format!("{path} {client}"), &code, &[]);

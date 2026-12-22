@@ -36,3 +36,4 @@ echo "PASS namespace"
 "$HERE/run-standby-ha.sh" "$ROOT/merge"
 "$HERE/run-process-state.sh" "$ROOT/process"
 "$HERE/run-promotion.sh" "$ROOT/promotion"
+cargo test -p hdfs-namenode --lib lease_and_block_recovery_end_to_end -- --exact --nocapture

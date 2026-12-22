@@ -26,6 +26,8 @@ mod nnrpc;
 mod process;
 mod qtail;
 mod qwriter;
+#[cfg(test)]
+mod recovery_gate;
 mod registry;
 mod roll;
 mod standby;
@@ -49,7 +51,10 @@ pub use ha::{
 };
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
-pub use process::{install_served, peek_served, prepare_served, process_walk, NameNodeProcess};
+pub use process::{
+    install_served, peek_served, prepare_served, process_walk, set_served_hard_limit_ms,
+    NameNodeProcess,
+};
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
 pub use standby::{

@@ -467,6 +467,26 @@ pub fn serve_ha_qjournal_with_supergroup<C: FailoverController + Clone + 'static
     )
 }
 
+fn journal_lease_edits<C: FailoverController>(
+    guard: &mut Service<C>,
+    edits: &[crate::process::PendingEdit],
+) -> Result<(), HdfsError> {
+    for edit in edits {
+        let txid = if let Some(writer) = guard.writer.as_mut() {
+            writer.log_edit(edit.code, &edit.body)?
+        } else if let Some(writer) = guard.remote.as_mut() {
+            writer.log_edit(edit.code, &edit.body)?
+        } else {
+            return Err(HdfsError::Protocol(
+                "active writer is not open for the lease monitor".into(),
+            ));
+        };
+        guard.namesystem().note_applied(txid)?;
+        guard.last_applied = txid;
+    }
+    Ok(())
+}
+
 fn serve_loop<C: FailoverController + Clone + 'static>(
     listener: TcpListener,
     service: Service<C>,
@@ -481,9 +501,12 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     let lease_service = Arc::clone(&service);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
-        let guard = lease_service.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = lease_service.lock().unwrap_or_else(|err| err.into_inner());
         if guard.namesystem().lease_monitor_running() {
-            guard.namesystem().tick_leases();
+            let edits = guard.namesystem().tick_leases();
+            if let Err(err) = journal_lease_edits(&mut guard, &edits) {
+                tracing::warn!(%err, "lease monitor did not sync the edit log");
+            }
         }
     });
     listener

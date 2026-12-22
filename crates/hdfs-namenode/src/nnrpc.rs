@@ -5,10 +5,11 @@
 
 use hdfs_proto::vendor::hadoop::common::TokenProto;
 use hdfs_proto::vendor::hadoop::hdfs::datanode::{
-    received_deleted_block_info_proto, BlockReceivedAndDeletedRequestProto,
-    BlockReceivedAndDeletedResponseProto, BlockReportRequestProto, BlockReportResponseProto,
-    HeartbeatRequestProto, HeartbeatResponseProto, RegisterDatanodeRequestProto,
-    RegisterDatanodeResponseProto,
+    datanode_command_proto, received_deleted_block_info_proto, BlockReceivedAndDeletedRequestProto,
+    BlockReceivedAndDeletedResponseProto, BlockRecoveryCommandProto, BlockReportRequestProto,
+    BlockReportResponseProto, CommitBlockSynchronizationRequestProto,
+    CommitBlockSynchronizationResponseProto, DatanodeCommandProto, HeartbeatRequestProto,
+    HeartbeatResponseProto, RegisterDatanodeRequestProto, RegisterDatanodeResponseProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
     hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, CompleteRequestProto,
@@ -16,7 +17,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     DatanodeInfoProto, ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
     GetFileInfoRequestProto, GetFileInfoResponseProto, GetServerDefaultsRequestProto,
     GetServerDefaultsResponseProto, HdfsFileStatusProto, LocatedBlockProto, MkdirsRequestProto,
-    MkdirsResponseProto, NnhaStatusHeartbeatProto,
+    MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
+    RecoverLeaseResponseProto, RecoveringBlockProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -34,11 +36,14 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "create"
             | "addBlock"
             | "complete"
+            | "recoverLease"
+            | "commitBlockSynchronization"
             | "registerDatanode"
             | "sendHeartbeat"
             | "blockReport"
             | "blockReceivedAndDeleted"
             | "versionRequest"
+            | "getDatanodeReport"
             | "rollEditLog"
     )
 }
@@ -157,6 +162,37 @@ pub fn dispatch(
                 .map_err(proto)?;
             Ok((out, edits))
         }
+        "recoverLease" => {
+            let request = RecoverLeaseRequestProto::decode(body).map_err(proto)?;
+            let (closed, edits) = process.recover_lease(&request.src, &request.client_name)?;
+            let mut out = Vec::new();
+            RecoverLeaseResponseProto { result: closed }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "commitBlockSynchronization" => {
+            let request = CommitBlockSynchronizationRequestProto::decode(body).map_err(proto)?;
+            let targets: Vec<String> = request
+                .new_taragets
+                .iter()
+                .map(|id| id.datanode_uuid.clone())
+                .collect();
+            let edits = process.commit_block_synchronization(
+                request.block.block_id,
+                request.new_gen_stamp,
+                request.new_length,
+                request.close_file,
+                request.delete_block,
+                &targets,
+                &request.new_target_storages,
+            )?;
+            let mut out = Vec::new();
+            CommitBlockSynchronizationResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
         "registerDatanode" => {
             let request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
             let id = &request.registration.datanode_id;
@@ -193,6 +229,53 @@ pub fn dispatch(
                 .filter(|storage| !storage.is_empty())
                 .collect();
             process.note_storages(&uuid, &storages);
+            let recoveries = process.take_block_recoveries(&uuid);
+            let cmds = if recoveries.is_empty() {
+                Vec::new()
+            } else {
+                vec![DatanodeCommandProto {
+                    cmd_type: datanode_command_proto::Type::BlockRecoveryCommand as i32,
+                    balancer_cmd: None,
+                    blk_cmd: None,
+                    recovery_cmd: Some(BlockRecoveryCommandProto {
+                        blocks: recoveries
+                            .iter()
+                            .map(|recovery| RecoveringBlockProto {
+                                new_gen_stamp: recovery.new_stamp,
+                                block: LocatedBlockProto {
+                                    b: ExtendedBlockProto {
+                                        pool_id: process.block_pool().to_string(),
+                                        block_id: recovery.block_id,
+                                        generation_stamp: recovery.old_stamp,
+                                        num_bytes: Some(recovery.bytes),
+                                    },
+                                    offset: 0,
+                                    locs: recovery
+                                        .locations
+                                        .iter()
+                                        .map(|location| datanode(location, process.node(location)))
+                                        .collect(),
+                                    corrupt: false,
+                                    block_token: empty_token(),
+                                    is_cached: Vec::new(),
+                                    storage_types: Vec::new(),
+                                    storage_i_ds: Vec::new(),
+                                    block_indices: None,
+                                    block_tokens: Vec::new(),
+                                },
+                                truncate_block: None,
+                                ec_policy: None,
+                                block_indices: None,
+                            })
+                            .collect(),
+                    }),
+                    finalize_cmd: None,
+                    key_update_cmd: None,
+                    register_cmd: None,
+                    blk_id_cmd: None,
+                    blk_ec_reconstruction_cmd: None,
+                }]
+            };
             let state = match process.role() {
                 ProcessRole::Active => 0,
                 ProcessRole::Standby => 1,
@@ -200,7 +283,7 @@ pub fn dispatch(
             };
             let mut out = Vec::new();
             HeartbeatResponseProto {
-                cmds: Vec::new(),
+                cmds,
                 ha_status: NnhaStatusHeartbeatProto {
                     state,
                     txid: process.last_txid(),
@@ -305,6 +388,20 @@ pub fn dispatch(
             .map_err(proto)?;
             Ok((out, Vec::new()))
         }
+        "getDatanodeReport" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto {
+                di: process
+                    .datanode_report()
+                    .into_iter()
+                    .map(|(uuid, ip, host, xfer)| datanode_with(&uuid, &ip, &host, xfer))
+                    .collect(),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
         "rollEditLog" => {
             if process.role() != ProcessRole::Active {
                 return Err(HdfsError::Remote {
@@ -353,6 +450,37 @@ fn status(info: &crate::client::FileInfo) -> HdfsFileStatusProto {
         ec_policy: None,
         flags: None,
         namespace: None,
+    }
+}
+
+fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoProto {
+    DatanodeInfoProto {
+        id: DatanodeIdProto {
+            ip_addr: ip.to_string(),
+            host_name: host.to_string(),
+            datanode_uuid: uuid.to_string(),
+            xfer_port: xfer,
+            info_port: 0,
+            ipc_port: 0,
+            info_secure_port: Some(0),
+        },
+        capacity: Some(0),
+        dfs_used: Some(0),
+        remaining: Some(0),
+        block_pool_used: Some(0),
+        last_update: Some(0),
+        xceiver_count: Some(0),
+        location: Some("/default-rack".into()),
+        non_dfs_used: Some(0),
+        admin_state: Some(0),
+        cache_capacity: Some(0),
+        cache_used: Some(0),
+        last_update_monotonic: Some(0),
+        upgrade_domain: None,
+        last_block_report_time: Some(0),
+        last_block_report_monotonic: Some(0),
+        num_blocks: Some(0),
+        software_version: None,
     }
 }
 

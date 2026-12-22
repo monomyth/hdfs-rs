@@ -55,6 +55,10 @@ impl LeaseManager {
         self.soft_limit_ms
     }
 
+    pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
+        self.hard_limit_ms = hard_ms;
+    }
+
     pub fn grant(&mut self, holder: &str, path: &str, now: u64) -> Result<(), HdfsError> {
         if let Some(current) = self.path_holder.get(path) {
             if current != holder {

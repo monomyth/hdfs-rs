@@ -197,6 +197,11 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let last_applied =
             hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
         hdfs_namenode::prepare_served(&name_dir, &[])?;
+        if let Some(seconds) = loaded.extra.get("dfs.namenode.lease-hard-limit-sec") {
+            if let Ok(seconds) = seconds.trim().parse::<u64>() {
+                hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
+            }
+        }
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
@@ -236,6 +241,11 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
         let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
         hdfs_namenode::prepare_served(&name_dir, &args.journal)?;
+        if let Some(seconds) = loaded.extra.get("dfs.namenode.lease-hard-limit-sec") {
+            if let Ok(seconds) = seconds.trim().parse::<u64>() {
+                hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
+            }
+        }
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
