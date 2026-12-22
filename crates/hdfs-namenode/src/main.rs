@@ -202,6 +202,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
             }
         }
+        apply_replication_config(&loaded.extra);
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
@@ -246,6 +247,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
             }
         }
+        apply_replication_config(&loaded.extra);
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
@@ -349,6 +351,28 @@ fn health_listen(unhealthy: bool) -> Result<(), Box<dyn std::error::Error>> {
         hdfs_namenode::serve_ha(listener, Vec::new(), "ns1".into(), format, 0, lease, &stop)?;
     }
     Ok(())
+}
+
+fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>) {
+    let heartbeat = extra
+        .get("dfs.heartbeat.interval")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(3);
+    let recheck = extra
+        .get("dfs.namenode.heartbeat.recheck-interval")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300_000);
+    let pending = extra
+        .get("dfs.namenode.reconstruction.pending.timeout-sec")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(300)
+        .saturating_mul(1000);
+    hdfs_namenode::set_served_replication_timing(recheck, heartbeat, pending);
+    if let Some(path) = extra.get("dfs.hosts.exclude") {
+        if !path.trim().is_empty() {
+            hdfs_namenode::set_served_exclude_file(PathBuf::from(path.trim()));
+        }
+    }
 }
 
 fn configured_supergroup(extra: &std::collections::BTreeMap<String, String>) -> &str {

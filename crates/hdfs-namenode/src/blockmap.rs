@@ -95,15 +95,38 @@ struct Tracked {
     replication: u32,
     bytes: u64,
     stamp: u64,
+    /// False while the file is under construction. Reconstruction waits
+    /// until the block is complete (`BlockManager.scheduleReconstruction`).
+    complete: bool,
     replicas: BTreeMap<String, Replica>,
     excess: BTreeSet<String>,
     pending: Vec<Pending>,
+}
+
+/// `DatanodeInfo.AdminStates` values this NameNode uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminState {
+    Normal,
+    DecommissionInProgress,
+    Decommissioned,
+}
+
+impl AdminState {
+    #[must_use]
+    pub const fn proto(self) -> i32 {
+        match self {
+            Self::Normal => 0,
+            Self::DecommissionInProgress => 1,
+            Self::Decommissioned => 2,
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Node {
     alive: bool,
     last: u64,
+    admin: AdminState,
     /// Storages that have completed at least one block report.
     /// `updateRegInfo` does not clear this. Java keeps
     /// `hasReceivedBlockReport` (`DatanodeStorageInfo.java` `receivedBlockReport`).
@@ -234,10 +257,63 @@ impl BlockManager {
             replication,
             bytes,
             stamp,
+            complete: true,
             replicas: BTreeMap::new(),
             excess: BTreeSet::new(),
             pending: Vec::new(),
         });
+    }
+
+    /// A block that is still under construction. The redundancy monitor
+    /// does not reconstruct it until [`Self::mark_complete`].
+    pub fn expect_under_construction(&mut self, block: u64, replication: u32) {
+        self.expect_meta(block, replication, 0, 0);
+        if let Some(tracked) = self.blocks.get_mut(&block) {
+            tracked.complete = false;
+        }
+    }
+
+    /// The file closed. Reconstruction may start if a replica is missing.
+    pub fn mark_complete(&mut self, block: u64, bytes: u64, stamp: u64) {
+        if let Some(tracked) = self.blocks.get_mut(&block) {
+            tracked.complete = true;
+            if bytes != 0 {
+                tracked.bytes = bytes;
+            }
+            if stamp != 0 {
+                tracked.stamp = stamp;
+            }
+        }
+    }
+
+    /// `BlockManager.setReplication` updates the expected replica count.
+    pub fn set_block_replication(&mut self, block: u64, replication: u32) {
+        if let Some(tracked) = self.blocks.get_mut(&block) {
+            tracked.replication = replication;
+        }
+    }
+
+    /// Length and generation stamp recorded for a block.
+    #[must_use]
+    pub fn block_meta(&self, block: u64) -> (u64, u64) {
+        self.blocks
+            .get(&block)
+            .map(|tracked| (tracked.bytes, tracked.stamp))
+            .unwrap_or((0, 0))
+    }
+
+    pub fn set_now_ms(&mut self, now_ms: u64) {
+        self.now_ms = now_ms;
+        self.tick();
+    }
+
+    pub fn set_heartbeat(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
+        self.recheck_ms = recheck_ms;
+        self.heartbeat_sec = heartbeat_sec;
+    }
+
+    pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
+        self.pending_ms = pending_ms;
     }
 
     /// `registerDatanode`. A dead node is registered again and can report.
@@ -256,6 +332,7 @@ impl BlockManager {
             Node {
                 alive: true,
                 last: self.now_ms,
+                admin: AdminState::Normal,
                 reported: BTreeSet::new(),
                 open_reports: BTreeSet::new(),
                 transfers: VecDeque::new(),
@@ -507,6 +584,7 @@ impl BlockManager {
     }
 
     /// Remove nodes that missed the heartbeat expire interval, and their replicas.
+    /// `HeartbeatManager.heartbeatCheck` skips startup safe mode.
     pub fn expire_dead(&mut self) {
         self.tick();
         let expire = self.expire_ms();
@@ -518,8 +596,76 @@ impl BlockManager {
             .map(|(uuid, _)| uuid.clone())
             .collect();
         for uuid in dead {
+            tracing::info!(datanode = %uuid, "datanode dead");
             self.kill_node(&uuid);
         }
+    }
+
+    /// `DatanodeDescriptor.startDecommission`. A dead node is decommissioned
+    /// immediately (`HeartbeatManager.startDecommission`).
+    pub fn start_decommission(&mut self, uuid: &str) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        if node.admin != AdminState::Normal {
+            return;
+        }
+        if !node.alive {
+            node.admin = AdminState::Decommissioned;
+            tracing::info!(datanode = %uuid, "datanode decommissioned");
+            return;
+        }
+        node.admin = AdminState::DecommissionInProgress;
+        tracing::info!(datanode = %uuid, "datanode decommission in progress");
+    }
+
+    /// `DatanodeDescriptor.stopDecommission`. The node returns to NORMAL.
+    pub fn stop_decommission(&mut self, uuid: &str) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        if node.admin == AdminState::Normal {
+            return;
+        }
+        node.admin = AdminState::Normal;
+        tracing::info!(datanode = %uuid, "datanode recommissioned");
+    }
+
+    #[must_use]
+    pub fn admin_state(&self, uuid: &str) -> AdminState {
+        self.nodes
+            .get(uuid)
+            .map(|node| node.admin)
+            .unwrap_or(AdminState::Normal)
+    }
+
+    /// Mark decommissioning nodes DECOMMISSIONED once every block they hold
+    /// has enough live replicas on nodes that are still in service.
+    pub fn finish_decommission(&mut self) {
+        let pending: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.admin == AdminState::DecommissionInProgress)
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        for uuid in pending {
+            if self.decommission_ready(&uuid) {
+                if let Some(node) = self.nodes.get_mut(&uuid) {
+                    node.admin = AdminState::Decommissioned;
+                }
+                tracing::info!(datanode = %uuid, "datanode decommissioned");
+            }
+        }
+    }
+
+    /// Live nodes that may receive a new replica or a client write.
+    #[must_use]
+    pub fn in_service_nodes(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .filter(|(_, node)| node.alive && node.admin == AdminState::Normal)
+            .map(|(uuid, _)| uuid.clone())
+            .collect()
     }
 
     #[must_use]
@@ -541,9 +687,12 @@ impl BlockManager {
         if !self.queues_ready {
             return 0;
         }
-        self.blocks
-            .values()
-            .filter(|block| block.live_count() + block.pending.len() < block.replication as usize)
+        let ids: Vec<u64> = self.blocks.keys().copied().collect();
+        ids.into_iter()
+            .filter(|id| {
+                let block = &self.blocks[id];
+                self.service_replicas(block) + block.pending.len() < block.replication as usize
+            })
             .count()
     }
 
@@ -561,7 +710,7 @@ impl BlockManager {
     pub fn live_replicas(&self, block: u64) -> usize {
         self.blocks
             .get(&block)
-            .map(Tracked::live_count)
+            .map(|tracked| self.service_replicas(tracked))
             .unwrap_or(0)
     }
 
@@ -767,7 +916,10 @@ impl BlockManager {
         let Some(block) = self.blocks.get(&id) else {
             return;
         };
-        let live = block.live_count();
+        if !block.complete {
+            return;
+        }
+        let live = self.service_replicas(block);
         let pending = block.pending.len();
         let replication = block.replication;
         if live + pending < replication as usize {
@@ -810,6 +962,7 @@ impl BlockManager {
             .iter()
             .find(|(uuid, node)| {
                 node.alive
+                    && node.admin == AdminState::Normal
                     && !block.replicas.contains_key(*uuid)
                     && !pending.contains(uuid.as_str())
             })
@@ -822,9 +975,51 @@ impl BlockManager {
             .replicas
             .iter()
             .find(|(uuid, replica)| {
-                !replica.corrupt && !block.excess.contains(*uuid) && self.is_alive(uuid)
+                !replica.corrupt
+                    && !block.excess.contains(*uuid)
+                    && self.is_alive(uuid)
+                    && self
+                        .nodes
+                        .get(*uuid)
+                        .is_some_and(|node| node.admin == AdminState::Normal)
             })
             .map(|(uuid, _)| uuid.clone())
+    }
+
+    /// Replicas that count toward the file's replication: alive, in service,
+    /// not corrupt, and not already chosen as excess.
+    fn service_replicas(&self, block: &Tracked) -> usize {
+        block
+            .replicas
+            .iter()
+            .filter(|(uuid, replica)| {
+                !replica.corrupt
+                    && !block.excess.contains(*uuid)
+                    && self
+                        .nodes
+                        .get(*uuid)
+                        .is_some_and(|node| node.alive && node.admin == AdminState::Normal)
+            })
+            .count()
+    }
+
+    fn decommission_ready(&self, uuid: &str) -> bool {
+        let Some(node) = self.nodes.get(uuid) else {
+            return false;
+        };
+        if !node.check_reported() {
+            return false;
+        }
+        for (id, block) in &self.blocks {
+            if !block.replicas.contains_key(uuid) {
+                continue;
+            }
+            if self.service_replicas(block) < block.replication as usize {
+                let _ = id;
+                return false;
+            }
+        }
+        true
     }
 
     fn enqueue_transfer(&mut self, source: &str, block: u64, target: &str) {
@@ -841,6 +1036,7 @@ impl BlockManager {
         }) {
             return;
         }
+        tracing::info!(block_id = block, source, target, "DNA_TRANSFER queued");
         node.transfers.push_back(DatanodeCommand::Transfer {
             block,
             target: target.to_string(),
@@ -863,6 +1059,7 @@ impl BlockManager {
         if node.invalidates.contains(&block) {
             return;
         }
+        tracing::info!(block_id = block, datanode = %uuid, "DNA_INVALIDATE queued");
         node.invalidates.push_back(block);
     }
 
@@ -876,6 +1073,12 @@ impl BlockManager {
 
     fn is_alive(&self, uuid: &str) -> bool {
         self.nodes.get(uuid).is_some_and(|node| node.alive)
+    }
+}
+
+impl Node {
+    fn check_reported(&self) -> bool {
+        !self.reported.is_empty()
     }
 }
 

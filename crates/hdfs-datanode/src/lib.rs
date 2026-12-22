@@ -31,7 +31,7 @@ use tracing::info;
 pub use auth::AuthMode;
 pub use block_report::BlockReports;
 pub use checksum::{checksum_bytes, ChecksumKind};
-pub use commands::{CommandEffect, CommandHandler, RecoveryRequest};
+pub use commands::{CommandEffect, CommandHandler, RecoveryRequest, TransferJob};
 pub use data_xceiver::{client_read_block, client_write_block, TransferNode};
 pub use endpoints::{namenode_endpoints, registration_from_settings, NamenodeEndpoint};
 pub use heartbeat::{ActorBeat, BpOfferService, BpServiceActor};

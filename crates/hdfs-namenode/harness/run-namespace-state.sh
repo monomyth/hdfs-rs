@@ -37,3 +37,4 @@ echo "PASS namespace"
 "$HERE/run-process-state.sh" "$ROOT/process"
 "$HERE/run-promotion.sh" "$ROOT/promotion"
 cargo test -p hdfs-namenode --lib lease_and_block_recovery_end_to_end -- --exact --nocapture
+cargo test -p hdfs-namenode --lib replication_and_decommission_end_to_end -- --exact --nocapture

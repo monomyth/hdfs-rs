@@ -182,6 +182,7 @@ fn actor_loop(
                             }
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
+                                apply_transfer(&replicas, &beat.effects);
                                 apply_recovery(&mut actor, &replicas, &beat.effects);
                             }
                         }
@@ -424,6 +425,62 @@ fn apply_recovery<C: NamenodeRpc>(
             }
         }
     }
+}
+
+fn apply_transfer(replicas: &ReplicaSet, effects: &[CommandEffect]) {
+    for effect in effects {
+        let CommandEffect::Transfer { jobs } = effect else {
+            continue;
+        };
+        for job in jobs {
+            if let Err(err) = transfer_one(replicas, job) {
+                warn!(block_id = job.block_id, %err, "block transfer failed");
+            }
+        }
+    }
+}
+
+fn transfer_one(
+    replicas: &ReplicaSet,
+    job: &crate::commands::TransferJob,
+) -> Result<(), HdfsError> {
+    let storage = replicas.storage();
+    let data_path = storage.block_file(job.block_id)?;
+    let side_path = storage.sidecar_file(job.block_id)?;
+    let bytes = fs::read(&data_path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let side = fs::read_to_string(&side_path).unwrap_or_default();
+    let generation = side
+        .lines()
+        .find_map(|line| line.strip_prefix("gen="))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(job.generation);
+    let pool = side
+        .lines()
+        .find_map(|line| line.strip_prefix("pool="))
+        .filter(|value| !value.is_empty())
+        .unwrap_or(job.pool_id.as_str());
+    let bpc = side
+        .lines()
+        .find_map(|line| line.strip_prefix("bpc="))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(512);
+    for target in &job.targets {
+        crate::data_xceiver::client_write_block(
+            "DN_TRANSFER",
+            pool,
+            job.block_id,
+            generation,
+            bpc,
+            std::slice::from_ref(target),
+            &bytes,
+        )?;
+        info!(
+            block_id = job.block_id,
+            target = %target.uuid,
+            "DNA_TRANSFER copied"
+        );
+    }
+    Ok(())
 }
 
 fn apply_invalidate(replicas: &ReplicaSet, effects: &[CommandEffect]) {
