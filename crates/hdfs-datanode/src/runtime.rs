@@ -176,6 +176,7 @@ fn actor_loop(
                                 last_report = std::time::Instant::now();
                                 if beat.role == HaRole::Active {
                                     apply_invalidate(&replicas, &beat.effects);
+                                    replicas.flush_deferred_invalidates();
                                 }
                             }
                             Err(err) => {
@@ -209,6 +210,7 @@ fn actor_loop(
                             }
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
+                                replicas.flush_deferred_invalidates();
                                 apply_transfer(&replicas, &beat.effects);
                                 apply_recovery(&mut actor, &replicas, &beat.effects);
                             }
