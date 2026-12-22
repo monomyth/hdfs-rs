@@ -341,6 +341,7 @@ def main() -> None:
         "gate_differential": "0",
         "gate_qjm": "0",
         "gate_namespace": "0",
+        "gate_parity": "0",
         "test_count": "0",
     }
     if run_all:
@@ -358,6 +359,7 @@ def main() -> None:
                 "gate_differential": "1",
                 "gate_qjm": "1",
                 "gate_namespace": "1",
+                "gate_parity": "1",
                 "test_count": "-1",
             }
         )
@@ -410,6 +412,7 @@ def main() -> None:
                 "gate_differential": "1",
                 "gate_qjm": "1",
                 "gate_namespace": "1",
+                "gate_parity": "1",
                 "test_count": "-1",
             }
         )
@@ -430,6 +433,7 @@ def main() -> None:
         path.startswith("crates/hdfs-namenode/") for path in files
     )
     values["gate_namespace"] = "1" if slow or namenode else "0"
+    values["gate_parity"] = "1" if slow or namenode else "0"
     if not crate_code:
         values["selection"] = "harness"
         values["reason"] = "harness"

@@ -345,6 +345,7 @@ inside_main() {
   [[ "${gate_differential:-0}" == "1" ]] && slow+=(differential)
   [[ "${gate_qjm:-0}" == "1" ]] && slow+=(qjm)
   [[ "${gate_namespace:-0}" == "1" ]] && slow+=(namespace)
+  [[ "${gate_parity:-0}" == "1" ]] && slow+=(parity)
   if [[ ${#slow[@]} -gt 0 && "$failed" == "0" ]]; then
     local name pid
     local -a pids=()
@@ -362,6 +363,9 @@ inside_main() {
           ;;
         namespace)
           "$root/crates/hdfs-namenode/harness/run-namespace-state.sh" "$logs/namespace-work" >"$logs/namespace.log" 2>&1 &
+          ;;
+        parity)
+          "$root/crates/hdfs-namenode/harness/run-wire-parity.sh" "$logs/parity-work" >"$logs/parity.log" 2>&1 &
           ;;
         *)
           echo "run-gates: unknown gate $name" >&2
@@ -391,6 +395,15 @@ inside_main() {
           ;;
         namespace)
           detail="$(grep -E '^(namespace fields=|datanode lines=|random steps=|coverage |client lines=|client steps=|client coverage |ha steps=|ha coverage |long steps=|long coverage |standby steps=|standby coverage |standby rss=|duration cases=|merge steps=|merge coverage |merge rss=|proc steps=|proc coverage |promo steps=|promo coverage )' "$logs/namespace.log" | tr '\n' ' ' | sed 's/ *$//' || true)"
+          ;;
+        parity)
+          detail="$(grep -E '^parity checks=' "$logs/parity.log" | tail -1 || true)"
+          if [[ "$status" == "0" ]]; then
+            checks="$(sed -n 's/^parity checks=\([0-9]*\).*/\1/p' "$logs/parity.log" | tail -1)"
+            if ! python3 "$check" parity --checks "${checks:-0}" >>"$logs/parity.log" 2>&1; then
+              status=1
+            fi
+          fi
           ;;
       esac
       if [[ "$status" == "0" && -n "$detail" ]]; then

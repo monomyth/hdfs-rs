@@ -194,5 +194,6 @@ expect_fail process process --steps 0
 expect_fail process-coverage process --steps 340
 expect_fail promotion promotion --steps 0
 expect_fail promotion-coverage promotion --steps 20
+expect_fail parity parity --checks 0
 
 exit "$fail"

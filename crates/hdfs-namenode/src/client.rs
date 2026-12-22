@@ -573,6 +573,14 @@ impl ClientNamesystem {
         self.namespace.set_times(path, mtime, atime)
     }
 
+    pub(crate) fn namespace(&self) -> &crate::namespace::Namespace {
+        &self.namespace
+    }
+
+    pub fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {
+        self.namespace.list_names(path)
+    }
+
     pub fn get_file_info(&self, path: &str) -> Result<Option<FileInfo>, HdfsError> {
         let Some(id) = self.namespace.lookup(path)? else {
             return Ok(None);
@@ -1086,6 +1094,11 @@ impl ClientNamesystem {
             self.blocks.schedule();
         }
         Ok(true)
+    }
+
+    #[must_use]
+    pub fn storage_id(&self, uuid: &str) -> Option<String> {
+        self.blocks.storage_id(uuid)
     }
 
     #[must_use]
