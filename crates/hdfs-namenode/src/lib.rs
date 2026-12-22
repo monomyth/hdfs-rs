@@ -29,6 +29,8 @@ mod qwriter;
 #[cfg(test)]
 mod recovery_gate;
 mod registry;
+#[cfg(test)]
+mod replication_gate;
 mod roll;
 mod standby;
 mod statecheck;
@@ -52,8 +54,8 @@ pub use ha::{
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
 pub use process::{
-    install_served, peek_served, prepare_served, process_walk, set_served_hard_limit_ms,
-    NameNodeProcess,
+    install_served, peek_served, prepare_served, process_walk, set_served_exclude_file,
+    set_served_hard_limit_ms, set_served_replication_timing, NameNodeProcess,
 };
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;

@@ -507,6 +507,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
             if let Err(err) = journal_lease_edits(&mut guard, &edits) {
                 tracing::warn!(%err, "lease monitor did not sync the edit log");
             }
+            guard.namesystem().redundancy_tick();
         }
     });
     listener
@@ -796,6 +797,11 @@ fn dispatch<C: FailoverController + Clone>(
                 .encode(&mut out)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
+        }
+        "refreshNodes" => {
+            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            let (bytes, _) = crate::nnrpc::dispatch("refreshNodes", body, &mut guard.namesystem())?;
+            Ok(bytes)
         }
         other if crate::nnrpc::is_namesystem_method(other) => {
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());

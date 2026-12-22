@@ -18,6 +18,7 @@ use crate::namespace::{BlockMeta, Namespace};
 
 const OP_ADD: u8 = 0;
 const OP_MKDIR: u8 = 3;
+const OP_SET_REPLICATION: u8 = 4;
 const OP_CLOSE: u8 = 9;
 const OP_REASSIGN_LEASE: u8 = 22;
 const OP_UPDATE_BLOCKS: u8 = 25;
@@ -66,6 +67,7 @@ pub struct NameNodeProcess {
     checkpoint_ms: u64,
     upload_txid: Option<u64>,
     identity: crate::standby::ServedIdentity,
+    exclude_file: Option<PathBuf>,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -122,6 +124,30 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
 }
 
 /// `dfs.namenode.lease-hard-limit-sec`, in milliseconds, on the served process.
+/// `dfs.hosts.exclude` path. `refreshNodes` re-reads this file.
+pub fn set_served_exclude_file(path: PathBuf) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_exclude_file(path);
+}
+
+/// Heartbeat recheck, interval, and pending-reconstruction timeout.
+pub fn set_served_replication_timing(recheck_ms: u64, heartbeat_sec: u64, pending_ms: u64) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    let mut guard = process.lock().unwrap_or_else(|err| err.into_inner());
+    guard.set_heartbeat_timing(recheck_ms, heartbeat_sec);
+    if pending_ms > 0 {
+        guard.set_pending_timeout_ms(pending_ms);
+    }
+}
+
+/// `dfs.namenode.lease-hard-limit-sec`, in milliseconds, on the served process.
 pub fn set_served_hard_limit_ms(hard_ms: u64) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
@@ -169,6 +195,7 @@ impl NameNodeProcess {
                 layout_version: -67,
                 block_pool: "BP-0".into(),
             },
+            exclude_file: None,
         }
     }
 
@@ -553,6 +580,120 @@ impl NameNodeProcess {
         self.ns.note_storage(uuid, capacity, used, remaining);
     }
 
+    /// Commands for this heartbeat. A standby or a NameNode in safe mode
+    /// returns none, and `become_standby` has already cleared the queues.
+    pub fn take_datanode_commands(&mut self, uuid: &str) -> Vec<crate::blockmap::DatanodeCommand> {
+        if self.role != ProcessRole::Active || self.ns.in_safemode() {
+            return Vec::new();
+        }
+        self.ns.take_datanode_commands(uuid)
+    }
+
+    pub fn redundancy_tick(&mut self) {
+        if self.role != ProcessRole::Active {
+            return;
+        }
+        self.touch_clock();
+        self.ns.redundancy_tick();
+    }
+
+    pub fn set_replication(
+        &mut self,
+        path: &str,
+        replication: u32,
+    ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
+        self.require_active("setReplication")?;
+        let changed = self.ns.set_replication(path, replication)?;
+        if !changed {
+            return Ok((false, Vec::new()));
+        }
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        body.extend_from_slice(&(replication as u16).to_be_bytes());
+        Ok((
+            true,
+            vec![PendingEdit {
+                code: OP_SET_REPLICATION,
+                body,
+            }],
+        ))
+    }
+
+    pub fn set_exclude_file(&mut self, path: PathBuf) {
+        self.exclude_file = Some(path);
+    }
+
+    /// Re-read `dfs.hosts.exclude` the way `HostsFileReader.readFileToSet`
+    /// does: split on whitespace, and a `#` token starts a comment.
+    pub fn exclude_hosts(&self) -> Result<Vec<String>, HdfsError> {
+        let Some(path) = &self.exclude_file else {
+            return Ok(Vec::new());
+        };
+        let text = std::fs::read_to_string(path)
+            .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", path.display())))?;
+        let mut hosts = Vec::new();
+        for line in text.lines() {
+            for token in line.split_whitespace() {
+                if token.starts_with('#') {
+                    break;
+                }
+                hosts.push(token.to_string());
+            }
+        }
+        Ok(hosts)
+    }
+
+    pub fn refresh_nodes(&mut self, exclude: &[String]) -> Result<(), HdfsError> {
+        self.require_active("refreshNodes")?;
+        let uuids: Vec<String> = self.nodes.keys().cloned().collect();
+        let mut matched = Vec::new();
+        for uuid in &uuids {
+            let addr = self.nodes.get(uuid);
+            let listed = exclude.iter().any(|item| {
+                let host = item.split(':').next().unwrap_or(item);
+                host == uuid || addr.is_some_and(|addr| host == addr.host || host == addr.ip)
+            });
+            if listed {
+                matched.push(uuid.clone());
+            }
+        }
+        self.ns.refresh_nodes_for(&uuids, &matched);
+        Ok(())
+    }
+
+    pub fn admin_state(&self, uuid: &str) -> i32 {
+        self.ns.admin_state(uuid).proto()
+    }
+
+    pub(crate) fn block_locations(
+        &self,
+        path: &str,
+    ) -> Result<Vec<(BlockMeta, Vec<String>)>, HdfsError> {
+        self.ns.block_locations(path)
+    }
+
+    pub fn block_meta(&self, block: u64) -> (u64, u64) {
+        self.ns.block_meta(block)
+    }
+
+    #[must_use]
+    pub fn block_replication(&self, block: u64) -> Option<u32> {
+        self.ns.block_replication(block)
+    }
+
+    #[must_use]
+    pub fn block_complete(&self, block: u64) -> Option<bool> {
+        self.ns.block_complete(block)
+    }
+
+    pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
+        self.ns.set_heartbeat_timing(recheck_ms, heartbeat_sec);
+    }
+
+    pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
+        self.ns.set_pending_timeout_ms(pending_ms);
+    }
+
     pub fn deleted(
         &mut self,
         uuid: &str,
@@ -571,6 +712,12 @@ impl NameNodeProcess {
         blocks: &[(u64, u64, u64)],
     ) -> Result<(), HdfsError> {
         if self.role == ProcessRole::Active {
+            tracing::info!(
+                datanode = uuid,
+                storage,
+                blocks = blocks.len(),
+                "full block report"
+            );
             return self.ns.block_report(uuid, storage, blocks);
         }
         let mut apply = Vec::new();
@@ -1722,7 +1869,30 @@ mod tests {
         .unwrap();
         let image = current.join("fsimage_0000000000000000000");
         let mut file = std::fs::File::create(&image).unwrap();
-        let namespace = crate::namespace::Namespace::fresh(671_032_138);
+        let mut namespace = crate::namespace::Namespace::fresh(671_032_138);
+        namespace
+            .add_file(crate::namespace::NewFile {
+                inode_id: 16_386,
+                path: "/standby-block".into(),
+                replication: 1,
+                mtime: 1,
+                atime: 1,
+                block_size: 128,
+                blocks: vec![crate::namespace::BlockMeta {
+                    id: 50,
+                    num_bytes: 10,
+                    gen_stamp: 1000,
+                }],
+                user: "hdfs".into(),
+                group: "supergroup".into(),
+                mode: 0o644,
+                client_name: String::new(),
+                client_machine: String::new(),
+                overwrite: false,
+                storage_policy: 0,
+                under_construction: false,
+            })
+            .unwrap();
         crate::fsimage::write_image(&namespace, &mut file).unwrap();
         drop(file);
         let bytes = std::fs::read(&image).unwrap();

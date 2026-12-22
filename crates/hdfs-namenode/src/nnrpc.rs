@@ -5,20 +5,23 @@
 
 use hdfs_proto::vendor::hadoop::common::TokenProto;
 use hdfs_proto::vendor::hadoop::hdfs::datanode::{
-    datanode_command_proto, received_deleted_block_info_proto, BlockReceivedAndDeletedRequestProto,
-    BlockReceivedAndDeletedResponseProto, BlockRecoveryCommandProto, BlockReportRequestProto,
-    BlockReportResponseProto, CommitBlockSynchronizationRequestProto,
-    CommitBlockSynchronizationResponseProto, DatanodeCommandProto, HeartbeatRequestProto,
-    HeartbeatResponseProto, RegisterDatanodeRequestProto, RegisterDatanodeResponseProto,
+    block_command_proto, datanode_command_proto, received_deleted_block_info_proto,
+    BlockCommandProto, BlockReceivedAndDeletedRequestProto, BlockReceivedAndDeletedResponseProto,
+    BlockRecoveryCommandProto, BlockReportRequestProto, BlockReportResponseProto,
+    CommitBlockSynchronizationRequestProto, CommitBlockSynchronizationResponseProto,
+    DatanodeCommandProto, HeartbeatRequestProto, HeartbeatResponseProto,
+    RegisterDatanodeRequestProto, RegisterDatanodeResponseProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
-    hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, CompleteRequestProto,
-    CompleteResponseProto, CreateRequestProto, CreateResponseProto, DatanodeIdProto,
-    DatanodeInfoProto, ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
+    hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, BlockProto,
+    CompleteRequestProto, CompleteResponseProto, CreateRequestProto, CreateResponseProto,
+    DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, ExtendedBlockProto, FsPermissionProto,
+    FsServerDefaultsProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
     GetFileInfoRequestProto, GetFileInfoResponseProto, GetServerDefaultsRequestProto,
-    GetServerDefaultsResponseProto, HdfsFileStatusProto, LocatedBlockProto, MkdirsRequestProto,
-    MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
-    RecoverLeaseResponseProto, RecoveringBlockProto,
+    GetServerDefaultsResponseProto, HdfsFileStatusProto, LocatedBlockProto, LocatedBlocksProto,
+    MkdirsRequestProto, MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
+    RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
+    RefreshNodesResponseProto, SetReplicationRequestProto, SetReplicationResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -32,6 +35,8 @@ pub fn is_namesystem_method(method: &str) -> bool {
         method,
         "getServerDefaults"
             | "getFileInfo"
+            | "getBlockLocations"
+            | "setReplication"
             | "mkdirs"
             | "create"
             | "addBlock"
@@ -74,6 +79,72 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "getBlockLocations" => {
+            let request = GetBlockLocationsRequestProto::decode(body).map_err(proto)?;
+            let blocks = process.block_locations(&request.src)?;
+            let file_length = blocks.iter().map(|(block, _)| block.num_bytes).sum();
+            let located = blocks
+                .iter()
+                .enumerate()
+                .map(|(index, (block, holders))| {
+                    let offset = blocks[..index].iter().map(|(item, _)| item.num_bytes).sum();
+                    LocatedBlockProto {
+                        b: ExtendedBlockProto {
+                            pool_id: process.block_pool().to_string(),
+                            block_id: block.id,
+                            generation_stamp: block.gen_stamp,
+                            num_bytes: Some(block.num_bytes),
+                        },
+                        offset,
+                        locs: holders
+                            .iter()
+                            .map(|uuid| datanode(uuid, process.node(uuid)))
+                            .collect(),
+                        corrupt: false,
+                        block_token: empty_token(),
+                        is_cached: Vec::new(),
+                        storage_types: Vec::new(),
+                        storage_i_ds: Vec::new(),
+                        block_indices: None,
+                        block_tokens: Vec::new(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let mut out = Vec::new();
+            GetBlockLocationsResponseProto {
+                locations: Some(LocatedBlocksProto {
+                    file_length,
+                    blocks: located,
+                    under_construction: false,
+                    last_block: None,
+                    is_last_block_complete: true,
+                    file_encryption_info: None,
+                    ec_policy: None,
+                }),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "setReplication" => {
+            let request = SetReplicationRequestProto::decode(body).map_err(proto)?;
+            let (changed, edits) = process.set_replication(&request.src, request.replication)?;
+            let mut out = Vec::new();
+            SetReplicationResponseProto { result: changed }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "refreshNodes" => {
+            let _ = RefreshNodesRequestProto::decode(body);
+            let exclude = process.exclude_hosts()?;
+            process.refresh_nodes(&exclude)?;
+            let mut out = Vec::new();
+            RefreshNodesResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "getFileInfo" => {
@@ -230,7 +301,8 @@ pub fn dispatch(
                 .collect();
             process.note_storages(&uuid, &storages);
             let recoveries = process.take_block_recoveries(&uuid);
-            let cmds = if recoveries.is_empty() {
+            let work = process.take_datanode_commands(&uuid);
+            let mut cmds = if recoveries.is_empty() {
                 Vec::new()
             } else {
                 vec![DatanodeCommandProto {
@@ -276,6 +348,7 @@ pub fn dispatch(
                     blk_ec_reconstruction_cmd: None,
                 }]
             };
+            cmds.extend(block_commands(process, &work));
             let state = match process.role() {
                 ProcessRole::Active => 0,
                 ProcessRole::Standby => 1,
@@ -395,7 +468,11 @@ pub fn dispatch(
                 di: process
                     .datanode_report()
                     .into_iter()
-                    .map(|(uuid, ip, host, xfer)| datanode_with(&uuid, &ip, &host, xfer))
+                    .map(|(uuid, ip, host, xfer)| {
+                        let mut info = datanode_with(&uuid, &ip, &host, xfer);
+                        info.admin_state = Some(process.admin_state(&uuid));
+                        info
+                    })
                     .collect(),
             }
             .encode(&mut out)
@@ -412,6 +489,83 @@ pub fn dispatch(
             Ok((Vec::new(), Vec::new()))
         }
         other => Err(HdfsError::Protocol(format!("no such method {other}"))),
+    }
+}
+
+fn block_commands(
+    process: &NameNodeProcess,
+    work: &[crate::blockmap::DatanodeCommand],
+) -> Vec<DatanodeCommandProto> {
+    let mut transfers = Vec::new();
+    let mut transfer_targets = Vec::new();
+    let mut invalidates = Vec::new();
+    for command in work {
+        match command {
+            crate::blockmap::DatanodeCommand::Transfer { block, target } => {
+                let (bytes, stamp) = process.block_meta(*block);
+                transfers.push(BlockProto {
+                    block_id: *block,
+                    gen_stamp: stamp,
+                    num_bytes: Some(bytes),
+                });
+                transfer_targets.push(DatanodeInfosProto {
+                    datanodes: vec![datanode(target, process.node(target))],
+                });
+            }
+            crate::blockmap::DatanodeCommand::Invalidate { block } => {
+                let (bytes, stamp) = process.block_meta(*block);
+                invalidates.push(BlockProto {
+                    block_id: *block,
+                    gen_stamp: stamp,
+                    num_bytes: Some(bytes),
+                });
+            }
+            crate::blockmap::DatanodeCommand::Register => {}
+        }
+    }
+    let mut cmds = Vec::new();
+    if !transfers.is_empty() {
+        cmds.push(block_command(
+            process.block_pool(),
+            block_command_proto::Action::Transfer,
+            transfers,
+            transfer_targets,
+        ));
+    }
+    if !invalidates.is_empty() {
+        cmds.push(block_command(
+            process.block_pool(),
+            block_command_proto::Action::Invalidate,
+            invalidates,
+            Vec::new(),
+        ));
+    }
+    cmds
+}
+
+fn block_command(
+    pool: &str,
+    action: block_command_proto::Action,
+    blocks: Vec<BlockProto>,
+    targets: Vec<DatanodeInfosProto>,
+) -> DatanodeCommandProto {
+    DatanodeCommandProto {
+        cmd_type: datanode_command_proto::Type::BlockCommand as i32,
+        balancer_cmd: None,
+        blk_cmd: Some(BlockCommandProto {
+            action: action as i32,
+            block_pool_id: pool.to_string(),
+            blocks,
+            targets,
+            target_storage_uuids: Vec::new(),
+            target_storage_types: Vec::new(),
+        }),
+        recovery_cmd: None,
+        finalize_cmd: None,
+        key_update_cmd: None,
+        register_cmd: None,
+        blk_id_cmd: None,
+        blk_ec_reconstruction_cmd: None,
     }
 }
 

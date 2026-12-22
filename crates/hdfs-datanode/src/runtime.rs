@@ -62,6 +62,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     let metrics = DnMetrics::new();
     let replicas = ReplicaSet::new(storage.clone());
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
+    let report_every = block_report_interval(&loaded.extra);
     let reserved = reserved_bytes(&loaded.extra);
     let block_size = settings.dfs_blocksize;
     let data_listener = TcpListener::bind(&settings.dfs_datanode_address).map_err(|err| {
@@ -88,7 +89,17 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         let replicas = replicas.clone();
         thread::Builder::new()
             .name(format!("bp-{}", endpoint.namenode_id))
-            .spawn(move || actor_loop(endpoint, reg, interval, reserved, replicas, metrics))
+            .spawn(move || {
+                actor_loop(
+                    endpoint,
+                    reg,
+                    interval,
+                    report_every,
+                    reserved,
+                    replicas,
+                    metrics,
+                )
+            })
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     }
     let data_addr = settings.dfs_datanode_address.clone();
@@ -116,6 +127,7 @@ fn actor_loop(
     endpoint: crate::endpoints::NamenodeEndpoint,
     registration: Registration,
     interval: Duration,
+    report_every: Duration,
     reserved: u64,
     replicas: ReplicaSet,
     metrics: DnMetrics,
@@ -132,6 +144,7 @@ fn actor_loop(
                 if let Some(identity) = replicas.storage().java_identity() {
                     actor.expect_java_volume(&identity);
                 }
+                let mut last_report = std::time::Instant::now();
                 match actor.startup_reporting(Some(&replicas)) {
                     Ok(beat) => {
                         for effect in &beat.effects {
@@ -155,6 +168,20 @@ fn actor_loop(
                             replicas.requeue(&addr, events);
                             warn!(namenode = %addr, %err, "incremental block report failed");
                             break;
+                        }
+                    }
+                    if last_report.elapsed() >= report_every {
+                        match actor.send_full_report(&replicas) {
+                            Ok(beat) => {
+                                last_report = std::time::Instant::now();
+                                if beat.role == HaRole::Active {
+                                    apply_invalidate(&replicas, &beat.effects);
+                                }
+                            }
+                            Err(err) => {
+                                warn!(namenode = %addr, %err, "full block report failed");
+                                break;
+                            }
                         }
                     }
                     refresh_dataset(&replicas, reserved, &metrics);
@@ -182,6 +209,7 @@ fn actor_loop(
                             }
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
+                                apply_transfer(&replicas, &beat.effects);
                                 apply_recovery(&mut actor, &replicas, &beat.effects);
                             }
                         }
@@ -426,6 +454,62 @@ fn apply_recovery<C: NamenodeRpc>(
     }
 }
 
+fn apply_transfer(replicas: &ReplicaSet, effects: &[CommandEffect]) {
+    for effect in effects {
+        let CommandEffect::Transfer { jobs } = effect else {
+            continue;
+        };
+        for job in jobs {
+            if let Err(err) = transfer_one(replicas, job) {
+                warn!(block_id = job.block_id, %err, "block transfer failed");
+            }
+        }
+    }
+}
+
+fn transfer_one(
+    replicas: &ReplicaSet,
+    job: &crate::commands::TransferJob,
+) -> Result<(), HdfsError> {
+    let storage = replicas.storage();
+    let data_path = storage.block_file(job.block_id)?;
+    let side_path = storage.sidecar_file(job.block_id)?;
+    let bytes = fs::read(&data_path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let side = fs::read_to_string(&side_path).unwrap_or_default();
+    let generation = side
+        .lines()
+        .find_map(|line| line.strip_prefix("gen="))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(job.generation);
+    let pool = side
+        .lines()
+        .find_map(|line| line.strip_prefix("pool="))
+        .filter(|value| !value.is_empty())
+        .unwrap_or(job.pool_id.as_str());
+    let bpc = side
+        .lines()
+        .find_map(|line| line.strip_prefix("bpc="))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(512);
+    for target in &job.targets {
+        crate::data_xceiver::client_write_block(
+            "DN_TRANSFER",
+            pool,
+            job.block_id,
+            generation,
+            bpc,
+            std::slice::from_ref(target),
+            &bytes,
+        )?;
+        info!(
+            block_id = job.block_id,
+            target = %target.uuid,
+            "DNA_TRANSFER copied"
+        );
+    }
+    Ok(())
+}
+
 fn apply_invalidate(replicas: &ReplicaSet, effects: &[CommandEffect]) {
     for effect in effects {
         if let CommandEffect::Invalidate { block_ids } = effect {
@@ -466,6 +550,15 @@ fn disk_bytes(path: &std::path::Path) -> Option<(u64, u64)> {
     let size = nums.next()?.parse().ok()?;
     let avail = nums.next()?.parse().ok()?;
     Some((size, avail))
+}
+
+/// `dfs.blockreport.intervalMsec`. Hadoop 3.5.0 defaults to 6 hours.
+fn block_report_interval(extra: &std::collections::BTreeMap<String, String>) -> Duration {
+    let ms = extra
+        .get("dfs.blockreport.intervalMsec")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(21_600_000);
+    Duration::from_millis(ms.max(1))
 }
 
 fn reserved_bytes(extra: &std::collections::BTreeMap<String, String>) -> u64 {

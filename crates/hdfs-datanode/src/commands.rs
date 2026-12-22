@@ -89,10 +89,51 @@ impl CommandHandler {
             block_command_proto::Action::Shutdown => CommandEffect::Shutdown,
             block_command_proto::Action::Transfer => {
                 let name = action.as_str_name();
-                if block_count == 0 {
+                if block_count == 0 && block.targets.is_empty() {
                     CommandEffect::NoopEmptyDisk { action: name }
                 } else {
-                    CommandEffect::Deferred { action: name }
+                    let jobs = block
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| {
+                            if item.block_id == 0 {
+                                return None;
+                            }
+                            let targets = block
+                                .targets
+                                .get(index)
+                                .map(|group| {
+                                    group
+                                        .datanodes
+                                        .iter()
+                                        .map(|info| crate::data_xceiver::TransferNode {
+                                            ip: info.id.ip_addr.clone(),
+                                            host: info.id.host_name.clone(),
+                                            uuid: info.id.datanode_uuid.clone(),
+                                            xfer_port: info.id.xfer_port,
+                                            info_port: info.id.info_port,
+                                            ipc_port: info.id.ipc_port,
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default();
+                            if targets.is_empty() {
+                                return None;
+                            }
+                            Some(TransferJob {
+                                block_id: item.block_id,
+                                generation: item.gen_stamp,
+                                pool_id: block.block_pool_id.clone(),
+                                targets,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if jobs.is_empty() {
+                        CommandEffect::Deferred { action: name }
+                    } else {
+                        CommandEffect::Transfer { jobs }
+                    }
                 }
             }
             block_command_proto::Action::Invalidate => {
@@ -118,11 +159,21 @@ impl CommandHandler {
 pub enum CommandEffect {
     NoopEmptyDisk { action: &'static str },
     Deferred { action: &'static str },
+    Transfer { jobs: Vec<TransferJob> },
     Invalidate { block_ids: Vec<u64> },
     Reregister,
     Shutdown,
     Recover { blocks: Vec<RecoveryRequest> },
     Noted { action: &'static str },
+}
+
+/// One block the NameNode asked this DataNode to copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferJob {
+    pub block_id: u64,
+    pub generation: u64,
+    pub pool_id: String,
+    pub targets: Vec<crate::data_xceiver::TransferNode>,
 }
 
 /// One block from a NameNode `BlockRecoveryCommand`.

@@ -181,6 +181,35 @@ impl ClientNamesystem {
     /// Replace the namespace loaded from an fsimage and the edits after it.
     pub fn install_namespace(&mut self, namespace: crate::namespace::Namespace) {
         self.namespace = namespace;
+        self.seed_blocks_from_namespace();
+    }
+
+    /// Fill the block map from the namespace. A DataNode report does not
+    /// create blocks (`BlockManager.processFirstBlockReport`).
+    pub fn seed_blocks_from_namespace(&mut self) {
+        let mut keep = BTreeSet::new();
+        for node in self.namespace.nodes.values() {
+            if node.kind != Kind::File {
+                continue;
+            }
+            let open = node
+                .client_name
+                .as_ref()
+                .is_some_and(|client| !client.is_empty());
+            let last = node.blocks.len().saturating_sub(1);
+            for (index, block) in node.blocks.iter().enumerate() {
+                let complete = !(open && index == last);
+                self.blocks.remember_block(
+                    block.id,
+                    node.replication,
+                    block.num_bytes,
+                    block.gen_stamp,
+                    complete,
+                );
+                keep.insert(block.id);
+            }
+        }
+        self.blocks.retain_blocks(&keep);
     }
 
     /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
@@ -221,9 +250,6 @@ impl ClientNamesystem {
         storage: &str,
         blocks: &[(u64, u64, u64)],
     ) -> Result<(), HdfsError> {
-        for &(id, bytes, stamp) in blocks {
-            self.blocks.expect_meta(id, 1, bytes, stamp);
-        }
         self.blocks.block_report(uuid, storage, blocks)
     }
 
@@ -408,7 +434,7 @@ impl ClientNamesystem {
         let targets = self.choose_targets(replication)?;
         let block = self.namespace.alloc_block();
         self.namespace.add_block(path, None, block.clone())?;
-        self.blocks.expect_meta(block.id, replication, 0, 0);
+        self.blocks.expect_under_construction(block.id, replication);
         self.pipeline.insert(block.id, targets.clone());
         Ok((block, targets))
     }
@@ -443,6 +469,7 @@ impl ClientNamesystem {
             return Ok(false);
         }
         self.close_uc(path)?;
+        self.seed_blocks_from_namespace();
         Ok(true)
     }
 
@@ -515,7 +542,9 @@ impl ClientNamesystem {
     pub fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
         self.leases.release(path);
-        self.namespace.delete(path, self.now)
+        self.namespace.delete(path, self.now)?;
+        self.seed_blocks_from_namespace();
+        Ok(())
     }
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
@@ -711,7 +740,9 @@ impl ClientNamesystem {
         journals: &[std::path::PathBuf],
         tip: u64,
     ) -> Result<u64, HdfsError> {
-        crate::standby::catch_up_local(&mut self.namespace, journals, tip)
+        let txid = crate::standby::catch_up_local(&mut self.namespace, journals, tip)?;
+        self.seed_blocks_from_namespace();
+        Ok(txid)
     }
 
     pub fn stand_down(&mut self) {
@@ -750,6 +781,7 @@ impl ClientNamesystem {
             crate::edits::apply(&mut self.namespace, frame.code, &frame.body)?;
             self.namespace.txid = frame.txid;
         }
+        self.seed_blocks_from_namespace();
         Ok(self.namespace.txid)
     }
 
@@ -1016,10 +1048,122 @@ impl ClientNamesystem {
     fn close_uc(&mut self, path: &str) -> Result<(), HdfsError> {
         self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
+        let blocks = self.namespace.node(id)?.blocks.clone();
+        for block in blocks {
+            self.blocks
+                .mark_complete(block.id, block.num_bytes, block.gen_stamp);
+        }
         let node = self.namespace.node_mut_of(id)?;
         node.client_name = None;
         node.client_machine = None;
+        self.seed_blocks_from_namespace();
         Ok(())
+    }
+
+    /// `FSNamesystem.setReplication`. Updates the file and each block, then
+    /// lets the redundancy monitor reconstruct or invalidate.
+    pub fn set_replication(&mut self, path: &str, replication: u32) -> Result<bool, HdfsError> {
+        self.write_allowed(path)?;
+        if replication == 0 {
+            return Err(HdfsError::Protocol(format!(
+                "{path} replication must be positive"
+            )));
+        }
+        let Some(info) = self.get_file_info(path)? else {
+            return Ok(false);
+        };
+        if info.kind != "file" {
+            return Ok(false);
+        }
+        self.namespace.set_replication(path, replication)?;
+        let id = self.namespace.file_id_of(path)?;
+        let blocks = self.namespace.node(id)?.blocks.clone();
+        for block in &blocks {
+            self.blocks.set_block_replication(block.id, replication);
+        }
+        self.seed_blocks_from_namespace();
+        if !self.in_safemode() {
+            self.blocks.schedule();
+        }
+        Ok(true)
+    }
+
+    #[must_use]
+    pub fn block_replication(&self, block: u64) -> Option<u32> {
+        self.blocks.block_replication(block)
+    }
+
+    #[must_use]
+    pub fn block_complete(&self, block: u64) -> Option<bool> {
+        self.blocks.block_complete(block)
+    }
+
+    /// `DatanodeManager.refreshNodes`. `exclude` is the re-read exclude list.
+    /// A listed node starts decommission. A node that is no longer listed
+    /// returns to NORMAL.
+    pub fn refresh_nodes_for(&mut self, uuids: &[String], exclude: &[String]) {
+        for uuid in uuids {
+            let listed = exclude
+                .iter()
+                .any(|item| item == uuid || item.split(':').next() == Some(uuid.as_str()));
+            if listed {
+                self.blocks.start_decommission(uuid);
+            } else {
+                self.blocks.stop_decommission(uuid);
+            }
+        }
+        if !self.in_safemode() {
+            self.blocks.schedule();
+        }
+        self.blocks.finish_decommission();
+    }
+
+    /// Redundancy monitor tick. Runs only while the caller has already
+    /// decided the NameNode is active and out of safe mode.
+    pub fn redundancy_tick(&mut self) {
+        self.blocks.set_now_ms(self.now);
+        if self.in_safemode() {
+            return;
+        }
+        self.blocks.expire_dead();
+        self.blocks.schedule();
+        self.blocks.finish_decommission();
+    }
+
+    pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
+        self.blocks.set_heartbeat(recheck_ms, heartbeat_sec);
+    }
+
+    pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
+        self.blocks.set_pending_timeout_ms(pending_ms);
+    }
+
+    pub fn admin_state(&self, uuid: &str) -> crate::blockmap::AdminState {
+        self.blocks.admin_state(uuid)
+    }
+
+    pub fn block_locations(
+        &self,
+        path: &str,
+    ) -> Result<Vec<(crate::namespace::BlockMeta, Vec<String>)>, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        Ok(node
+            .blocks
+            .iter()
+            .map(|block| (block.clone(), self.blocks.holders(block.id)))
+            .collect())
+    }
+
+    /// Transfer and invalidate commands for one heartbeat. Empty on standby
+    /// and in safe mode.
+    pub fn take_datanode_commands(&mut self, uuid: &str) -> Vec<crate::blockmap::DatanodeCommand> {
+        self.blocks.set_now_ms(self.now);
+        self.blocks.send_heartbeat(uuid).unwrap_or_default()
+    }
+
+    pub fn block_meta(&self, block: u64) -> (u64, u64) {
+        self.blocks.block_meta(block)
     }
 
     pub fn block_received(
@@ -1095,7 +1239,7 @@ impl ClientNamesystem {
     }
 
     fn choose_targets(&self, replication: u32) -> Result<Vec<String>, HdfsError> {
-        let live = self.blocks.live_nodes();
+        let live = self.blocks.in_service_nodes();
         if live.is_empty() {
             return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
         }
