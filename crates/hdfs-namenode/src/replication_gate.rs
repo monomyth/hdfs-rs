@@ -331,7 +331,7 @@ fn replication_and_decommission_end_to_end() {
                         state: None,
                         storage_type: None,
                     },
-                    blocks: reported,
+                    blocks: reported.clone(),
                     number_of_blocks: None,
                     blocks_buffers: Vec::new(),
                 },
@@ -341,6 +341,58 @@ fn replication_and_decommission_end_to_end() {
         .encode_to_vec(),
     );
     assert!(report.0.is_none(), "blockReport: {}", report.1);
+    let again = call_dn(
+        &mut rpc,
+        61,
+        "blockReport",
+        &hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReportRequestProto {
+            registration: hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+                datanode_id: hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto {
+                    ip_addr: "127.0.0.1".into(),
+                    host_name: stray.0.clone(),
+                    datanode_uuid: stray.0.clone(),
+                    xfer_port: stray.2.xfer_port,
+                    info_port: stray.2.info_port,
+                    info_secure_port: Some(0),
+                    ipc_port: stray.2.ipc_port,
+                },
+                storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: (-57i32) as u32,
+                    namespce_id: 0,
+                    cluster_id: String::new(),
+                    c_time: 0,
+                },
+                keys: hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+                    is_block_token_enabled: false,
+                    key_update_interval: 0,
+                    token_life_time: 0,
+                    current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                        key_id: 0,
+                        expiry_date: 0,
+                        key_bytes: None,
+                    },
+                    all_keys: Vec::new(),
+                },
+                software_version: "3.5.0".into(),
+            },
+            block_pool_id: pool.clone(),
+            reports: vec![
+                hdfs_proto::vendor::hadoop::hdfs::datanode::StorageBlockReportProto {
+                    storage: hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageProto {
+                        storage_uuid: storage.clone(),
+                        state: None,
+                        storage_type: None,
+                    },
+                    blocks: reported.clone(),
+                    number_of_blocks: None,
+                    blocks_buffers: Vec::new(),
+                },
+            ],
+            context: None,
+        }
+        .encode_to_vec(),
+    );
+    assert!(again.0.is_none(), "second blockReport: {}", again.1);
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
     while Instant::now() < deadline {
