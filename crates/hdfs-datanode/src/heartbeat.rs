@@ -197,6 +197,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
         replicas.note_block_report_sent();
+        tracing::info!(blocks = reported.len(), "full block report sent");
         let mut effects = Vec::new();
         if let Some(cmd) = response.cmd {
             effects.push(CommandHandler::new().dispatch(&cmd, reported.len() as u64));

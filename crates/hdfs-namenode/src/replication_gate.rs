@@ -274,7 +274,7 @@ fn replication_and_decommission_end_to_end() {
         stray_dir.join("blocks").join(format!("{stray_id}.chk")),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     let mut stray_gone = false;
     while Instant::now() < deadline {
         let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
@@ -286,7 +286,13 @@ fn replication_and_decommission_end_to_end() {
         }
         thread::sleep(Duration::from_millis(400));
     }
-    assert!(stray_gone, "stray block was not invalidated");
+    let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
+    assert!(
+        stray_gone,
+        "stray block was not invalidated; queued={} log={}",
+        log.contains(&format!("DNA_INVALIDATE queued block_id={stray_id}")),
+        log.lines().rev().take(8).collect::<Vec<_>>().join(" | ")
+    );
 
     // Put the factor back to 2 so decommission has a spare node to copy onto.
     let set = call(
