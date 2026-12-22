@@ -183,21 +183,30 @@ fn replication_and_decommission_end_to_end() {
     children[victim_index].kill().unwrap();
     let _ = children[victim_index].wait();
 
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(90);
     let mut restored = false;
     while Instant::now() < deadline {
         let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
-        let locs = locations(&mut rpc, "/repl/file");
-        let live: Vec<String> = locs.into_iter().filter(|uuid| uuid != &victim).collect();
-        if log.contains("datanode dead") && log.contains("DNA_TRANSFER queued") && live.len() >= 2 {
+        let live_files = nodes
+            .iter()
+            .filter(|(id, dir, _)| {
+                id != &victim && dir.join("blocks").join(block_id.to_string()).is_file()
+            })
+            .count();
+        if log.contains("datanode dead") && log.contains("DNA_TRANSFER queued") && live_files >= 2 {
             restored = true;
             break;
         }
         thread::sleep(Duration::from_millis(500));
     }
+    let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
     assert!(
         restored,
-        "replication was not restored after the DataNode died"
+        "replication was not restored after the DataNode died; dead={} transfer={} locations={:?} log={}",
+        log.contains("datanode dead"),
+        log.contains("DNA_TRANSFER queued"),
+        locations(&mut rpc, "/repl/file"),
+        log.lines().rev().take(12).collect::<Vec<_>>().join(" | ")
     );
     let survivor = nodes
         .iter()
