@@ -888,10 +888,20 @@ impl NameNodeProcess {
         }])
     }
 
-    pub fn delete(&mut self, path: &str) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
+    pub fn delete(
+        &mut self,
+        path: &str,
+        recursive: bool,
+    ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
         self.require_active("delete")?;
         if !self.ns.path_exists(path)? {
             return Ok((false, Vec::new()));
+        }
+        if !recursive && self.ns.directory_not_empty(path)? {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.fs.PathIsNotEmptyDirectoryException".into(),
+                message: format!("{path} is non empty"),
+            });
         }
         self.ns.delete(path)?;
         let mut body = Vec::new();
@@ -915,6 +925,10 @@ impl NameNodeProcess {
 
     pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {
         self.ns.path_exists(path)
+    }
+
+    pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
+        self.ns.file_block_size(path)
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
@@ -944,6 +958,7 @@ impl NameNodeProcess {
         replication: u32,
         mode: u16,
         create_parent: bool,
+        block_size: u64,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.touch_clock();
         self.require_active("create")?;
@@ -959,12 +974,20 @@ impl NameNodeProcess {
                 edits.extend(self.mkdirs(parent, 0o755)?);
             }
         }
-        self.ns
-            .create(path, client, "127.0.0.1", replication, mode)?;
+        self.ns.open_file(
+            path,
+            client,
+            "127.0.0.1",
+            replication,
+            mode,
+            false,
+            block_size,
+        )?;
         let id = self.ns.inode_id(path)?;
+        let block_size = self.ns.file_block_size(path)?;
         edits.push(PendingEdit {
             code: OP_ADD,
-            body: add_body(id, path, replication, mode, client),
+            body: add_body(id, path, replication, mode, client, block_size),
         });
         Ok(edits)
     }
@@ -1017,7 +1040,13 @@ impl NameNodeProcess {
             true,
             vec![PendingEdit {
                 code: OP_CLOSE,
-                body: close_body(path, info.replication, &blocks, info.mode),
+                body: close_body(
+                    path,
+                    info.replication,
+                    &blocks,
+                    info.mode,
+                    self.ns.file_block_size(path)?,
+                ),
             }],
         ))
     }
@@ -1077,14 +1106,21 @@ fn mkdir_body(id: u64, path: &str, mode: u16) -> Vec<u8> {
     body
 }
 
-fn add_body(id: u64, path: &str, replication: u32, mode: u16, client: &str) -> Vec<u8> {
+fn add_body(
+    id: u64,
+    path: &str,
+    replication: u32,
+    mode: u16,
+    client: &str,
+    block_size: u64,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
     put_utf8(&mut body, path);
     body.extend_from_slice(&(replication as u16).to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
-    body.extend_from_slice(&134_217_728u64.to_be_bytes());
+    body.extend_from_slice(&block_size.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
     put_perm(&mut body, mode);
     body.extend_from_slice(&0u32.to_be_bytes());
@@ -1128,9 +1164,10 @@ fn lease_edit(edit: crate::client::LeaseEdit) -> PendingEdit {
             replication,
             blocks,
             mode,
+            block_size,
         } => PendingEdit {
             code: OP_CLOSE,
-            body: close_body(&path, replication, &blocks, mode),
+            body: close_body(&path, replication, &blocks, mode, block_size),
         },
     }
 }
@@ -1153,14 +1190,20 @@ fn update_blocks_body(path: &str, blocks: &[BlockMeta]) -> Vec<u8> {
     body
 }
 
-fn close_body(path: &str, replication: u32, blocks: &[BlockMeta], mode: u16) -> Vec<u8> {
+fn close_body(
+    path: &str,
+    replication: u32,
+    blocks: &[BlockMeta],
+    mode: u16,
+    block_size: u64,
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&0u64.to_be_bytes());
     put_utf8(&mut body, path);
     body.extend_from_slice(&(replication as u16).to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
-    body.extend_from_slice(&134_217_728u64.to_be_bytes());
+    body.extend_from_slice(&block_size.to_be_bytes());
     body.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
     for block in blocks {
         body.extend_from_slice(&block.id.to_be_bytes());
@@ -1306,7 +1349,9 @@ pub fn process_walk() -> String {
         bump(&mut coverage, "mkdir");
 
         let file = format!("{path}/f");
-        let edits = nn.create(&file, "client", 1, 0o644, true).expect("create");
+        let edits = nn
+            .create(&file, "client", 1, 0o644, true, 134_217_728)
+            .expect("create");
         note_edits(&mut nn, edits.len());
         push(&mut lines, &mut step, seed, "create", "ok");
         bump(&mut coverage, "create");
@@ -1544,8 +1589,9 @@ mod tests {
         nn.register_addr("dn-a", "10.0.0.8", "dn-a.example", 9866);
         nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
         nn.mkdirs("/three", 0o755).unwrap();
-        nn.create("/three/f", "client", 1, 0o644, true).unwrap();
-        let missing = nn.create("/no/such/f", "client", 1, 0o644, false);
+        nn.create("/three/f", "client", 1, 0o644, true, 134_217_728)
+            .unwrap();
+        let missing = nn.create("/no/such/f", "client", 1, 0o644, false, 134_217_728);
         assert!(
             missing.is_err(),
             "createParent false must not invent parents"

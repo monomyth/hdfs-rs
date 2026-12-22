@@ -50,6 +50,12 @@ public final class WireParity {
             out.append("setReplication /parity/renamed replication=").append(replication).append('\n');
             write(fs, "/parity/keep", payload);
             out.append("create /parity/keep bytes=").append(payload.length).append('\n');
+            try {
+                fs.delete(new org.apache.hadoop.fs.Path("/parity"), false);
+                throw new IllegalStateException("non-recursive delete of /parity succeeded");
+            } catch (org.apache.hadoop.fs.PathIsNotEmptyDirectoryException expected) {
+                out.append("delete-nonempty /parity PathIsNotEmptyDirectoryException\n");
+            }
             if (!fs.delete(new org.apache.hadoop.fs.Path("/parity/renamed"), false)) {
                 throw new IllegalStateException("delete failed");
             }

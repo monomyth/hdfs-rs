@@ -214,7 +214,7 @@ pub fn dispatch(
         "delete" => {
             let request = hdfs_proto::vendor::hadoop::hdfs::DeleteRequestProto::decode(body)
                 .map_err(proto)?;
-            let (result, edits) = process.delete(&request.src)?;
+            let (result, edits) = process.delete(&request.src, request.recursive)?;
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::DeleteResponseProto { result }
                 .encode(&mut out)
@@ -250,6 +250,7 @@ pub fn dispatch(
                 request.replication,
                 mode,
                 request.create_parent,
+                request.block_size,
             )?;
             let info = process
                 .get_file_info(&request.src)?

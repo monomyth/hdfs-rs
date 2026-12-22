@@ -512,6 +512,14 @@ impl Namespace {
         Ok(())
     }
 
+    pub(crate) fn directory_not_empty(&self, path: &str) -> Result<bool, HdfsError> {
+        let Some(id) = self.find(path)? else {
+            return Ok(false);
+        };
+        let node = self.node(id)?;
+        Ok(node.kind == Kind::Directory && !node.child_ids.is_empty())
+    }
+
     pub(crate) fn delete(&mut self, path: &str, timestamp: u64) -> Result<(), HdfsError> {
         if path == "/" {
             return Err(HdfsError::Protocol("refusing to delete /".into()));

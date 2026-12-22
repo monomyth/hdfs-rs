@@ -54,6 +54,7 @@ pub(crate) enum LeaseEdit {
         replication: u32,
         blocks: Vec<BlockMeta>,
         mode: u16,
+        block_size: u64,
     },
 }
 
@@ -351,7 +352,15 @@ impl ClientNamesystem {
         replication: u32,
         mode: u16,
     ) -> Result<(), HdfsError> {
-        self.open_file(path, client, machine, replication, mode, false)
+        self.open_file(
+            path,
+            client,
+            machine,
+            replication,
+            mode,
+            false,
+            DEFAULT_BLOCK,
+        )
     }
 
     /// `startFile`. `overwrite` replaces a file the way `CreateFlag.OVERWRITE`
@@ -366,6 +375,7 @@ impl ClientNamesystem {
         replication: u32,
         mode: u16,
         overwrite: bool,
+        block_size: u64,
     ) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
         let replication = if replication == 0 {
@@ -409,7 +419,11 @@ impl ClientNamesystem {
             replication,
             mtime: self.now,
             atime: self.now,
-            block_size: DEFAULT_BLOCK,
+            block_size: if block_size == 0 {
+                DEFAULT_BLOCK
+            } else {
+                block_size
+            },
             blocks: Vec::new(),
             user: OWNER.to_string(),
             group: GROUP.to_string(),
@@ -549,13 +563,13 @@ impl ClientNamesystem {
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
         self.write_allowed(src)?;
-        if let Some(holder) = self.leases.holder(src).map(str::to_string) {
+        let holder = self.leases.holder(src).map(str::to_string);
+        self.namespace.rename(src, dst, self.now, overwrite)?;
+        if let Some(holder) = holder {
             self.leases.release(src);
-            self.namespace.rename(src, dst, self.now, overwrite)?;
             self.leases.grant(&holder, dst, self.now)?;
-            return Ok(());
         }
-        self.namespace.rename(src, dst, self.now, overwrite)
+        Ok(())
     }
 
     pub fn set_permission(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -571,6 +585,15 @@ impl ClientNamesystem {
     pub fn set_times(&mut self, path: &str, mtime: i64, atime: i64) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
         self.namespace.set_times(path, mtime, atime)
+    }
+
+    pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        Ok(self.namespace.node(id)?.block_size)
+    }
+
+    pub fn directory_not_empty(&self, path: &str) -> Result<bool, HdfsError> {
+        self.namespace.directory_not_empty(path)
     }
 
     pub(crate) fn namespace(&self) -> &crate::namespace::Namespace {
@@ -1050,6 +1073,7 @@ impl ClientNamesystem {
             replication: node.replication,
             blocks: node.blocks.clone(),
             mode: node.mode,
+            block_size: node.block_size,
         })
     }
 
@@ -1499,7 +1523,10 @@ impl RandomWalk {
     }
 
     fn open(&mut self, path: &str, client: &str, overwrite: bool, kind: &str, extra: &[&str]) {
-        let code = match self.ns.open_file(path, client, "chip", 1, 0o644, overwrite) {
+        let code = match self
+            .ns
+            .open_file(path, client, "chip", 1, 0o644, overwrite, 134_217_728)
+        {
             Ok(()) => "ok".to_string(),
             Err(err) => outcome(&err),
         };
@@ -1695,12 +1722,12 @@ mod tests {
         ns.create("/d/a", "c", "m", 1, 0o644).unwrap();
         ns.advance_ms(1_000);
         let held = ns
-            .open_file("/d/a", "o", "m", 1, 0o644, false)
+            .open_file("/d/a", "o", "m", 1, 0o644, false, 134_217_728)
             .expect_err("the soft limit has not passed");
         assert!(held.to_string().contains("held"), "{held}");
         ns.advance_ms(1);
         let exists = ns
-            .open_file("/d/a", "o", "m", 1, 0o644, false)
+            .open_file("/d/a", "o", "m", 1, 0o644, false, 134_217_728)
             .expect_err("the empty file is closed, then create fails");
         assert!(matches!(exists, HdfsError::AlreadyExists(_)), "{exists}");
     }
