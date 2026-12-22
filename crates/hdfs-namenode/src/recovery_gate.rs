@@ -8,7 +8,7 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hdfs_datanode::{client_write_block, TransferNode};
+use hdfs_datanode::{client_read_block, client_write_block, TransferNode};
 use hdfs_journalnode::{read_frames, Epoch, JournalFormat, Quorum};
 use hdfs_proto::vendor::hadoop::common::{
     RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
@@ -50,7 +50,15 @@ fn block_recovery_commits_and_replays() {
     assert_eq!(queued[0].block_id, block.id);
     assert!(queued[0].new_stamp > queued[0].old_stamp);
     let committed = ns
-        .commit_block_synchronization(block.id, queued[0].new_stamp, 11, true, false)
+        .commit_block_synchronization(
+            block.id,
+            queued[0].new_stamp,
+            11,
+            true,
+            false,
+            &targets,
+            &["s1".into()],
+        )
         .unwrap();
     assert!(committed
         .iter()
@@ -62,6 +70,92 @@ fn block_recovery_commits_and_replays() {
     assert!(!info.under_construction);
     assert_eq!(info.len, 11);
     let _ = (started, committed);
+}
+
+#[test]
+fn a_timed_out_recovery_rotates_to_the_other_live_primary() {
+    let mut ns = ClientNamesystem::with_leases(2, 60_000, 3_600_000);
+    ns.set_recovery_timeout_ms(1_000);
+    ns.register_datanode("dn-a", 1_000, 0, 1_000);
+    ns.register_datanode("dn-b", 1_000, 0, 1_000);
+    ns.advance_ms(10);
+    ns.datanode_heartbeat("dn-b");
+    ns.advance_ms(10);
+    ns.datanode_heartbeat("dn-a");
+    ns.mkdirs("/lease", 0o755).unwrap();
+    ns.create("/lease/open", "writer", "127.0.0.1", 2, 0o644)
+        .unwrap();
+    let (block, targets) = ns.add_block("/lease/open", "writer").unwrap();
+    assert_eq!(targets.len(), 2);
+    assert!(!ns.recover_lease("/lease/open", "other").unwrap().0);
+    let first = ns.take_block_recoveries("dn-a");
+    assert_eq!(first.len(), 1, "the newer heartbeat is the first primary");
+    assert!(ns.take_block_recoveries("dn-b").is_empty());
+    assert_eq!(first[0].locations.len(), 2);
+    assert!(first[0].locations.iter().any(|uuid| uuid == "dn-a"));
+    assert!(first[0].locations.iter().any(|uuid| uuid == "dn-b"));
+    ns.advance_ms(1_001);
+    assert!(!ns.recover_lease("/lease/open", "other").unwrap().0);
+    assert!(
+        ns.take_block_recoveries("dn-a").is_empty(),
+        "dn-a was already tried"
+    );
+    let second = ns.take_block_recoveries("dn-b");
+    assert_eq!(second.len(), 1);
+    assert_ne!(second[0].new_stamp, first[0].new_stamp);
+    assert_eq!(second[0].locations.len(), 2);
+    let committed = ns
+        .commit_block_synchronization(
+            block.id,
+            second[0].new_stamp,
+            8,
+            true,
+            false,
+            &targets,
+            &["sa".into(), "sb".into()],
+        )
+        .unwrap();
+    assert!(committed
+        .iter()
+        .any(|edit| matches!(edit, crate::client::LeaseEdit::UpdateBlocks { .. })));
+    let info = ns.get_file_info("/lease/open").unwrap().unwrap();
+    assert!(!info.under_construction);
+    assert_eq!(info.len, 8);
+}
+
+#[test]
+fn deleting_the_named_block_still_logs_update_blocks() {
+    let mut ns = ClientNamesystem::with_leases(1, 60_000, 3_600_000);
+    ns.register_datanode("dn-a", 1_000, 0, 1_000);
+    ns.advance_ms(1);
+    ns.datanode_heartbeat("dn-a");
+    ns.mkdirs("/lease", 0o755).unwrap();
+    ns.create("/lease/drop", "writer", "127.0.0.1", 1, 0o644)
+        .unwrap();
+    let (block, _) = ns.add_block("/lease/drop", "writer").unwrap();
+    let _ = ns.recover_lease("/lease/drop", "other").unwrap();
+    let queued = ns.take_block_recoveries("dn-a");
+    let edits = ns
+        .commit_block_synchronization(
+            block.id,
+            queued[0].new_stamp,
+            0,
+            false,
+            true,
+            &["dn-a".into()],
+            &["stor".into()],
+        )
+        .unwrap();
+    assert!(edits.iter().any(|edit| matches!(
+        edit,
+        crate::client::LeaseEdit::UpdateBlocks { blocks, .. } if blocks.is_empty()
+    )));
+    assert!(edits
+        .iter()
+        .all(|edit| !matches!(edit, crate::client::LeaseEdit::Close { .. })));
+    let info = ns.get_file_info("/lease/drop").unwrap().unwrap();
+    assert!(info.under_construction);
+    assert!(info.blocks.is_empty());
 }
 
 #[test]
@@ -117,6 +211,7 @@ fn lease_and_block_recovery_end_to_end() {
             journal.to_str().unwrap(),
         ])
         .env("HADOOP_USER_NAME", "hdfs")
+        .env("RUST_LOG", "info")
         .stdout(fs::File::create(root.join("nn.log")).unwrap())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -183,20 +278,14 @@ fn lease_and_block_recovery_end_to_end() {
     let pool = version_pool(&mut rpc);
     let (block_id, stamp) = open_file(&mut rpc, "/lease/client", "writer");
     let payload = b"lease-bytes-ok";
+    let node = transfer(dn_xfer, dn_ipc, dn_http);
     client_write_block(
         "writer",
         &pool,
         block_id,
         stamp,
         512,
-        &[TransferNode {
-            ip: "127.0.0.1".into(),
-            host: "127.0.0.1".into(),
-            uuid: DN_UUID.into(),
-            xfer_port: u32::from(dn_xfer),
-            info_port: u32::from(dn_http),
-            ipc_port: u32::from(dn_ipc),
-        }],
+        std::slice::from_ref(&node),
         payload,
     )
     .unwrap();
@@ -217,26 +306,42 @@ fn lease_and_block_recovery_end_to_end() {
         "located block is not closed by recoverLease"
     );
     wait_closed(&mut rpc, "/lease/client", payload.len() as u64);
+    let client_bytes = client_read_block(
+        "reader",
+        &pool,
+        block_id,
+        replica_generation(&dn_dir, block_id),
+        std::slice::from_ref(&node),
+        0,
+        payload.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(client_bytes, payload);
 
     let (hard_id, hard_stamp) = open_file(&mut rpc, "/lease/hard", "writer");
+    let hard_payload = b"hard-limit";
     client_write_block(
         "writer",
         &pool,
         hard_id,
         hard_stamp,
         512,
-        &[TransferNode {
-            ip: "127.0.0.1".into(),
-            host: "127.0.0.1".into(),
-            uuid: DN_UUID.into(),
-            xfer_port: u32::from(dn_xfer),
-            info_port: u32::from(dn_http),
-            ipc_port: u32::from(dn_ipc),
-        }],
-        b"hard-limit",
+        std::slice::from_ref(&node),
+        hard_payload,
     )
     .unwrap();
-    wait_closed(&mut rpc, "/lease/hard", b"hard-limit".len() as u64);
+    wait_closed(&mut rpc, "/lease/hard", hard_payload.len() as u64);
+    let hard_bytes = client_read_block(
+        "reader",
+        &pool,
+        hard_id,
+        replica_generation(&dn_dir, hard_id),
+        &[node],
+        0,
+        hard_payload.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(hard_bytes, hard_payload);
 
     let codes = journal_opcodes(&journal);
     for code in [9_u8, 22, 25, 31, 33] {
@@ -260,11 +365,36 @@ fn lease_and_block_recovery_end_to_end() {
         !hard.under_construction,
         "standby left the hard-limit file open"
     );
-    assert_eq!(hard.len, b"hard-limit".len() as u64);
+    assert_eq!(hard.len, hard_payload.len() as u64);
+    let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
+    let dna = log.matches("DNA_RECOVERBLOCK queued").count();
+    let commits = log.matches("commitBlockSynchronization applied").count();
+    assert!(dna >= 1, "nn log counted no recovery commands:\n{log}");
+    assert!(commits >= 1, "nn log counted no commits:\n{log}");
     println!(
-        "lease recovery recoverLease=1 hard=1 dna=1 commit=1 replay=1 opcodes={}",
+        "lease recovery recoverLease=1 hard=1 dna={dna} commit={commits} replay=1 opcodes={}",
         codes.len()
     );
+}
+
+fn replica_generation(dn_dir: &Path, block_id: u64) -> u64 {
+    let text = fs::read_to_string(dn_dir.join("blocks").join(format!("{block_id}.chk"))).unwrap();
+    text.lines()
+        .find_map(|line| line.strip_prefix("gen="))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn transfer(xfer: u16, ipc: u16, http: u16) -> TransferNode {
+    TransferNode {
+        ip: "127.0.0.1".into(),
+        host: "127.0.0.1".into(),
+        uuid: DN_UUID.into(),
+        xfer_port: u32::from(xfer),
+        info_port: u32::from(http),
+        ipc_port: u32::from(ipc),
+    }
 }
 
 fn open_file(rpc: &mut TcpStream, path: &str, client: &str) -> (u64, u64) {

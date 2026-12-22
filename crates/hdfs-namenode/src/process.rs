@@ -547,7 +547,9 @@ impl NameNodeProcess {
     }
 
     pub fn heartbeat(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.touch_clock();
         self.ns.register_datanode(uuid, 0, 0, 0);
+        self.ns.datanode_heartbeat(uuid);
         self.ns.note_storage(uuid, capacity, used, remaining);
     }
 
@@ -621,6 +623,7 @@ impl NameNodeProcess {
         Ok((closed, edits.into_iter().map(lease_edit).collect()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_block_synchronization(
         &mut self,
         block_id: u64,
@@ -628,6 +631,8 @@ impl NameNodeProcess {
         new_length: u64,
         close_file: bool,
         delete_block: bool,
+        new_targets: &[String],
+        new_storages: &[String],
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("commitBlockSynchronization")?;
         let edits = self.ns.commit_block_synchronization(
@@ -636,11 +641,16 @@ impl NameNodeProcess {
             new_length,
             close_file,
             delete_block,
+            new_targets,
+            new_storages,
         )?;
         Ok(edits.into_iter().map(lease_edit).collect())
     }
 
     pub fn take_block_recoveries(&mut self, uuid: &str) -> Vec<crate::client::BlockRecovery> {
+        if self.role != ProcessRole::Active {
+            return Vec::new();
+        }
         self.ns.take_block_recoveries(uuid)
     }
 

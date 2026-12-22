@@ -173,12 +173,19 @@ pub fn dispatch(
         }
         "commitBlockSynchronization" => {
             let request = CommitBlockSynchronizationRequestProto::decode(body).map_err(proto)?;
+            let targets: Vec<String> = request
+                .new_taragets
+                .iter()
+                .map(|id| id.datanode_uuid.clone())
+                .collect();
             let edits = process.commit_block_synchronization(
                 request.block.block_id,
                 request.new_gen_stamp,
                 request.new_length,
                 request.close_file,
                 request.delete_block,
+                &targets,
+                &request.new_target_storages,
             )?;
             let mut out = Vec::new();
             CommitBlockSynchronizationResponseProto {}
@@ -243,7 +250,11 @@ pub fn dispatch(
                                         num_bytes: Some(recovery.bytes),
                                     },
                                     offset: 0,
-                                    locs: vec![datanode(&uuid, process.node(&uuid))],
+                                    locs: recovery
+                                        .locations
+                                        .iter()
+                                        .map(|location| datanode(location, process.node(location)))
+                                        .collect(),
                                     corrupt: false,
                                     block_token: empty_token(),
                                     is_cached: Vec::new(),

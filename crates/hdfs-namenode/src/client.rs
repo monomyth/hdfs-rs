@@ -7,7 +7,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hdfs_proto::HdfsError;
 
@@ -26,6 +26,14 @@ pub struct BlockRecovery {
     pub bytes: u64,
     pub old_stamp: u64,
     pub new_stamp: u64,
+    /// Live expected replicas. The primary is one of these.
+    pub locations: Vec<String>,
+}
+
+struct RecoveryAttempt {
+    id: u64,
+    timeout_at: u64,
+    tried: BTreeSet<String>,
 }
 
 /// Edits `internalReleaseLease` and `commitBlockSynchronization` sync.
@@ -96,8 +104,10 @@ pub struct ClientNamesystem {
     storage: BTreeMap<String, (u64, u64, u64)>,
     /// Highest generation stamp reserved while standby. Applied on promotion.
     impending_genstamp: u64,
-    /// Block id to the generation stamp `initializeBlockRecovery` reserved.
-    recovery_id: BTreeMap<u64, u64>,
+    /// `PendingRecoveryBlocks`. A new attempt waits until the previous timeout.
+    recovery: BTreeMap<u64, RecoveryAttempt>,
+    /// Heartbeat interval times 30, `BlockManager.getBlockRecoveryTimeout`.
+    recovery_timeout_ms: u64,
     /// `DatanodeDescriptor.recoverBlocks`, keyed by the primary datanode.
     recover_queue: BTreeMap<String, Vec<BlockRecovery>>,
 }
@@ -126,9 +136,20 @@ impl ClientNamesystem {
             remaining: 0,
             storage: BTreeMap::new(),
             impending_genstamp: 0,
-            recovery_id: BTreeMap::new(),
+            recovery: BTreeMap::new(),
+            recovery_timeout_ms: 3_000 * 30,
             recover_queue: BTreeMap::new(),
         }
+    }
+
+    /// `BlockManager.setBlockRecoveryTimeout`. Tests use a short interval.
+    pub fn set_recovery_timeout_ms(&mut self, timeout_ms: u64) {
+        self.recovery_timeout_ms = timeout_ms;
+    }
+
+    /// `sendHeartbeat` updates `lastUpdateMonotonic` used to pick a primary.
+    pub fn datanode_heartbeat(&mut self, uuid: &str) {
+        self.blocks.note_heartbeat_at(uuid, self.now);
     }
 
     #[must_use]
@@ -592,6 +613,7 @@ impl ClientNamesystem {
     }
 
     /// `FSNamesystem.commitBlockSynchronization` (`FSNamesystem.java` 4025).
+    #[allow(clippy::too_many_arguments)]
     pub fn commit_block_synchronization(
         &mut self,
         block_id: u64,
@@ -599,6 +621,8 @@ impl ClientNamesystem {
         new_length: u64,
         close_file: bool,
         delete_block: bool,
+        new_targets: &[String],
+        new_storages: &[String],
     ) -> Result<Vec<LeaseEdit>, HdfsError> {
         self.write_allowed(&format!("block {block_id}"))?;
         let Some(path) = self.path_of_block(block_id)? else {
@@ -612,32 +636,58 @@ impl ClientNamesystem {
         if !under {
             return Ok(Vec::new());
         }
-        let expected = self.recovery_id.get(&block_id).copied().unwrap_or(0);
+        let expected = self
+            .recovery
+            .get(&block_id)
+            .map(|attempt| attempt.id)
+            .unwrap_or(0);
         if expected != new_stamp {
             return Err(HdfsError::Protocol(format!(
                 "recovery id {new_stamp} does not match current recovery id {expected} for block {block_id}"
             )));
         }
         if delete_block {
-            self.remove_last_block(&path, block_id)?;
+            self.remove_block(&path, block_id)?;
+        } else if let Some(block) = self
+            .namespace
+            .node_mut_of(id)?
+            .blocks
+            .iter_mut()
+            .find(|block| block.id == block_id)
+        {
+            block.gen_stamp = new_stamp;
+            block.num_bytes = new_length;
         } else {
-            let node = self.namespace.node_mut_of(id)?;
-            let last = node.blocks.last_mut().ok_or_else(|| {
-                HdfsError::Protocol(format!("{path} has no block to synchronize"))
-            })?;
-            last.gen_stamp = new_stamp;
-            last.num_bytes = new_length;
+            return Err(HdfsError::Protocol(format!(
+                "{path} has no block {block_id} to synchronize"
+            )));
         }
-        self.recovery_id.remove(&block_id);
-        self.pipeline.remove(&block_id);
+        for (index, uuid) in new_targets.iter().enumerate() {
+            if let Some(storage) = new_storages.get(index) {
+                self.blocks
+                    .remember_storages(uuid, std::slice::from_ref(storage));
+            }
+        }
+        if !new_targets.is_empty() && !delete_block {
+            self.pipeline.insert(block_id, new_targets.to_vec());
+        }
+        self.recovery.remove(&block_id);
+        self.dequeue_block(block_id);
+        tracing::info!(
+            block_id,
+            new_length,
+            close_file,
+            delete_block,
+            "commitBlockSynchronization applied"
+        );
         let mut edits = Vec::new();
-        if !delete_block {
-            let blocks = self.namespace.node(id)?.blocks.clone();
-            edits.push(LeaseEdit::UpdateBlocks {
-                path: path.clone(),
-                blocks,
-            });
-        }
+        // `persistBlocks` logs OP_UPDATE_BLOCKS while the file is still open,
+        // including after `removeLastBlock` (`FSNamesystem.java` 4105-4111).
+        let blocks = self.namespace.node(id)?.blocks.clone();
+        edits.push(LeaseEdit::UpdateBlocks {
+            path: path.clone(),
+            blocks,
+        });
         if close_file {
             edits.push(self.close_edit(&path)?);
             self.close_uc(&path)?;
@@ -666,6 +716,7 @@ impl ClientNamesystem {
 
     pub fn stand_down(&mut self) {
         self.blocks.stand_down();
+        self.recover_queue.clear();
     }
 
     pub fn mark_storages_stale(&mut self) {
@@ -789,7 +840,7 @@ impl ClientNamesystem {
         let last = blocks.last().expect("last block").clone();
         let locations = self.pipeline.get(&last.id).cloned().unwrap_or_default();
         if locations.is_empty() && last.num_bytes == 0 {
-            self.remove_last_block(path, last.id)?;
+            self.remove_block(path, last.id)?;
             let edit = self.close_edit(path)?;
             self.close_uc(path)?;
             return Ok(LeaseRelease {
@@ -798,25 +849,34 @@ impl ClientNamesystem {
             });
         }
         let mut edits = Vec::new();
-        if self.recovery_id.get(&last.id).copied().unwrap_or(0) == 0 {
+        if self.recovery_attempt_allowed(last.id) {
             let new_stamp = self.namespace.next_stamp();
-            self.recovery_id.insert(last.id, new_stamp);
             edits.push(LeaseEdit::GenStamp(new_stamp));
-            let primary = locations
-                .iter()
-                .find(|uuid| self.blocks.node_alive(uuid) == Some(true))
-                .cloned()
-                .or_else(|| locations.first().cloned());
-            if let Some(primary) = primary {
+            let command_locations = self.recovery_locations(&locations);
+            let primary = self.rotate_primary(last.id, &locations);
+            if let Some(primary) = &primary {
+                self.dequeue_block(last.id);
                 self.recover_queue
-                    .entry(primary)
+                    .entry(primary.clone())
                     .or_default()
                     .push(BlockRecovery {
                         block_id: last.id,
                         bytes: last.num_bytes,
                         old_stamp: last.gen_stamp,
                         new_stamp,
+                        locations: command_locations.clone(),
                     });
+                tracing::info!(
+                    block_id = last.id,
+                    %primary,
+                    locations = command_locations.len(),
+                    "DNA_RECOVERBLOCK queued"
+                );
+            }
+            let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
+            if let Some(attempt) = self.recovery.get_mut(&last.id) {
+                attempt.id = new_stamp;
+                attempt.timeout_at = timeout_at;
             }
         }
         if let Some(holder) = recovery_holder {
@@ -838,6 +898,84 @@ impl ClientNamesystem {
         })
     }
 
+    fn recovery_attempt_allowed(&self, block_id: u64) -> bool {
+        match self.recovery.get(&block_id) {
+            None => true,
+            Some(attempt) => self.now > attempt.timeout_at,
+        }
+    }
+
+    /// `DatanodeManager.getBlockRecoveryCommand`: non-stale live replicas, or
+    /// every live replica when that set is one or empty.
+    fn recovery_locations(&self, expected: &[String]) -> Vec<String> {
+        let alive = |uuid: &String| self.blocks.node_alive(uuid) == Some(true);
+        let fresh: Vec<String> = expected
+            .iter()
+            .filter(|uuid| alive(uuid) && !self.blocks.node_stale(uuid))
+            .cloned()
+            .collect();
+        if fresh.len() > 1 {
+            fresh
+        } else {
+            expected
+                .iter()
+                .filter(|uuid| alive(uuid))
+                .cloned()
+                .collect()
+        }
+    }
+
+    /// `initializeBlockRecovery`: the most recently heartbeated live replica
+    /// that has not been primary yet. After every live replica has been
+    /// tried, the tried set is cleared and selection starts again.
+    fn rotate_primary(&mut self, block_id: u64, expected: &[String]) -> Option<String> {
+        let mut tried = self
+            .recovery
+            .get(&block_id)
+            .map(|attempt| attempt.tried.clone())
+            .unwrap_or_default();
+        let live: Vec<String> = expected
+            .iter()
+            .filter(|uuid| self.blocks.node_alive(uuid) == Some(true))
+            .cloned()
+            .collect();
+        let mut untried: Vec<String> = live
+            .iter()
+            .filter(|uuid| !tried.contains(*uuid))
+            .cloned()
+            .collect();
+        if untried.is_empty() {
+            tried.clear();
+            untried.clone_from(&live);
+        }
+        let primary = untried
+            .into_iter()
+            .max_by_key(|uuid| self.blocks.node_last(uuid));
+        if let Some(primary) = &primary {
+            tried.insert(primary.clone());
+        }
+        if let Some(attempt) = self.recovery.get_mut(&block_id) {
+            attempt.tried = tried;
+        } else {
+            self.recovery.insert(
+                block_id,
+                RecoveryAttempt {
+                    id: 0,
+                    timeout_at: 0,
+                    tried,
+                },
+            );
+        }
+        primary
+    }
+
+    fn dequeue_block(&mut self, block_id: u64) {
+        for queue in self.recover_queue.values_mut() {
+            queue.retain(|item| item.block_id != block_id);
+        }
+        self.recover_queue.retain(|_, queue| !queue.is_empty());
+    }
+
     fn path_of_block(&self, block_id: u64) -> Result<Option<String>, HdfsError> {
         for (path, _) in self.namespace.open_files() {
             let id = self.namespace.file_id_of(&path)?;
@@ -854,14 +992,13 @@ impl ClientNamesystem {
         Ok(None)
     }
 
-    fn remove_last_block(&mut self, path: &str, block_id: u64) -> Result<(), HdfsError> {
+    fn remove_block(&mut self, path: &str, block_id: u64) -> Result<(), HdfsError> {
         let id = self.namespace.file_id_of(path)?;
         let node = self.namespace.node_mut_of(id)?;
-        if node.blocks.last().is_some_and(|block| block.id == block_id) {
-            node.blocks.pop();
-        }
+        node.blocks.retain(|block| block.id != block_id);
         self.pipeline.remove(&block_id);
-        self.recovery_id.remove(&block_id);
+        self.recovery.remove(&block_id);
+        self.dequeue_block(block_id);
         Ok(())
     }
 
