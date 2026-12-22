@@ -12,6 +12,7 @@ use std::net::TcpListener;
 
 /// `NameNodeStatus` and `FSNamesystemState` as `JMXJsonServlet` prints them.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn jmx_document(
     state: &str,
     files: u64,
@@ -20,6 +21,7 @@ pub fn jmx_document(
     used: u64,
     remaining: u64,
     live: u64,
+    stale: u64,
 ) -> String {
     format!(
         concat!(
@@ -38,7 +40,8 @@ pub fn jmx_document(
             "    \"CapacityTotal\" : {capacity},\n",
             "    \"CapacityUsed\" : {used},\n",
             "    \"CapacityRemaining\" : {remaining},\n",
-            "    \"NumLiveDataNodes\" : {live}\n",
+            "    \"NumLiveDataNodes\" : {live},\n",
+            "    \"NumStaleStorages\" : {stale}\n",
             "  }} ]\n}}"
         ),
         state = state,
@@ -48,6 +51,7 @@ pub fn jmx_document(
         used = used,
         remaining = remaining,
         live = live,
+        stale = stale,
     )
 }
 
@@ -612,7 +616,7 @@ mod tests {
 
     #[test]
     fn jmx_beans_match_the_namenode_servlet() {
-        let body = jmx_document("standby", 1, 0, 0, 0, 0, 0);
+        let body = jmx_document("standby", 1, 0, 0, 0, 0, 0, 0);
         assert!(body.contains("Hadoop:service=NameNode,name=NameNodeStatus"));
         assert!(body.contains("\"State\" : \"standby\""));
         assert!(body.contains("Hadoop:service=NameNode,name=FSNamesystemState"));

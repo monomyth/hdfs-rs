@@ -113,6 +113,12 @@ struct Node {
     open_reports: BTreeSet<String>,
     transfers: VecDeque<DatanodeCommand>,
     invalidates: VecDeque<u64>,
+    /// Storage ids this DataNode has reported.
+    known: BTreeSet<String>,
+    /// `DatanodeStorageInfo.blockContentsStale` after failover.
+    contents_stale: BTreeSet<String>,
+    /// `heartbeatedSinceFailover`. A block report clears stale only after one.
+    heartbeated: BTreeSet<String>,
 }
 
 /// Block map, replica queues, and the DataNode protocol handlers.
@@ -254,8 +260,79 @@ impl BlockManager {
                 open_reports: BTreeSet::new(),
                 transfers: VecDeque::new(),
                 invalidates: VecDeque::new(),
+                known: BTreeSet::new(),
+                contents_stale: BTreeSet::new(),
+                heartbeated: BTreeSet::new(),
             },
         );
+    }
+
+    /// Remember storages from a heartbeat or registration.
+    pub fn remember_storages(&mut self, uuid: &str, storages: &[String]) {
+        self.register_datanode(uuid);
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        for storage in storages {
+            node.known.insert(storage.clone());
+        }
+    }
+
+    /// `DatanodeManager.markAllDatanodesStaleAndSetKeyUpdateIfNeed`.
+    /// Every known storage is stale until it heartbeats and reports again.
+    pub fn mark_all_storages_stale(&mut self) {
+        for node in self.nodes.values_mut() {
+            if node.known.is_empty() {
+                node.known.insert(String::new());
+            }
+            node.heartbeated.clear();
+            node.contents_stale.clone_from(&node.known);
+        }
+    }
+
+    /// `DatanodeStorageInfo.receivedHeartbeat`.
+    pub fn note_failover_heartbeat(&mut self, uuid: &str) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        node.heartbeated.clone_from(&node.known);
+    }
+
+    /// `DatanodeStorageInfo.receivedBlockReport`. Stale clears only after a
+    /// heartbeat since the failover.
+    pub fn note_failover_block_report(&mut self, uuid: &str, storage: &str) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        node.known.insert(storage.to_string());
+        if node.heartbeated.contains(storage) {
+            node.contents_stale.remove(storage);
+        }
+    }
+
+    #[must_use]
+    pub fn stale_storage_count(&self) -> usize {
+        self.nodes
+            .values()
+            .map(|node| node.contents_stale.len())
+            .sum()
+    }
+
+    /// `DatanodeManager.clearPendingQueues` and `BlockManager.clearQueues`.
+    pub fn clear_command_queues(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.transfers.clear();
+            node.invalidates.clear();
+        }
+        for block in self.blocks.values_mut() {
+            block.pending.clear();
+        }
+    }
+
+    /// `BlockManager.initializeReplQueues`.
+    pub fn initialize_repl_queues(&mut self) {
+        self.queues_ready = true;
+        self.schedule();
     }
 
     /// `sendHeartbeat`. An unknown or dead node is told to register.

@@ -61,6 +61,14 @@ HA_COVERAGE = {
 DURATION_CASES = 37
 MERGE_STEPS = 120
 PROC_STEPS = 340
+PROMO_STEPS = 20
+PROMO_COVERAGE = {
+    "write": 20,
+    "catchup": 20,
+    "stale": 20,
+    "lease": 20,
+    "recover": 20,
+}
 PROC_COVERAGE = {
     "addblock": 20,
     "complete": 20,
@@ -440,6 +448,7 @@ def main() -> int:
             "duration",
             "merge",
             "process",
+            "promotion",
             "classify",
         ),
     )
@@ -539,6 +548,21 @@ def main() -> int:
             print(f"proc coverage {name}={count}")
             if count < PROC_COVERAGE[name]:
                 return fail(f"proc coverage {name} {count} < {PROC_COVERAGE[name]}")
+        return 0
+    if gate == "promotion":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        steps = args.steps if args.steps is not None else 0
+        print(f"promo steps={steps}")
+        if steps < PROMO_STEPS:
+            return fail(f"promo steps {steps} < {PROMO_STEPS}")
+        for name in sorted(PROMO_COVERAGE):
+            count = coverage.get(name, 0)
+            print(f"promo coverage {name}={count}")
+            if count < PROMO_COVERAGE[name]:
+                return fail(f"promo coverage {name} {count} < {PROMO_COVERAGE[name]}")
         return 0
     if gate == "client":
         coverage: dict[str, int] = {}

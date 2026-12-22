@@ -149,6 +149,36 @@ pub(crate) fn majority(n: usize) -> usize {
     n / 2 + 1
 }
 
+/// `EditLogTailer.catchupDuringFailover`: finalized streams only
+/// (`doTailEdits(false)`), repeated until a pass adds nothing.
+pub(crate) fn catch_up(
+    uri: &str,
+    storage_info: &str,
+    applied: u64,
+) -> Result<Vec<Vec<u8>>, HdfsError> {
+    let parsed = parse_quorum(uri)?;
+    let mut io = TcpQuorum::new(&parsed);
+    let mut since = applied.saturating_add(1);
+    let mut segments = Vec::new();
+    for _ in 0..64 {
+        let tail = select_input_streams(&parsed, since, storage_info, false, &mut io)?;
+        if tail.segments.is_empty() || tail.limit < since {
+            break;
+        }
+        let mut end = applied;
+        for segment in tail.segments {
+            end = end.max(segment.end);
+            segments.push(segment.bytes);
+        }
+        let next = end.saturating_add(1);
+        if next <= since {
+            break;
+        }
+        since = next;
+    }
+    Ok(segments)
+}
+
 /// `EditLogTailer.doTailEdits` for one pass, starting at `since` (the first
 /// txid to read, which is `lastApplied + 1`).
 pub(crate) fn select_input_streams<R: JournalRead>(

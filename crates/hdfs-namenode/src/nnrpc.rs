@@ -181,6 +181,18 @@ pub fn dispatch(
                 remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
             }
             process.heartbeat(&uuid, capacity, used, remaining);
+            let storages: Vec<String> = request
+                .reports
+                .iter()
+                .map(|report| {
+                    #[allow(deprecated)]
+                    {
+                        report.storage_uuid.clone()
+                    }
+                })
+                .filter(|storage| !storage.is_empty())
+                .collect();
+            process.note_storages(&uuid, &storages);
             let state = match process.role() {
                 ProcessRole::Active => 0,
                 ProcessRole::Standby => 1,
@@ -258,6 +270,7 @@ pub fn dispatch(
                     decode_legacy(&report.blocks)?
                 };
                 process.full_report(&uuid, &storage, &blocks)?;
+                process.noted_block_report(&uuid, &storage);
             }
             let mut out = Vec::new();
             BlockReportResponseProto { cmd: None }

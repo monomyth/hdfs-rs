@@ -342,6 +342,35 @@ fn safe_txid(voters: &[&JournalTail], majority: usize) -> u64 {
     committed.get(majority - 1).copied().unwrap_or(0)
 }
 
+/// Apply committed edits after `namespace.txid`. A short quorum leaves the
+/// namespace where it is. This is `EditLogTailer.catchupDuringFailover` for
+/// local journal directories: finalized streams only, no in-progress tail.
+pub(crate) fn catch_up_local(
+    namespace: &mut crate::namespace::Namespace,
+    journals: &[PathBuf],
+) -> Result<u64, HdfsError> {
+    if journals.is_empty() {
+        return Ok(namespace.txid);
+    }
+    let majority = journals.len() / 2 + 1;
+    let mut tails = Vec::new();
+    for journal in journals {
+        if let Ok(tail) = inspect_journal(journal) {
+            tails.push(tail);
+        }
+    }
+    let voters: Vec<&JournalTail> = tails.iter().filter(|tail| !tail.out_of_sync).collect();
+    if voters.len() < majority {
+        return Ok(namespace.txid);
+    }
+    let safe = safe_txid(&voters, majority);
+    if safe > namespace.txid {
+        apply_edits(&voters, majority, namespace.txid, safe, namespace, false)?;
+        namespace.txid = safe;
+    }
+    Ok(namespace.txid)
+}
+
 fn apply_edits(
     voters: &[&JournalTail],
     majority: usize,

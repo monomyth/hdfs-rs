@@ -45,6 +45,7 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | duration | duration cases 37 |
 | merge | merge steps 120, merge coverage epoch 20, merge coverage health 20, merge coverage status 20, merge coverage to-active 20, merge coverage to-standby 20, merge coverage zkfc 20 |
 | process | proc steps 340, proc coverage addblock 20, proc coverage complete 20, proc coverage create 20, proc coverage heartbeat 20, proc coverage image 20, proc coverage jmx 20, proc coverage journal 20, proc coverage lease-monitor 20, proc coverage mkdir 20, proc coverage placement 20, proc coverage register 20, proc coverage report-applied 20, proc coverage report-full 20, proc coverage report-queued 20, proc coverage roll 20, proc coverage safemode 20, proc coverage standby-write 20, proc coverage to-active 20 |
+| promotion | promo steps 20, promo coverage write 20, promo coverage catchup 20, promo coverage stale 20, promo coverage lease 20, promo coverage recover 20 |
 
 ## Selftest
 

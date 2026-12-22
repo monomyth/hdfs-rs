@@ -652,11 +652,15 @@ fn dispatch<C: FailoverController + Clone>(
                 .map(|writer| writer.segment_txid())
                 .or_else(|| guard.remote.as_ref().map(|writer| writer.segment_txid()))
                 .unwrap_or(1);
-            guard.namesystem().become_active(start)?;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
+            let journals = guard.journals.clone();
+            let qjournal = guard.qjournal.clone();
+            let caught = guard
+                .namesystem()
+                .catch_up(&journals, qjournal.as_deref())?;
+            guard.last_applied = guard.last_applied.max(caught);
+            let safemode = guard.safemode;
+            guard.namesystem().start_active_services(start, safemode)?;
+            let now = guard.namesystem().now_ms();
             guard.leases.renew_all(now);
             let mut out = Vec::new();
             TransitionToActiveResponseProto {}
@@ -1062,6 +1066,7 @@ fn handle_http<C: FailoverController>(
         let guard = service.lock().unwrap_or_else(|err| err.into_inner());
         guard.namesystem().absorb_published();
         let (files, blocks, cap, used, rem, live) = guard.namesystem().stats();
+        let stale = u64::try_from(guard.namesystem().stale_storages()).unwrap_or(u64::MAX);
         let payload = crate::hajmx::jmx_document(
             guard.namesystem().jmx_state(),
             files,
@@ -1070,6 +1075,7 @@ fn handle_http<C: FailoverController>(
             used,
             rem,
             live,
+            stale,
         );
         drop(guard);
         let header = format!(

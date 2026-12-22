@@ -16,11 +16,11 @@ use std::time::Duration;
 use hdfs_datanode::RpcClient;
 use hdfs_journalnode::{choose_recovery, count_edits, JournalFormat, Quorum, RecoveryOffer};
 use hdfs_proto::vendor::hadoop::hdfs::qjournal::{
-    AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, GetEditLogManifestRequestProto,
-    GetEditLogManifestResponseProto, GetJournalStateRequestProto, GetJournalStateResponseProto,
-    JournalIdProto, JournalRequestProto, NewEpochRequestProto, NewEpochResponseProto,
-    PrepareRecoveryRequestProto, PrepareRecoveryResponseProto, RequestInfoProto,
-    StartLogSegmentRequestProto,
+    AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, FormatRequestProto,
+    GetEditLogManifestRequestProto, GetEditLogManifestResponseProto, GetJournalStateRequestProto,
+    GetJournalStateResponseProto, JournalIdProto, JournalRequestProto, NewEpochRequestProto,
+    NewEpochResponseProto, PrepareRecoveryRequestProto, PrepareRecoveryResponseProto,
+    RequestInfoProto, StartLogSegmentRequestProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{NamespaceInfoProto, StorageInfoProto};
 use hdfs_proto::HdfsError;
@@ -96,7 +96,11 @@ impl QJournal {
     /// The epoch is one above the highest `lastPromisedEpoch` from a write
     /// majority. An equal or lower epoch is not sent.
     pub fn fence(&mut self) -> Result<Fence, HdfsError> {
-        let states = self.quorum("getJournalState", |journal, _index| {
+        // `QuorumJournalManager.createNewUniqueEpoch` treats
+        // `JournalNotFormattedException` as promised epoch 0. `newEpoch` then
+        // formats that journal.
+        let mut unformatted = Vec::new();
+        let states = self.fanout("getJournalState", true, |journal, _index| {
             Ok(GetJournalStateRequestProto {
                 jid: jid(&journal.journal_id),
                 name_service_id: None,
@@ -104,15 +108,32 @@ impl QJournal {
             .encode_to_vec())
         })?;
         let mut promised = Vec::new();
-        for (index, bytes) in &states {
-            let response = GetJournalStateResponseProto::decode(bytes.as_slice())
-                .map_err(|err| HdfsError::Protocol(format!("getJournalState: {err}")))?;
-            let logger = &mut self.loggers[*index];
-            logger.http_port = Some(response.http_port);
-            if response.from_url.is_some() {
-                logger.from_url = response.from_url;
+        for (index, result) in states.iter().enumerate() {
+            match result {
+                Ok(bytes) => {
+                    let response = GetJournalStateResponseProto::decode(bytes.as_slice())
+                        .map_err(|err| HdfsError::Protocol(format!("getJournalState: {err}")))?;
+                    let logger = &mut self.loggers[index];
+                    logger.http_port = Some(response.http_port);
+                    if response.from_url.is_some() {
+                        logger.from_url = response.from_url.clone();
+                    }
+                    promised.push(response.last_promised_epoch);
+                }
+                Err(err) if err.to_string().contains("not formatted") => {
+                    unformatted.push(index);
+                    promised.push(0);
+                }
+                Err(_) => {}
             }
-            promised.push(response.last_promised_epoch);
+        }
+        let need = self.loggers.len() / 2 + 1;
+        if promised.len() < need {
+            return Err(HdfsError::Protocol(format!(
+                "getJournalState has {} of {} journals; need {need}",
+                promised.len(),
+                self.loggers.len()
+            )));
         }
         let max_promised = promised
             .into_iter()
@@ -121,6 +142,9 @@ impl QJournal {
         let epoch = max_promised.checked_add(1).ok_or_else(|| {
             HdfsError::InvalidArgument(format!("promised epoch {max_promised} has no successor"))
         })?;
+        if !unformatted.is_empty() {
+            self.format_journals(&unformatted)?;
+        }
         if epoch == 0 || epoch > i64::MAX as u64 {
             return Err(HdfsError::InvalidArgument(format!(
                 "epoch {epoch} is outside Java's positive long range"
@@ -327,6 +351,23 @@ impl QJournal {
             }
         }
         Ok((committed, finalized))
+    }
+
+    /// `Journal.format`. An unformatted shared journal is formatted before
+    /// `newEpoch`, which is what `FSEditLog.initJournalsForWrite` does.
+    fn format_journals(&self, indexes: &[usize]) -> Result<(), HdfsError> {
+        for &index in indexes {
+            let request = FormatRequestProto {
+                jid: jid(&self.journal_id),
+                ns_info: self.namespace.clone(),
+                name_service_id: None,
+                force: Some(false),
+            }
+            .encode_to_vec();
+            self.rpc(index, "format", &request)
+                .map_err(|err| HdfsError::Protocol(format!("format journal {index}: {err}")))?;
+        }
+        Ok(())
     }
 
     fn require_epoch(&self) -> Result<u64, HdfsError> {

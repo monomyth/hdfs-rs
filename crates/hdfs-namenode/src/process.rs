@@ -361,6 +361,82 @@ impl NameNodeProcess {
     pub fn note_txid(&mut self, txid: u64) {
         self.last_txid = self.last_txid.max(txid);
         self.next_txid = txid.saturating_add(1);
+        if txid > self.ns.txid() {
+            self.ns.set_txid(txid);
+        }
+    }
+
+    /// `StorageInfo.toColonSeparatedString` for journal HTTP fetches.
+    #[must_use]
+    pub fn storage_info(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.identity.layout_version,
+            self.identity.namespace_id,
+            self.identity.ctime,
+            self.identity.cluster_id
+        )
+    }
+
+    /// `EditLogTailer.catchupDuringFailover`. Finalized edits after the
+    /// in-memory txid are applied before the new active serves writes.
+    pub fn catch_up(
+        &mut self,
+        journals: &[std::path::PathBuf],
+        qjournal: Option<&str>,
+    ) -> Result<u64, HdfsError> {
+        if let Some(uri) = qjournal {
+            let applied = self.ns.txid();
+            let segments = crate::qtail::catch_up(uri, &self.storage_info(), applied)?;
+            for bytes in segments {
+                self.ns.replay_segment(&bytes)?;
+            }
+        } else {
+            self.ns.catch_up_local(journals)?;
+        }
+        Ok(self.ns.txid())
+    }
+
+    /// `FSNamesystem.startActiveServices` after the writer is open
+    /// (`FSNamesystem.java` 1428-1471).
+    pub fn start_active_services(
+        &mut self,
+        segment_txid: u64,
+        safemode: bool,
+    ) -> Result<(), HdfsError> {
+        self.role = ProcessRole::Active;
+        self.segment_open = true;
+        self.lease_monitor = true;
+        self.note_txid(segment_txid);
+        self.ns.mark_storages_stale();
+        self.ns.clear_command_queues();
+        self.drain_pending()?;
+        self.ns.apply_impending_generation_stamp();
+        if !safemode {
+            self.ns.initialize_repl_queues();
+        }
+        self.touch_clock();
+        self.ns.renew_open_leases();
+        Ok(())
+    }
+
+    pub fn note_storages(&mut self, uuid: &str, storages: &[String]) {
+        self.ns.remember_storages(uuid, storages);
+        self.ns.note_failover_heartbeat(uuid);
+    }
+
+    pub fn noted_block_report(&mut self, uuid: &str, storage: &str) {
+        self.ns.note_failover_block_report(uuid, storage);
+    }
+
+    #[must_use]
+    pub fn stale_storages(&self) -> usize {
+        self.ns.stale_storage_count()
+    }
+
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.ns.now_ms()
     }
 
     /// Become active after the writer has synced `OP_START_LOG_SEGMENT`.
@@ -447,6 +523,7 @@ impl NameNodeProcess {
             let future = stamp > self.ns.generation_stamp();
             let inconsistent = self.ns.stamp_conflicts(block, bytes, stamp);
             if future || inconsistent {
+                self.ns.note_impending_stamp(stamp);
                 self.pending.push(QueuedReport {
                     uuid: uuid.to_string(),
                     storage: storage.to_string(),
@@ -484,6 +561,7 @@ impl NameNodeProcess {
         stamp: u64,
     ) -> Result<(), HdfsError> {
         if self.role != ProcessRole::Active && stamp > self.ns.generation_stamp() {
+            self.ns.note_impending_stamp(stamp);
             self.pending.push(QueuedReport {
                 uuid: uuid.to_string(),
                 storage: storage.to_string(),
