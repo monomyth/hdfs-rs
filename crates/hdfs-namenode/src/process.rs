@@ -473,6 +473,56 @@ impl NameNodeProcess {
         self.ns.txid()
     }
 
+    /// Apply one read-only tail onto the served namespace. Segment bytes are
+    /// dropped after replay so the tailer does not keep a second copy.
+    pub(crate) fn apply_remote_tail(
+        &mut self,
+        tail: &crate::qtail::Tail,
+    ) -> Result<u64, HdfsError> {
+        let before = self.ns.txid();
+        if tail.limit <= before || tail.segments.is_empty() {
+            return Ok(0);
+        }
+        for segment in &tail.segments {
+            self.ns.replay_segment(&segment.bytes)?;
+        }
+        let have = self.ns.txid();
+        if have < tail.limit {
+            return Err(HdfsError::Protocol(format!(
+                "tail reached txid {have}, segment limit is {}",
+                tail.limit
+            )));
+        }
+        self.note_txid(have);
+        Ok(have.saturating_sub(before))
+    }
+
+    /// `EditLogTailer.catchupDuringFailover`. Finalized streams only, repeated
+    /// until a pass adds nothing. Used before the journals are fenced.
+    pub(crate) fn catch_up_finalized(&mut self, uri: &str) -> Result<u64, HdfsError> {
+        let parsed = crate::qtail::parse_quorum(uri)?;
+        let mut io = crate::qtail::TcpQuorum::new(&parsed);
+        loop {
+            let applied = self.ns.txid();
+            let since = applied.saturating_add(1);
+            let tail = crate::qtail::select_input_streams(
+                &parsed,
+                since,
+                &self.storage_info(),
+                false,
+                &mut io,
+            )?;
+            if tail.segments.is_empty() || tail.limit < since {
+                break;
+            }
+            let loaded = self.apply_remote_tail(&tail)?;
+            if loaded == 0 || self.ns.txid() <= applied {
+                break;
+            }
+        }
+        Ok(self.ns.txid())
+    }
+
     /// `EditLogTailer.catchupDuringFailover`. Finalized edits through `tip`
     /// are applied before the new segment is opened.
     pub fn catch_up_until(
