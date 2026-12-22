@@ -352,15 +352,7 @@ impl ClientNamesystem {
         replication: u32,
         mode: u16,
     ) -> Result<(), HdfsError> {
-        self.open_file(
-            path,
-            client,
-            machine,
-            replication,
-            mode,
-            false,
-            DEFAULT_BLOCK,
-        )
+        self.open_file(path, client, machine, replication, mode, false)
     }
 
     /// `startFile`. `overwrite` replaces a file the way `CreateFlag.OVERWRITE`
@@ -375,7 +367,6 @@ impl ClientNamesystem {
         replication: u32,
         mode: u16,
         overwrite: bool,
-        block_size: u64,
     ) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
         let replication = if replication == 0 {
@@ -419,11 +410,7 @@ impl ClientNamesystem {
             replication,
             mtime: self.now,
             atime: self.now,
-            block_size: if block_size == 0 {
-                DEFAULT_BLOCK
-            } else {
-                block_size
-            },
+            block_size: DEFAULT_BLOCK,
             blocks: Vec::new(),
             user: OWNER.to_string(),
             group: GROUP.to_string(),
@@ -590,6 +577,17 @@ impl ClientNamesystem {
     pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
         let id = self.namespace.file_id_of(path)?;
         Ok(self.namespace.node(id)?.block_size)
+    }
+
+    pub fn set_block_size(&mut self, path: &str, block_size: u64) -> Result<(), HdfsError> {
+        let size = if block_size == 0 {
+            DEFAULT_BLOCK
+        } else {
+            block_size
+        };
+        let id = self.namespace.file_id_of(path)?;
+        self.namespace.node_mut_of(id)?.block_size = size;
+        Ok(())
     }
 
     pub fn directory_not_empty(&self, path: &str) -> Result<bool, HdfsError> {
@@ -1523,10 +1521,7 @@ impl RandomWalk {
     }
 
     fn open(&mut self, path: &str, client: &str, overwrite: bool, kind: &str, extra: &[&str]) {
-        let code = match self
-            .ns
-            .open_file(path, client, "chip", 1, 0o644, overwrite, 134_217_728)
-        {
+        let code = match self.ns.open_file(path, client, "chip", 1, 0o644, overwrite) {
             Ok(()) => "ok".to_string(),
             Err(err) => outcome(&err),
         };
@@ -1722,12 +1717,12 @@ mod tests {
         ns.create("/d/a", "c", "m", 1, 0o644).unwrap();
         ns.advance_ms(1_000);
         let held = ns
-            .open_file("/d/a", "o", "m", 1, 0o644, false, 134_217_728)
+            .open_file("/d/a", "o", "m", 1, 0o644, false)
             .expect_err("the soft limit has not passed");
         assert!(held.to_string().contains("held"), "{held}");
         ns.advance_ms(1);
         let exists = ns
-            .open_file("/d/a", "o", "m", 1, 0o644, false, 134_217_728)
+            .open_file("/d/a", "o", "m", 1, 0o644, false)
             .expect_err("the empty file is closed, then create fails");
         assert!(matches!(exists, HdfsError::AlreadyExists(_)), "{exists}");
     }

@@ -974,15 +974,9 @@ impl NameNodeProcess {
                 edits.extend(self.mkdirs(parent, 0o755)?);
             }
         }
-        self.ns.open_file(
-            path,
-            client,
-            "127.0.0.1",
-            replication,
-            mode,
-            false,
-            block_size,
-        )?;
+        self.ns
+            .open_file(path, client, "127.0.0.1", replication, mode, false)?;
+        self.ns.set_block_size(path, block_size)?;
         let id = self.ns.inode_id(path)?;
         let block_size = self.ns.file_block_size(path)?;
         edits.push(PendingEdit {
