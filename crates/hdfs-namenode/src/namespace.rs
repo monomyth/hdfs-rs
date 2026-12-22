@@ -647,6 +647,20 @@ impl Namespace {
         self.find(path)
     }
 
+    pub(crate) fn file_count(&self) -> u64 {
+        self.nodes
+            .values()
+            .filter(|node| node.kind == Kind::File)
+            .count() as u64
+    }
+
+    pub(crate) fn block_count(&self) -> u64 {
+        self.nodes
+            .values()
+            .map(|node| node.blocks.len() as u64)
+            .sum()
+    }
+
     pub(crate) fn file_id_of(&self, path: &str) -> Result<u64, HdfsError> {
         self.file_id(path)
     }

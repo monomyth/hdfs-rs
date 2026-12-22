@@ -67,11 +67,12 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 touch "$ROOT/rust-up"
-wait "$java_pid"
-java_status=$?
+java_status=0
+wait "$java_pid" || java_status=$?
 if [[ "$java_status" != "0" ]]; then
   echo "merge walk failed" >&2
   tail -n 60 "$ROOT/java.err" >&2 || true
+  cat "$ROOT/rust.err" >&2 || true
   exit "$java_status"
 fi
 rss="$(awk '/^VmHWM:/ {print $2}' /proc/$rust_pid/status)"

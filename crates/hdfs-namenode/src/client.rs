@@ -54,6 +54,7 @@ pub struct ClientNamesystem {
     capacity: u64,
     used: u64,
     remaining: u64,
+    storage: BTreeMap<String, (u64, u64, u64)>,
 }
 
 impl ClientNamesystem {
@@ -78,7 +79,22 @@ impl ClientNamesystem {
             capacity: 0,
             used: 0,
             remaining: 0,
+            storage: BTreeMap::new(),
         }
+    }
+
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        self.now
+    }
+
+    pub fn set_now(&mut self, now: u64) {
+        self.now = now;
+    }
+
+    /// `LeaseManager.setLeasePeriod`. Grants and the monitor share `now`.
+    pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
+        self.leases = crate::lease::LeaseManager::with_limits(self.leases.soft_limit_ms(), hard_ms);
     }
 
     pub fn advance_ms(&mut self, ms: u64) {
@@ -91,6 +107,102 @@ impl ClientNamesystem {
         self.capacity = self.capacity.saturating_add(capacity);
         self.used = self.used.saturating_add(used);
         self.remaining = self.remaining.saturating_add(remaining);
+    }
+
+    /// Replace the namespace loaded from an fsimage and the edits after it.
+    pub fn install_namespace(&mut self, namespace: crate::namespace::Namespace) {
+        self.namespace = namespace;
+    }
+
+    /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
+    pub fn note_storage(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.storage
+            .insert(uuid.to_string(), (capacity, used, remaining));
+        self.capacity = 0;
+        self.used = 0;
+        self.remaining = 0;
+        for (cap, used_one, rem) in self.storage.values() {
+            self.capacity = self.capacity.saturating_add(*cap);
+            self.used = self.used.saturating_add(*used_one);
+            self.remaining = self.remaining.saturating_add(*rem);
+        }
+    }
+
+    pub fn block_deleted(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        block: u64,
+        len: u64,
+        stamp: u64,
+    ) -> Result<(), HdfsError> {
+        self.blocks.block_received_and_deleted(
+            uuid,
+            storage,
+            block,
+            len,
+            stamp,
+            crate::blockmap::BlockChange::Deleted,
+        )
+    }
+
+    pub fn block_report(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        blocks: &[(u64, u64, u64)],
+    ) -> Result<(), HdfsError> {
+        for &(id, bytes, stamp) in blocks {
+            self.blocks.expect_meta(id, 1, bytes, stamp);
+        }
+        self.blocks.block_report(uuid, storage, blocks)
+    }
+
+    #[must_use]
+    pub fn holders(&self, block: u64) -> Vec<String> {
+        self.blocks.holders(block)
+    }
+
+    /// A reported replica whose length or stamp disagrees with the block the
+    /// namespace already stored. Standby queues that report.
+    #[must_use]
+    pub fn stamp_conflicts(&self, block: u64, bytes: u64, stamp: u64) -> bool {
+        self.blocks.stamp_conflicts(block, bytes, stamp)
+    }
+
+    #[must_use]
+    pub fn generation_stamp(&self) -> u64 {
+        self.namespace.genstamp_v2
+    }
+
+    #[must_use]
+    pub fn last_block_id(&self) -> u64 {
+        self.namespace.last_block_id
+    }
+
+    pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {
+        Ok(self.namespace.lookup(path)?.is_some())
+    }
+
+    pub fn file_blocks(&self, path: &str) -> Result<Vec<BlockMeta>, HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        Ok(self.namespace.node(id)?.blocks.clone())
+    }
+
+    pub fn inode_id(&self, path: &str) -> Result<u64, HdfsError> {
+        self.namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))
+    }
+
+    #[must_use]
+    pub fn file_count(&self) -> u64 {
+        self.namespace.file_count()
+    }
+
+    #[must_use]
+    pub fn block_count(&self) -> u64 {
+        self.namespace.block_count()
     }
 
     #[must_use]

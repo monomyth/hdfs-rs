@@ -70,6 +70,10 @@ struct Service<C: FailoverController> {
     supergroup: String,
     /// Read-only tail. `transitionToActive` is refused and never opens a writer.
     tail_only: bool,
+    /// Client and DataNode protocol state.
+    process: Arc<Mutex<crate::process::NameNodeProcess>>,
+    /// HTTP address for `/jmx` and `/imagetransfer`. Empty means do not bind.
+    http_addr: String,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -129,6 +133,17 @@ fn new_service<C: FailoverController>(
         leases: LeaseManager::new(),
         supergroup: supergroup.to_string(),
         tail_only: false,
+        process: crate::process::take_served(),
+        http_addr: HTTP_ADDR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone(),
+    }
+}
+
+impl<C: FailoverController> Service<C> {
+    fn namesystem(&self) -> std::sync::MutexGuard<'_, crate::process::NameNodeProcess> {
+        self.process.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -163,6 +178,13 @@ const CANNOT_BECOME_ACTIVE: &str = "The NameNode cannot become active.";
 
 /// Default `dfs.permissions.superusergroup`.
 const SUPERGROUP: &str = "supergroup";
+
+static HTTP_ADDR: Mutex<String> = Mutex::new(String::new());
+
+/// Bind `/jmx` and `/imagetransfer` on this address for the next HA serve.
+pub fn set_http_address(addr: &str) {
+    *HTTP_ADDR.lock().unwrap_or_else(|err| err.into_inner()) = addr.to_string();
+}
 
 /// `FSPermissionChecker.java` 115. The short user equals the filesystem owner,
 /// or `UserGroupInformation.getGroupsSet` contains the supergroup.
@@ -420,7 +442,20 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     service: Service<C>,
     stop: &AtomicBool,
 ) -> Result<(), HdfsError> {
+    let http_addr = service.http_addr.clone();
     let service = Arc::new(Mutex::new(service));
+    if !http_addr.is_empty() {
+        let http_service = Arc::clone(&service);
+        thread::spawn(move || serve_http(&http_addr, &http_service));
+    }
+    let lease_service = Arc::clone(&service);
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(1));
+        let guard = lease_service.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.namesystem().lease_monitor_running() {
+            guard.namesystem().tick_leases();
+        }
+    });
     listener
         .set_nonblocking(true)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -497,12 +532,14 @@ fn handle_frame<C: FailoverController + Clone>(
         let guard = service.lock().unwrap_or_else(|err| err.into_inner());
         guard.supergroup.clone()
     };
-    if let Err(err) = require_superuser(caller.as_deref(), &supergroup, &request.method_name) {
-        let (class, message) = match err {
-            HdfsError::Remote { class, message } => (Some(class), message),
-            other => (None, other.to_string()),
-        };
-        return write_failure(stream, header.call_id, class, &message);
+    if !crate::nnrpc::is_namesystem_method(&request.method_name) {
+        if let Err(err) = require_superuser(caller.as_deref(), &supergroup, &request.method_name) {
+            let (class, message) = match err {
+                HdfsError::Remote { class, message } => (Some(class), message),
+                other => (None, other.to_string()),
+            };
+            return write_failure(stream, header.call_id, class, &message);
+        }
     }
     match dispatch(&request.method_name, &body, service) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
@@ -609,6 +646,13 @@ fn dispatch<C: FailoverController + Clone>(
                 }
             }
             guard.role = Role::Active;
+            let start = guard
+                .writer
+                .as_ref()
+                .map(|writer| writer.segment_txid())
+                .or_else(|| guard.remote.as_ref().map(|writer| writer.segment_txid()))
+                .unwrap_or(1);
+            guard.namesystem().become_active(start)?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -626,9 +670,18 @@ fn dispatch<C: FailoverController + Clone>(
             if guard.role != Role::Standby {
                 // The failover lock stays held. Java becomes active again
                 // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
+                if let Some(writer) = guard.writer.as_mut() {
+                    let end = writer.finalize_open()?;
+                    guard.last_applied = end;
+                }
+                if let Some(writer) = guard.remote.as_mut() {
+                    let end = writer.finalize_open()?;
+                    guard.last_applied = end;
+                }
                 guard.writer = None;
                 guard.remote = None;
                 guard.role = Role::Standby;
+                guard.namesystem().become_standby();
                 if guard.safemode_from_resources {
                     guard.safemode_from_resources = false;
                     if !guard.manual_safemode {
@@ -665,6 +718,49 @@ fn dispatch<C: FailoverController + Clone>(
                 .encode(&mut out)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
+        }
+        other if crate::nnrpc::is_namesystem_method(other) => {
+            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            guard.namesystem().absorb_published();
+            let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut guard.namesystem())?;
+            for edit in edits {
+                let txid = if let Some(writer) = guard.writer.as_mut() {
+                    writer.log_edit(edit.code, &edit.body)?
+                } else if let Some(writer) = guard.remote.as_mut() {
+                    writer.log_edit(edit.code, &edit.body)?
+                } else {
+                    return Err(HdfsError::Protocol("active writer is not open".into()));
+                };
+                guard.namesystem().note_txid(txid);
+                guard.last_applied = txid;
+            }
+            if other == "rollEditLog" {
+                let txid = if let Some(writer) = guard.writer.as_mut() {
+                    writer.roll_segment()?
+                } else if let Some(writer) = guard.remote.as_mut() {
+                    writer.roll_segment()?
+                } else {
+                    return Err(HdfsError::Protocol("active writer is not open".into()));
+                };
+                guard.namesystem().note_txid(txid);
+                guard.last_applied = txid;
+                let mut out = Vec::new();
+                hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {
+                    block_pool_id: format!("BP-{}", guard.format.namespace_id),
+                    most_recent_checkpoint_tx_id: 0,
+                    cur_segment_tx_id: txid,
+                    storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                        layout_version: guard.format.layout_version as u32,
+                        namespce_id: guard.format.namespace_id as u32,
+                        cluster_id: guard.format.cluster_id.clone(),
+                        c_time: guard.format.ctime as u64,
+                    },
+                }
+                .encode(&mut out)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                return Ok(out);
+            }
+            Ok(bytes)
         }
         other => Err(HdfsError::Protocol(format!("no such method {other}"))),
     }
@@ -911,6 +1007,237 @@ impl FailoverController for FailoverLease {
     fn release_lock(&self) {
         self.held.store(false, Ordering::SeqCst);
     }
+}
+
+fn serve_http<C: FailoverController>(addr: &str, service: &Mutex<Service<C>>) {
+    let Ok(listener) = TcpListener::bind(addr) else {
+        tracing::error!(%addr, "namenode http bind failed");
+        return;
+    };
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else {
+            continue;
+        };
+        let _ = handle_http(&mut stream, service);
+    }
+}
+
+fn handle_http<C: FailoverController>(
+    stream: &mut std::net::TcpStream,
+    service: &Mutex<Service<C>>,
+) -> Result<(), HdfsError> {
+    let (head, rest) = read_http_head(stream)?;
+    let line = head.lines().next().unwrap_or("");
+    let path = line.split_whitespace().nth(1).unwrap_or("");
+    if line.starts_with("PUT ") && path.starts_with("/imagetransfer") {
+        let txid = query_u64(line, "txid=").unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let body = read_http_body(stream, &head, rest)?;
+        let status = {
+            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            let status = guard.namesystem().admit_upload(txid, now);
+            status
+        };
+        if status != 200 {
+            write_http(stream, status, b"")?;
+            return Ok(());
+        }
+        let saved = persist_image(service, txid, &head, &body);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        guard.namesystem().finish_upload(txid, now, saved.is_ok());
+        match saved {
+            Ok(()) => write_http(stream, 200, b"")?,
+            Err(_) => write_http(stream, 500, b"")?,
+        }
+        return Ok(());
+    }
+    if line.starts_with("GET ") && path.starts_with("/jmx") {
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        guard.namesystem().absorb_published();
+        let (files, blocks, cap, used, rem, live) = guard.namesystem().stats();
+        let payload = crate::hajmx::jmx_document(
+            guard.namesystem().jmx_state(),
+            files,
+            blocks,
+            cap,
+            used,
+            rem,
+            live,
+        );
+        drop(guard);
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream
+            .write_all(header.as_bytes())
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        stream
+            .write_all(payload.as_bytes())
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        return Ok(());
+    }
+    write_http(stream, 404, b"")
+}
+
+fn persist_image<C: FailoverController>(
+    service: &Mutex<Service<C>>,
+    txid: u64,
+    head: &str,
+    body: &[u8],
+) -> Result<(), HdfsError> {
+    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+    let namesystem = guard.namesystem();
+    let Some(dir) = namesystem.name_dir() else {
+        return Err(HdfsError::Protocol("name directory is not set".into()));
+    };
+    let current = dir.to_path_buf().join("current");
+    let name = format!("fsimage_{txid:019}");
+    let image = current.join(&name);
+    if image.is_file() {
+        return Err(HdfsError::Protocol("checkpoint txid already exists".into()));
+    }
+    let tmp = current.join(format!("{name}.tmp"));
+    std::fs::write(&tmp, body).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let mut digest = crate::md5::Md5::new();
+    digest.update(body);
+    let hex = crate::md5::hex(&digest.finish());
+    if let Some(advertised) = header_value(head, "X-MD5-Digest") {
+        if !advertised.eq_ignore_ascii_case(&hex) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(HdfsError::Protocol("uploaded image md5 mismatch".into()));
+        }
+    }
+    std::fs::rename(&tmp, &image).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    std::fs::write(
+        current.join(format!("{name}.md5")),
+        format!("{hex} *{name}\n"),
+    )
+    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(())
+}
+
+fn read_http_head(stream: &mut std::net::TcpStream) -> Result<(String, Vec<u8>), HdfsError> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
+        stream
+            .read_exact(&mut byte)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        buf.push(byte[0]);
+        if buf.len() > 64 * 1024 {
+            return Err(HdfsError::Protocol("http header is too large".into()));
+        }
+    }
+    let split = buf
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
+    let rest = buf.get(split + 4..).unwrap_or(&[]).to_vec();
+    Ok((head, rest))
+}
+
+fn read_http_body(
+    stream: &mut std::net::TcpStream,
+    head: &str,
+    mut rest: Vec<u8>,
+) -> Result<Vec<u8>, HdfsError> {
+    if header_value(head, "Transfer-Encoding")
+        .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
+    {
+        return read_chunked(stream, rest);
+    }
+    let len = header_value(head, "Content-Length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    while rest.len() < len {
+        let mut buf = vec![0u8; len - rest.len()];
+        let n = stream
+            .read(&mut buf)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        rest.extend_from_slice(&buf[..n]);
+    }
+    rest.truncate(len);
+    Ok(rest)
+}
+
+fn read_chunked(stream: &mut std::net::TcpStream, mut rest: Vec<u8>) -> Result<Vec<u8>, HdfsError> {
+    let mut body = Vec::new();
+    loop {
+        while !rest.windows(2).any(|window| window == b"\r\n") {
+            let mut byte = [0u8; 1];
+            stream
+                .read_exact(&mut byte)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            rest.push(byte[0]);
+        }
+        let split = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .unwrap_or(0);
+        let size_text = String::from_utf8_lossy(&rest[..split]);
+        let size = usize::from_str_radix(size_text.trim(), 16)
+            .map_err(|_| HdfsError::Protocol("chunk size is not hex".into()))?;
+        rest.drain(..split + 2);
+        if size == 0 {
+            break;
+        }
+        while rest.len() < size + 2 {
+            let mut buf = vec![0u8; size + 2 - rest.len()];
+            let n = stream
+                .read(&mut buf)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            rest.extend_from_slice(&buf[..n]);
+        }
+        if rest.len() < size {
+            return Err(HdfsError::Protocol("chunked body is truncated".into()));
+        }
+        body.extend_from_slice(&rest[..size]);
+        rest.drain(..size + 2);
+    }
+    Ok(body)
+}
+
+fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case(name) {
+            Some(value.trim())
+        } else {
+            None
+        }
+    })
+}
+
+fn write_http(stream: &mut std::net::TcpStream, status: u16, body: &[u8]) -> Result<(), HdfsError> {
+    let header = format!(
+        "HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|()| stream.write_all(body))
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+fn query_u64(line: &str, key: &str) -> Option<u64> {
+    let rest = line.split(key).nth(1)?;
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 #[cfg(test)]

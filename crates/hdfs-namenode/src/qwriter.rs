@@ -527,6 +527,57 @@ impl<C: FailoverController> RemoteActiveWriter<C> {
             .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
         Ok(txid)
     }
+
+    /// Sync one namesystem edit. `body` is the bytes after the txid.
+    pub fn log_edit(&mut self, code: u8, body: &[u8]) -> Result<u64, HdfsError> {
+        if let Err(err) = self.confirm.confirm_lock() {
+            self.quorum.take();
+            return Err(err);
+        }
+        let Some(quorum) = self.quorum.as_mut() else {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        };
+        let txid = self.next_txid;
+        let records = hdfs_journalnode::encode_edit(code, txid, body)?;
+        if let Err(err) = quorum.journal(self.segment_txid, txid, &records) {
+            abort_quorum_write(err);
+        }
+        self.next_txid = txid
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
+        Ok(txid)
+    }
+
+    /// Finalize the open segment and open the next one. Returns the new
+    /// segment's first txid.
+    pub fn roll_segment(&mut self) -> Result<u64, HdfsError> {
+        let end = self.log(hdfs_journalnode::SegmentMarker::End)?;
+        let Some(quorum) = self.quorum.as_mut() else {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        };
+        if let Err(err) = quorum.finalize_segment(self.segment_txid, end) {
+            abort_quorum_write(err);
+        }
+        let start = self.next_txid;
+        if let Err(err) = quorum.start_segment(start) {
+            abort_quorum_write(err);
+        }
+        self.segment_txid = start;
+        self.log(hdfs_journalnode::SegmentMarker::Start)?;
+        Ok(start)
+    }
+
+    /// Finalize the open segment without opening the next one.
+    pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
+        let end = self.log(hdfs_journalnode::SegmentMarker::End)?;
+        let Some(quorum) = self.quorum.as_mut() else {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        };
+        if let Err(err) = quorum.finalize_segment(self.segment_txid, end) {
+            abort_quorum_write(err);
+        }
+        Ok(end)
+    }
 }
 
 /// Re-export so a caller can name the recovery record without opening disks.

@@ -390,7 +390,7 @@ inside_main() {
           detail="$(grep -E '^qjm counts ' "$logs/qjm.log" | tail -1 || true)"
           ;;
         namespace)
-          detail="$(grep -E '^(namespace fields=|datanode lines=|random steps=|coverage |client lines=|client steps=|client coverage |ha steps=|ha coverage |long steps=|long coverage |standby steps=|standby coverage |standby rss=|duration cases=|merge steps=|merge coverage |merge rss=)' "$logs/namespace.log" | tr '\n' ' ' | sed 's/ *$//' || true)"
+          detail="$(grep -E '^(namespace fields=|datanode lines=|random steps=|coverage |client lines=|client steps=|client coverage |ha steps=|ha coverage |long steps=|long coverage |standby steps=|standby coverage |standby rss=|duration cases=|merge steps=|merge coverage |merge rss=|proc steps=|proc coverage )' "$logs/namespace.log" | tr '\n' ' ' | sed 's/ *$//' || true)"
           ;;
       esac
       if [[ "$status" == "0" && -n "$detail" ]]; then
@@ -399,7 +399,7 @@ inside_main() {
         # A missing count used to abort here under set -e, so the summary
         # never named the slow gate. Keep the failure and the log tail.
         local tail
-        tail="$(tail -n 8 "$logs/${name}.log" 2>/dev/null | tr '\n' '; ' || true)"
+        tail="$(tail -n 40 "$logs/${name}.log" 2>/dev/null | tr '\n' '; ' || true)"
         summary_line "$name FAIL ${detail:-count=0} ${tail} log=$logs/${name}.log"
         failed=1
       fi

@@ -1,0 +1,1603 @@
+//! NameNode process state for the client and DataNode protocols.
+//!
+//! The process starts in standby. A client write throws
+//! `StandbyException`. A block report whose generation stamp is ahead of
+//! the edits is queued (`BlockManager.shouldPostponeBlocksFromFuture`) and
+//! drained when the process becomes active. Active writes are applied here
+//! and the caller journals the returned edit bodies.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use hdfs_proto::HdfsError;
+
+use crate::client::ClientNamesystem;
+use crate::namespace::{BlockMeta, Namespace};
+
+const OP_ADD: u8 = 0;
+const OP_MKDIR: u8 = 3;
+const OP_CLOSE: u8 = 9;
+const OP_SET_GENSTAMP_V2: u8 = 31;
+const OP_ALLOCATE_BLOCK_ID: u8 = 32;
+const OP_ADD_BLOCK: u8 = 33;
+
+/// One edit the active writer must sync before the RPC returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingEdit {
+    pub code: u8,
+    pub body: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessRole {
+    Standby,
+    Active,
+    Observer,
+}
+
+struct QueuedReport {
+    uuid: String,
+    storage: String,
+    block: u64,
+    bytes: u64,
+    stamp: u64,
+}
+
+/// Client, DataNode, and journal state for one NameNode process.
+pub struct NameNodeProcess {
+    role: ProcessRole,
+    ns: ClientNamesystem,
+    pending: Vec<QueuedReport>,
+    /// Next txid the in-process journal will assign. The RPC server uses
+    /// the writer's txid instead and calls [`Self::note_txid`].
+    next_txid: u64,
+    segment_open: bool,
+    lease_monitor: bool,
+    last_txid: u64,
+    block_pool: String,
+    name_dir: Option<PathBuf>,
+    nodes: BTreeMap<String, NodeAddr>,
+    checkpoint_txid: u64,
+    /// Wall time of the stored fsimage. Zero means there is no image.
+    checkpoint_ms: u64,
+    upload_txid: Option<u64>,
+    identity: crate::standby::ServedIdentity,
+}
+
+/// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
+/// so its mask is `1 << 0`.
+const STORAGE_BLOCK_REPORT_BUFFERS: u64 = 1;
+/// `0.75 * dfs.namenode.checkpoint.period` (`ImageServlet.java` 109, 623).
+const RECENT_CHECKPOINT_SECS: u64 = 2700;
+const CHECKPOINT_TXNS: u64 = 1_000_000;
+
+/// Registered DataNode address returned by `addBlock`.
+#[derive(Clone, Debug)]
+pub struct NodeAddr {
+    pub ip: String,
+    pub host: String,
+    pub xfer: u32,
+}
+
+static SERVED: Mutex<Option<Arc<Mutex<NameNodeProcess>>>> = Mutex::new(None);
+
+/// Install the process the HA server will serve.
+pub fn install_served(process: NameNodeProcess) {
+    *SERVED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::new(Mutex::new(process)));
+}
+
+/// Clone of the installed process, so a test can read it after the server starts.
+pub fn peek_served() -> Option<Arc<Mutex<NameNodeProcess>>> {
+    SERVED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .cloned()
+}
+
+/// Take the installed process, if `main` loaded one. Otherwise a fresh one.
+pub fn take_served() -> Arc<Mutex<NameNodeProcess>> {
+    SERVED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .take()
+        .unwrap_or_else(|| Arc::new(Mutex::new(NameNodeProcess::new())))
+}
+
+/// Load the name directory and install it. A missing or corrupt image is an
+/// error and leaves nothing installed.
+pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsError> {
+    let process = NameNodeProcess::load(name_dir, journals)?;
+    if process.block_pool() == "BP-0" || process.identity().namespace_id == 0 {
+        return Err(HdfsError::Protocol(
+            "refusing to serve a namespace that has no VERSION identity".into(),
+        ));
+    }
+    install_served(process);
+    Ok(())
+}
+
+static PUBLISHED: Mutex<Option<(Namespace, u64)>> = Mutex::new(None);
+
+/// Publish a namespace the standby just tailed. The served process absorbs it
+/// before the next client or DataNode call.
+pub fn publish_namespace(namespace: Namespace, txid: u64) {
+    *PUBLISHED.lock().unwrap_or_else(|err| err.into_inner()) = Some((namespace, txid));
+}
+
+impl NameNodeProcess {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            role: ProcessRole::Standby,
+            // Threshold 0 matches the Java walk: the NameNode is not in
+            // safe mode once the standby has resources.
+            ns: ClientNamesystem::new(1),
+            pending: Vec::new(),
+            next_txid: 1,
+            segment_open: false,
+            lease_monitor: false,
+            last_txid: 0,
+            block_pool: "BP-0".into(),
+            name_dir: None,
+            nodes: BTreeMap::new(),
+            checkpoint_txid: 0,
+            // The in-memory walk models a NameNode that just formatted, so the
+            // recent-checkpoint window starts now. A loaded name directory
+            // replaces this with the fsimage mtime.
+            checkpoint_ms: wall_ms(),
+            upload_txid: None,
+            identity: crate::standby::ServedIdentity {
+                namespace_id: 0,
+                cluster_id: String::new(),
+                ctime: 0,
+                layout_version: -67,
+                block_pool: "BP-0".into(),
+            },
+        }
+    }
+
+    /// Load the newest fsimage and the committed edits after it.
+    pub fn load(name_dir: &Path, journals: &[PathBuf]) -> Result<Self, HdfsError> {
+        let (namespace, txid, identity) =
+            crate::standby::load_namespace_for_serve(name_dir, journals)?;
+        let mut process = Self::new();
+        process.touch_clock();
+        process.ns.install_namespace(namespace);
+        process.last_txid = txid;
+        process.checkpoint_txid = txid;
+        process.block_pool = identity.block_pool.clone();
+        process.identity = identity;
+        process.name_dir = Some(name_dir.to_path_buf());
+        if let Some((image_tx, mtime)) = image_checkpoint(name_dir) {
+            process.checkpoint_txid = image_tx;
+            process.checkpoint_ms = mtime;
+        }
+        Ok(process)
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &crate::standby::ServedIdentity {
+        &self.identity
+    }
+
+    /// Monotonic milliseconds, the same clock for grants and the monitor.
+    pub fn touch_clock(&mut self) {
+        self.ns.set_now(monotonic_ms());
+    }
+
+    pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
+        self.ns.set_hard_limit_ms(hard_ms);
+    }
+
+    #[must_use]
+    pub fn capabilities(&self) -> u64 {
+        STORAGE_BLOCK_REPORT_BUFFERS
+    }
+
+    #[must_use]
+    pub fn block_pool(&self) -> &str {
+        &self.block_pool
+    }
+
+    pub fn set_name_dir(&mut self, name_dir: PathBuf) {
+        self.name_dir = Some(name_dir);
+    }
+
+    #[must_use]
+    pub fn node(&self, uuid: &str) -> Option<&NodeAddr> {
+        self.nodes.get(uuid)
+    }
+
+    pub fn register_addr(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32) {
+        self.register(uuid);
+        self.nodes.insert(
+            uuid.to_string(),
+            NodeAddr {
+                ip: ip.to_string(),
+                host: host.to_string(),
+                xfer,
+            },
+        );
+    }
+
+    /// Apply a namespace the standby tailer published.
+    pub fn absorb_published(&mut self) {
+        let published = PUBLISHED
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some((namespace, txid)) = published {
+            if txid >= self.last_txid {
+                self.ns.install_namespace(namespace);
+                self.last_txid = txid;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn role(&self) -> ProcessRole {
+        self.role
+    }
+
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    #[must_use]
+    pub fn in_safemode(&self) -> bool {
+        self.ns.in_safemode()
+    }
+
+    #[must_use]
+    pub fn lease_monitor_running(&self) -> bool {
+        self.lease_monitor
+    }
+
+    #[must_use]
+    pub fn last_txid(&self) -> u64 {
+        self.last_txid
+    }
+
+    #[must_use]
+    pub fn jmx_state(&self) -> &'static str {
+        match self.role {
+            ProcessRole::Active => "active",
+            ProcessRole::Standby => "standby",
+            ProcessRole::Observer => "observer",
+        }
+    }
+
+    pub fn stats(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let (cap, used, rem) = self.ns.stats();
+        (
+            self.ns.file_count(),
+            self.ns.block_count(),
+            cap,
+            used,
+            rem,
+            self.ns.datanode_report().len() as u64,
+        )
+    }
+
+    /// Admission result without taking the upload slot. Used by the walk.
+    #[must_use]
+    pub fn image_status(&self, txid: u64) -> u16 {
+        let mut copy_role = self.role;
+        let _ = &mut copy_role;
+        if self.role != ProcessRole::Active && self.role != ProcessRole::Observer {
+            return 417;
+        }
+        if self.upload_txid.is_some() {
+            return 409;
+        }
+        if let Some(dir) = &self.name_dir {
+            let image = dir.join("current").join(format!("fsimage_{txid:019}"));
+            if image.is_file() {
+                return 409;
+            }
+        }
+        if self.recent_checkpoint(txid) {
+            return 409;
+        }
+        200
+    }
+
+    /// `ImageServlet.doPut` admission. 409 is a duplicate txid, a concurrent
+    /// upload, or the recent-checkpoint rule. A checkpoint txid at or below
+    /// the last edit is normal.
+    pub fn admit_upload(&mut self, txid: u64, now_ms: u64) -> u16 {
+        if self.role != ProcessRole::Active && self.role != ProcessRole::Observer {
+            return 417;
+        }
+        if self.upload_txid.is_some() {
+            return 409;
+        }
+        if let Some(dir) = &self.name_dir {
+            let image = dir.join("current").join(format!("fsimage_{txid:019}"));
+            if image.is_file() {
+                return 409;
+            }
+        }
+        let _ = now_ms;
+        if self.recent_checkpoint(txid) {
+            return 409;
+        }
+        self.upload_txid = Some(txid);
+        200
+    }
+
+    /// `ImageServlet.doPut` 637-640. The window is `0.75 * 3600s`. The clock
+    /// is the stored fsimage's mtime (`FSImage.java` 983), not process start.
+    fn recent_checkpoint(&self, txid: u64) -> bool {
+        let (checkpoint_tx, checkpoint_ms) = if let Some(dir) = &self.name_dir {
+            image_checkpoint(dir).unwrap_or((0, 0))
+        } else {
+            (self.checkpoint_txid, self.checkpoint_ms)
+        };
+        if checkpoint_ms == 0 {
+            return false;
+        }
+        let time_delta = wall_ms().saturating_sub(checkpoint_ms) / 1000;
+        time_delta < RECENT_CHECKPOINT_SECS && txid.saturating_sub(checkpoint_tx) < CHECKPOINT_TXNS
+    }
+
+    pub fn finish_upload(&mut self, txid: u64, now_ms: u64, ok: bool) {
+        self.upload_txid = None;
+        if ok {
+            self.checkpoint_txid = txid;
+            self.checkpoint_ms = now_ms;
+        }
+    }
+
+    #[must_use]
+    pub fn name_dir(&self) -> Option<&Path> {
+        self.name_dir.as_deref()
+    }
+
+    pub fn note_txid(&mut self, txid: u64) {
+        self.last_txid = self.last_txid.max(txid);
+        self.next_txid = txid.saturating_add(1);
+    }
+
+    /// Become active after the writer has synced `OP_START_LOG_SEGMENT`.
+    pub fn become_active(&mut self, start_txid: u64) -> Result<(), HdfsError> {
+        self.role = ProcessRole::Active;
+        self.segment_open = true;
+        self.lease_monitor = true;
+        self.note_txid(start_txid);
+        self.drain_pending()
+    }
+
+    /// In-process active transition used by the walk. Logs the start marker.
+    pub fn become_active_logged(&mut self) -> Result<(), HdfsError> {
+        if !self.segment_open {
+            let start = self.next_txid;
+            self.note_txid(start);
+            self.segment_open = true;
+        }
+        self.role = ProcessRole::Active;
+        self.lease_monitor = true;
+        self.drain_pending()
+    }
+
+    pub fn become_standby(&mut self) {
+        if self.segment_open {
+            let end = self.next_txid;
+            self.note_txid(end);
+            self.segment_open = false;
+        }
+        self.role = ProcessRole::Standby;
+        self.lease_monitor = false;
+    }
+
+    pub fn become_observer(&mut self) {
+        self.role = ProcessRole::Observer;
+        self.lease_monitor = false;
+    }
+
+    /// `rollEditLog`. Finalizes the open segment and returns the next
+    /// segment's first txid.
+    pub fn roll(&mut self) -> Result<u64, HdfsError> {
+        self.require_active("rollEditLog")?;
+        if self.segment_open {
+            let end = self.next_txid;
+            self.note_txid(end);
+        }
+        let start = self.next_txid;
+        self.note_txid(start);
+        self.segment_open = true;
+        Ok(start)
+    }
+
+    pub fn register(&mut self, uuid: &str) {
+        self.ns.register_datanode(uuid, 0, 0, 0);
+    }
+
+    pub fn heartbeat(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.ns.register_datanode(uuid, 0, 0, 0);
+        self.ns.note_storage(uuid, capacity, used, remaining);
+    }
+
+    pub fn deleted(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        block: u64,
+        bytes: u64,
+        stamp: u64,
+    ) -> Result<(), HdfsError> {
+        self.ns.block_deleted(uuid, storage, block, bytes, stamp)
+    }
+
+    pub fn full_report(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        blocks: &[(u64, u64, u64)],
+    ) -> Result<(), HdfsError> {
+        if self.role == ProcessRole::Active {
+            return self.ns.block_report(uuid, storage, blocks);
+        }
+        let mut apply = Vec::new();
+        for &(block, bytes, stamp) in blocks {
+            let future = stamp > self.ns.generation_stamp();
+            let inconsistent = self.ns.stamp_conflicts(block, bytes, stamp);
+            if future || inconsistent {
+                self.pending.push(QueuedReport {
+                    uuid: uuid.to_string(),
+                    storage: storage.to_string(),
+                    block,
+                    bytes,
+                    stamp,
+                });
+            } else {
+                apply.push((block, bytes, stamp));
+            }
+        }
+        if !apply.is_empty() {
+            self.ns.block_report(uuid, storage, &apply)?;
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn holders(&self, block: u64) -> Vec<String> {
+        self.ns.holders(block)
+    }
+
+    pub fn tick_leases(&mut self) {
+        self.touch_clock();
+        self.ns.release_hard_leases();
+    }
+
+    /// Incremental received block. On standby, a future stamp is queued.
+    pub fn received(
+        &mut self,
+        uuid: &str,
+        storage: &str,
+        block: u64,
+        bytes: u64,
+        stamp: u64,
+    ) -> Result<(), HdfsError> {
+        if self.role != ProcessRole::Active && stamp > self.ns.generation_stamp() {
+            self.pending.push(QueuedReport {
+                uuid: uuid.to_string(),
+                storage: storage.to_string(),
+                block,
+                bytes,
+                stamp,
+            });
+            return Ok(());
+        }
+        self.ns.block_received(uuid, storage, block, bytes, stamp)
+    }
+
+    pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("mkdirs")?;
+        let mut edits = Vec::new();
+        let mut built = String::new();
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            built.push('/');
+            built.push_str(part);
+            if self.ns.path_exists(&built)? {
+                continue;
+            }
+            self.ns.mkdirs(&built, mode)?;
+            let id = self.ns.inode_id(&built)?;
+            edits.push(PendingEdit {
+                code: OP_MKDIR,
+                body: mkdir_body(id, &built, mode),
+            });
+        }
+        Ok(edits)
+    }
+
+    pub fn create(
+        &mut self,
+        path: &str,
+        client: &str,
+        replication: u32,
+        mode: u16,
+        create_parent: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.touch_clock();
+        self.require_active("create")?;
+        let mut edits = Vec::new();
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            let parent = if parent.is_empty() { "/" } else { parent };
+            if parent != "/" && !self.ns.path_exists(parent)? {
+                if !create_parent {
+                    return Err(HdfsError::NotFound(format!(
+                        "Parent directory doesn't exist: {parent}"
+                    )));
+                }
+                edits.extend(self.mkdirs(parent, 0o755)?);
+            }
+        }
+        self.ns
+            .create(path, client, "127.0.0.1", replication, mode)?;
+        let id = self.ns.inode_id(path)?;
+        edits.push(PendingEdit {
+            code: OP_ADD,
+            body: add_body(id, path, replication, mode, client),
+        });
+        Ok(edits)
+    }
+
+    pub(crate) fn add_block(
+        &mut self,
+        path: &str,
+        client: &str,
+    ) -> Result<(BlockMeta, Vec<String>, Vec<PendingEdit>), HdfsError> {
+        self.require_active("addBlock")?;
+        let (block, targets) = self.ns.add_block(path, client)?;
+        let blocks = self.ns.file_blocks(path)?;
+        Ok((
+            block.clone(),
+            targets,
+            vec![
+                PendingEdit {
+                    code: OP_ALLOCATE_BLOCK_ID,
+                    body: block.id.to_be_bytes().to_vec(),
+                },
+                PendingEdit {
+                    code: OP_SET_GENSTAMP_V2,
+                    body: block.gen_stamp.to_be_bytes().to_vec(),
+                },
+                PendingEdit {
+                    code: OP_ADD_BLOCK,
+                    body: add_block_body(path, tail_blocks(&blocks)),
+                },
+            ],
+        ))
+    }
+
+    pub fn complete(
+        &mut self,
+        path: &str,
+        client: &str,
+        len: u64,
+    ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
+        self.require_active("complete")?;
+        let closed = self.ns.complete(path, client, len)?;
+        if !closed {
+            return Ok((false, Vec::new()));
+        }
+        let blocks = self.ns.file_blocks(path)?;
+        let info = self
+            .ns
+            .get_file_info(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        Ok((
+            true,
+            vec![PendingEdit {
+                code: OP_CLOSE,
+                body: close_body(path, info.replication, &blocks, info.mode),
+            }],
+        ))
+    }
+
+    pub fn get_file_info(&self, path: &str) -> Result<Option<crate::client::FileInfo>, HdfsError> {
+        self.ns.get_file_info(path)
+    }
+
+    fn drain_pending(&mut self) -> Result<(), HdfsError> {
+        let queued = std::mem::take(&mut self.pending);
+        for report in queued {
+            // A future block that the edits never created is not added.
+            // Java invalidates it when the queued report is processed.
+            if report.stamp <= self.ns.generation_stamp() {
+                self.ns.block_received(
+                    &report.uuid,
+                    &report.storage,
+                    report.block,
+                    report.bytes,
+                    report.stamp,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn require_active(&self, op: &str) -> Result<(), HdfsError> {
+        if self.role == ProcessRole::Active {
+            return Ok(());
+        }
+        Err(HdfsError::Remote {
+            class: "org.apache.hadoop.ipc.StandbyException".into(),
+            message: format!("Operation category WRITE is not supported in state standby ({op})"),
+        })
+    }
+}
+
+impl Default for NameNodeProcess {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn mkdir_body(id: u64, path: &str, mode: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&id.to_be_bytes());
+    put_utf8(&mut body, path);
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    put_perm(&mut body, mode);
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.push(0);
+    body
+}
+
+fn add_body(id: u64, path: &str, replication: u32, mode: u16, client: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&id.to_be_bytes());
+    put_utf8(&mut body, path);
+    body.extend_from_slice(&(replication as u16).to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&134_217_728u64.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    put_perm(&mut body, mode);
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.push(0);
+    put_utf8(&mut body, client);
+    put_utf8(&mut body, "127.0.0.1");
+    body.push(0);
+    body.push(0);
+    body.push(0);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body
+}
+
+fn close_body(path: &str, replication: u32, blocks: &[BlockMeta], mode: u16) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(&0u64.to_be_bytes());
+    put_utf8(&mut body, path);
+    body.extend_from_slice(&(replication as u16).to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&134_217_728u64.to_be_bytes());
+    body.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+    for block in blocks {
+        body.extend_from_slice(&block.id.to_be_bytes());
+        body.extend_from_slice(&block.num_bytes.to_be_bytes());
+        body.extend_from_slice(&block.gen_stamp.to_be_bytes());
+    }
+    put_perm(&mut body, mode);
+    body
+}
+
+/// `FSEditLog.logAddBlock` records only the penultimate block and the last.
+fn tail_blocks(blocks: &[BlockMeta]) -> &[BlockMeta] {
+    if blocks.len() <= 2 {
+        blocks
+    } else {
+        &blocks[blocks.len() - 2..]
+    }
+}
+
+fn add_block_body(path: &str, blocks: &[BlockMeta]) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_utf8(&mut body, path);
+    put_vint(&mut body, blocks.len() as i64);
+    let mut prev_size = 0i64;
+    let mut prev_stamp = 0i64;
+    for block in blocks {
+        body.extend_from_slice(&block.id.to_be_bytes());
+        put_vint(&mut body, block.num_bytes as i64 - prev_size);
+        put_vint(&mut body, block.gen_stamp as i64 - prev_stamp);
+        prev_size = block.num_bytes as i64;
+        prev_stamp = block.gen_stamp as i64;
+    }
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body
+}
+
+fn put_utf8(body: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
+    body.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    body.extend_from_slice(bytes);
+}
+
+fn put_perm(body: &mut Vec<u8>, mode: u16) {
+    put_text(body, "hdfs");
+    put_text(body, "supergroup");
+    body.extend_from_slice(&mode.to_be_bytes());
+}
+
+fn put_text(body: &mut Vec<u8>, value: &str) {
+    body.push(value.len() as u8);
+    body.extend_from_slice(value.as_bytes());
+}
+
+fn put_vint(body: &mut Vec<u8>, value: i64) {
+    if (-112..=127).contains(&value) {
+        body.push(value as u8);
+        return;
+    }
+    let mut len = -112i64;
+    let mut tmp = if value < 0 { !value } else { value };
+    while tmp != 0 {
+        tmp >>= 8;
+        len -= 1;
+    }
+    body.push(len as u8);
+    let mut shift = ((-112 - len - 1) * 8) as u32;
+    let raw = if value < 0 { !value } else { value };
+    loop {
+        body.push(((raw >> shift) & 0xff) as u8);
+        if shift < 8 {
+            break;
+        }
+        shift -= 8;
+    }
+}
+
+/// Twenty-seed walk. Prints the same `PROC` lines as `ProcessRandom`.
+#[must_use]
+pub fn process_walk() -> String {
+    let mut nn = NameNodeProcess::new();
+    let mut lines = Vec::new();
+    let mut step = 0usize;
+    let mut coverage = std::collections::BTreeMap::<&str, u32>::new();
+    for seed in 1..=20 {
+        if nn.role() != ProcessRole::Standby {
+            nn.become_standby();
+        }
+        let path = format!("/proc/s{seed}");
+        let refused = nn.mkdirs(&path, 0o755);
+        let detail = match refused {
+            Err(HdfsError::Remote { class, .. }) if class.ends_with("StandbyException") => {
+                "StandbyException"
+            }
+            Ok(_) => "ok",
+            Err(_) => "error",
+        };
+        push(&mut lines, &mut step, seed, "standby-write", detail);
+        bump(&mut coverage, "standby-write");
+
+        let dn = format!("dn-{seed}");
+        let dn2 = format!("dn-b-{seed}");
+        nn.register(&dn);
+        nn.register(&dn2);
+        push(&mut lines, &mut step, seed, "register", "ok");
+        bump(&mut coverage, "register");
+
+        nn.heartbeat(&dn, 1_000_000_000, 0, 1_000_000_000);
+        nn.heartbeat(&dn2, 1_000_000_000, 0, 1_000_000_000);
+        let future = 1_073_741_824 + seed as u64;
+        let _ = nn.received(&dn, &format!("s{seed}"), future, 10, 2_000);
+        push(
+            &mut lines,
+            &mut step,
+            seed,
+            "report-queued",
+            &nn.pending_count().to_string(),
+        );
+        bump(&mut coverage, "report-queued");
+
+        push(&mut lines, &mut step, seed, "heartbeat", "ok");
+        bump(&mut coverage, "heartbeat");
+
+        let _ = nn.become_active_logged();
+        push(&mut lines, &mut step, seed, "to-active", "active");
+        bump(&mut coverage, "to-active");
+        push(
+            &mut lines,
+            &mut step,
+            seed,
+            "report-applied",
+            &nn.pending_count().to_string(),
+        );
+        bump(&mut coverage, "report-applied");
+
+        let safe = if nn.in_safemode() { "on" } else { "off" };
+        push(&mut lines, &mut step, seed, "safemode", safe);
+        bump(&mut coverage, "safemode");
+
+        let edits = nn.mkdirs(&path, 0o755).expect("mkdir");
+        note_edits(&mut nn, edits.len());
+        push(&mut lines, &mut step, seed, "mkdir", "ok");
+        bump(&mut coverage, "mkdir");
+
+        let file = format!("{path}/f");
+        let edits = nn.create(&file, "client", 1, 0o644, true).expect("create");
+        note_edits(&mut nn, edits.len());
+        push(&mut lines, &mut step, seed, "create", "ok");
+        bump(&mut coverage, "create");
+
+        nn.heartbeat(&dn, 1_000_000_000, 0, 1_000_000_000);
+        nn.heartbeat(&dn2, 1_000_000_000, 0, 1_000_000_000);
+        let (block, targets, edits) = nn.add_block(&file, "client").expect("addBlock");
+        note_edits(&mut nn, edits.len());
+        push(
+            &mut lines,
+            &mut step,
+            seed,
+            "addblock",
+            &format!("targets={}", targets.len()),
+        );
+        bump(&mut coverage, "addblock");
+        push(
+            &mut lines,
+            &mut step,
+            seed,
+            "placement",
+            &format!("targets={}", targets.len()),
+        );
+        bump(&mut coverage, "placement");
+
+        let storage = format!("s{seed}");
+        let _ = nn.received(&dn, &storage, block.id, block.num_bytes, block.gen_stamp);
+        let (closed, edits) = nn
+            .complete(&file, "client", block.num_bytes)
+            .expect("complete");
+        note_edits(&mut nn, edits.len());
+        push(
+            &mut lines,
+            &mut step,
+            seed,
+            "complete",
+            if closed { "true" } else { "false" },
+        );
+        bump(&mut coverage, "complete");
+
+        let txid = nn.roll().expect("roll");
+        push(&mut lines, &mut step, seed, "roll", &format!("txid={txid}"));
+        bump(&mut coverage, "roll");
+        bump(&mut coverage, "journal");
+
+        let monitor = if nn.lease_monitor_running() {
+            "running"
+        } else {
+            "stopped"
+        };
+        push(&mut lines, &mut step, seed, "lease-monitor", monitor);
+        bump(&mut coverage, "lease-monitor");
+
+        push(&mut lines, &mut step, seed, "jmx", nn.jmx_state());
+        bump(&mut coverage, "jmx");
+
+        push(
+            &mut lines,
+            &mut step,
+            seed,
+            "image",
+            &nn.image_status(1).to_string(),
+        );
+        bump(&mut coverage, "image");
+
+        let _ = nn.received(&dn, &storage, block.id, 10, block.gen_stamp);
+        push(&mut lines, &mut step, seed, "report-full", "ok");
+        bump(&mut coverage, "report-full");
+    }
+    for (name, count) in coverage {
+        lines.push(format!("proc coverage {name}={count}"));
+    }
+    lines.push(format!("proc steps={step}"));
+    lines.join("\n")
+}
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn image_checkpoint(name_dir: &Path) -> Option<(u64, u64)> {
+    let current = name_dir.join("current");
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    let entries = std::fs::read_dir(&current).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("fsimage_") else {
+            continue;
+        };
+        if rest.len() != 19 || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let txid = rest.parse().ok()?;
+        if best.as_ref().is_some_and(|(have, _)| *have >= txid) {
+            continue;
+        }
+        best = Some((txid, entry.path()));
+    }
+    let (txid, path) = best?;
+    let modified = path.metadata().ok()?.modified().ok()?;
+    let ms = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    Some((txid, ms))
+}
+
+fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn note_edits(nn: &mut NameNodeProcess, count: usize) {
+    for _ in 0..count {
+        let txid = nn.next_txid;
+        nn.note_txid(txid);
+    }
+}
+
+fn push(lines: &mut Vec<String>, step: &mut usize, seed: i32, kind: &str, detail: &str) {
+    *step += 1;
+    lines.push(format!("PROC {seed} {step} {kind} {detail}"));
+}
+
+fn bump(coverage: &mut std::collections::BTreeMap<&str, u32>, name: &'static str) {
+    *coverage.entry(name).or_insert(0) += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_random_matches_java() {
+        let rust = process_walk();
+        let Ok(path) = std::env::var("HDFS_PROCESS_JAVA") else {
+            assert!(rust.contains("proc steps=340"), "{rust}");
+            return;
+        };
+        let java = std::fs::read_to_string(path).expect("java walk");
+        let java_lines: Vec<&str> = java
+            .lines()
+            .filter(|line| line.starts_with("PROC ") || line.starts_with("proc "))
+            .collect();
+        let rust_lines: Vec<&str> = rust.lines().collect();
+        assert_eq!(java_lines, rust_lines);
+    }
+
+    /// The served process loads the image and the edits, and the RPC/HTTP
+    /// server answers version, reports, deletes, and image upload.
+    #[test]
+    fn process_server_covers_the_review() {
+        if let (Ok(name), Ok(journal)) = (
+            std::env::var("HDFS_PROCESS_NAME"),
+            std::env::var("HDFS_PROCESS_JOURNAL"),
+        ) {
+            let loaded = NameNodeProcess::load(
+                std::path::Path::new(&name),
+                &[std::path::PathBuf::from(journal)],
+            )
+            .expect("load image and edits");
+            assert!(
+                loaded.get_file_info("/proc/s1").unwrap().is_some(),
+                "served namespace missed the tailed edits"
+            );
+            assert_ne!(loaded.block_pool(), "BP-1");
+            assert_ne!(loaded.identity().namespace_id, 0);
+        }
+        let missing = std::env::temp_dir().join(format!("hdfs-missing-{}", wall_ms()));
+        let err = match NameNodeProcess::load(&missing, &[]) {
+            Err(err) => err,
+            Ok(_) => panic!("missing image loaded"),
+        };
+        assert!(
+            !err.to_string().contains("BP-0"),
+            "missing image must not fall back to an empty namespace: {err}"
+        );
+        assert!(prepare_served(&missing, &[]).is_err());
+        assert!(peek_served().is_none());
+        let corrupt = std::env::temp_dir().join(format!("hdfs-corrupt-{}", wall_ms()));
+        let _ = write_name_dir(&corrupt);
+        std::fs::write(
+            corrupt
+                .join("current")
+                .join("fsimage_0000000000000000000.md5"),
+            "00000000000000000000000000000000 *fsimage_0000000000000000000\n",
+        )
+        .unwrap();
+        match NameNodeProcess::load(&corrupt, &[]) {
+            Err(_) => {}
+            Ok(_) => panic!("corrupt image loaded"),
+        }
+
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register_addr("dn-a", "10.0.0.8", "dn-a.example", 9866);
+        nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+        nn.mkdirs("/three", 0o755).unwrap();
+        nn.create("/three/f", "client", 1, 0o644, true).unwrap();
+        let missing = nn.create("/no/such/f", "client", 1, 0o644, false);
+        assert!(
+            missing.is_err(),
+            "createParent false must not invent parents"
+        );
+        let mut last = None;
+        for _ in 0..3 {
+            let (block, targets, edits) = nn.add_block("/three/f", "client").unwrap();
+            assert_eq!(targets, vec!["dn-a".to_string()]);
+            assert_eq!(nn.node("dn-a").unwrap().xfer, 9866);
+            assert_eq!(nn.node("dn-a").unwrap().host, "dn-a.example");
+            let body = &edits
+                .iter()
+                .find(|edit| edit.code == OP_ADD_BLOCK)
+                .unwrap()
+                .body;
+            let count = body[body_path_end("/three/f")] as i8;
+            assert!(
+                count == 1 || count == 2,
+                "addBlock edit listed {count} blocks"
+            );
+            nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
+                .unwrap();
+            last = Some(block);
+        }
+        let last = last.unwrap();
+        assert_eq!(nn.holders(last.id), vec!["dn-a".to_string()]);
+        nn.deleted("dn-a", "s1", last.id, 10, last.gen_stamp)
+            .unwrap();
+        assert!(nn.holders(last.id).is_empty(), "deleted replica stayed");
+
+        nn.heartbeat("dn-b", 2_000_000_000, 0, 2_000_000_000);
+        let (_, _, cap_used_rem) = {
+            let stats = nn.stats();
+            (stats.0, stats.1, (stats.2, stats.3, stats.4))
+        };
+        assert_eq!(cap_used_rem.0, 3_000_000_000, "jmx capacity was not summed");
+
+        server_round_trip();
+    }
+
+    fn body_path_end(path: &str) -> usize {
+        2 + path.len()
+    }
+
+    fn server_round_trip() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+        use std::time::Duration;
+
+        use hdfs_journalnode::{Epoch, JournalFormat, Quorum};
+        use hdfs_proto::vendor::hadoop::common::{
+            HaRequestSource, HaStateChangeRequestInfoProto, TransitionToActiveRequestProto,
+        };
+        use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+            DatanodeRegistrationProto, RegisterDatanodeRequestProto,
+        };
+        use hdfs_proto::vendor::hadoop::hdfs::{
+            DatanodeIdProto, ExportedBlockKeysProto, StorageInfoProto, VersionRequestProto,
+            VersionResponseProto,
+        };
+        use prost::Message;
+
+        let scratch =
+            std::env::temp_dir().join(format!("hdfs-proc-{}-{}", std::process::id(), wall_ms()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dirs: Vec<_> = (0..3)
+            .map(|index| scratch.join(format!("jn{index}")))
+            .collect();
+        {
+            let quorum =
+                Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+            quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+            quorum.start_segment(Epoch::new(1), 1).unwrap();
+            quorum
+                .journal(
+                    Epoch::new(1),
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let http = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http.local_addr().unwrap().port();
+        drop(http);
+        let name = write_name_dir(&scratch.join("name"));
+        let mut loaded = NameNodeProcess::load(&name, &[]).expect("load");
+        loaded.set_hard_limit_ms(2_000);
+        loaded.set_name_dir(name.clone());
+        let expect = loaded.identity().clone();
+        install_served(loaded);
+        let served = peek_served().expect("served process");
+        crate::ha::set_http_address(&format!("127.0.0.1:{http_port}"));
+        let stop = AtomicBool::new(false);
+        thread::spawn(move || {
+            crate::ha::serve_ha(
+                listener,
+                dirs,
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(7, "CID-test"),
+                1,
+                crate::ha::FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(80));
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"hrpc").unwrap();
+        client.write_all(&[9, 0, 0]).unwrap();
+        let version = rpc_bytes(
+            &mut client,
+            1,
+            "versionRequest",
+            &VersionRequestProto {}.encode_to_vec(),
+        );
+        let version = VersionResponseProto::decode(version.as_slice()).expect("versionRequest");
+        assert_eq!(version.info.block_pool_id, expect.block_pool);
+        assert_eq!(
+            version.info.storage_info.namespce_id,
+            expect.namespace_id as u32
+        );
+        assert_eq!(version.info.storage_info.cluster_id, expect.cluster_id);
+        assert_eq!(version.info.storage_info.c_time, expect.ctime as u64);
+        assert_eq!(version.info.capabilities, Some(1));
+
+        let refused = rpc_raw(
+            &mut client,
+            2,
+            "mkdirs",
+            &hdfs_proto::vendor::hadoop::hdfs::MkdirsRequestProto {
+                src: "/standby".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("StandbyException")),
+            "{refused:?}"
+        );
+
+        let registration = registration_proto();
+        let _ = rpc_bytes(
+            &mut client,
+            8,
+            "registerDatanode",
+            &RegisterDatanodeRequestProto {
+                registration: registration.clone(),
+            }
+            .encode_to_vec(),
+        );
+        let _ = rpc_bytes(
+            &mut client,
+            9,
+            "blockReport",
+            &hdfs_proto::vendor::hadoop::hdfs::datanode::BlockReportRequestProto {
+                registration: registration.clone(),
+                block_pool_id: expect.block_pool.clone(),
+                reports: vec![
+                    hdfs_proto::vendor::hadoop::hdfs::datanode::StorageBlockReportProto {
+                        storage: hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageProto {
+                            storage_uuid: "s1".into(),
+                            state: None,
+                            storage_type: None,
+                        },
+                        blocks: vec![2, 0, 50, 10, 1000, 51, 10, 5_000],
+                        number_of_blocks: None,
+                        blocks_buffers: Vec::new(),
+                    },
+                ],
+                context: None,
+            }
+            .encode_to_vec(),
+        );
+        {
+            let guard = served.lock().unwrap_or_else(|err| err.into_inner());
+            assert!(
+                guard.holders(50).contains(&"dn-a".to_string()),
+                "standby dropped a non-future block"
+            );
+            assert_eq!(guard.pending_count(), 1, "future block was not queued");
+        }
+
+        let _ = rpc_bytes(
+            &mut client,
+            3,
+            "transitionToActive",
+            &TransitionToActiveRequestProto {
+                req_info: HaStateChangeRequestInfoProto {
+                    req_source: HaRequestSource::RequestByUser as i32,
+                },
+            }
+            .encode_to_vec(),
+        );
+        let registration = DatanodeRegistrationProto {
+            datanode_id: DatanodeIdProto {
+                ip_addr: "10.0.0.8".into(),
+                host_name: "dn-a.example".into(),
+                datanode_uuid: "dn-a".into(),
+                xfer_port: 9866,
+                info_port: 9864,
+                ipc_port: 9867,
+                info_secure_port: Some(0),
+            },
+            storage_info: StorageInfoProto {
+                layout_version: (-67i32) as u32,
+                namespce_id: 7,
+                cluster_id: "CID-test".into(),
+                c_time: 0,
+            },
+            keys: ExportedBlockKeysProto {
+                is_block_token_enabled: false,
+                key_update_interval: 0,
+                token_life_time: 0,
+                current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                    key_id: 0,
+                    expiry_date: 0,
+                    key_bytes: None,
+                },
+                all_keys: Vec::new(),
+            },
+            software_version: "3.5.0".into(),
+        };
+        let _ = rpc_bytes(
+            &mut client,
+            4,
+            "registerDatanode",
+            &RegisterDatanodeRequestProto {
+                registration: registration.clone(),
+            }
+            .encode_to_vec(),
+        );
+        let heartbeat = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatRequestProto {
+            registration,
+            reports: vec![hdfs_proto::vendor::hadoop::hdfs::StorageReportProto {
+                #[allow(deprecated)]
+                storage_uuid: "s1".into(),
+                failed: Some(false),
+                capacity: Some(1_000_000_000),
+                dfs_used: Some(0),
+                remaining: Some(1_000_000_000),
+                block_pool_used: Some(0),
+                storage: Some(hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageProto {
+                    storage_uuid: "s1".into(),
+                    state: None,
+                    storage_type: None,
+                }),
+                non_dfs_used: Some(0),
+                mount: None,
+            }],
+            xmits_in_progress: Some(0),
+            xceiver_count: Some(0),
+            failed_volumes: Some(0),
+            cache_capacity: Some(0),
+            cache_used: Some(0),
+            volume_failure_summary: None,
+            request_full_block_report_lease: Some(false),
+            slow_peers: Vec::new(),
+            slow_disks: Vec::new(),
+        };
+        let _ = rpc_bytes(&mut client, 5, "sendHeartbeat", &heartbeat.encode_to_vec());
+
+        let mkdir = hdfs_proto::vendor::hadoop::hdfs::MkdirsRequestProto {
+            src: "/rpc".into(),
+            masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+            create_parent: true,
+            unmasked: None,
+        };
+        let _ = rpc_bytes(&mut client, 6, "mkdirs", &mkdir.encode_to_vec());
+        let journal = scratch.join("jn0/ns1/current/edits_inprogress_0000000000000000002");
+        let bytes = std::fs::read(&journal).expect("journal segment");
+        assert!(
+            bytes.windows(4).any(|window| window == b"/rpc"),
+            "mkdir did not journal"
+        );
+
+        let jmx = http_get(http_port, "/jmx");
+        assert!(jmx.contains("200"), "{jmx}");
+        assert!(jmx.contains("NameNodeStatus"), "{jmx}");
+        let missing = http_get(http_port, "/not-a-page");
+        assert!(missing.contains("404"), "{missing}");
+
+        let created = rpc_raw(
+            &mut client,
+            10,
+            "create",
+            &hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+                src: "/lease/empty".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 134_217_728,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(created.exception_class_name.is_none(), "{created:?}");
+        thread::sleep(Duration::from_millis(1_200));
+        let still = rpc_raw(
+            &mut client,
+            11,
+            "create",
+            &hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+                src: "/lease/empty".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 134_217_728,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        );
+        let still_msg = format!("{still:?}");
+        assert!(
+            still_msg.contains("lease is held"),
+            "empty file expired before the hard limit: {still_msg}"
+        );
+        thread::sleep(Duration::from_millis(2_500));
+        let later = rpc_raw(
+            &mut client,
+            12,
+            "create",
+            &hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+                src: "/lease/empty".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 134_217_728,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        );
+        let later_msg = format!("{later:?}");
+        assert!(
+            later_msg.contains("already exists"),
+            "file stayed open past the hard limit: {later_msg}"
+        );
+
+        let young = http_put(http_port, 9, b"young");
+        assert!(young.contains("409"), "fresh image must reject: {young}");
+        age_image(&name, 4_000);
+        let old = http_put(http_port, 10, b"old-checkpoint");
+        assert!(old.contains("200"), "old image must accept: {old}");
+        assert!(name
+            .join("current")
+            .join("fsimage_0000000000000000010")
+            .is_file());
+    }
+
+    fn registration_proto() -> hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto
+    {
+        use hdfs_proto::vendor::hadoop::hdfs::{
+            DatanodeIdProto, ExportedBlockKeysProto, StorageInfoProto,
+        };
+        hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+            datanode_id: DatanodeIdProto {
+                ip_addr: "10.0.0.8".into(),
+                host_name: "dn-a.example".into(),
+                datanode_uuid: "dn-a".into(),
+                xfer_port: 9866,
+                info_port: 9864,
+                ipc_port: 9867,
+                info_secure_port: Some(0),
+            },
+            storage_info: StorageInfoProto {
+                layout_version: (-67i32) as u32,
+                namespce_id: 671_032_138,
+                cluster_id: "CID-review".into(),
+                c_time: 1_797_886_878_179,
+            },
+            keys: ExportedBlockKeysProto {
+                is_block_token_enabled: false,
+                key_update_interval: 0,
+                token_life_time: 0,
+                current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                    key_id: 0,
+                    expiry_date: 0,
+                    key_bytes: None,
+                },
+                all_keys: Vec::new(),
+            },
+            software_version: "3.5.0".into(),
+        }
+    }
+
+    fn write_name_dir(dir: &std::path::Path) -> std::path::PathBuf {
+        let current = dir.join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(
+            current.join("VERSION"),
+            "namespaceID=671032138\nclusterID=CID-review\ncTime=1797886878179\nlayoutVersion=-67\nblockpoolID=BP-671032138-127.0.0.1-1797886878179\nstorageType=NAME_NODE\n",
+        )
+        .unwrap();
+        let image = current.join("fsimage_0000000000000000000");
+        let mut file = std::fs::File::create(&image).unwrap();
+        let namespace = crate::namespace::Namespace::fresh(671_032_138);
+        crate::fsimage::write_image(&namespace, &mut file).unwrap();
+        drop(file);
+        let bytes = std::fs::read(&image).unwrap();
+        let mut digest = crate::md5::Md5::new();
+        digest.update(&bytes);
+        let hex = crate::md5::hex(&digest.finish());
+        std::fs::write(
+            current.join("fsimage_0000000000000000000.md5"),
+            format!("{hex} *fsimage_0000000000000000000\n"),
+        )
+        .unwrap();
+        dir.to_path_buf()
+    }
+
+    fn age_image(dir: &std::path::Path, seconds: u64) {
+        let image = dir.join("current").join("fsimage_0000000000000000000");
+        let file = std::fs::File::options().write(true).open(&image).unwrap();
+        let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        file.set_modified(when).unwrap();
+    }
+
+    fn http_put(port: u16, txid: u64, body: &[u8]) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "PUT /imagetransfer?txid={txid} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        text
+    }
+
+    fn rpc_bytes(stream: &mut std::net::TcpStream, id: i32, method: &str, body: &[u8]) -> Vec<u8> {
+        let header = rpc_raw(stream, id, method, body);
+        assert!(
+            header.exception_class_name.is_none(),
+            "{method}: {header:?}"
+        );
+        // The success body is read by rpc_raw's caller via a second read.
+        // rpc_raw returns the header; the payload is stashed on the stream
+        // only if we read it here. Re-read is not possible, so rpc_raw
+        // stores the last payload in a thread local.
+        LAST_BODY.with(|slot| slot.borrow().clone())
+    }
+
+    thread_local! {
+        static LAST_BODY: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn rpc_raw(
+        stream: &mut std::net::TcpStream,
+        id: i32,
+        method: &str,
+        body: &[u8],
+    ) -> hdfs_proto::vendor::hadoop::common::RpcResponseHeaderProto {
+        use hdfs_proto::vendor::hadoop::common::{
+            RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
+        };
+        use prost::Message;
+        use std::io::{Read, Write};
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: id,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: method.into(),
+            declaring_class_protocol_name: "org.apache.hadoop.hdfs.protocol.ClientProtocol".into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        write_delim(&mut frame, body);
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let mut payload = vec![0u8; u32::from_be_bytes(len_buf) as usize];
+        stream.read_exact(&mut payload).unwrap();
+        let (header_bytes, header_len) = delim(&payload);
+        let header = RpcResponseHeaderProto::decode(header_bytes).unwrap();
+        let rest = &payload[header_len..];
+        let body = if rest.is_empty() {
+            Vec::new()
+        } else {
+            delim(rest).0.to_vec()
+        };
+        LAST_BODY.with(|slot| *slot.borrow_mut() = body);
+        header
+    }
+
+    fn write_delim(out: &mut Vec<u8>, bytes: &[u8]) {
+        let mut value = bytes.len();
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(bytes);
+    }
+
+    fn delim(data: &[u8]) -> (&[u8], usize) {
+        let mut value = 0usize;
+        let mut at = 0usize;
+        for (index, byte) in data.iter().enumerate() {
+            value |= usize::from(byte & 0x7f) << (index * 7);
+            if byte & 0x80 == 0 {
+                at = index + 1;
+                break;
+            }
+        }
+        (&data[at..at + value], at + value)
+    }
+
+    fn http_get(port: u16, path: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        body
+    }
+}

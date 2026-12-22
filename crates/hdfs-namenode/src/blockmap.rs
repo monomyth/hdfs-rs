@@ -295,6 +295,13 @@ impl BlockManager {
     /// mode is on, that later report is discarded only when
     /// `blockReportCount` is already above 0. Re-register zeros the count,
     /// so the next report is applied and still diffs.
+    #[must_use]
+    pub fn stamp_conflicts(&self, block: u64, bytes: u64, stamp: u64) -> bool {
+        self.blocks.get(&block).is_some_and(|tracked| {
+            tracked.bytes != 0 && (tracked.bytes != bytes || tracked.stamp != stamp)
+        })
+    }
+
     pub fn block_report(
         &mut self,
         uuid: &str,

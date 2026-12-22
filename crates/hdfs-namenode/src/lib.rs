@@ -22,6 +22,8 @@ mod lease;
 mod longnn;
 mod md5;
 mod namespace;
+mod nnrpc;
+mod process;
 mod qtail;
 mod qwriter;
 mod registry;
@@ -43,15 +45,16 @@ pub use editlog::EditLog;
 pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
 pub use ha::{
     serve_ha, serve_ha_qjournal, serve_ha_qjournal_with_supergroup, serve_ha_tail_only,
-    serve_ha_with_supergroup, serve_ha_without_resources, FailoverLease,
+    serve_ha_with_supergroup, serve_ha_without_resources, set_http_address, FailoverLease,
 };
 pub use lease::LeaseManager;
 pub use namespace::Namespace;
+pub use process::{install_served, peek_served, prepare_served, process_walk, NameNodeProcess};
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
 pub use standby::{
-    checkpoint, checkpoint_qjournal, checkpoint_with, image_transfer_timeout, local_name_dir,
-    Checkpoint, CheckpointOptions,
+    checkpoint, checkpoint_qjournal, checkpoint_with, image_transfer_timeout,
+    load_namespace_for_serve, local_name_dir, Checkpoint, CheckpointOptions, ServedIdentity,
 };
 
 /// Load-time check only. Does not open a socket.

@@ -462,6 +462,80 @@ struct StoredImage {
     namespace: Namespace,
 }
 
+/// Load the newest fsimage and apply committed local journal edits after it.
+/// The served NameNode starts from this namespace.
+/// Identity from `current/VERSION`, the source `versionRequest` returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedIdentity {
+    pub namespace_id: i32,
+    pub cluster_id: String,
+    pub ctime: i64,
+    pub layout_version: i32,
+    pub block_pool: String,
+}
+
+pub fn load_namespace_for_serve(
+    name_dir: &Path,
+    journals: &[PathBuf],
+) -> Result<(Namespace, u64, ServedIdentity), HdfsError> {
+    let current = name_dir.join("current");
+    let version = fs::read_to_string(current.join("VERSION"))
+        .map_err(|err| HdfsError::Protocol(format!("{err}")))?;
+    let namespace_id = property(&version, "namespaceID")
+        .unwrap_or("")
+        .parse::<i32>()
+        .map_err(|_| HdfsError::Protocol("VERSION namespaceID is not an int".into()))?;
+    let _storage = storage_info_string(&version)?;
+    let cluster_id = property(&version, "clusterID")
+        .ok_or_else(|| HdfsError::Protocol("VERSION has no clusterID".into()))?
+        .to_string();
+    let ctime = property(&version, "cTime")
+        .unwrap_or("0")
+        .parse::<i64>()
+        .map_err(|_| HdfsError::Protocol("VERSION cTime is not a long".into()))?;
+    let layout_version = property(&version, "layoutVersion")
+        .unwrap_or("-67")
+        .parse::<i32>()
+        .map_err(|_| HdfsError::Protocol("VERSION layoutVersion is not an int".into()))?;
+    let pool = property(&version, "blockpoolID").unwrap_or("").to_string();
+    let mut image = newest_image(&current, namespace_id)?;
+    let mut txid = image.txid;
+    if !journals.is_empty() {
+        let majority = journals.len() / 2 + 1;
+        let mut tails = Vec::new();
+        for journal in journals {
+            if let Ok(tail) = inspect_journal(journal) {
+                tails.push(tail);
+            }
+        }
+        let voters: Vec<&JournalTail> = tails.iter().filter(|tail| !tail.out_of_sync).collect();
+        if voters.len() >= majority {
+            let safe = safe_txid(&voters, majority);
+            if safe > txid {
+                apply_edits(&voters, majority, txid, safe, &mut image.namespace, false)?;
+                image.namespace.txid = safe;
+                txid = safe;
+            }
+        }
+    }
+    let pool = if pool.is_empty() {
+        format!("BP-{namespace_id}")
+    } else {
+        pool
+    };
+    Ok((
+        image.namespace,
+        txid,
+        ServedIdentity {
+            namespace_id,
+            cluster_id,
+            ctime,
+            layout_version,
+            block_pool: pool,
+        },
+    ))
+}
+
 fn newest_image(current: &Path, namespace_id: i32) -> Result<StoredImage, HdfsError> {
     if !current.is_dir() {
         return Err(HdfsError::Protocol(format!(
@@ -1146,6 +1220,10 @@ impl MemoryStandby {
 
     pub(crate) fn files(&self) -> u64 {
         self.namespace.inode_count()
+    }
+
+    pub(crate) fn namespace(&self) -> &Namespace {
+        &self.namespace
     }
 
     /// Apply one tail. An empty tail loads nothing. Returns how many txids
