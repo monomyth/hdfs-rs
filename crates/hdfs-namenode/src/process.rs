@@ -499,9 +499,16 @@ impl NameNodeProcess {
 
     /// `EditLogTailer.catchupDuringFailover`. Finalized streams only, repeated
     /// until a pass adds nothing. Used before the journals are fenced.
-    pub(crate) fn catch_up_finalized(&mut self, uri: &str) -> Result<u64, HdfsError> {
+    pub(crate) fn catch_up_finalized(
+        &mut self,
+        uri: &str,
+        select_timeout: std::time::Duration,
+        http_open: std::time::Duration,
+        http_read: std::time::Duration,
+    ) -> Result<u64, HdfsError> {
         let parsed = crate::qtail::parse_quorum(uri)?;
-        let mut io = crate::qtail::TcpQuorum::new(&parsed);
+        let mut io =
+            crate::qtail::TcpQuorum::with_limits(&parsed, select_timeout, http_open, http_read);
         loop {
             let applied = self.ns.txid();
             let since = applied.saturating_add(1);
@@ -531,9 +538,36 @@ impl NameNodeProcess {
         qjournal: Option<&str>,
         tip: u64,
     ) -> Result<u64, HdfsError> {
+        self.catch_up_until_with_limits(
+            journals,
+            qjournal,
+            tip,
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub(crate) fn catch_up_until_with_limits(
+        &mut self,
+        journals: &[std::path::PathBuf],
+        qjournal: Option<&str>,
+        tip: u64,
+        select_timeout: std::time::Duration,
+        http_open: std::time::Duration,
+        http_read: std::time::Duration,
+    ) -> Result<u64, HdfsError> {
         if let Some(uri) = qjournal {
             let applied = self.ns.txid();
-            let segments = crate::qtail::catch_up(uri, &self.storage_info(), applied, tip)?;
+            let segments = crate::qtail::catch_up_with_limits(
+                uri,
+                &self.storage_info(),
+                applied,
+                tip,
+                select_timeout,
+                http_open,
+                http_read,
+            )?;
             for bytes in segments {
                 self.ns.replay_segment(&bytes)?;
             }

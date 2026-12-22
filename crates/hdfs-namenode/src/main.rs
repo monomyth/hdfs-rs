@@ -222,6 +222,11 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             select_timeout: follow.select_timeout,
             http_open: follow.http_open,
             http_read: follow.http_read,
+            log_roll_period_ms: follow.log_roll_period_ms,
+            roll_rpc_timeout: follow.roll_rpc_timeout,
+            roll_timeout: follow.roll_timeout,
+            roll_retries: follow.roll_retries,
+            roll_targets: follow.roll_targets,
         });
         warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
