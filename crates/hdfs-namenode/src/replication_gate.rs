@@ -259,27 +259,26 @@ fn replication_and_decommission_end_to_end() {
     assert!(trimmed, "excess replica was not invalidated");
 
     let stray_id = 1_073_741_999_u64;
-    let stray_dir = nodes
-        .iter()
-        .find(|(id, dir, _)| {
-            id != &victim && dir.join("blocks").join(block_id.to_string()).is_file()
-        })
-        .unwrap()
-        .1
-        .clone();
-    let source = stray_dir.join("blocks").join(block_id.to_string());
-    fs::copy(&source, stray_dir.join("blocks").join(stray_id.to_string())).unwrap();
-    fs::copy(
-        stray_dir.join("blocks").join(format!("{block_id}.chk")),
-        stray_dir.join("blocks").join(format!("{stray_id}.chk")),
+    let stray = nodes.iter().find(|(id, _, _)| id != &victim).unwrap();
+    // The first full report already happened at registration. Writing a block
+    // the namespace does not own makes the DataNode report it, and the
+    // NameNode invalidates it.
+    client_write_block(
+        "stray",
+        &pool,
+        stray_id,
+        1001,
+        512,
+        std::slice::from_ref(&stray.2),
+        b"stray-bytes",
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
     while Instant::now() < deadline {
         let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
         if log.contains(&format!("DNA_INVALIDATE queued block_id={stray_id}"))
-            && !stray_dir.join("blocks").join(stray_id.to_string()).exists()
+            && !stray.1.join("blocks").join(stray_id.to_string()).exists()
         {
             stray_gone = true;
             break;
