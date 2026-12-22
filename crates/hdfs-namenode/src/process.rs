@@ -19,6 +19,8 @@ use crate::namespace::{BlockMeta, Namespace};
 const OP_ADD: u8 = 0;
 const OP_MKDIR: u8 = 3;
 const OP_CLOSE: u8 = 9;
+const OP_REASSIGN_LEASE: u8 = 22;
+const OP_UPDATE_BLOCKS: u8 = 25;
 const OP_SET_GENSTAMP_V2: u8 = 31;
 const OP_ALLOCATE_BLOCK_ID: u8 = 32;
 const OP_ADD_BLOCK: u8 = 33;
@@ -119,6 +121,17 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
     Ok(())
 }
 
+/// `dfs.namenode.lease-hard-limit-sec`, in milliseconds, on the served process.
+pub fn set_served_hard_limit_ms(hard_ms: u64) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_hard_limit_ms(hard_ms);
+}
+
 static PUBLISHED: Mutex<Option<(Namespace, u64)>> = Mutex::new(None);
 
 /// Publish a namespace the standby just tailed. The served process absorbs it
@@ -207,6 +220,13 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub fn datanode_report(&self) -> Vec<(String, String, String, u32)> {
+        self.nodes
+            .iter()
+            .map(|(uuid, addr)| (uuid.clone(), addr.ip.clone(), addr.host.clone(), addr.xfer))
+            .collect()
+    }
+
     pub fn node(&self, uuid: &str) -> Option<&NodeAddr> {
         self.nodes.get(uuid)
     }
@@ -579,9 +599,49 @@ impl NameNodeProcess {
         self.ns.holders(block)
     }
 
-    pub fn tick_leases(&mut self) {
+    pub fn tick_leases(&mut self) -> Vec<PendingEdit> {
         self.touch_clock();
-        self.ns.release_hard_leases();
+        match self.ns.check_hard_leases() {
+            Ok(edits) => edits.into_iter().map(lease_edit).collect(),
+            Err(err) => {
+                tracing::warn!(%err, "lease monitor could not release an expired lease");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn recover_lease(
+        &mut self,
+        path: &str,
+        holder: &str,
+    ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
+        self.require_active("recoverLease")?;
+        self.touch_clock();
+        let (closed, edits) = self.ns.recover_lease(path, holder)?;
+        Ok((closed, edits.into_iter().map(lease_edit).collect()))
+    }
+
+    pub fn commit_block_synchronization(
+        &mut self,
+        block_id: u64,
+        new_stamp: u64,
+        new_length: u64,
+        close_file: bool,
+        delete_block: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("commitBlockSynchronization")?;
+        let edits = self.ns.commit_block_synchronization(
+            block_id,
+            new_stamp,
+            new_length,
+            close_file,
+            delete_block,
+        )?;
+        Ok(edits.into_iter().map(lease_edit).collect())
+    }
+
+    pub fn take_block_recoveries(&mut self, uuid: &str) -> Vec<crate::client::BlockRecovery> {
+        self.ns.take_block_recoveries(uuid)
     }
 
     /// Incremental received block. On standby, a future stamp is queued.
@@ -780,6 +840,60 @@ fn add_body(id: u64, path: &str, replication: u32, mode: u16, client: &str) -> V
     body.push(0);
     body.push(0);
     body.push(0);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body
+}
+
+fn lease_edit(edit: crate::client::LeaseEdit) -> PendingEdit {
+    match edit {
+        crate::client::LeaseEdit::GenStamp(stamp) => PendingEdit {
+            code: OP_SET_GENSTAMP_V2,
+            body: stamp.to_be_bytes().to_vec(),
+        },
+        crate::client::LeaseEdit::Reassign {
+            holder,
+            path,
+            new_holder,
+        } => {
+            let mut body = Vec::new();
+            put_utf8(&mut body, &holder);
+            put_utf8(&mut body, &path);
+            put_utf8(&mut body, &new_holder);
+            PendingEdit {
+                code: OP_REASSIGN_LEASE,
+                body,
+            }
+        }
+        crate::client::LeaseEdit::UpdateBlocks { path, blocks } => PendingEdit {
+            code: OP_UPDATE_BLOCKS,
+            body: update_blocks_body(&path, &blocks),
+        },
+        crate::client::LeaseEdit::Close {
+            path,
+            replication,
+            blocks,
+            mode,
+        } => PendingEdit {
+            code: OP_CLOSE,
+            body: close_body(&path, replication, &blocks, mode),
+        },
+    }
+}
+
+fn update_blocks_body(path: &str, blocks: &[BlockMeta]) -> Vec<u8> {
+    let mut body = Vec::new();
+    put_utf8(&mut body, path);
+    put_vint(&mut body, blocks.len() as i64);
+    let mut prev_size = 0i64;
+    let mut prev_stamp = 0i64;
+    for block in blocks {
+        body.extend_from_slice(&block.id.to_be_bytes());
+        put_vint(&mut body, block.num_bytes as i64 - prev_size);
+        put_vint(&mut body, block.gen_stamp as i64 - prev_stamp);
+        prev_size = block.num_bytes as i64;
+        prev_stamp = block.gen_stamp as i64;
+    }
     body.extend_from_slice(&0u16.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
     body
