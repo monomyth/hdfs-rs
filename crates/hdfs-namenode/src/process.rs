@@ -473,6 +473,63 @@ impl NameNodeProcess {
         self.ns.txid()
     }
 
+    /// Apply one read-only tail onto the served namespace. Segment bytes are
+    /// dropped after replay so the tailer does not keep a second copy.
+    pub(crate) fn apply_remote_tail(
+        &mut self,
+        tail: &crate::qtail::Tail,
+    ) -> Result<u64, HdfsError> {
+        let before = self.ns.txid();
+        if tail.limit <= before || tail.segments.is_empty() {
+            return Ok(0);
+        }
+        for segment in &tail.segments {
+            self.ns.replay_segment(&segment.bytes)?;
+        }
+        let have = self.ns.txid();
+        if have < tail.limit {
+            return Err(HdfsError::Protocol(format!(
+                "tail reached txid {have}, segment limit is {}",
+                tail.limit
+            )));
+        }
+        self.note_txid(have);
+        Ok(have.saturating_sub(before))
+    }
+
+    /// `EditLogTailer.catchupDuringFailover`. Finalized streams only, repeated
+    /// until a pass adds nothing. Used before the journals are fenced.
+    pub(crate) fn catch_up_finalized(
+        &mut self,
+        uri: &str,
+        select_timeout: std::time::Duration,
+        http_open: std::time::Duration,
+        http_read: std::time::Duration,
+    ) -> Result<u64, HdfsError> {
+        let parsed = crate::qtail::parse_quorum(uri)?;
+        let mut io =
+            crate::qtail::TcpQuorum::with_limits(&parsed, select_timeout, http_open, http_read);
+        loop {
+            let applied = self.ns.txid();
+            let since = applied.saturating_add(1);
+            let tail = crate::qtail::select_input_streams(
+                &parsed,
+                since,
+                &self.storage_info(),
+                false,
+                &mut io,
+            )?;
+            if tail.segments.is_empty() || tail.limit < since {
+                break;
+            }
+            let loaded = self.apply_remote_tail(&tail)?;
+            if loaded == 0 || self.ns.txid() <= applied {
+                break;
+            }
+        }
+        Ok(self.ns.txid())
+    }
+
     /// `EditLogTailer.catchupDuringFailover`. Finalized edits through `tip`
     /// are applied before the new segment is opened.
     pub fn catch_up_until(
@@ -481,9 +538,36 @@ impl NameNodeProcess {
         qjournal: Option<&str>,
         tip: u64,
     ) -> Result<u64, HdfsError> {
+        self.catch_up_until_with_limits(
+            journals,
+            qjournal,
+            tip,
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60),
+        )
+    }
+
+    pub(crate) fn catch_up_until_with_limits(
+        &mut self,
+        journals: &[std::path::PathBuf],
+        qjournal: Option<&str>,
+        tip: u64,
+        select_timeout: std::time::Duration,
+        http_open: std::time::Duration,
+        http_read: std::time::Duration,
+    ) -> Result<u64, HdfsError> {
         if let Some(uri) = qjournal {
             let applied = self.ns.txid();
-            let segments = crate::qtail::catch_up(uri, &self.storage_info(), applied, tip)?;
+            let segments = crate::qtail::catch_up_with_limits(
+                uri,
+                &self.storage_info(),
+                applied,
+                tip,
+                select_timeout,
+                http_open,
+                http_read,
+            )?;
             for bytes in segments {
                 self.ns.replay_segment(&bytes)?;
             }

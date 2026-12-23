@@ -1,6 +1,6 @@
 # ZooKeeper failover controller
 
-**The standalone NameNode HA service can take over the journals.** Without `--standby --follow`, `transitionToActive` may promise a new epoch, fence, and open a segment. That is the takeover path. A process that must stay read-only is `hdfs-namenode --standby --follow`: it tails and answers `monitorHealth`, `getServiceStatus`, and `transitionToStandby`, and `transitionToActive` fails with `ServiceFailedException` before any journal write.
+**The standalone NameNode HA service can take over the journals.** Without `--standby --follow`, the process starts in standby and tails the shared journals. `transitionToActive` may promise a new epoch, fence, and open a segment. That is the takeover path. A process that must stay read-only is `hdfs-namenode --standby --follow`: it tails and answers `monitorHealth`, `getServiceStatus`, and `transitionToStandby`, and `transitionToActive` fails with `ServiceFailedException` before any journal write.
 
 `hdfs-zkfc` is the Hadoop 3.5.0 failover controller for one NameNode. It is not installed by this tree. Starting it is a later change. It does not format ZooKeeper, and it does not fail over unless the process is running.
 

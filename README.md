@@ -17,7 +17,7 @@ The cluster has 10 nodes.
 
 `hdfs-namenode` with no extra flags loads configuration and exits. It does not listen. `--standby` without `--follow` writes one image and exits.
 
-The NameNode mode without `--standby --follow` is a different program. It can take over the journals. That is not the process running on the cluster. The Rust failover controller in this tree is not installed. The standby answers the controller that is already running. See [docs/ZKFC.md](docs/ZKFC.md).
+The NameNode mode without `--standby --follow` is a different program. While it is standby it tails `dfs.namenode.shared.edits.dir` and applies those edits, and it does not write journals, fence, or save a checkpoint. `transitionToActive` can take over the journals. That is not the process running on the cluster. The Rust failover controller in this tree is not installed. The standby answers the controller that is already running. See [docs/ZKFC.md](docs/ZKFC.md).
 
 ## Client
 

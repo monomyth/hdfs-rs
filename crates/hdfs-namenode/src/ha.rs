@@ -1,9 +1,13 @@
 //! HA service for the NameNode process.
 //!
-//! The process starts in standby. `transitionToActive` runs
-//! [`crate::transition_to_active`] and reports active only after that call
-//! has recovered the edit log, caught up to the checkpoint, and synced
-//! `OP_START_LOG_SEGMENT`. `getServiceStatus` before that stays standby.
+//! The process starts in standby. While it is standby and
+//! `dfs.namenode.shared.edits.dir` is `qjournal://`, a background tailer
+//! reads the shared journals the way `EditLogTailer` does and applies those
+//! edits to the namespace. The tailer does not write journals, fence, or
+//! save a checkpoint. `transitionToActive` reports active only after the
+//! namespace has every committed transaction, the journals are fenced and
+//! recovered, and `OP_START_LOG_SEGMENT` is synced. `getServiceStatus`
+//! before that stays standby.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -24,9 +28,9 @@ use hdfs_proto::vendor::hadoop::common::{
 use hdfs_proto::HdfsError;
 use prost::Message;
 
-use crate::active::{prepare_transition, ActiveWriter, FailoverController, PreparedLocal};
+use crate::active::{ActiveWriter, FailoverController, PreparedLocal};
 use crate::lease::LeaseManager;
-use crate::qwriter::{prepare_qjournal, PreparedRemote, RemoteActiveWriter};
+use crate::qwriter::{prepare_qjournal_tracking_fence, PreparedRemote, RemoteActiveWriter};
 
 fn readable_journals(journals: &[std::path::PathBuf], journal_id: &str) -> Vec<std::path::PathBuf> {
     journals
@@ -104,6 +108,16 @@ struct Service<C: FailoverController> {
     process: Arc<Mutex<crate::process::NameNodeProcess>>,
     /// HTTP address for `/jmx` and `/imagetransfer`. Empty means do not bind.
     http_addr: String,
+    /// `transitionToActive` is in progress. The tailer does not apply edits.
+    /// Other HA role changes wait until this clears, matching Hadoop 3.5.0's
+    /// `synchronized` `transitionTo*` methods (`NameNode.java` 2010-2051).
+    promoting: bool,
+    /// Set when the HA accept loop stops. The tailer exits on the next pass.
+    halt: Arc<AtomicBool>,
+    /// Set when promotion fails after the journals are fenced. The HA loop
+    /// stops so the health monitor sees this node gone, matching Hadoop's
+    /// `doImmediateShutdown` (`NameNode.java` 2192-2198).
+    fatal: Arc<AtomicBool>,
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -168,6 +182,9 @@ fn new_service<C: FailoverController>(
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .clone(),
+        promoting: false,
+        halt: Arc::new(AtomicBool::new(false)),
+        fatal: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -214,6 +231,191 @@ static HTTP_ADDR: Mutex<String> = Mutex::new(String::new());
 /// Bind `/jmx` and `/imagetransfer` on this address for the next HA serve.
 pub fn set_http_address(addr: &str) {
     *HTTP_ADDR.lock().unwrap_or_else(|err| err.into_inner()) = addr.to_string();
+}
+
+/// Tail period, in-progress flag, journal timeouts, and active log-roll
+/// settings for the next HA serve.
+#[derive(Clone, Debug)]
+pub struct HaTailSettings {
+    pub period: Duration,
+    pub in_progress: bool,
+    pub select_timeout: Duration,
+    pub http_open: Duration,
+    pub http_read: Duration,
+    /// `dfs.ha.log-roll.period` in milliseconds. Negative disables the roll.
+    pub log_roll_period_ms: i64,
+    pub roll_rpc_timeout: Duration,
+    pub roll_timeout: Duration,
+    pub roll_retries: u32,
+    /// RPC addresses of the other NameNodes. Empty skips the roll.
+    pub roll_targets: Vec<String>,
+}
+
+impl Default for HaTailSettings {
+    fn default() -> Self {
+        Self {
+            period: Duration::from_secs(60),
+            in_progress: false,
+            select_timeout: Duration::from_millis(20_000),
+            http_open: Duration::from_millis(60_000),
+            http_read: Duration::from_millis(60_000),
+            log_roll_period_ms: 120_000,
+            roll_rpc_timeout: Duration::from_millis(20_000),
+            roll_timeout: Duration::from_secs(60),
+            roll_retries: 3,
+            roll_targets: Vec::new(),
+        }
+    }
+}
+
+static HA_TAIL: Mutex<HaTailSettings> = Mutex::new(HaTailSettings {
+    period: Duration::from_secs(60),
+    in_progress: false,
+    select_timeout: Duration::from_millis(20_000),
+    http_open: Duration::from_millis(60_000),
+    http_read: Duration::from_millis(60_000),
+    log_roll_period_ms: 120_000,
+    roll_rpc_timeout: Duration::from_millis(20_000),
+    roll_timeout: Duration::from_secs(60),
+    roll_retries: 3,
+    roll_targets: Vec::new(),
+});
+
+/// Use these tail settings on the next `qjournal://` HA serve.
+pub fn set_ha_tail(settings: HaTailSettings) {
+    *HA_TAIL.lock().unwrap_or_else(|err| err.into_inner()) = settings;
+}
+
+fn ha_tail_settings() -> HaTailSettings {
+    HA_TAIL
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+/// Other NameNodes' RPC addresses for `rollEditLog`.
+///
+/// Hadoop 3.5.0 `HAUtil.getNameNodeId` uses `dfs.ha.namenode.id` when it is
+/// set. Otherwise it matches this host against
+/// `dfs.namenode.rpc-address.<nameservice>.<id>` (`DFSUtil.getSuffixIDs`,
+/// `LOCAL_ADDRESS_MATCHER`). The live chip config omits the id, so the same
+/// match is required here. `--standby --follow` keeps its own lookup.
+#[must_use]
+pub fn ha_roll_targets(extra: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let Some(ns) = nameservice_id(extra) else {
+        return Vec::new();
+    };
+    let Some(mine) = local_namenode_id(extra, &ns) else {
+        tracing::warn!(
+            nameservice = %ns,
+            "could not determine this NameNode id; the standby will not ask the active to roll"
+        );
+        return Vec::new();
+    };
+    let Some(nodes) = extra.get(&format!("dfs.ha.namenodes.{ns}")) else {
+        return Vec::new();
+    };
+    nodes
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != mine)
+        .filter_map(|id| extra.get(&format!("dfs.namenode.rpc-address.{ns}.{id}")))
+        .filter(|addr| !addr.is_empty())
+        .cloned()
+        .collect()
+}
+
+fn nameservice_id(extra: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    if let Some(id) = extra
+        .get("dfs.nameservice.id")
+        .filter(|value| !value.is_empty())
+    {
+        return Some(id.clone());
+    }
+    let listed = extra.get("dfs.nameservices")?;
+    let ids: Vec<&str> = listed
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.len() == 1 {
+        Some(ids[0].to_string())
+    } else {
+        None
+    }
+}
+
+fn local_namenode_id(
+    extra: &std::collections::BTreeMap<String, String>,
+    ns: &str,
+) -> Option<String> {
+    if let Some(id) = extra
+        .get("dfs.ha.namenode.id")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(id.to_string());
+    }
+    let nodes = extra.get(&format!("dfs.ha.namenodes.{ns}"))?;
+    let mut matched = None;
+    for id in nodes.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+        let Some(addr) = extra.get(&format!("dfs.namenode.rpc-address.{ns}.{id}")) else {
+            continue;
+        };
+        let host = addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr);
+        if host_is_local(host) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(id.to_string());
+        }
+    }
+    matched
+}
+
+fn host_is_local(host: &str) -> bool {
+    let host = host.trim().trim_matches(|ch| ch == '[' || ch == ']');
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "0.0.0.0"
+    {
+        return true;
+    }
+    let mut names = local_host_names();
+    if names.iter().any(|name| name.eq_ignore_ascii_case(host)) {
+        return true;
+    }
+    let Ok(resolved) = std::net::ToSocketAddrs::to_socket_addrs(&(host, 0)) else {
+        return false;
+    };
+    for addr in resolved {
+        let ip = addr.ip().to_string();
+        if names.iter().any(|name| name == &ip) {
+            return true;
+        }
+        names.push(ip);
+    }
+    false
+}
+
+fn local_host_names() -> Vec<String> {
+    let mut names = vec!["127.0.0.1".into(), "::1".into()];
+    if let Ok(output) = std::process::Command::new("hostname").output() {
+        let host = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !host.is_empty() {
+            names.push(host);
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").arg("-I").output() {
+        for ip in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+            names.push(ip.to_string());
+        }
+    }
+    names
 }
 
 /// `FSPermissionChecker.java` 115. The short user equals the filesystem owner,
@@ -487,6 +689,360 @@ fn journal_lease_edits<C: FailoverController>(
     Ok(())
 }
 
+/// Promote a standby. Finalized catch-up runs before the fence so a failed
+/// read does not leave the journals fenced with no active writer.
+///
+/// Hadoop 3.5.0 fences in ZKFC before `transitionToActive`
+/// (`ActiveStandbyElector.java` 935-948). `NameNode.transitionToActive` is
+/// `synchronized`, so a concurrent `transitionToStandby` waits and then
+/// demotes the node that just became active (`NameNode.java` 2010-2033,
+/// `HAState.java` 56-66). If `startActiveServices` fails, the NameNode
+/// shuts down rather than staying standby on fenced journals
+/// (`NameNode.java` 2192-2198). This process fences inside
+/// `transitionToActive`. Once that fence has run, promotion finishes to
+/// active. A waiting demotion then runs against the active node.
+fn promote_to_active<C: FailoverController + Clone>(
+    service: &Mutex<Service<C>>,
+) -> Result<(), HdfsError> {
+    let settings = ha_tail_settings();
+    let (journals, journal_id, format, mut last_applied, controller, qjournal, safemode, process) = {
+        let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        guard.promoting = true;
+        (
+            readable_journals(&guard.journals, &guard.journal_id),
+            guard.journal_id.clone(),
+            guard.format.clone(),
+            guard.last_applied,
+            guard.controller.clone(),
+            guard.qjournal.clone(),
+            guard.safemode,
+            Arc::clone(&guard.process),
+        )
+    };
+    wait_for_promotion_test();
+    #[cfg(test)]
+    {
+        let txid = process.lock().unwrap_or_else(|err| err.into_inner()).txid();
+        PROMOTE_START_TXID.store(txid, Ordering::SeqCst);
+    }
+    let fenced = AtomicBool::new(false);
+    let outcome = (|| {
+        if let Some(uri) = qjournal.as_deref() {
+            let caught = process
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .catch_up_finalized(
+                    uri,
+                    settings.select_timeout,
+                    settings.http_open,
+                    settings.http_read,
+                )?;
+            last_applied = caught;
+        }
+        // `fenced` is set only after `newEpoch` reaches a majority. A failure
+        // before that leaves the previous writer able to write, so this node
+        // stays standby. Hadoop fences in ZKFC before `transitionToActive`;
+        // a NameNode that never became active does not exit.
+        let prepared = if let Some(uri) = qjournal.as_deref() {
+            Promotion::Remote(prepare_qjournal_tracking_fence(
+                uri,
+                &format,
+                last_applied,
+                &controller,
+                &fenced,
+            )?)
+        } else {
+            let flag = Arc::new(AtomicBool::new(false));
+            let prepared = crate::active::prepare_transition_tracking_fence(
+                &journals,
+                &journal_id,
+                &format,
+                last_applied,
+                &controller,
+                &flag,
+            );
+            if flag.load(Ordering::SeqCst) {
+                fenced.store(true, Ordering::SeqCst);
+            }
+            Promotion::Local(prepared?)
+        };
+        wait_after_fence_test();
+        fail_after_fence_test()?;
+        let start = prepared.next_txid();
+        let tip = start.saturating_sub(1);
+        // Journal reads and the writer open stay off the service lock so
+        // `monitorHealth` and `getServiceStatus` can answer. Role changes
+        // still wait on `promoting`.
+        let caught = process
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .catch_up_until_with_limits(
+                &journals,
+                qjournal.as_deref(),
+                tip,
+                settings.select_timeout,
+                settings.http_open,
+                settings.http_read,
+            )?;
+        if caught != tip {
+            return Err(HdfsError::Protocol(format!(
+                "catch-up txid {caught} is not the recovered tip {tip}"
+            )));
+        }
+        let have = process.lock().unwrap_or_else(|err| err.into_inner()).txid();
+        if have.saturating_add(1) != start {
+            return Err(HdfsError::Protocol(format!(
+                "namespace txid {have} is not one behind segment {start}"
+            )));
+        }
+        process
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .prepare_active_services(safemode)?;
+        let (local_writer, remote_writer) = match prepared {
+            Promotion::Local(prepared) => (Some(prepared.open()?), None),
+            Promotion::Remote(prepared) => (None, Some(prepared.open()?)),
+        };
+        let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        let now = guard.namesystem().now_ms();
+        guard.leases.renew_all(now);
+        guard.writer = local_writer;
+        guard.remote = remote_writer;
+        let accepted = guard.namesystem().accept_segment_start(start);
+        if let Err(err) = accepted {
+            abandon_open_writer(&mut guard);
+            return Err(err);
+        }
+        guard.last_applied = start;
+        guard.role = Role::Active;
+        Ok(())
+    })();
+    let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+    if outcome.is_err() && guard.role != Role::Active {
+        abandon_open_writer(&mut guard);
+        if fenced.load(Ordering::SeqCst) {
+            guard.halt.store(true, Ordering::SeqCst);
+            guard.fatal.store(true, Ordering::SeqCst);
+        }
+    }
+    guard.promoting = false;
+    outcome
+}
+
+/// Drop a writer opened by a promotion that did not become active.
+fn abandon_open_writer<C: FailoverController>(guard: &mut Service<C>) {
+    if let Some(writer) = guard.writer.as_mut() {
+        let _ = writer.finalize_open();
+    }
+    if let Some(writer) = guard.remote.as_mut() {
+        let _ = writer.finalize_open();
+    }
+    guard.writer = None;
+    guard.remote = None;
+}
+
+/// Hadoop serializes `transitionToStandby` behind an in-flight
+/// `transitionToActive`. Wait until that promotion finishes.
+fn wait_while_promoting<C: FailoverController>(service: &Mutex<Service<C>>) {
+    loop {
+        let promoting = service
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .promoting;
+        if !promoting {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+static PROMOTE_TEST: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static PROMOTE_PAUSE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_PAUSE_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_FAIL_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_WAITING: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_WAITING_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static TAIL_HOLD: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PROMOTE_START_TXID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn wait_for_promotion_test() {
+    #[cfg(test)]
+    {
+        PROMOTE_WAITING.store(true, Ordering::SeqCst);
+        while PROMOTE_PAUSE.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        PROMOTE_WAITING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn wait_after_fence_test() {
+    #[cfg(test)]
+    {
+        PROMOTE_WAITING_AFTER_FENCE.store(true, Ordering::SeqCst);
+        while PROMOTE_PAUSE_AFTER_FENCE.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        PROMOTE_WAITING_AFTER_FENCE.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+fn wait_until_promotion_paused(after_fence: bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting = if after_fence {
+            PROMOTE_WAITING_AFTER_FENCE.load(Ordering::SeqCst)
+        } else {
+            PROMOTE_WAITING.load(Ordering::SeqCst)
+        };
+        if waiting {
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("promotion did not reach the test pause");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn fail_after_fence_test() -> Result<(), HdfsError> {
+    #[cfg(test)]
+    if PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst) {
+        return Err(HdfsError::Protocol(
+            "injected promotion failure after the fence".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `EditLogTailer` while this process is standby or observer.
+/// Journal access is read-only. When the open segment has left this node
+/// behind, it asks the active NameNode to roll (`EditLogTailer.java` 405-447,
+/// 507-515). That RPC is not a journal write.
+fn tail_standby_journals<C: FailoverController + Clone + 'static>(
+    service: Arc<Mutex<Service<C>>>,
+    uri: String,
+) {
+    let settings = ha_tail_settings();
+    let parsed = match crate::qtail::parse_quorum(&uri) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            tracing::warn!(%err, "standby tail could not parse the journal URI");
+            return;
+        }
+    };
+    let mut io = crate::qtail::TcpQuorum::with_limits(
+        &parsed,
+        settings.select_timeout,
+        settings.http_open,
+        settings.http_read,
+    );
+    let period = if settings.period.is_zero() {
+        Duration::from_millis(200)
+    } else {
+        settings.period
+    };
+    let halt = {
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard.halt)
+    };
+    let mut last_roll = std::time::Instant::now();
+    let mut last_roll_txid: Option<u64> = None;
+    while !halt.load(Ordering::SeqCst) {
+        #[cfg(test)]
+        while TAIL_HOLD.load(Ordering::SeqCst) && !halt.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let snapshot = {
+            let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.promoting || guard.role == Role::Active {
+                None
+            } else {
+                let namesystem = guard.namesystem();
+                Some((namesystem.txid(), namesystem.storage_info()))
+            }
+        };
+        if let Some((applied, storage)) = snapshot {
+            if !settings.roll_targets.is_empty()
+                && crate::roll::should_trigger_roll(
+                    settings.log_roll_period_ms,
+                    u64::try_from(last_roll.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    last_roll_txid,
+                    applied,
+                )
+            {
+                match crate::roll::trigger_active_log_roll(
+                    &settings.roll_targets,
+                    settings.roll_rpc_timeout,
+                    settings.roll_timeout,
+                    settings.roll_retries,
+                ) {
+                    Ok(()) => {
+                        last_roll = std::time::Instant::now();
+                        last_roll_txid = Some(applied);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "unable to trigger a roll of the active namenode");
+                    }
+                }
+            }
+            if halt.load(Ordering::SeqCst) {
+                break;
+            }
+            let since = applied.saturating_add(1);
+            match crate::qtail::select_input_streams(
+                &parsed,
+                since,
+                &storage,
+                settings.in_progress,
+                &mut io,
+            ) {
+                Ok(tail) => {
+                    let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                    let current = guard.namesystem().txid();
+                    if !guard.promoting && guard.role != Role::Active && current == applied {
+                        let result = guard.namesystem().apply_remote_tail(&tail);
+                        match result {
+                            Ok(_) => {
+                                let now = guard.namesystem().txid();
+                                guard.last_applied = now;
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "standby could not apply edits; will try again");
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "standby journal read failed; will try again");
+                }
+            }
+        }
+        sleep_until_halt(&halt, period);
+    }
+}
+
+fn sleep_until_halt(halt: &AtomicBool, total: Duration) {
+    let step = Duration::from_millis(50);
+    let start = std::time::Instant::now();
+    while start.elapsed() < total {
+        if halt.load(Ordering::SeqCst) {
+            return;
+        }
+        thread::sleep(step.min(total.saturating_sub(start.elapsed())));
+    }
+}
+
 fn serve_loop<C: FailoverController + Clone + 'static>(
     listener: TcpListener,
     service: Service<C>,
@@ -498,8 +1054,16 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         let http_service = Arc::clone(&service);
         thread::spawn(move || serve_http(&http_addr, &http_service));
     }
+    let fatal = {
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard.fatal)
+    };
     let lease_service = Arc::clone(&service);
+    let lease_fatal = Arc::clone(&fatal);
     thread::spawn(move || loop {
+        if lease_fatal.load(Ordering::SeqCst) {
+            break;
+        }
         thread::sleep(Duration::from_secs(1));
         let mut guard = lease_service.lock().unwrap_or_else(|err| err.into_inner());
         if guard.namesystem().lease_monitor_running() {
@@ -510,10 +1074,22 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
             guard.namesystem().redundancy_tick();
         }
     });
+    let tail_uri = {
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        if guard.tail_only {
+            None
+        } else {
+            guard.qjournal.clone()
+        }
+    };
+    if let Some(uri) = tail_uri {
+        let tail_service = Arc::clone(&service);
+        thread::spawn(move || tail_standby_journals(tail_service, uri));
+    }
     listener
         .set_nonblocking(true)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    while !stop.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) && !fatal.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
                 let service = Arc::clone(&service);
@@ -526,6 +1102,13 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
             }
             Err(err) => return Err(HdfsError::Protocol(err.to_string())),
         }
+    }
+    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+    guard.halt.store(true, Ordering::SeqCst);
+    if fatal.load(Ordering::SeqCst) {
+        return Err(HdfsError::Protocol(
+            "promotion failed after the journals were fenced".into(),
+        ));
     }
     Ok(())
 }
@@ -653,150 +1236,155 @@ fn dispatch<C: FailoverController + Clone>(
         }
         "transitionToActive" => {
             let _ = TransitionToActiveRequestProto::decode(body);
-            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.tail_only {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: CANNOT_BECOME_ACTIVE.into(),
-                });
-            }
-            if guard.role == Role::Observer {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "Cannot transition from 'observer' to 'active'".into(),
-                });
-            }
-            if guard.safemode && guard.refuse_active_in_safemode {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "NameNode still not leave safemode".into(),
-                });
-            }
-            if guard.role == Role::Active {
+            // A second call waits for the in-flight promotion, then returns
+            // success if that promotion made this node active. Hadoop's
+            // methods are `synchronized`, and `transitionToActive` is a
+            // no-op when the node is already active (`HAServiceProtocol`).
+            loop {
+                let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.tail_only {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: CANNOT_BECOME_ACTIVE.into(),
+                    });
+                }
+                if guard.role == Role::Observer {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "Cannot transition from 'observer' to 'active'".into(),
+                    });
+                }
+                if guard.safemode && guard.refuse_active_in_safemode {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "NameNode still not leave safemode".into(),
+                    });
+                }
+                if guard.role == Role::Active {
+                    let mut out = Vec::new();
+                    TransitionToActiveResponseProto {}
+                        .encode(&mut out)
+                        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                    return Ok(out);
+                }
+                if guard.promoting {
+                    drop(guard);
+                    wait_while_promoting(service);
+                    continue;
+                }
+                if guard.writer.is_some() || guard.remote.is_some() {
+                    return Err(HdfsError::Protocol(
+                        "active writer is already open while the role is standby".into(),
+                    ));
+                }
+                // Catch up the finalized streams before fencing. Hadoop 3.5.0's
+                // ZKFC fences before `transitionToActive`, and
+                // `FSNamesystem.startActiveServices` then recovers unclosed
+                // streams and runs `catchupDuringFailover` (`FSNamesystem.java`
+                // 1417-1425, `EditLogTailer.java` 296-327). This process fences
+                // inside `transitionToActive`. If that fence ran first and the
+                // later catch-up failed, the old writer would already be fenced
+                // and the cluster could have no active NameNode. Reading the
+                // finalized log first leaves the old writer in place when
+                // catch-up cannot finish. After the fence, recovery finalizes
+                // the in-progress segment and a second catch-up applies it.
+                drop(guard);
+                {
+                    let mut starting = service.lock().unwrap_or_else(|err| err.into_inner());
+                    if starting.promoting {
+                        drop(starting);
+                        wait_while_promoting(service);
+                        continue;
+                    }
+                    if starting.role == Role::Active {
+                        continue;
+                    }
+                    starting.promoting = true;
+                }
+                promote_to_active(service)?;
                 let mut out = Vec::new();
                 TransitionToActiveResponseProto {}
                     .encode(&mut out)
                     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
                 return Ok(out);
             }
-            if guard.writer.is_some() || guard.remote.is_some() {
-                return Err(HdfsError::Protocol(
-                    "active writer is already open while the role is standby".into(),
-                ));
-            }
-            // Fence and recover first. The segment stays closed until the
-            // namespace has caught up and active services are initialized.
-            let journals = readable_journals(&guard.journals, &guard.journal_id);
-            let qjournal = guard.qjournal.clone();
-            let safemode = guard.safemode;
-            let prepared = if let Some(uri) = qjournal.clone() {
-                Promotion::Remote(prepare_qjournal(
-                    &uri,
-                    &guard.format,
-                    guard.last_applied,
-                    &guard.controller,
-                )?)
-            } else {
-                Promotion::Local(prepare_transition(
-                    &guard.journals,
-                    &guard.journal_id,
-                    &guard.format,
-                    guard.last_applied,
-                    &guard.controller,
-                )?)
-            };
-            let start = prepared.next_txid();
-            let tip = start.saturating_sub(1);
-            let caught = guard
-                .namesystem()
-                .catch_up_until(&journals, qjournal.as_deref(), tip)?;
-            if caught != tip {
-                return Err(HdfsError::Protocol(format!(
-                    "catch-up txid {caught} is not the recovered tip {tip}"
-                )));
-            }
-            let have = guard.namesystem().txid();
-            if have.saturating_add(1) != start {
-                return Err(HdfsError::Protocol(format!(
-                    "namespace txid {have} is not one behind segment {start}"
-                )));
-            }
-            guard.namesystem().prepare_active_services(safemode)?;
-            let now = guard.namesystem().now_ms();
-            guard.leases.renew_all(now);
-            match prepared {
-                Promotion::Local(prepared) => {
-                    let writer = prepared.open()?;
-                    guard.writer = Some(writer);
-                }
-                Promotion::Remote(prepared) => {
-                    let writer = prepared.open()?;
-                    guard.remote = Some(writer);
-                }
-            }
-            guard.namesystem().accept_segment_start(start)?;
-            guard.last_applied = start;
-            guard.role = Role::Active;
-            let mut out = Vec::new();
-            TransitionToActiveResponseProto {}
-                .encode(&mut out)
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            Ok(out)
         }
         "transitionToStandby" => {
             let _ = TransitionToStandbyRequestProto::decode(body);
-            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.role != Role::Standby {
-                // The failover lock stays held. Java becomes active again
-                // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
-                if let Some(writer) = guard.writer.as_mut() {
-                    let end = writer.finalize_open()?;
-                    guard.last_applied = end;
+            // Wait out an in-flight promotion. If that promotion fenced the
+            // journals, it finishes to active first, and this call then
+            // demotes that active node and finalizes its segment.
+            loop {
+                wait_while_promoting(service);
+                let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.promoting {
+                    drop(guard);
+                    continue;
                 }
-                if let Some(writer) = guard.remote.as_mut() {
-                    let end = writer.finalize_open()?;
-                    guard.last_applied = end;
-                }
-                guard.writer = None;
-                guard.remote = None;
-                guard.role = Role::Standby;
-                guard.namesystem().become_standby();
-                if guard.safemode_from_resources {
-                    guard.safemode_from_resources = false;
-                    if !guard.manual_safemode {
-                        guard.safemode = false;
+                if guard.role != Role::Standby {
+                    // The failover lock stays held. Java becomes active again
+                    // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
+                    if let Some(writer) = guard.writer.as_mut() {
+                        let end = writer.finalize_open()?;
+                        guard.last_applied = end;
+                    }
+                    if let Some(writer) = guard.remote.as_mut() {
+                        let end = writer.finalize_open()?;
+                        guard.last_applied = end;
+                    }
+                    guard.writer = None;
+                    guard.remote = None;
+                    guard.role = Role::Standby;
+                    guard.namesystem().become_standby();
+                    let applied = guard.namesystem().txid();
+                    guard.last_applied = applied;
+                    if guard.safemode_from_resources {
+                        guard.safemode_from_resources = false;
+                        if !guard.manual_safemode {
+                            guard.safemode = false;
+                        }
                     }
                 }
+                let mut out = Vec::new();
+                TransitionToStandbyResponseProto {}
+                    .encode(&mut out)
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                return Ok(out);
             }
-            let mut out = Vec::new();
-            TransitionToStandbyResponseProto {}
-                .encode(&mut out)
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            Ok(out)
         }
         "transitionToObserver" => {
             let _ = TransitionToObserverRequestProto::decode(body);
-            let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.role == Role::Active {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "Cannot transition from 'active' to 'observer'".into(),
-                });
+            // Same serialization as standby. After a promotion that reached
+            // active, observer is refused: Hadoop forbids active to observer
+            // (`NameNode.java` 2045-2049).
+            loop {
+                wait_while_promoting(service);
+                let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                if guard.promoting {
+                    drop(guard);
+                    continue;
+                }
+                if guard.role == Role::Active {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "Cannot transition from 'active' to 'observer'".into(),
+                    });
+                }
+                if guard.safemode && guard.refuse_active_in_safemode {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ha.ServiceFailedException".into(),
+                        message: "NameNode still not leave safemode".into(),
+                    });
+                }
+                if guard.role != Role::Observer {
+                    guard.role = Role::Observer;
+                }
+                let mut out = Vec::new();
+                TransitionToObserverResponseProto {}
+                    .encode(&mut out)
+                    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                return Ok(out);
             }
-            if guard.safemode && guard.refuse_active_in_safemode {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ha.ServiceFailedException".into(),
-                    message: "NameNode still not leave safemode".into(),
-                });
-            }
-            if guard.role != Role::Observer {
-                guard.role = Role::Observer;
-            }
-            let mut out = Vec::new();
-            TransitionToObserverResponseProto {}
-                .encode(&mut out)
-                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            Ok(out)
         }
         "refreshNodes" => {
             let guard = service.lock().unwrap_or_else(|err| err.into_inner());
@@ -1801,5 +2389,1312 @@ mod tests {
             }
         }
         (0, 0)
+    }
+
+    /// A serving standby that starts thousands of transactions behind catches
+    /// up in the background, stays read-only, and after promotion matches the
+    /// writer. After standing down it tails the next epoch as well.
+    #[test]
+    fn a_serving_standby_tails_thousands_of_edits_before_promotion() {
+        const EDITS: u64 = 3000;
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-tail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        let mut edit_dirs = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+            edit_dirs.push(edits);
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let serve_uri = uri.clone();
+        let serve_format = format.clone();
+        let _server = thread::spawn(move || {
+            serve_ha_qjournal(
+                listener,
+                serve_uri,
+                serve_format,
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+
+        let mut writer =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        for index in 0..EDITS {
+            writer
+                .log_edit(3, &mkdir_edit(16_386 + index, &format!("/d{index}")))
+                .unwrap();
+        }
+        let finalized = writer.finalize_open().unwrap();
+        drop(writer);
+        let epoch_before = promised_epoch(&edit_dirs[0]);
+        let images_before = image_names(&name_dir);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let last = format!("/d{}", EDITS - 1);
+        loop {
+            if path_exists(port, &last) {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not apply {last} before promotion");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(promised_epoch(&edit_dirs[0]), epoch_before);
+        // Default tailing reads finalized segments only
+        // (`dfs.ha.tail-edits.in-progress` is false). An open segment stays
+        // invisible until the writer finalizes it.
+        let mut open =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        open.log_edit(3, &mkdir_edit(40_000, "/in-progress"))
+            .unwrap();
+        thread::sleep(Duration::from_millis(800));
+        assert!(
+            !path_exists(port, "/in-progress"),
+            "standby applied an in-progress segment while in-progress tailing is off"
+        );
+        open.finalize_open().unwrap();
+        drop(open);
+        let epoch_after_writer = promised_epoch(&edit_dirs[0]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if path_exists(port, "/in-progress") {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not apply the finalized segment");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut ha = ha_client(port);
+        let standby = call(&mut ha, 1, "getServiceStatus", &[]);
+        assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        assert_eq!(standby.ready, Some(true));
+        assert_eq!(promised_epoch(&edit_dirs[0]), epoch_after_writer);
+        assert_eq!(image_names(&name_dir), images_before);
+        let rss = rss_kb();
+        eprintln!("serving standby rss_kb={rss} after txid {finalized}");
+        assert!(rss > 0 && rss < 128 * 1024, "standby rss {rss} kB");
+
+        let refused = client_rpc(
+            port,
+            2,
+            "mkdirs",
+            &hdfs_proto::vendor::hadoop::hdfs::MkdirsRequestProto {
+                src: "/standby-write".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("StandbyException")),
+            "{refused:?}"
+        );
+
+        let _ = call(
+            &mut ha,
+            3,
+            "transitionToActive",
+            &TransitionToActiveRequestProto {
+                req_info: HaStateChangeRequestInfoProto {
+                    req_source: HaRequestSource::RequestByUser as i32,
+                },
+            }
+            .encode_to_vec(),
+        );
+        let active = call(&mut ha, 4, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        assert!(path_exists(port, &last));
+        assert!(path_exists(port, "/d0"));
+        let created = client_rpc(
+            port,
+            5,
+            "mkdirs",
+            &hdfs_proto::vendor::hadoop::hdfs::MkdirsRequestProto {
+                src: "/after-promotion".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(
+            created.exception_class_name.is_none(),
+            "active mkdirs failed: {created:?}"
+        );
+        let _ = call(&mut ha, 6, "transitionToStandby", &[]);
+        let again = call(&mut ha, 7, "getServiceStatus", &[]);
+        assert_eq!(again.state, HaServiceStateProto::Standby as i32);
+
+        let mut next =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        next.log_edit(3, &mkdir_edit(50_000, "/after-epoch"))
+            .unwrap();
+        next.finalize_open().unwrap();
+        drop(next);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if path_exists(port, "/after-epoch") {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not tail the new epoch");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let still = call(&mut ha, 8, "getServiceStatus", &[]);
+        assert_eq!(still.state, HaServiceStateProto::Standby as i32);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// The active leaves its segment open. The standby asks that active to
+    /// roll, then applies the finalized edits. The test does not finalize.
+    #[test]
+    fn a_standby_rolls_the_active_and_catches_an_open_segment() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-roll-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        let writer = Arc::new(Mutex::new(Some(
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap(),
+        )));
+        {
+            let mut guard = writer.lock().unwrap();
+            let active = guard.as_mut().unwrap();
+            for index in 0..40 {
+                active
+                    .log_edit(3, &mkdir_edit(16_386 + index, &format!("/open{index}")))
+                    .unwrap();
+            }
+        }
+        let rolled = Arc::new(AtomicBool::new(false));
+        let roll_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let roll_port = roll_listener.local_addr().unwrap().port();
+        let roll_writer = Arc::clone(&writer);
+        let roll_flag = Arc::clone(&rolled);
+        let roll_stop = Arc::new(AtomicBool::new(false));
+        let roll_stop_thread = Arc::clone(&roll_stop);
+        let _roll_server = thread::spawn(move || {
+            roll_listener.set_nonblocking(true).unwrap();
+            while !roll_stop_thread.load(Ordering::SeqCst) {
+                match roll_listener.accept() {
+                    Ok((stream, _)) => {
+                        if serve_roll(stream, &roll_writer).is_ok() {
+                            roll_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: 0,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(5),
+            roll_retries: 3,
+            roll_targets: vec![format!("127.0.0.1:{roll_port}")],
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let serve_uri = uri.clone();
+        let serve_format = format.clone();
+        let _server = thread::spawn(move || {
+            serve_ha_qjournal(
+                listener,
+                serve_uri,
+                serve_format,
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if path_exists(port, "/open39") {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not catch the open segment after asking for a roll");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            rolled.load(Ordering::SeqCst),
+            "standby caught up without asking the active to roll"
+        );
+        let mut ha = ha_client(port);
+        let standby = call(&mut ha, 1, "getServiceStatus", &[]);
+        assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        roll_stop.store(true, Ordering::SeqCst);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn serve_roll(
+        mut stream: TcpStream,
+        writer: &Mutex<Option<crate::qwriter::RemoteActiveWriter<FailoverLease>>>,
+    ) -> Result<(), ()> {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut preamble = [0u8; 7];
+        stream.read_exact(&mut preamble).map_err(|_| ())?;
+        let _context = read_rpc_frame(&mut stream)?;
+        let call = read_rpc_frame(&mut stream)?;
+        let text = String::from_utf8_lossy(&call);
+        if !text.contains("rollEditLog") {
+            return Err(());
+        }
+        let mut guard = writer.lock().unwrap_or_else(|err| err.into_inner());
+        let active = guard.as_mut().ok_or(())?;
+        active.finalize_open().map_err(|_| ())?;
+        let mut payload = Vec::new();
+        RpcResponseHeaderProto {
+            call_id: 0,
+            status: rpc_response_header_proto::RpcStatusProto::Success as i32,
+            server_ipc_version_num: Some(9),
+            exception_class_name: None,
+            error_msg: None,
+            error_detail: None,
+            client_id: None,
+            retry_count: None,
+            state_id: None,
+            router_federated_state: None,
+        }
+        .encode_length_delimited(&mut payload)
+        .map_err(|_| ())?;
+        payload.push(0);
+        let mut frame = (u32::try_from(payload.len()).unwrap())
+            .to_be_bytes()
+            .to_vec();
+        frame.extend(payload);
+        stream.write_all(&frame).map_err(|_| ())?;
+        stream.flush().map_err(|_| ())?;
+        Ok(())
+    }
+
+    fn read_rpc_frame(stream: &mut TcpStream) -> Result<Vec<u8>, ()> {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).map_err(|_| ())?;
+        let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(0);
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body).map_err(|_| ())?;
+        Ok(body)
+    }
+
+    fn write_tail_name_dir(dir: &std::path::Path) {
+        let current = dir.join("current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(
+            current.join("VERSION"),
+            "namespaceID=7\nclusterID=CID-tail-ha\ncTime=0\nlayoutVersion=-67\nblockpoolID=BP-7\nstorageType=NAME_NODE\n",
+        )
+        .unwrap();
+        let image = current.join("fsimage_0000000000000000000");
+        let mut file = std::fs::File::create(&image).unwrap();
+        let namespace = crate::namespace::Namespace::fresh(7);
+        crate::fsimage::write_image(&namespace, &mut file).unwrap();
+        drop(file);
+        let bytes = std::fs::read(&image).unwrap();
+        let mut digest = crate::md5::Md5::new();
+        digest.update(&bytes);
+        let hex = crate::md5::hex(&digest.finish());
+        std::fs::write(
+            current.join("fsimage_0000000000000000000.md5"),
+            format!("{hex} *fsimage_0000000000000000000\n"),
+        )
+        .unwrap();
+    }
+
+    fn mkdir_edit(inode: u64, path: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&inode.to_be_bytes());
+        let path_bytes = path.as_bytes();
+        body.extend_from_slice(&(path_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(path_bytes);
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.extend_from_slice(&0u64.to_be_bytes());
+        body.push(4);
+        body.extend_from_slice(b"hdfs");
+        body.push(10);
+        body.extend_from_slice(b"supergroup");
+        body.extend_from_slice(&0o755u16.to_be_bytes());
+        body.extend_from_slice(&0u32.to_be_bytes());
+        body.push(0);
+        body
+    }
+
+    fn format_journal(rpc: std::net::SocketAddr, format: &JournalFormat) {
+        let stream = std::net::TcpStream::connect(rpc).unwrap();
+        let mut client = hdfs_datanode::RpcClient::handshake(
+            stream,
+            "hdfs",
+            [9; 16],
+            "org.apache.hadoop.hdfs.qjournal.protocol.QJournalProtocol",
+            1,
+        )
+        .unwrap();
+        let request = hdfs_proto::vendor::hadoop::hdfs::qjournal::FormatRequestProto {
+            jid: hdfs_proto::vendor::hadoop::hdfs::qjournal::JournalIdProto {
+                identifier: "ns1".into(),
+            },
+            ns_info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
+                build_version: "3.5.0".into(),
+                unused: 0,
+                block_pool_id: format!("BP-{}", format.cluster_id),
+                storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: u32::from_ne_bytes(format.layout_version.to_ne_bytes()),
+                    namespce_id: format.namespace_id as u32,
+                    cluster_id: format.cluster_id.clone(),
+                    c_time: format.ctime as u64,
+                },
+                software_version: "3.5.0".into(),
+                capabilities: None,
+                state: None,
+            },
+            name_service_id: None,
+            force: None,
+        };
+        client.call("format", &request.encode_to_vec()).unwrap();
+    }
+
+    fn promised_epoch(edits: &std::path::Path) -> String {
+        std::fs::read_to_string(
+            edits
+                .join("ns1")
+                .join("current")
+                .join("last-promised-epoch"),
+        )
+        .unwrap_or_default()
+    }
+
+    fn image_names(name_dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(name_dir.join("current"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("fsimage_"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn rss_kb() -> u64 {
+        let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+            return 0;
+        };
+        for key in ["VmRSS:", "VmHWM:"] {
+            if let Some(line) = text.lines().find(|line| line.starts_with(key)) {
+                if let Some(value) = line.split_whitespace().nth(1) {
+                    if let Ok(kb) = value.parse::<u64>() {
+                        return kb;
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    fn ha_client(port: u16) -> TcpStream {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client.write_all(b"hrpc").unwrap();
+        client.write_all(&[9, 0, 0]).unwrap();
+        client
+    }
+
+    fn path_exists(port: u16, path: &str) -> bool {
+        let header = client_rpc(
+            port,
+            40,
+            "getFileInfo",
+            &hdfs_proto::vendor::hadoop::hdfs::GetFileInfoRequestProto { src: path.into() }
+                .encode_to_vec(),
+        );
+        if header.exception_class_name.is_some() {
+            return false;
+        }
+        let body = LAST_CLIENT_BODY.with(|slot| slot.borrow().clone());
+        hdfs_proto::vendor::hadoop::hdfs::GetFileInfoResponseProto::decode(body.as_slice())
+            .ok()
+            .and_then(|parsed| parsed.fs)
+            .is_some()
+    }
+
+    thread_local! {
+        static LAST_CLIENT_BODY: std::cell::RefCell<Vec<u8>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn client_rpc(port: u16, id: i32, method: &str, body: &[u8]) -> RpcResponseHeaderProto {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(b"hrpc").unwrap();
+        stream.write_all(&[9, 0, 0]).unwrap();
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: id,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: method.into(),
+            declaring_class_protocol_name: "org.apache.hadoop.hdfs.protocol.ClientProtocol".into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        write_delimited(&mut frame, body);
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let n = u32::from_be_bytes(len_buf) as usize;
+        let mut reply = vec![0u8; n];
+        stream.read_exact(&mut reply).unwrap();
+        let header = RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap();
+        LAST_CLIENT_BODY.with(|slot| *slot.borrow_mut() = split_body(&reply));
+        header
+    }
+
+    #[test]
+    fn roll_targets_follow_the_local_rpc_address_when_the_id_is_unset() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("dfs.nameservices".into(), "chip-hdfs".into());
+        extra.insert("dfs.ha.namenodes.chip-hdfs".into(), "nn1,nn2".into());
+        extra.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn1".into(),
+            "127.0.0.1:8020".into(),
+        );
+        extra.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn2".into(),
+            "192.168.1.42:8020".into(),
+        );
+        assert_eq!(
+            ha_roll_targets(&extra),
+            vec!["192.168.1.42:8020".to_string()]
+        );
+        extra.insert("dfs.ha.namenode.id".into(), "nn2".into());
+        assert_eq!(ha_roll_targets(&extra), vec!["127.0.0.1:8020".to_string()]);
+    }
+
+    #[test]
+    fn in_progress_tailing_reads_an_open_segment() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-inprog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        let mut writer =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        writer
+            .log_edit(3, &mkdir_edit(16_386, "/still-open"))
+            .unwrap();
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: true,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let serve_uri = uri.clone();
+        let serve_format = format.clone();
+        let _server = thread::spawn(move || {
+            serve_ha_qjournal(
+                listener,
+                serve_uri,
+                serve_format,
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if path_exists(port, "/still-open") {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("standby did not read the open segment with in-progress tailing on");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut ha = ha_client(port);
+        let standby = call(&mut ha, 1, "getServiceStatus", &[]);
+        assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
+        drop(writer);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn active_request() -> Vec<u8> {
+        TransitionToActiveRequestProto {
+            req_info: HaStateChangeRequestInfoProto {
+                req_source: HaRequestSource::RequestByUser as i32,
+            },
+        }
+        .encode_to_vec()
+    }
+
+    fn boot_local_ha(tag: &str) -> (std::path::PathBuf, Vec<std::path::PathBuf>, u16) {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dirs: Vec<_> = (0..3)
+            .map(|index| scratch.join(format!("jn{index}")))
+            .collect();
+        {
+            let quorum =
+                Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+            quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+            quorum.start_segment(Epoch::new(1), 1).unwrap();
+            quorum
+                .journal(
+                    Epoch::new(1),
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve_dirs = dirs.clone();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let _ = serve_ha(
+                listener,
+                serve_dirs,
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(7, "CID-test"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            );
+        });
+        thread::sleep(Duration::from_millis(50));
+        (scratch, dirs, port)
+    }
+
+    fn spawn_ha_call(
+        port: u16,
+        id: i32,
+        method: &'static str,
+        body: Vec<u8>,
+    ) -> thread::JoinHandle<RpcResponseHeaderProto> {
+        thread::spawn(move || {
+            let mut client = ha_client(port);
+            rpc(&mut client, id, method, &body)
+        })
+    }
+
+    fn assert_rpc_ok(header: &RpcResponseHeaderProto) {
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Success as i32,
+            "{header:?}"
+        );
+        assert!(header.exception_class_name.is_none(), "{header:?}");
+    }
+
+    struct PromoteTestGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for PromoteTestGuard {
+        fn drop(&mut self) {
+            PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+            PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+            PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+            PROMOTE_WAITING.store(false, Ordering::SeqCst);
+            PROMOTE_WAITING_AFTER_FENCE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn promote_test_guard() -> PromoteTestGuard {
+        let lock = PROMOTE_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
+        PROMOTE_WAITING.store(false, Ordering::SeqCst);
+        PROMOTE_WAITING_AFTER_FENCE.store(false, Ordering::SeqCst);
+        PromoteTestGuard { _lock: lock }
+    }
+
+    /// Before the fence, role changes wait. Promotion then finishes to active,
+    /// and the waiting standby call demotes that active node.
+    #[test]
+    fn ha_transitions_before_promotion_catch_up_wait_and_then_apply() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("before");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(false);
+        let mut client = ha_client(port);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let _ = call(&mut client, 3, "monitorHealth", &[]);
+        assert_eq!(promised_epoch(&dirs[0]), epoch_before);
+        let standby = spawn_ha_call(port, 4, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !standby.is_finished(),
+            "transitionToStandby returned before promotion left the pause"
+        );
+        assert!(
+            !promote.is_finished(),
+            "transitionToActive returned before the pause was released"
+        );
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&standby.join().unwrap());
+        let status = call(&mut client, 5, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let again = spawn_ha_call(port, 6, "transitionToActive", active_request());
+        assert_rpc_ok(&again.join().unwrap());
+        let active = call(&mut client, 7, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn a_second_transition_to_active_waits_for_the_promotion_in_progress() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let (scratch, _dirs, port) = boot_local_ha("second-active");
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(false);
+        let second = spawn_ha_call(port, 2, "transitionToActive", active_request());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !second.is_finished(),
+            "the second transitionToActive returned before the pause was released"
+        );
+        assert!(!promote.is_finished());
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&second.join().unwrap());
+        let mut client = ha_client(port);
+        let active = call(&mut client, 3, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// After the fence, a standby transition waits, promotion becomes active,
+    /// and the demotion then finalizes that writer. A later promotion can write.
+    #[test]
+    fn a_standby_transition_after_the_fence_does_not_leave_the_cluster_writerless() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("after-fence");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(true);
+        let mut client = ha_client(port);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let _ = call(&mut client, 3, "monitorHealth", &[]);
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let standby = spawn_ha_call(port, 4, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !standby.is_finished(),
+            "transitionToStandby returned while promotion was paused after the fence"
+        );
+        assert!(!promote.is_finished());
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&standby.join().unwrap());
+        let status = call(&mut client, 5, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let again = spawn_ha_call(port, 6, "transitionToActive", active_request());
+        assert_rpc_ok(&again.join().unwrap());
+        let active = call(&mut client, 7, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Observer cannot follow a promotion that has already become active.
+    #[test]
+    fn an_observer_transition_during_promotion_waits_and_is_refused_once_active() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
+        let (scratch, _dirs, port) = boot_local_ha("observer");
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(false);
+        let observer = spawn_ha_call(port, 2, "transitionToObserver", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !observer.is_finished(),
+            "transitionToObserver returned before the pause was released"
+        );
+        assert!(!promote.is_finished());
+        PROMOTE_PAUSE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        let refused = observer.join().unwrap();
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{refused:?}"
+        );
+        let mut client = ha_client(port);
+        let active = call(&mut client, 3, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Observer after the fence waits, then is refused because promotion
+    /// finished to active.
+    #[test]
+    fn an_observer_transition_after_the_fence_waits_and_is_refused() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("observer-after-fence");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(true);
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let observer = spawn_ha_call(port, 2, "transitionToObserver", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !observer.is_finished(),
+            "transitionToObserver returned while promotion was paused after the fence"
+        );
+        assert!(!promote.is_finished());
+        let mut client = ha_client(port);
+        let status = call(&mut client, 3, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let _ = call(&mut client, 4, "monitorHealth", &[]);
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        let refused = observer.join().unwrap();
+        assert!(
+            refused
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|name| name.ends_with("ServiceFailedException")),
+            "{refused:?}"
+        );
+        let active = call(&mut client, 5, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A failure after the fence stops the HA service. The node does not stay
+    /// up as a healthy standby on journals it has already fenced.
+    #[test]
+    fn a_promotion_failure_after_the_fence_stops_the_service() {
+        let _guard = promote_test_guard();
+        PROMOTE_FAIL_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, dirs, port) = boot_local_ha("fail-fence");
+        let epoch_before = promised_epoch(&dirs[0]);
+        let failed = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let header = failed.join().unwrap();
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32,
+            "{header:?}"
+        );
+        assert_ne!(promised_epoch(&dirs[0]), epoch_before);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if TcpStream::connect(("127.0.0.1", port)).is_err() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("HA service stayed up after a promotion failure past the fence");
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// A fence that never lands leaves the node serving as standby.
+    #[test]
+    fn a_promotion_failure_before_the_fence_keeps_serving() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-nofence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let uri = format!(
+            "qjournal://127.0.0.1:{closed_port};127.0.0.1:{closed_port};127.0.0.1:{closed_port}/ns1"
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let _ = serve_ha_qjournal(
+                listener,
+                uri,
+                JournalFormat::hadoop_3_5(7, "CID-tail-ha"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            );
+        });
+        thread::sleep(Duration::from_millis(80));
+        let failed = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let header = failed.join().unwrap();
+        assert_eq!(
+            header.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32,
+            "{header:?}"
+        );
+        let mut client = ha_client(port);
+        let status = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// One of three journals accepts connections and never answers. Promotion
+    /// still finishes inside the failover controller's health and transition
+    /// timeouts.
+    #[test]
+    fn promotion_with_one_blackholed_journal_stays_inside_ha_timeouts() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-blackhole-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..2 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_port = blackhole.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in blackhole.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{blackhole_port}/ns1",
+            rpc_ports[0], rpc_ports[1]
+        );
+        {
+            let mut writer = crate::qwriter::QJournal::open(&uri, &format).unwrap();
+            writer.fence().unwrap();
+            writer.start_segment(1).unwrap();
+            writer
+                .journal(
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+            writer.finalize_segment(1, 1).unwrap();
+        }
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve_uri = uri.clone();
+        let serve_format = format.clone();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            serve_ha_qjournal(
+                listener,
+                serve_uri,
+                serve_format,
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let header = promote.join().unwrap();
+        let elapsed = started.elapsed();
+        record_promotion_duration("blackhole", elapsed);
+        assert_rpc_ok(&header);
+        assert!(
+            elapsed < Duration::from_secs(45),
+            "promotion with one blackholed journal took {elapsed:?}"
+        );
+        let mut client = ha_client(port);
+        let active = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn record_promotion_duration(label: &str, elapsed: Duration) {
+        let path = std::env::temp_dir().join("hdfs-rs-promotion-durations.log");
+        let line = format!("{label} {elapsed:?}\n");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, line.as_bytes()));
+        eprintln!("{label} {elapsed:?} stored in {}", path.display());
+    }
+
+    fn boot_qjournal_ha(tag: &str) -> (std::path::PathBuf, u16) {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        {
+            let mut writer = crate::qwriter::QJournal::open(&uri, &format).unwrap();
+            writer.fence().unwrap();
+            writer.start_segment(1).unwrap();
+            writer
+                .journal(
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+            writer.finalize_segment(1, 1).unwrap();
+        }
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            serve_ha_qjournal(listener, uri, format, 0, FailoverLease::held(), &stop).unwrap();
+        });
+        thread::sleep(Duration::from_millis(80));
+        (scratch, port)
+    }
+
+    #[test]
+    fn a_qjournal_standby_transition_after_the_fence_waits_for_promotion() {
+        let _guard = promote_test_guard();
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
+        let (scratch, port) = boot_qjournal_ha("qjournal-after-fence");
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        wait_until_promotion_paused(true);
+        let standby = spawn_ha_call(port, 2, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !standby.is_finished(),
+            "qjournal transitionToStandby returned while promotion was paused after the fence"
+        );
+        assert!(!promote.is_finished());
+        let mut client = ha_client(port);
+        let _ = call(&mut client, 3, "monitorHealth", &[]);
+        PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
+        assert_rpc_ok(&promote.join().unwrap());
+        assert_rpc_ok(&standby.join().unwrap());
+        let status = call(&mut client, 4, "getServiceStatus", &[]);
+        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// Promotion after the standby has fallen thousands of transactions behind,
+    /// with one of three journals not answering.
+    #[test]
+    fn promotion_thousands_behind_with_one_journal_down_is_bounded() {
+        const EDITS: u64 = 2000;
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-behind-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let name_dir = scratch.join("name");
+        write_tail_name_dir(&name_dir);
+        let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..2 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let stopped = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stopped_port = stopped.local_addr().unwrap().port();
+        drop(stopped);
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{stopped_port}/ns1",
+            rpc_ports[0], rpc_ports[1]
+        );
+        let mut writer =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        for index in 0..EDITS {
+            writer
+                .log_edit(3, &mkdir_edit(16_386 + index, &format!("/behind{index}")))
+                .unwrap();
+        }
+        writer.finalize_open().unwrap();
+        drop(writer);
+        crate::process::prepare_served(&name_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(200),
+            in_progress: false,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+        });
+        struct TailHold;
+        impl Drop for TailHold {
+            fn drop(&mut self) {
+                TAIL_HOLD.store(false, Ordering::SeqCst);
+            }
+        }
+        TAIL_HOLD.store(true, Ordering::SeqCst);
+        let _tail_hold = TailHold;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve_uri = uri.clone();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            serve_ha_qjournal(listener, serve_uri, format, 0, FailoverLease::held(), &stop)
+                .unwrap();
+        });
+        let last = format!("/behind{}", EDITS - 1);
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            !path_exists(port, &last),
+            "standby had already applied {last} before promotion"
+        );
+        PROMOTE_START_TXID.store(u64::MAX, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let behind = loop {
+            let txid = PROMOTE_START_TXID.load(Ordering::SeqCst);
+            if txid != u64::MAX {
+                break txid;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!("promotion did not record its starting txid");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            behind < 100,
+            "standby txid {behind} was not thousands behind when promotion began"
+        );
+        let header = promote.join().unwrap();
+        let elapsed = started.elapsed();
+        record_promotion_duration("thousands-behind-stopped-journal", elapsed);
+        assert_rpc_ok(&header);
+        // HealthMonitor uses ha.health.monitor.rpc.timeout, default 45s.
+        // A promotion that blocks the node past that timeout fails the health check.
+        assert!(
+            elapsed < Duration::from_secs(45),
+            "promotion thousands behind from txid {behind} took {elapsed:?}"
+        );
+        TAIL_HOLD.store(false, Ordering::SeqCst);
+        let mut client = ha_client(port);
+        let active = call(&mut client, 2, "getServiceStatus", &[]);
+        assert_eq!(active.state, HaServiceStateProto::Active as i32);
+        assert!(path_exists(port, &last), "promotion did not apply {last}");
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

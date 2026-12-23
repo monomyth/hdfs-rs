@@ -215,6 +215,19 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
             .unwrap_or_else(|| "0.0.0.0:9870".into());
         hdfs_namenode::set_http_address(&http);
+        let follow = hdfs_namenode::config_from_extra(&loaded.extra)?;
+        hdfs_namenode::set_ha_tail(hdfs_namenode::HaTailSettings {
+            period: follow.period,
+            in_progress: follow.in_progress,
+            select_timeout: follow.select_timeout,
+            http_open: follow.http_open,
+            http_read: follow.http_read,
+            log_roll_period_ms: follow.log_roll_period_ms,
+            roll_rpc_timeout: follow.roll_rpc_timeout,
+            roll_timeout: follow.roll_timeout,
+            roll_retries: follow.roll_retries,
+            roll_targets: hdfs_namenode::ha_roll_targets(&loaded.extra),
+        });
         warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);

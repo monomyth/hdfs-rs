@@ -152,17 +152,23 @@ pub(crate) fn majority(n: usize) -> usize {
 /// `EditLogTailer.catchupDuringFailover`: finalized streams only
 /// (`doTailEdits(false)`), repeated until `tip` is covered. A pass that adds
 /// nothing before `tip` is an error. There is no attempt cap.
-pub(crate) fn catch_up(
+/// `EditLogTailer.catchupDuringFailover`: finalized streams only
+/// (`doTailEdits(false)`), repeated until `tip` is covered. A pass that adds
+/// nothing before `tip` is an error. There is no attempt cap.
+pub(crate) fn catch_up_with_limits(
     uri: &str,
     storage_info: &str,
     applied: u64,
     tip: u64,
+    select_timeout: Duration,
+    http_open: Duration,
+    http_read: Duration,
 ) -> Result<Vec<Vec<u8>>, HdfsError> {
     if applied >= tip {
         return Ok(Vec::new());
     }
     let parsed = parse_quorum(uri)?;
-    let mut io = TcpQuorum::new(&parsed);
+    let mut io = TcpQuorum::with_limits(&parsed, select_timeout, http_open, http_read);
     let mut since = applied.saturating_add(1);
     let mut reached = applied;
     let mut segments = Vec::new();
