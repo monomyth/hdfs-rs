@@ -345,8 +345,10 @@ impl Writer {
     }
 
     pub(crate) fn skip_rpc_empty(&mut self) {
+        // Hadoop 3.5.0 writes `RpcConstants.DUMMY_CLIENT_ID` and
+        // `RpcConstants.INVALID_CALL_ID` (-2) when the edit has no RPC ids.
         self.u16(0);
-        self.u32(0);
+        self.buf.extend_from_slice(&(-2i32).to_be_bytes());
     }
 }
 

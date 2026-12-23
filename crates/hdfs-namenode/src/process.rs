@@ -29,6 +29,13 @@ const OP_SET_GENSTAMP_V2: u8 = 31;
 const OP_ALLOCATE_BLOCK_ID: u8 = 32;
 const OP_ADD_BLOCK: u8 = 33;
 
+/// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
+/// false when the call id is this value, so `FSEditLogLoader` does not put the
+/// edit in the retry cache. A parsed empty client id is a new `byte[0]`, not
+/// `RpcConstants.DUMMY_CLIENT_ID`, and `RetryCache.CacheEntry` rejects any
+/// client id whose length is not 16.
+const INVALID_CALL_ID: i32 = -2;
+
 /// One edit the active writer must sync before the RPC returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingEdit {
@@ -964,8 +971,7 @@ impl NameNodeProcess {
                 body.push(1);
             }
         }
-        body.extend_from_slice(&0u16.to_be_bytes());
-        body.extend_from_slice(&0u32.to_be_bytes());
+        put_absent_rpc_ids(&mut body);
         Ok(vec![PendingEdit {
             code: if options { OP_RENAME } else { OP_RENAME_OLD },
             body,
@@ -991,8 +997,7 @@ impl NameNodeProcess {
         let mut body = Vec::new();
         put_utf8(&mut body, path);
         body.extend_from_slice(&0u64.to_be_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes());
-        body.extend_from_slice(&0u32.to_be_bytes());
+        put_absent_rpc_ids(&mut body);
         Ok((
             true,
             vec![PendingEdit {
@@ -1208,8 +1213,7 @@ fn add_body(
     body.push(0);
     body.push(0);
     body.push(0);
-    body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes());
+    put_absent_rpc_ids(&mut body);
     body
 }
 
@@ -1263,8 +1267,7 @@ fn update_blocks_body(path: &str, blocks: &[BlockMeta]) -> Vec<u8> {
         prev_size = block.num_bytes as i64;
         prev_stamp = block.gen_stamp as i64;
     }
-    body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes());
+    put_absent_rpc_ids(&mut body);
     body
 }
 
@@ -1314,9 +1317,15 @@ fn add_block_body(path: &str, blocks: &[BlockMeta]) -> Vec<u8> {
         prev_size = block.num_bytes as i64;
         prev_stamp = block.gen_stamp as i64;
     }
-    body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&0u32.to_be_bytes());
+    put_absent_rpc_ids(&mut body);
     body
+}
+
+/// Empty client id and `INVALID_CALL_ID`, the Hadoop 3.5.0 trailer for an edit
+/// that was not logged from an RPC retry-cache request.
+fn put_absent_rpc_ids(body: &mut Vec<u8>) {
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&INVALID_CALL_ID.to_be_bytes());
 }
 
 fn put_utf8(body: &mut Vec<u8>, value: &str) {
@@ -1568,6 +1577,323 @@ fn bump(coverage: &mut std::collections::BTreeMap<&str, u32>, name: &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opcodes whose Hadoop 3.5.0 body ends with an RPC client id and call id.
+    const RPC_EDIT_CODES: &[u8] = &[
+        OP_ADD,
+        OP_ADD_BLOCK,
+        OP_UPDATE_BLOCKS,
+        OP_DELETE,
+        OP_RENAME_OLD,
+        OP_RENAME,
+    ];
+
+    #[test]
+    fn rust_edits_use_hadoop_absent_rpc_ids() {
+        let (bytes, edits) = rust_edit_segment();
+        let codes: Vec<u8> = edits.iter().map(|edit| edit.code).collect();
+        for code in RPC_EDIT_CODES {
+            assert!(
+                codes.contains(code),
+                "segment missed opcode {code}; wrote {codes:?}"
+            );
+        }
+        for edit in &edits {
+            if RPC_EDIT_CODES.contains(&edit.code) {
+                assert_absent_rpc_ids(edit.code, &edit.body);
+            }
+        }
+        let frames = hdfs_journalnode::read_frames(&bytes).unwrap();
+        for frame in &frames {
+            if RPC_EDIT_CODES.contains(&frame.code) {
+                assert_absent_rpc_ids(frame.code, &frame.body);
+            }
+        }
+        let mut replay = crate::client::ClientNamesystem::new(1);
+        replay.replay_segment(&bytes).unwrap();
+        assert!(replay
+            .get_file_info("/chip-data/prusa-metrics")
+            .unwrap()
+            .is_some());
+        java_loads_edits(&bytes);
+    }
+
+    #[test]
+    fn rust_replays_prior_empty_client_id_and_java_rpc_ids() {
+        let (bytes, _) = rust_edit_segment();
+        let prior_bytes = rewrite_rpc_trailers(&bytes, &[], 0);
+        let mut prior = crate::client::ClientNamesystem::new(1);
+        prior.replay_segment(&prior_bytes).unwrap();
+        assert!(prior
+            .get_file_info("/chip-data/prusa-metrics")
+            .unwrap()
+            .is_some());
+
+        let java_ids = rewrite_rpc_trailers(&bytes, &[0x5a; 16], 7);
+        let mut java = crate::client::ClientNamesystem::new(1);
+        java.replay_segment(&java_ids).unwrap();
+        assert!(java
+            .get_file_info("/chip-data/prusa-metrics")
+            .unwrap()
+            .is_some());
+    }
+
+    fn rust_edit_segment() -> (Vec<u8>, Vec<PendingEdit>) {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register_addr("dn-a", "10.0.0.8", "dn-a.example", 9866);
+        nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-67i32).to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        let mut txid = 1u64;
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::Start,
+            txid,
+        ));
+        txid += 1;
+        let mut edits = Vec::new();
+        let mut push = |batch: Vec<PendingEdit>, bytes: &mut Vec<u8>, txid: &mut u64| {
+            for edit in batch {
+                bytes.extend(hdfs_journalnode::encode_edit(edit.code, *txid, &edit.body).unwrap());
+                *txid += 1;
+                edits.push(edit);
+            }
+        };
+        push(
+            nn.mkdirs("/chip-data/prusa-metrics", 0o755).unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let copying = "/chip-data/prusa-metrics/.upload-fe656a3e3fb24f8c9bc65bdd473bd21._COPYING_";
+        push(
+            nn.create(copying, "client", 1, 0o644, false, 134_217_728)
+                .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let (block, _, add_block) = nn.add_block(copying, "client").unwrap();
+        push(add_block, &mut bytes, &mut txid);
+        nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
+            .unwrap();
+        let (_, close) = nn.complete(copying, "client", 10).unwrap();
+        push(close, &mut bytes, &mut txid);
+        push(
+            nn.rename(
+                copying,
+                "/chip-data/prusa-metrics/metrics.prom",
+                false,
+                false,
+            )
+            .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        push(
+            nn.create(
+                "/chip-data/prusa-metrics/rename2",
+                "client",
+                1,
+                0o644,
+                false,
+                134_217_728,
+            )
+            .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let (block, _, add_block) = nn
+            .add_block("/chip-data/prusa-metrics/rename2", "client")
+            .unwrap();
+        push(add_block, &mut bytes, &mut txid);
+        nn.received("dn-a", "s1", block.id, 4, block.gen_stamp)
+            .unwrap();
+        let (_, close) = nn
+            .complete("/chip-data/prusa-metrics/rename2", "client", 4)
+            .unwrap();
+        push(close, &mut bytes, &mut txid);
+        push(
+            nn.rename(
+                "/chip-data/prusa-metrics/rename2",
+                "/chip-data/prusa-metrics/renamed",
+                false,
+                true,
+            )
+            .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let (_, _) = nn
+            .set_replication("/chip-data/prusa-metrics/renamed", 1)
+            .unwrap();
+        push(
+            nn.create(
+                "/chip-data/prusa-metrics/open",
+                "client",
+                1,
+                0o644,
+                false,
+                134_217_728,
+            )
+            .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let (block, _, add_block) = nn
+            .add_block("/chip-data/prusa-metrics/open", "client")
+            .unwrap();
+        push(add_block, &mut bytes, &mut txid);
+        nn.received("dn-a", "s1", block.id, 8, block.gen_stamp)
+            .unwrap();
+        let (_, lease) = nn
+            .recover_lease("/chip-data/prusa-metrics/open", "other")
+            .unwrap();
+        push(lease, &mut bytes, &mut txid);
+        let queued = nn.take_block_recoveries("dn-a");
+        assert_eq!(queued.len(), 1, "recoverLease queued no block recovery");
+        push(
+            nn.commit_block_synchronization(
+                queued[0].block_id,
+                queued[0].new_stamp,
+                8,
+                true,
+                false,
+                &queued[0].locations,
+                &["s1".into()],
+            )
+            .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let (_, deleted) = nn
+            .delete("/chip-data/prusa-metrics/metrics.prom", false)
+            .unwrap();
+        push(deleted, &mut bytes, &mut txid);
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::End,
+            txid,
+        ));
+        (bytes, edits)
+    }
+
+    fn assert_absent_rpc_ids(code: u8, body: &[u8]) {
+        assert!(
+            body.len() >= 6,
+            "opcode {code} body is {} bytes",
+            body.len()
+        );
+        let trailer = &body[body.len() - 6..];
+        assert_eq!(&trailer[..2], &[0, 0], "opcode {code} client id length");
+        assert_eq!(
+            &trailer[2..],
+            &INVALID_CALL_ID.to_be_bytes(),
+            "opcode {code} call id"
+        );
+    }
+
+    fn rewrite_rpc_trailers(bytes: &[u8], client_id: &[u8], call_id: i32) -> Vec<u8> {
+        let frames = hdfs_journalnode::read_frames(bytes).unwrap();
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&bytes[..8]);
+        for frame in frames {
+            let mut body = frame.body;
+            if RPC_EDIT_CODES.contains(&frame.code) {
+                assert!(body.len() >= 6);
+                body.truncate(body.len() - 6);
+                body.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
+                body.extend_from_slice(client_id);
+                body.extend_from_slice(&call_id.to_be_bytes());
+            }
+            rebuilt.extend(hdfs_journalnode::encode_edit(frame.code, frame.txid, &body).unwrap());
+        }
+        rebuilt
+    }
+
+    fn java_loads_edits(bytes: &[u8]) {
+        let Some(hadoop) = hadoop_home() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "hdfs-java-replay-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let edits = root.join("rust.edits");
+        std::fs::write(&edits, bytes).unwrap();
+        let java_home = std::env::var("JAVA_HOME")
+            .unwrap_or_else(|_| "/usr/lib/jvm/java-21-openjdk-amd64".into());
+        let javac = std::path::Path::new(&java_home).join("bin/javac");
+        let java = std::path::Path::new(&java_home).join("bin/java");
+        let hadoop_bin = hadoop.join("bin/hadoop");
+        let classpath = std::process::Command::new(&hadoop_bin)
+            .args(["classpath", "--glob"])
+            .output()
+            .expect("hadoop classpath");
+        assert!(
+            classpath.status.success(),
+            "hadoop classpath: {}",
+            String::from_utf8_lossy(&classpath.stderr)
+        );
+        let cp = String::from_utf8(classpath.stdout).unwrap();
+        let classes = root.join("classes");
+        std::fs::create_dir_all(&classes).unwrap();
+        let source =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("harness/LoadRustEdits.java");
+        let compiled = std::process::Command::new(&javac)
+            .args([
+                "--release",
+                "17",
+                "-cp",
+                cp.trim(),
+                "-d",
+                classes.to_str().unwrap(),
+                source.to_str().unwrap(),
+            ])
+            .output()
+            .expect("javac LoadRustEdits");
+        assert!(
+            compiled.status.success(),
+            "javac LoadRustEdits: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let loaded = std::process::Command::new(&java)
+            .args([
+                "-cp",
+                &format!("{}:{}", classes.display(), cp.trim()),
+                "org.apache.hadoop.hdfs.server.namenode.LoadRustEdits",
+                edits.to_str().unwrap(),
+                root.join("nn").to_str().unwrap(),
+            ])
+            .output()
+            .expect("java LoadRustEdits");
+        let stdout = String::from_utf8_lossy(&loaded.stdout);
+        let stderr = String::from_utf8_lossy(&loaded.stderr);
+        assert!(
+            loaded.status.success(),
+            "Java Hadoop 3.5.0 failed to replay Rust edits:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("loaded"),
+            "Java load printed no success line:\n{stdout}\n{stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn hadoop_home() -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(home) = std::env::var("HADOOP_HOME") {
+            candidates.push(std::path::PathBuf::from(home));
+        }
+        candidates.push(std::path::PathBuf::from(
+            "/home/ubuntu/.cache/hdfs-rs/hadoop/hadoop-3.5.0",
+        ));
+        candidates.push(std::path::PathBuf::from("/tmp/hadoop-dist/hadoop-3.5.0"));
+        candidates
+            .into_iter()
+            .find(|path| path.join("bin/hadoop").is_file())
+    }
 
     #[test]
     fn an_applied_edit_must_be_the_next_txid() {
