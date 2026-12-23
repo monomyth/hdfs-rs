@@ -10,6 +10,257 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
+/// Compare two trace lines. JSON objects may differ only in key order.
+/// Arrays, values, and any text that is not valid JSON stay exact.
+fn trace_lines_equal(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (trace_parts(left), trace_parts(right)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum TracePart {
+    Text(String),
+    Json(JsonValue),
+}
+
+#[derive(Debug)]
+enum JsonValue {
+    Object(Vec<(String, JsonValue)>),
+    Array(Vec<JsonValue>),
+    Raw(String),
+}
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Raw(left), Self::Raw(right)) => left == right,
+            (Self::Array(left), Self::Array(right)) => left == right,
+            (Self::Object(left), Self::Object(right)) => {
+                left.len() == right.len()
+                    && left.iter().all(|(key, value)| {
+                        right.iter().any(|(other_key, other_value)| {
+                            other_key == key && other_value == value
+                        })
+                    })
+            }
+            _ => false,
+        }
+    }
+}
+
+fn trace_parts(line: &str) -> Option<Vec<TracePart>> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut text_start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'{' || bytes[index] == b'[' {
+            if let Some((value, end)) = parse_json(line, index) {
+                if text_start < index {
+                    parts.push(TracePart::Text(line[text_start..index].to_string()));
+                }
+                parts.push(TracePart::Json(value));
+                index = end;
+                text_start = end;
+                continue;
+            }
+        }
+        index += 1;
+    }
+    if text_start < line.len() {
+        parts.push(TracePart::Text(line[text_start..].to_string()));
+    }
+    Some(parts)
+}
+
+fn parse_json(line: &str, start: usize) -> Option<(JsonValue, usize)> {
+    let (value, end) = parse_value(line, start)?;
+    Some((value, end))
+}
+
+fn parse_value(line: &str, start: usize) -> Option<(JsonValue, usize)> {
+    let bytes = line.as_bytes();
+    match bytes.get(start)? {
+        b'{' => parse_object(line, start),
+        b'[' => parse_array(line, start),
+        b'"' => {
+            let end = parse_string_end(line, start)?;
+            Some((JsonValue::Raw(line[start..end].to_string()), end))
+        }
+        b't' | b'f' | b'n' | b'-' | b'0'..=b'9' => {
+            let end = parse_literal_end(line, start)?;
+            Some((JsonValue::Raw(line[start..end].to_string()), end))
+        }
+        _ => None,
+    }
+}
+
+fn parse_object(line: &str, start: usize) -> Option<(JsonValue, usize)> {
+    let bytes = line.as_bytes();
+    let mut index = start + 1;
+    let mut members = Vec::new();
+    if bytes.get(index) == Some(&b'}') {
+        return Some((JsonValue::Object(members), index + 1));
+    }
+    loop {
+        if bytes.get(index) != Some(&b'"') {
+            return None;
+        }
+        let key_end = parse_string_end(line, index)?;
+        let key = decode_json_string(&line[index..key_end])?;
+        if members.iter().any(|(seen, _)| seen == &key) {
+            return None;
+        }
+        index = key_end;
+        if bytes.get(index) != Some(&b':') {
+            return None;
+        }
+        index += 1;
+        let (value, end) = parse_value(line, index)?;
+        members.push((key, value));
+        index = end;
+        match bytes.get(index) {
+            Some(b',') => index += 1,
+            Some(b'}') => return Some((JsonValue::Object(members), index + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_array(line: &str, start: usize) -> Option<(JsonValue, usize)> {
+    let bytes = line.as_bytes();
+    let mut index = start + 1;
+    let mut items = Vec::new();
+    if bytes.get(index) == Some(&b']') {
+        return Some((JsonValue::Array(items), index + 1));
+    }
+    loop {
+        let (value, end) = parse_value(line, index)?;
+        items.push(value);
+        index = end;
+        match bytes.get(index) {
+            Some(b',') => index += 1,
+            Some(b']') => return Some((JsonValue::Array(items), index + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn parse_string_end(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => return Some(index + 1),
+            b'\\' => {
+                index += 1;
+                match bytes.get(index)? {
+                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => index += 1,
+                    b'u' => {
+                        let hex = bytes.get(index + 1..index + 5)?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return None;
+                        }
+                        index += 5;
+                    }
+                    _ => return None,
+                }
+            }
+            byte if byte < 0x20 => return None,
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn decode_json_string(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000c}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                let mut hex = String::new();
+                for _ in 0..4 {
+                    hex.push(chars.next()?);
+                }
+                let code = u32::from_str_radix(&hex, 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn parse_literal_end(line: &str, start: usize) -> Option<usize> {
+    let rest = &line[start..];
+    for literal in ["true", "false", "null"] {
+        if rest.starts_with(literal) {
+            return Some(start + literal.len());
+        }
+    }
+    let bytes = rest.as_bytes();
+    let mut index = 0;
+    if bytes.first() == Some(&b'-') {
+        index += 1;
+    }
+    let digits = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index == digits {
+        return None;
+    }
+    if bytes.first() == Some(&b'0') && index - digits > 1 {
+        return None;
+    }
+    if bytes.get(digits) == Some(&b'0') && index > digits + 1 {
+        return None;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let frac = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == frac {
+            return None;
+        }
+    }
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exp = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exp {
+            return None;
+        }
+    }
+    Some(start + index)
+}
+
 /// `NameNodeStatus` and `FSNamesystemState` as `JMXJsonServlet` prints them.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
@@ -615,6 +866,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trace_compare_ignores_only_json_object_key_order() {
+        let rust = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"opType":"*","totalCount":0,"topUsers":[],"allUsers":[]}],"windowLenMs":60000}]} TotalLoad=0"#;
+        let window_first = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"windowLenMs":60000,"ops":[{"opType":"*","totalCount":0,"topUsers":[],"allUsers":[]}]}]} TotalLoad=0"#;
+        let users_first = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"opType":"*","totalCount":0,"allUsers":[],"topUsers":[]}],"windowLenMs":60000}]} TotalLoad=0"#;
+        assert!(trace_lines_equal(rust, window_first));
+        assert!(trace_lines_equal(window_first, rust));
+        assert!(trace_lines_equal(rust, users_first));
+        assert!(trace_lines_equal(users_first, rust));
+
+        let changed = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"opType":"*","totalCount":1,"topUsers":[],"allUsers":[]}],"windowLenMs":60000}]} TotalLoad=0"#;
+        let missing = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"opType":"*","totalCount":0,"topUsers":[]}],"windowLenMs":60000}]} TotalLoad=0"#;
+        let extra = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"opType":"*","totalCount":0,"topUsers":[],"allUsers":[],"extra":0}],"windowLenMs":60000}]} TotalLoad=0"#;
+        let reordered = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"totalCount":0,"opType":"*","topUsers":[],"allUsers":[]},{"opType":"mkdirs","totalCount":1,"topUsers":[],"allUsers":[]}],"windowLenMs":60000}]} TotalLoad=0"#;
+        let array_swapped = r#"JMX 1 5 FSNamesystemState TopUserOpCounts={"timestamp":"time","windows":[{"ops":[{"opType":"mkdirs","totalCount":1,"topUsers":[],"allUsers":[]},{"opType":"*","totalCount":0,"topUsers":[],"allUsers":[]}],"windowLenMs":60000}]} TotalLoad=0"#;
+        assert!(!trace_lines_equal(rust, changed));
+        assert!(!trace_lines_equal(rust, missing));
+        assert!(!trace_lines_equal(rust, extra));
+        assert!(!trace_lines_equal(reordered, array_swapped));
+        assert!(!trace_lines_equal("STATE 1 standby", "STATE 1 active"));
+        assert!(!trace_lines_equal(
+            "TopUserOpCounts={not json",
+            "TopUserOpCounts={also not"
+        ));
+    }
+
+    #[test]
     fn jmx_beans_match_the_namenode_servlet() {
         let body = jmx_document("standby", 1, 0, 0, 0, 0, 0, 0);
         assert!(body.contains("Hadoop:service=NameNode,name=NameNodeStatus"));
@@ -724,7 +1001,7 @@ mod tests {
             for index in 0..width {
                 let one = left.get(index).copied().unwrap_or("<missing>");
                 let two = right.get(index).copied().unwrap_or("<missing>");
-                assert_eq!(one, two, "line {index}");
+                assert!(trace_lines_equal(one, two), "line {index}: {one} != {two}");
             }
         }
     }
