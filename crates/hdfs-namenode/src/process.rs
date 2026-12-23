@@ -410,6 +410,70 @@ impl NameNodeProcess {
         }
     }
 
+    #[must_use]
+    pub fn checkpoint_txid(&self) -> u64 {
+        self.checkpoint_txid
+    }
+
+    /// Write an fsimage for the standby's current namespace state atomically.
+    /// Returns `Ok(None)` when active, when no name directory is configured, or
+    /// when the current transaction is already checkpointed.
+    pub fn save_standby_checkpoint(&mut self) -> Result<Option<(u64, PathBuf)>, HdfsError> {
+        if self.role == ProcessRole::Active {
+            return Ok(None);
+        }
+        let Some(dir) = self.name_dir.clone() else {
+            return Ok(None);
+        };
+        let txid = self.ns.txid();
+        if txid <= self.checkpoint_txid {
+            return Ok(None);
+        }
+        let current = dir.join("current");
+        let name = format!("fsimage_{txid:019}");
+        let image = current.join(&name);
+        if image.is_file() {
+            self.checkpoint_txid = txid;
+            return Ok(None);
+        }
+        let tmp = current.join(format!("{name}.tmp"));
+        {
+            let mut file = std::fs::File::create(&tmp)
+                .map_err(|err| HdfsError::Protocol(format!("fsimage: {err}")))?;
+            if let Err(err) = crate::fsimage::write_image(self.ns.namespace(), &mut file) {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+            file.sync_all()
+                .map_err(|err| HdfsError::Protocol(format!("fsimage: {err}")))?;
+        }
+        let bytes = std::fs::read(&tmp)
+            .map_err(|err| HdfsError::Protocol(format!("fsimage read: {err}")))?;
+        std::fs::rename(&tmp, &image)
+            .map_err(|err| HdfsError::Protocol(format!("fsimage rename: {err}")))?;
+        let mut digest = crate::md5::Md5::new();
+        digest.update(&bytes);
+        let md5_tmp = current.join(format!("{name}.md5.tmp"));
+        let md5_path = current.join(format!("{name}.md5"));
+        {
+            let mut file = std::fs::File::create(&md5_tmp)
+                .map_err(|err| HdfsError::Protocol(format!("fsimage md5: {err}")))?;
+            std::io::Write::write_all(
+                &mut file,
+                format!("{} *{name}\n", crate::md5::hex(&digest.finish())).as_bytes(),
+            )
+            .map_err(|err| HdfsError::Protocol(format!("fsimage md5: {err}")))?;
+            file.sync_all()
+                .map_err(|err| HdfsError::Protocol(format!("fsimage md5: {err}")))?;
+        }
+        std::fs::rename(&md5_tmp, &md5_path)
+            .map_err(|err| HdfsError::Protocol(format!("fsimage md5 rename: {err}")))?;
+        self.checkpoint_txid = txid;
+        self.checkpoint_ms = wall_ms();
+        Ok(Some((txid, image)))
+    }
+
     pub fn save_namespace(&mut self) -> Result<(), HdfsError> {
         self.require_active("saveNamespace")?;
         let Some(dir) = self.name_dir.clone() else {

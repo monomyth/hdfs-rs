@@ -3,8 +3,9 @@
 //! The process starts in standby. While it is standby and
 //! `dfs.namenode.shared.edits.dir` is `qjournal://`, a background tailer
 //! reads the shared journals the way `EditLogTailer` does and applies those
-//! edits to the namespace. The tailer does not write journals, fence, or
-//! save a checkpoint. `transitionToActive` reports active only after the
+//! edits to the namespace, and periodically saves checkpoints and uploads them
+//! to peer NameNodes the way `StandbyCheckpointer` does. The tailer does not
+//! write journals or fence. `transitionToActive` reports active only after the
 //! namespace has every committed transaction, the journals are fenced and
 //! recovered, and `OP_START_LOG_SEGMENT` is synced. `getServiceStatus`
 //! before that stays standby.
@@ -249,6 +250,16 @@ pub struct HaTailSettings {
     pub roll_retries: u32,
     /// RPC addresses of the other NameNodes. Empty skips the roll.
     pub roll_targets: Vec<String>,
+    /// `dfs.namenode.checkpoint.period` (default 3600s).
+    pub checkpoint_period: Duration,
+    /// `dfs.namenode.checkpoint.check.period` (default 60s).
+    pub checkpoint_check: Duration,
+    /// `dfs.namenode.checkpoint.txns` (default 1_000_000).
+    pub checkpoint_txns: u64,
+    /// HTTP URLs of peer NameNodes for `PUT /imagetransfer`.
+    pub upload_targets: Vec<String>,
+    /// `dfs.image.transfer.timeout` (default 60s).
+    pub transfer_timeout: Duration,
 }
 
 impl Default for HaTailSettings {
@@ -264,6 +275,11 @@ impl Default for HaTailSettings {
             roll_timeout: Duration::from_secs(60),
             roll_retries: 3,
             roll_targets: Vec::new(),
+            checkpoint_period: Duration::from_secs(3600),
+            checkpoint_check: Duration::from_secs(60),
+            checkpoint_txns: 1_000_000,
+            upload_targets: Vec::new(),
+            transfer_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -279,6 +295,11 @@ static HA_TAIL: Mutex<HaTailSettings> = Mutex::new(HaTailSettings {
     roll_timeout: Duration::from_secs(60),
     roll_retries: 3,
     roll_targets: Vec::new(),
+    checkpoint_period: Duration::from_secs(3600),
+    checkpoint_check: Duration::from_secs(60),
+    checkpoint_txns: 1_000_000,
+    upload_targets: Vec::new(),
+    transfer_timeout: Duration::from_secs(60),
 });
 
 /// Use these tail settings on the next `qjournal://` HA serve.
@@ -322,6 +343,39 @@ pub fn ha_roll_targets(extra: &std::collections::BTreeMap<String, String>) -> Ve
         .filter_map(|id| extra.get(&format!("dfs.namenode.rpc-address.{ns}.{id}")))
         .filter(|addr| !addr.is_empty())
         .cloned()
+        .collect()
+}
+
+/// Other NameNodes' HTTP URLs for `StandbyCheckpointer` `PUT /imagetransfer`.
+/// Uses the same `HAUtil.getNameNodeId` resolution as [`ha_roll_targets`].
+#[must_use]
+pub fn ha_upload_targets(extra: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    let Some(ns) = nameservice_id(extra) else {
+        return Vec::new();
+    };
+    let Some(mine) = local_namenode_id(extra, &ns) else {
+        tracing::warn!(
+            nameservice = %ns,
+            "could not determine this NameNode id; standby checkpoints will stay local"
+        );
+        return Vec::new();
+    };
+    let Some(nodes) = extra.get(&format!("dfs.ha.namenodes.{ns}")) else {
+        return Vec::new();
+    };
+    nodes
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != mine)
+        .filter_map(|id| extra.get(&format!("dfs.namenode.http-address.{ns}.{id}")))
+        .filter(|addr| !addr.is_empty())
+        .map(|addr| {
+            if addr.starts_with("http://") || addr.starts_with("https://") {
+                addr.clone()
+            } else {
+                format!("http://{addr}")
+            }
+        })
         .collect()
 }
 
@@ -958,6 +1012,8 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
     };
     let mut last_roll = std::time::Instant::now();
     let mut last_roll_txid: Option<u64> = None;
+    let mut last_checkpoint = std::time::Instant::now();
+    let mut last_check = std::time::Instant::now();
     while !halt.load(Ordering::SeqCst) {
         #[cfg(test)]
         while TAIL_HOLD.load(Ordering::SeqCst) && !halt.load(Ordering::SeqCst) {
@@ -972,6 +1028,10 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
                 Some((namesystem.txid(), namesystem.storage_info()))
             }
         };
+        if snapshot.is_none() {
+            last_checkpoint = std::time::Instant::now();
+            last_check = std::time::Instant::now();
+        }
         if let Some((applied, storage)) = snapshot {
             if !settings.roll_targets.is_empty()
                 && crate::roll::should_trigger_roll(
@@ -1025,6 +1085,74 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
                 }
                 Err(err) => {
                     tracing::warn!(%err, "standby journal read failed; will try again");
+                }
+            }
+            if !halt.load(Ordering::SeqCst) && last_check.elapsed() >= settings.checkpoint_check {
+                last_check = std::time::Instant::now();
+                let saved = {
+                    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                    if guard.promoting || guard.role == Role::Active {
+                        None
+                    } else {
+                        let mut namesystem = guard.namesystem();
+                        let uncheckpointed = namesystem
+                            .txid()
+                            .saturating_sub(namesystem.checkpoint_txid());
+                        let secs = last_checkpoint.elapsed().as_secs();
+                        if uncheckpointed > 0
+                            && crate::follow::need_checkpoint(
+                                uncheckpointed,
+                                secs,
+                                settings.checkpoint_txns,
+                                settings.checkpoint_period.as_secs(),
+                            )
+                        {
+                            let current = namesystem.name_dir().map(|dir| dir.join("current"));
+                            match namesystem.save_standby_checkpoint() {
+                                Ok(Some((txid, image))) => current.map(|cur| (txid, cur, image)),
+                                Ok(None) => None,
+                                Err(err) => {
+                                    tracing::warn!(%err, "standby checkpoint save failed");
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some((txid, current, image)) = saved {
+                    last_checkpoint = std::time::Instant::now();
+                    tracing::info!(txid, image = %image.display(), "standby checkpoint saved");
+                    let mut failures = 0usize;
+                    for target in &settings.upload_targets {
+                        match crate::standby::upload_image(
+                            target,
+                            &current,
+                            &image,
+                            txid,
+                            settings.transfer_timeout,
+                        ) {
+                            Ok(crate::standby::UploadResult::Success) => {
+                                tracing::info!(%target, txid, "uploaded checkpoint");
+                            }
+                            Ok(crate::standby::UploadResult::OldTransaction) => {
+                                tracing::info!(%target, txid, "active already has this checkpoint");
+                            }
+                            Ok(crate::standby::UploadResult::NotActive) => {
+                                tracing::info!(%target, txid, "peer is not active; checkpoint stays local");
+                            }
+                            Err(err) => {
+                                tracing::warn!(%target, txid, %err, "checkpoint upload failed");
+                                failures += 1;
+                            }
+                        }
+                    }
+                    if !settings.upload_targets.is_empty()
+                        && failures > settings.upload_targets.len() / 2
+                    {
+                        tracing::warn!("checkpoint upload failed for a majority of peers");
+                    }
                 }
             }
         }
@@ -1431,7 +1559,7 @@ fn dispatch<C: FailoverController + Clone>(
                 hdfs_proto::vendor::hadoop::hdfs::namenode::RollEditLogResponseProto {
                     signature: hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {
                         block_pool_id: format!("BP-{}", guard.format.namespace_id),
-                        most_recent_checkpoint_tx_id: 0,
+                        most_recent_checkpoint_tx_id: guard.namesystem().checkpoint_txid(),
                         cur_segment_tx_id: txid,
                         storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
                             layout_version: guard.format.layout_version as u32,
@@ -2438,6 +2566,7 @@ mod tests {
             roll_timeout: Duration::from_secs(2),
             roll_retries: 1,
             roll_targets: Vec::new(),
+            ..HaTailSettings::default()
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2673,6 +2802,7 @@ mod tests {
             roll_timeout: Duration::from_secs(5),
             roll_retries: 3,
             roll_targets: vec![format!("127.0.0.1:{roll_port}")],
+            ..HaTailSettings::default()
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2947,6 +3077,185 @@ mod tests {
     }
 
     #[test]
+    fn upload_targets_follow_the_local_rpc_address_when_the_id_is_unset() {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("dfs.nameservices".into(), "chip-hdfs".into());
+        extra.insert("dfs.ha.namenodes.chip-hdfs".into(), "nn1,nn2".into());
+        extra.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn1".into(),
+            "127.0.0.1:8020".into(),
+        );
+        extra.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn2".into(),
+            "192.168.1.42:8020".into(),
+        );
+        extra.insert(
+            "dfs.namenode.http-address.chip-hdfs.nn1".into(),
+            "127.0.0.1:9870".into(),
+        );
+        extra.insert(
+            "dfs.namenode.http-address.chip-hdfs.nn2".into(),
+            "192.168.1.42:9870".into(),
+        );
+        assert_eq!(
+            ha_upload_targets(&extra),
+            vec!["http://192.168.1.42:9870".to_string()]
+        );
+        extra.insert("dfs.ha.namenode.id".into(), "nn2".into());
+        assert_eq!(
+            ha_upload_targets(&extra),
+            vec!["http://127.0.0.1:9870".to_string()]
+        );
+    }
+
+    #[test]
+    fn standby_saves_checkpoint_and_uploads_to_active() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-ckpt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let active_dir = scratch.join("active-name");
+        let standby_dir = scratch.join("standby-name");
+        write_tail_name_dir(&active_dir);
+        write_tail_name_dir(&standby_dir);
+        // Backdate the active's initial fsimage mtime past the 0.75 * 3600s
+        // recent-checkpoint guard so ImageServlet accepts the upload.
+        let active_base = active_dir
+            .join("current")
+            .join("fsimage_0000000000000000000");
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(4000);
+        let base_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&active_base)
+            .unwrap();
+        base_file.set_modified(old_time).unwrap();
+        drop(base_file);
+
+        let format = JournalFormat::hadoop_3_5(7, "CID-ckpt-ha");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.join(format!("jn{index}"));
+            std::fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        let mut writer =
+            crate::qwriter::transition_to_active_qjournal(&uri, &format, 0, &FailoverLease::held())
+                .unwrap();
+        let txid = writer
+            .log_edit(3, &mkdir_edit(16_386, "/ckpt-test"))
+            .unwrap();
+        drop(writer);
+
+        // Start a mock active HTTP server serving PUT /imagetransfer backed by active_dir.
+        crate::process::prepare_served(&active_dir, &[]).unwrap();
+        let active_service = Arc::new(Mutex::new({
+            let mut svc = new_service(
+                Vec::new(),
+                String::new(),
+                format.clone(),
+                0,
+                FailoverLease::held(),
+                None,
+                DU_RESERVED_DEFAULT,
+                SUPERGROUP,
+            );
+            svc.role = Role::Active;
+            svc.namesystem().become_active(0).unwrap();
+            svc
+        }));
+        let http_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let active_http_port = http_probe.local_addr().unwrap().port();
+        drop(http_probe);
+        let active_http_addr = format!("127.0.0.1:{active_http_port}");
+        let http_svc = Arc::clone(&active_service);
+        let _http_thread = thread::spawn(move || serve_http(&active_http_addr, &http_svc));
+        thread::sleep(Duration::from_millis(50));
+
+        // Start the standby HA NameNode with checkpointing + upload to active.
+        crate::process::prepare_served(&standby_dir, &[]).unwrap();
+        set_ha_tail(HaTailSettings {
+            period: Duration::from_millis(100),
+            in_progress: true,
+            select_timeout: Duration::from_secs(5),
+            http_open: Duration::from_secs(5),
+            http_read: Duration::from_secs(5),
+            log_roll_period_ms: -1,
+            roll_rpc_timeout: Duration::from_secs(2),
+            roll_timeout: Duration::from_secs(2),
+            roll_retries: 1,
+            roll_targets: Vec::new(),
+            checkpoint_period: Duration::from_secs(0),
+            checkpoint_check: Duration::from_millis(20),
+            checkpoint_txns: 1,
+            upload_targets: vec![format!("http://127.0.0.1:{active_http_port}")],
+            transfer_timeout: Duration::from_secs(5),
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_serve = Arc::clone(&stop);
+        let serve_uri = uri.clone();
+        let serve_format = format.clone();
+        let _server = thread::spawn(move || {
+            let _ = serve_ha_qjournal(
+                listener,
+                serve_uri,
+                serve_format,
+                0,
+                FailoverLease::held(),
+                &stop_serve,
+            );
+        });
+
+        let expected_name = format!("fsimage_{txid:019}");
+        let standby_img = standby_dir.join("current").join(&expected_name);
+        let standby_md5 = standby_dir
+            .join("current")
+            .join(format!("{expected_name}.md5"));
+        let active_img = active_dir.join("current").join(&expected_name);
+        let active_md5 = active_dir
+            .join("current")
+            .join(format!("{expected_name}.md5"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if standby_img.is_file()
+                && standby_md5.is_file()
+                && active_img.is_file()
+                && active_md5.is_file()
+            {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                panic!(
+                    "expected standby and active checkpoints: standby={} active={}",
+                    standby_img.is_file(),
+                    active_img.is_file()
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            std::fs::read(&standby_img).unwrap(),
+            std::fs::read(&active_img).unwrap()
+        );
+        stop.store(true, Ordering::SeqCst);
+        set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
     fn roll_targets_follow_the_local_rpc_address_when_the_id_is_unset() {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("dfs.nameservices".into(), "chip-hdfs".into());
@@ -3012,6 +3321,7 @@ mod tests {
             roll_timeout: Duration::from_secs(2),
             roll_retries: 1,
             roll_targets: Vec::new(),
+            ..HaTailSettings::default()
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3452,6 +3762,7 @@ mod tests {
             roll_timeout: Duration::from_secs(2),
             roll_retries: 1,
             roll_targets: Vec::new(),
+            ..HaTailSettings::default()
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3549,6 +3860,7 @@ mod tests {
             roll_timeout: Duration::from_secs(2),
             roll_retries: 1,
             roll_targets: Vec::new(),
+            ..HaTailSettings::default()
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3640,6 +3952,7 @@ mod tests {
             roll_timeout: Duration::from_secs(2),
             roll_retries: 1,
             roll_targets: Vec::new(),
+            ..HaTailSettings::default()
         });
         struct TailHold;
         impl Drop for TailHold {
