@@ -1428,15 +1428,17 @@ fn dispatch<C: FailoverController + Clone>(
                     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
                     return Ok(out);
                 }
-                hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {
-                    block_pool_id: format!("BP-{}", guard.format.namespace_id),
-                    most_recent_checkpoint_tx_id: 0,
-                    cur_segment_tx_id: txid,
-                    storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
-                        layout_version: guard.format.layout_version as u32,
-                        namespce_id: guard.format.namespace_id as u32,
-                        cluster_id: guard.format.cluster_id.clone(),
-                        c_time: guard.format.ctime as u64,
+                hdfs_proto::vendor::hadoop::hdfs::namenode::RollEditLogResponseProto {
+                    signature: hdfs_proto::vendor::hadoop::hdfs::CheckpointSignatureProto {
+                        block_pool_id: format!("BP-{}", guard.format.namespace_id),
+                        most_recent_checkpoint_tx_id: 0,
+                        cur_segment_tx_id: txid,
+                        storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                            layout_version: guard.format.layout_version as u32,
+                            namespce_id: guard.format.namespace_id as u32,
+                            cluster_id: guard.format.cluster_id.clone(),
+                            c_time: guard.format.ctime as u64,
+                        },
                     },
                 }
                 .encode(&mut out)
@@ -3695,6 +3697,49 @@ mod tests {
         assert_eq!(active.state, HaServiceStateProto::Active as i32);
         assert!(path_exists(port, &last), "promotion did not apply {last}");
         set_ha_tail(HaTailSettings::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    /// `NamenodeProtocol.rollEditLog` must wrap `CheckpointSignatureProto` in
+    /// `RollEditLogResponseProto` so a Java standby (`NamenodeProtocolTranslatorPB`)
+    /// can decode the reply without throwing `InvalidProtocolBufferException`.
+    #[test]
+    fn roll_edit_log_wraps_checkpoint_signature_in_response_proto() {
+        let (scratch, _dirs, port) = boot_local_ha("roll-edit-log-proto");
+        let mut ha = ha_client(port);
+        let active = rpc(&mut ha, 1, "transitionToActive", &active_request());
+        assert_rpc_ok(&active);
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut nn = hdfs_datanode::RpcClient::handshake(
+            stream,
+            "hdfs",
+            [0; hdfs_datanode::CLIENT_ID_LEN],
+            "org.apache.hadoop.hdfs.server.protocol.NamenodeProtocol",
+            1,
+        )
+        .unwrap();
+        let req =
+            hdfs_proto::vendor::hadoop::hdfs::namenode::RollEditLogRequestProto {}.encode_to_vec();
+        let body = nn.call("rollEditLog", &req).unwrap();
+        let reply = hdfs_proto::vendor::hadoop::hdfs::namenode::RollEditLogResponseProto::decode(
+            body.as_slice(),
+        )
+        .expect("Java standby decodes rollEditLog reply as RollEditLogResponseProto");
+        assert_eq!(reply.signature.block_pool_id, "BP-7");
+        assert_eq!(reply.signature.storage_info.cluster_id, "CID-test");
+        assert_eq!(reply.signature.storage_info.namespce_id, 7);
+        assert!(
+            reply.signature.cur_segment_tx_id >= 2,
+            "expected rolled segment txid >= 2, got {}",
+            reply.signature.cur_segment_tx_id
+        );
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
