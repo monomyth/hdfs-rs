@@ -871,7 +871,8 @@ static PROMOTE_WAITING_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static TAIL_HOLD: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
-static PROMOTE_START_TXID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static PROMOTE_START_TXID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
 
 fn wait_for_promotion_test() {
     #[cfg(test)]
