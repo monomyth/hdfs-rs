@@ -178,6 +178,11 @@ where
         self.zk.session_alive() && self.zk.lock_owner().ok().flatten() == Some(self.session)
     }
 
+    /// Bytes of the current lock holder. Java `getActiveData` reads this znode.
+    pub fn active_data(&self) -> Result<Option<Vec<u8>>, ElectorError> {
+        self.zk.lock_data().map_err(map_zk)
+    }
+
     pub fn join(&mut self) -> Result<Role, ElectorError> {
         self.in_election = true;
         self.session = self.zk.ensure_session().map_err(map_zk)?;

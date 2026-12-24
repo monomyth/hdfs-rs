@@ -18,9 +18,11 @@ mod coordination;
 mod elector;
 mod epoch;
 mod fence;
+mod health;
 mod runtime;
 mod service;
 mod zk;
+mod zkfc_rpc;
 
 #[cfg(test)]
 mod exclusive;
@@ -44,11 +46,15 @@ use hdfs_config::LoadedConfig;
 
 /// Read HA settings and run the election until the process exits.
 pub fn run(loaded: &LoadedConfig, namenode_id: Option<&str>) -> Result<(), ZkfcError> {
-    let config = ZkfcConfig::parse(
-        &loaded.extra,
-        namenode_id,
-        &hdfs_config::current_user_name(),
-    )?;
+    // `dfs.namenode.name.dir` is a typed setting, so it is not in `extra`.
+    // The controller still needs it to read `current/VERSION` before fencing.
+    let mut extra = loaded.extra.clone();
+    if !loaded.settings.dfs_namenode_name_dir.is_empty() {
+        extra
+            .entry("dfs.namenode.name.dir".into())
+            .or_insert_with(|| loaded.settings.dfs_namenode_name_dir.clone());
+    }
+    let config = ZkfcConfig::parse(&extra, namenode_id, &zkfc_user())?;
     serve(&config)
 }
 
@@ -64,6 +70,17 @@ impl ZkfcError {
     fn msg(text: impl Into<String>) -> Self {
         Self::Message(text.into())
     }
+}
+
+/// Hadoop SIMPLE identity. `HADOOP_USER_NAME` wins, then `USER`. The NameNode
+/// treats its own process user as the superuser for HA RPCs.
+fn zkfc_user() -> String {
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    hdfs_config::current_user_name()
 }
 
 pub(crate) fn extra<'a>(

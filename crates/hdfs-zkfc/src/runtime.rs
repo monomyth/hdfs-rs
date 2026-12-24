@@ -4,27 +4,33 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::active_info::ActiveNodeInfo;
 use crate::config::ZkfcConfig;
 use crate::coordination::Coordination;
-use crate::elector::{Elector, Fencer, LocalNn};
+#[cfg(test)]
+use crate::elector::Fencer;
+use crate::elector::{Elector, LocalNn, Role};
 use crate::fence::{HadoopFencer, PeerNn, ProcessRunner};
+use crate::health::{HealthMonitor, HealthState, HealthTarget, Probe};
 use crate::service::{dial, encode_transition, Reported, RpcNn};
 use crate::zk::ZkSession;
+use crate::zkfc_rpc::{cede_active, ZkfcCall, ZkfcRpc};
 use crate::ZkfcError;
 
 pub(crate) trait NnOps {
-    fn health(&mut self) -> Result<Reported, ZkfcError>;
     fn transition(&mut self, active: bool) -> Result<(), ZkfcError>;
     fn is_active(&self) -> bool;
 }
 
-impl NnOps for RpcNn {
-    fn health(&mut self) -> Result<Reported, ZkfcError> {
-        RpcNn::health(self)
+impl HealthTarget for RpcNn {
+    fn probe(&mut self) -> Probe {
+        RpcNn::probe(self)
     }
+}
 
+impl NnOps for RpcNn {
     fn transition(&mut self, active: bool) -> Result<(), ZkfcError> {
         RpcNn::transition(self, active)
     }
@@ -89,6 +95,15 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
     }
     let version = crate::epoch::read_name_version(&config.name_dirs)?;
     let session = ZkSession::connect(config)?;
+    if !session
+        .parent_exists()
+        .map_err(|err| ZkfcError::msg(err.to_string()))?
+    {
+        return Err(ZkfcError::msg(format!(
+            "parent znode {} does not exist; run hdfs zkfc -formatZK",
+            config.working_dir
+        )));
+    }
     let nn = Rc::new(RefCell::new(RpcNn::new(
         config.rpc_address.clone(),
         config.user.clone(),
@@ -109,11 +124,36 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
     elector.set_epoch_fence(move || {
         crate::epoch::fence_streams(&streams, &nameservice, &version, &user, timeout)
     });
+    let rpc = ZkfcRpc::start(
+        &config.zkfc_bind,
+        config.zkfc_port,
+        crate::zkfc_rpc::AdminAcl::parse(&config.admin_acl),
+        config.user.clone(),
+    )?;
+    let mut monitor = HealthMonitor::new();
+    let mut delay_until: Option<Instant> = None;
+    let mut last_attempt: Option<(Instant, bool, String)> = None;
+    let mut mismatch = 0u8;
     loop {
-        let pause = match drive(&nn, &mut elector) {
-            Drive::Healthy => config.check_interval,
-            Drive::Unhealthy => config.retry_interval,
-        };
+        while let Some(call) = rpc.try_recv() {
+            handle_rpc(
+                call,
+                config,
+                &nn,
+                &mut elector,
+                &monitor,
+                &mut delay_until,
+                &mut last_attempt,
+            );
+        }
+        let pause =
+            match drive_monitored(&nn, &mut elector, &mut monitor, delay_until, &mut mismatch) {
+                Drive::Healthy => config.check_interval,
+                Drive::Unhealthy => config.retry_interval,
+            };
+        if elector.role() == Role::Active {
+            last_attempt = Some((Instant::now(), true, "active".into()));
+        }
         thread::sleep(pause);
     }
 }
@@ -127,13 +167,17 @@ pub(crate) enum Drive {
 ///
 /// The health borrow ends before `join` or `poll`. Those call back into
 /// `Local`, which needs the same `RefCell`.
+#[cfg(test)]
 pub(crate) fn drive<C, F, N>(nn: &Rc<RefCell<N>>, elector: &mut Elector<C, F, Local<N>>) -> Drive
 where
     C: Coordination,
     F: Fencer,
-    N: NnOps,
+    N: NnOps + HealthTarget,
 {
-    let health = nn.borrow_mut().health();
+    let health = match nn.borrow_mut().probe() {
+        Probe::Healthy(reported) => Ok(reported),
+        Probe::Unhealthy(text) | Probe::Unreachable(text) => Err(ZkfcError::msg(text)),
+    };
     match health {
         Ok(Reported::Observer) => {
             tracing::info!("local namenode is an observer; leaving the election");
@@ -167,6 +211,223 @@ where
     }
 }
 
+fn drive_monitored<N>(
+    nn: &Rc<RefCell<N>>,
+    elector: &mut Elector<ZkSession, HadoopFencer<ProcessRunner>, Local<N>>,
+    monitor: &mut HealthMonitor,
+    delay_until: Option<Instant>,
+    mismatch: &mut u8,
+) -> Drive
+where
+    N: NnOps + HealthTarget,
+{
+    let state = monitor.check(&mut *nn.borrow_mut());
+    match state {
+        HealthState::HealthMonitorFailed => {
+            tracing::error!("health monitor failed");
+            Drive::Unhealthy
+        }
+        HealthState::Initializing => Drive::Healthy,
+        HealthState::ServiceUnhealthy | HealthState::ServiceNotResponding => {
+            tracing::warn!(
+                ?state,
+                reported = ?monitor.last_reported(),
+                "local namenode is not healthy; quitting the election"
+            );
+            if elector.in_election() {
+                elector.quit(true);
+            }
+            Drive::Unhealthy
+        }
+        HealthState::ServiceHealthy => {
+            let reported = monitor.last_reported();
+            if reported == Reported::Observer {
+                tracing::info!("local namenode is an observer; leaving the election");
+                if elector.in_election() {
+                    elector.quit(true);
+                }
+                return Drive::Healthy;
+            }
+            if delay_until.is_some_and(|until| Instant::now() < until) {
+                tracing::info!("healthy, but this node is prohibited from joining the election");
+                return Drive::Healthy;
+            }
+            let result = if !elector.in_election() || !elector.session_alive() {
+                elector.join()
+            } else {
+                elector.poll()
+            };
+            if let Err(err) = result {
+                tracing::warn!(error = %err, "election step failed");
+            }
+            verify_service_state(nn, elector, reported, mismatch);
+            if reported == Reported::Active && !elector.holds_lock() {
+                tracing::warn!("local namenode is active without the election lock; standing down");
+                let _ = nn.borrow_mut().transition(false);
+            }
+            Drive::Healthy
+        }
+    }
+}
+
+/// Hadoop 3.5.0 `verifyChangedServiceState`: one mismatch is ignored, the
+/// second quits the election and marks fencing necessary.
+fn verify_service_state<N: NnOps>(
+    nn: &Rc<RefCell<N>>,
+    elector: &mut Elector<ZkSession, HadoopFencer<ProcessRunner>, Local<N>>,
+    reported: Reported,
+    mismatch: &mut u8,
+) {
+    let expected_active = elector.role() == Role::Active;
+    let actual_active = reported == Reported::Active;
+    if expected_active == actual_active || elector.role() == Role::Init {
+        *mismatch = 0;
+        return;
+    }
+    if *mismatch == 0 {
+        *mismatch = 1;
+        return;
+    }
+    tracing::error!(
+        expected_active,
+        ?reported,
+        "local service state does not match the election; quitting and marking fencing necessary"
+    );
+    if elector.in_election() {
+        elector.quit(true);
+    }
+    let _ = nn;
+    *mismatch = 0;
+}
+
+fn handle_rpc<N: NnOps + HealthTarget>(
+    call: ZkfcCall,
+    config: &ZkfcConfig,
+    nn: &Rc<RefCell<N>>,
+    elector: &mut Elector<ZkSession, HadoopFencer<ProcessRunner>, Local<N>>,
+    monitor: &HealthMonitor,
+    delay_until: &mut Option<Instant>,
+    last_attempt: &mut Option<(Instant, bool, String)>,
+) {
+    match call {
+        ZkfcCall::CedeActive { millis, reply } => {
+            let result = do_cede(millis, nn, elector, delay_until).map_err(|err| err.to_string());
+            let _ = reply.send(result);
+        }
+        ZkfcCall::GracefulFailover { reply } => {
+            let result = do_graceful(config, nn, elector, monitor, delay_until, last_attempt)
+                .map_err(|err| err.to_string());
+            let _ = reply.send(result);
+        }
+    }
+}
+
+fn do_cede<N: NnOps>(
+    millis: u32,
+    nn: &Rc<RefCell<N>>,
+    elector: &mut Elector<ZkSession, HadoopFencer<ProcessRunner>, Local<N>>,
+    delay_until: &mut Option<Instant>,
+) -> Result<(), ZkfcError> {
+    // Java `cedeActive(-1)` clears the delay. The proto field is uint32, so -1
+    // arrives as `u32::MAX`. Zero is the same rejoin request.
+    if millis == 0 || millis == u32::MAX {
+        *delay_until = None;
+        return Ok(());
+    }
+    let mut need_fence = false;
+    if nn.borrow_mut().transition(false).is_err() {
+        tracing::warn!("unable to transition local node to standby; fencing will be necessary");
+        need_fence = true;
+    }
+    *delay_until = Some(Instant::now() + Duration::from_millis(u64::from(millis)));
+    if elector.in_election() {
+        elector.quit(need_fence);
+    }
+    Ok(())
+}
+
+fn do_graceful<N: NnOps + HealthTarget>(
+    config: &ZkfcConfig,
+    nn: &Rc<RefCell<N>>,
+    elector: &mut Elector<ZkSession, HadoopFencer<ProcessRunner>, Local<N>>,
+    monitor: &HealthMonitor,
+    delay_until: &mut Option<Instant>,
+    last_attempt: &mut Option<(Instant, bool, String)>,
+) -> Result<(), ZkfcError> {
+    if monitor.state() != HealthState::ServiceHealthy {
+        return Err(ZkfcError::msg(
+            "local node is not currently healthy; cannot be failover target",
+        ));
+    }
+    if monitor.last_reported() == Reported::Observer {
+        return Err(ZkfcError::msg(
+            "local node is in observer state; cannot be failover target",
+        ));
+    }
+    let timeout = config.graceful_timeout.saturating_mul(2);
+    let started = Instant::now();
+    let active = elector
+        .active_data()
+        .map_err(|err| ZkfcError::msg(err.to_string()))?;
+    let Some(bytes) = active else {
+        return Err(ZkfcError::msg("No other node is currently active."));
+    };
+    let info = ActiveNodeInfo::decode(&bytes)?;
+    if info.namenode_id == config.namenode_id {
+        tracing::info!("local node is already active; graceful failover is a no-op");
+        return Ok(());
+    }
+    let mut others = Vec::new();
+    for peer in &config.peers {
+        if peer.id == config.namenode_id {
+            continue;
+        }
+        others.push(peer);
+    }
+    // Ask every other ZKFC to cede, active last, matching `doGracefulFailover`.
+    others.sort_by_key(|peer| peer.id == info.namenode_id);
+    let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    for peer in &others {
+        let address = format!("{}:{}", peer.host, peer.zkfc_port);
+        tracing::info!(%address, millis, "asking peer zkfc to cede");
+        cede_active(&address, &config.user, timeout, millis)?;
+    }
+    *delay_until = None;
+    let wait_until = Instant::now() + timeout + Duration::from_secs(60);
+    let mut became = false;
+    let mut wait_monitor = HealthMonitor::new();
+    let mut mismatch = 0u8;
+    while Instant::now() < wait_until {
+        match drive_monitored(nn, elector, &mut wait_monitor, None, &mut mismatch) {
+            Drive::Unhealthy => {
+                return Err(ZkfcError::msg(
+                    "Unable to become active. Service became unhealthy while trying to failover.",
+                ));
+            }
+            Drive::Healthy => {}
+        }
+        if elector.role() == Role::Active && elector.holds_lock() {
+            became = true;
+            *last_attempt = Some((Instant::now(), true, "active".into()));
+            break;
+        }
+        thread::sleep(config.check_interval);
+    }
+    for peer in &others {
+        let address = format!("{}:{}", peer.host, peer.zkfc_port);
+        let _ = cede_active(&address, &config.user, timeout, u32::MAX);
+    }
+    if became {
+        tracing::info!("successfully became active after graceful failover");
+        let _ = started;
+        Ok(())
+    } else {
+        Err(ZkfcError::msg(
+            "Unable to become active. Local node did not get an opportunity to do so from ZooKeeper, or the local node took too long to transition to active.",
+        ))
+    }
+}
+
 fn fencer(config: &ZkfcConfig) -> HadoopFencer<ProcessRunner> {
     let user = config.user.clone();
     let timeout = config.graceful_timeout;
@@ -184,12 +445,21 @@ fn fencer(config: &ZkfcConfig) -> HadoopFencer<ProcessRunner> {
     }
 }
 
+/// Hadoop 3.5.0 `FailoverController.tryGracefulFence`: a successful
+/// `transitionToStandby` is a fence. If the peer is unreachable the call
+/// fails and the hard method runs.
 fn graceful_standby(address: &str, user: &str, timeout: Duration) -> bool {
-    if let Ok(mut rpc) = dial(address, user, timeout) {
-        let _ = rpc.call("transitionToStandby", &encode_transition(false));
+    let Ok(mut rpc) = dial(address, user, timeout) else {
+        tracing::warn!(%address, "unable to gracefully make the peer standby (unable to connect)");
+        return false;
+    };
+    match rpc.call("transitionToStandby", &encode_transition(false)) {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(%address, error = %err, "unable to gracefully make the peer standby");
+            false
+        }
     }
-    // The RPC returning does not show the process dead or permanently standby.
-    false
 }
 
 #[cfg(test)]
@@ -209,11 +479,13 @@ mod tests {
         drop_mid_call: Option<Rc<RefCell<MemInner>>>,
     }
 
-    impl NnOps for FakeNn {
-        fn health(&mut self) -> Result<Reported, ZkfcError> {
-            Ok(self.reported)
+    impl HealthTarget for FakeNn {
+        fn probe(&mut self) -> Probe {
+            Probe::Healthy(self.reported)
         }
+    }
 
+    impl NnOps for FakeNn {
         fn transition(&mut self, active: bool) -> Result<(), ZkfcError> {
             self.transitions.push(active);
             self.active = active;
@@ -266,6 +538,14 @@ mod tests {
 
         fn lock_owner(&self) -> Result<Option<i64>, ZkErr> {
             self.mem.borrow().lock_owner(self.session.get())
+        }
+
+        fn lock_data(&self) -> Result<Option<Vec<u8>>, ZkErr> {
+            self.mem.borrow().lock_data(self.session.get())
+        }
+
+        fn parent_exists(&self) -> Result<bool, ZkErr> {
+            Ok(true)
         }
 
         fn read_breadcrumb(&self) -> Result<Option<(i32, Vec<u8>)>, ZkErr> {

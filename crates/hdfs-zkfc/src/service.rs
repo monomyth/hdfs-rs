@@ -66,16 +66,33 @@ impl RpcNn {
         }
     }
 
-    pub fn health(&mut self) -> Result<Reported, ZkfcError> {
-        let request = MonitorHealthRequestProto {}.encode_to_vec();
-        self.call("monitorHealth", &request)?;
-        let status = self.call(
+    /// Hadoop 3.5.0 `HealthMonitor.doHealthChecks`: `getServiceStatus`, then
+    /// `monitorHealth`. The reported HA state is recorded even when the health
+    /// RPC later fails.
+    pub fn probe(&mut self) -> crate::health::Probe {
+        let status = match self.call(
             "getServiceStatus",
             &GetServiceStatusRequestProto {}.encode_to_vec(),
-        )?;
-        let reported = reported_state(&status)?;
+        ) {
+            Ok(status) => status,
+            Err(err) => {
+                tracing::warn!(error = %err, "getServiceStatus failed");
+                return crate::health::classify_ha_error(&err);
+            }
+        };
+        let reported = match reported_state(&status) {
+            Ok(reported) => reported,
+            Err(err) => return crate::health::Probe::Unreachable(err.to_string()),
+        };
         self.active = reported == Reported::Active;
-        Ok(reported)
+        let request = MonitorHealthRequestProto {}.encode_to_vec();
+        match self.call("monitorHealth", &request) {
+            Ok(_) => crate::health::Probe::Healthy(reported),
+            Err(err) => {
+                tracing::warn!(error = %err, "monitorHealth failed");
+                crate::health::classify_ha_error(&err)
+            }
+        }
     }
 
     pub fn transition(&mut self, active: bool) -> Result<(), ZkfcError> {
@@ -102,7 +119,12 @@ impl RpcNn {
             Ok(body) => Ok(body),
             Err(err) => {
                 self.client = None;
-                Err(ZkfcError::msg(err.to_string()))
+                Err(ZkfcError::msg(match err {
+                    hdfs_proto::HdfsError::Remote { class, message } => {
+                        format!("{class}: {message}")
+                    }
+                    other => other.to_string(),
+                }))
             }
         }
     }
@@ -112,6 +134,16 @@ pub fn dial(
     address: &str,
     user: &str,
     timeout: Duration,
+) -> Result<RpcClient<TcpStream>, ZkfcError> {
+    dial_protocol(address, user, timeout, HA_PROTOCOL, HA_PROTOCOL_VERSION)
+}
+
+pub fn dial_protocol(
+    address: &str,
+    user: &str,
+    timeout: Duration,
+    protocol: &str,
+    version: u64,
 ) -> Result<RpcClient<TcpStream>, ZkfcError> {
     let socket = address
         .to_socket_addrs()
@@ -134,11 +166,11 @@ pub fn dial(
     stream
         .set_write_timeout(Some(timeout))
         .map_err(|err| ZkfcError::msg(err.to_string()))?;
-    RpcClient::handshake(stream, user, client_id(), HA_PROTOCOL, HA_PROTOCOL_VERSION)
+    RpcClient::handshake(stream, user, client_id(), protocol, version)
         .map_err(|err| ZkfcError::msg(err.to_string()))
 }
 
-fn client_id() -> [u8; CLIENT_ID_LEN] {
+pub(crate) fn client_id() -> [u8; CLIENT_ID_LEN] {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

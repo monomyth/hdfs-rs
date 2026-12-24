@@ -57,6 +57,14 @@ impl Coordination for MemCoord {
         self.mem.borrow().lock_owner(self.session.get())
     }
 
+    fn lock_data(&self) -> Result<Option<Vec<u8>>, ZkErr> {
+        self.mem.borrow().lock_data(self.session.get())
+    }
+
+    fn parent_exists(&self) -> Result<bool, ZkErr> {
+        Ok(true)
+    }
+
     fn read_breadcrumb(&self) -> Result<Option<(i32, Vec<u8>)>, ZkErr> {
         self.mem.borrow().read_breadcrumb(self.session.get())
     }
@@ -216,6 +224,7 @@ fn codex_epoch3_sequence_with_a_hard_fence_and_a_graceful_only_start() {
                 id: "nn1".to_string(),
                 host: "chip001".to_string(),
                 port: 8020,
+                zkfc_port: 8019,
                 methods: vec![FenceMethod::Shell {
                     active: "kill".to_string(),
                     standby: None,

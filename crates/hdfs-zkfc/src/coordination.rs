@@ -32,6 +32,9 @@ pub trait Coordination {
     fn ensure_session(&mut self) -> Result<i64, ZkErr>;
     fn create_ephemeral_lock(&mut self, data: &[u8]) -> Result<(), ZkErr>;
     fn lock_owner(&self) -> Result<Option<i64>, ZkErr>;
+    /// Bytes stored in `ActiveStandbyElectorLock`. Java `getActiveData` reads this znode.
+    fn lock_data(&self) -> Result<Option<Vec<u8>>, ZkErr>;
+    fn parent_exists(&self) -> Result<bool, ZkErr>;
     fn read_breadcrumb(&self) -> Result<Option<(i32, Vec<u8>)>, ZkErr>;
     fn create_breadcrumb(&mut self, data: &[u8]) -> Result<(), ZkErr>;
     fn set_breadcrumb(&mut self, data: &[u8], version: i32) -> Result<(), ZkErr>;

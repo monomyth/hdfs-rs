@@ -78,6 +78,11 @@ impl MemInner {
         Ok(self.lock.as_ref().map(|(owner, _)| *owner))
     }
 
+    pub(crate) fn lock_data(&self, session: i64) -> Result<Option<Vec<u8>>, ZkErr> {
+        self.live(session)?;
+        Ok(self.lock.as_ref().map(|(_, data)| data.clone()))
+    }
+
     pub(crate) fn read_breadcrumb(&self, session: i64) -> Result<Option<(i32, Vec<u8>)>, ZkErr> {
         self.live(session)?;
         Ok(self.breadcrumb.clone())

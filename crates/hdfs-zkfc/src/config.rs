@@ -29,6 +29,9 @@ pub const GRACEFUL_TIMEOUT: &str = "ha.failover-controller.graceful-fence.rpc-ti
 pub const PROMOTION_TOKEN: &str = "dfs.ha.zkfc.promotion-token";
 pub const SHARED_EDITS: &str = "dfs.namenode.shared.edits.dir";
 pub const NAME_DIR: &str = "dfs.namenode.name.dir";
+/// Hadoop 3.5.0 `DFSConfigKeys.DFS_ADMIN`. The constant name is `DFS_ADMIN`;
+/// the configuration key is `dfs.cluster.administrators`.
+pub const DFS_ADMIN: &str = "dfs.cluster.administrators";
 
 const SESSION_TIMEOUT_DEFAULT_MS: u64 = 10_000;
 const ZKFC_PORT_DEFAULT: i32 = 8019;
@@ -56,12 +59,16 @@ pub struct ZkfcConfig {
     pub peers: Vec<PeerNn>,
     pub user: String,
     pub rpc_address: String,
+    pub zkfc_port: u16,
+    pub zkfc_bind: String,
     pub zk_acl: ZkAclSetting,
     pub zk_auth: Option<ZkAuth>,
     pub promotion_token_path: PathBuf,
     pub shared_edits: Vec<EditStream>,
     pub name_dirs: String,
     pub shell_env: Vec<(String, String)>,
+    /// `dfs.cluster.administrators`. Absent means the Java default, a single space.
+    pub admin_acl: String,
 }
 
 /// Absent `ha.zookeeper.acl` is Java's world default. An explicit empty list
@@ -135,22 +142,23 @@ impl ZkfcConfig {
                     "namenode {namenode_id} is not in dfs.ha.namenodes.{nameservice}"
                 ))
             })?;
-        let zkfc_port = i32::try_from(millis_opt(
+        let zkfc_port = u16::try_from(millis_opt(
             map,
             ZKFC_PORT,
             &nameservice,
             &namenode_id,
             u64::try_from(ZKFC_PORT_DEFAULT).unwrap_or(8019),
         ))
-        .unwrap_or(ZKFC_PORT_DEFAULT);
+        .unwrap_or(u16::try_from(ZKFC_PORT_DEFAULT).unwrap_or(8019));
         let local_host = local.host.clone();
         let local_port = local.port;
+        let zkfc_bind = zkfc_bind_host(map, &local_host);
         let info = ActiveNodeInfo::try_new(
             nameservice.clone(),
             namenode_id.clone(),
             local_host.clone(),
             i32::from(local_port),
-            zkfc_port,
+            i32::from(zkfc_port),
         )?;
         let parent = extra(map, ZK_PARENT, &nameservice, &namenode_id).unwrap_or(DEFAULT_PARENT);
         Ok(Self {
@@ -214,12 +222,17 @@ impl ZkfcConfig {
                 user.to_string()
             },
             rpc_address: format!("{local_host}:{local_port}"),
+            zkfc_port,
+            zkfc_bind,
             zk_acl: zk_acl_setting(map, &nameservice, &namenode_id),
             zk_auth: zk_auth(map, &nameservice, &namenode_id)?,
             promotion_token_path: promotion_token_path(map, &nameservice, &namenode_id),
             shared_edits,
             name_dirs,
             shell_env: shell_environment(map),
+            admin_acl: extra(map, DFS_ADMIN, &nameservice, &namenode_id)
+                .unwrap_or(" ")
+                .to_string(),
         })
     }
 }
@@ -289,10 +302,19 @@ fn peers(map: &BTreeMap<String, String>, nameservice: &str) -> Result<Vec<PeerNn
     let mut peers = Vec::new();
     for id in ids.split(',').map(str::trim).filter(|id| !id.is_empty()) {
         let (host, port) = service_address(map, nameservice, id)?;
+        let zkfc_port = u16::try_from(millis_opt(
+            map,
+            ZKFC_PORT,
+            nameservice,
+            id,
+            u64::try_from(ZKFC_PORT_DEFAULT).unwrap_or(8019),
+        ))
+        .unwrap_or(u16::try_from(ZKFC_PORT_DEFAULT).unwrap_or(8019));
         peers.push(PeerNn {
             id: id.to_string(),
             host,
             port,
+            zkfc_port,
             methods: peer_methods(map, nameservice, id)?,
             ssh_timeout: Duration::from_millis(millis_opt(
                 map,
@@ -455,6 +477,24 @@ fn zk_auth(
     }))
 }
 
+/// Java `DFSZKFailoverController.getRpcAddressToBindTo`: service bind host,
+/// then RPC bind host, then the local NameNode host.
+fn zkfc_bind_host(map: &BTreeMap<String, String>, local_host: &str) -> String {
+    for key in [
+        "dfs.namenode.service.rpc-bind-host",
+        "dfs.namenode.rpc-bind-host",
+    ] {
+        if let Some(value) = map
+            .get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+        {
+            return value.to_string();
+        }
+    }
+    local_host.to_string()
+}
+
 pub(crate) fn split_host_port(addr: &str) -> Result<(String, u16), ()> {
     let (host, port) = addr.rsplit_once(':').ok_or(())?;
     if host.is_empty() {
@@ -509,8 +549,20 @@ mod tests {
         assert_eq!(info.hostname, "chip001");
         assert_eq!(info.port, 8020);
         assert_eq!(info.zkfc_port, 8019);
+        assert_eq!(config.zkfc_port, 8019);
+        assert_eq!(config.zkfc_bind, "chip001");
+        assert_eq!(config.peers[1].zkfc_port, 8019);
         assert_eq!(info.namenode_id, "nn1");
         assert!(config.zk_auth.is_none());
+        assert_eq!(config.admin_acl, " ");
+    }
+
+    #[test]
+    fn reads_dfs_cluster_administrators() {
+        let mut map = chip_site();
+        map.insert(DFS_ADMIN.into(), "alice,bob hdfs-admins".into());
+        let config = ZkfcConfig::parse(&map, None, "hdfs").unwrap();
+        assert_eq!(config.admin_acl, "alice,bob hdfs-admins");
     }
 
     #[test]

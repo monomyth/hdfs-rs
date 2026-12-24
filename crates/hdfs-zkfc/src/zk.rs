@@ -22,6 +22,7 @@ pub struct ZkSession {
     loss_noted: Arc<AtomicBool>,
     lock_path: String,
     crumb_path: String,
+    parent_path: String,
     quorum: String,
     session_timeout: Duration,
     auth: Option<ZkAuth>,
@@ -36,7 +37,11 @@ enum AclMode {
 
 impl ZkSession {
     pub fn connect(config: &ZkfcConfig) -> Result<Self, ZkfcError> {
+        // Two worker threads: ZooKeeper I/O and the session-loss watcher.
+        // A current-thread runtime would not run the watcher while the
+        // controller is blocked in `transitionToActive`.
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()?;
         let acl = parse_acl(&config.zk_acl)?;
@@ -48,6 +53,7 @@ impl ZkSession {
             loss_noted: Arc::new(AtomicBool::new(false)),
             lock_path: lock_path(&config.working_dir),
             crumb_path: breadcrumb_path(&config.working_dir),
+            parent_path: config.working_dir.clone(),
             quorum: config.quorum.clone(),
             session_timeout: config.session_timeout,
             auth: config.zk_auth.as_ref().map(|auth| ZkAuth {
@@ -192,6 +198,26 @@ impl Coordination for ZkSession {
                 }
             }
             Err(ZkErr::NoNode) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn lock_data(&self) -> Result<Option<Vec<u8>>, ZkErr> {
+        let client = self.client()?;
+        let path = self.lock_path.clone();
+        match self.run(async move { client.get_data(&path).await }) {
+            Ok((bytes, _)) => Ok(Some(bytes)),
+            Err(ZkErr::NoNode) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn parent_exists(&self) -> Result<bool, ZkErr> {
+        let client = self.client()?;
+        let path = self.parent_path.clone();
+        match self.run(async move { client.check_stat(&path).await }) {
+            Ok(stat) => Ok(stat.is_some()),
+            Err(ZkErr::NoNode) => Ok(false),
             Err(err) => Err(err),
         }
     }
