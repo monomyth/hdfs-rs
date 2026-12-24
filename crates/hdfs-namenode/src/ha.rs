@@ -10,12 +10,13 @@
 //! recovered, and `OP_START_LOG_SEGMENT` is synced. `getServiceStatus`
 //! before that stays standby.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hdfs_journalnode::JournalFormat;
 use hdfs_proto::vendor::hadoop::common::{
@@ -379,7 +380,7 @@ pub fn ha_upload_targets(extra: &std::collections::BTreeMap<String, String>) -> 
         .collect()
 }
 
-fn nameservice_id(extra: &std::collections::BTreeMap<String, String>) -> Option<String> {
+pub(crate) fn nameservice_id(extra: &std::collections::BTreeMap<String, String>) -> Option<String> {
     if let Some(id) = extra
         .get("dfs.nameservice.id")
         .filter(|value| !value.is_empty())
@@ -399,7 +400,7 @@ fn nameservice_id(extra: &std::collections::BTreeMap<String, String>) -> Option<
     }
 }
 
-fn local_namenode_id(
+pub(crate) fn local_namenode_id(
     extra: &std::collections::BTreeMap<String, String>,
     ns: &str,
 ) -> Option<String> {
@@ -425,6 +426,26 @@ fn local_namenode_id(
         }
     }
     matched
+}
+
+/// RPC address this NameNode should advertise. HA configs often omit the
+/// unsuffixed `dfs.namenode.rpc-address` and only set the nameservice keys.
+pub(crate) fn advertised_rpc_address(
+    extra: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(addr) = extra
+        .get("dfs.namenode.rpc-address")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(addr.to_string());
+    }
+    let ns = nameservice_id(extra)?;
+    let id = local_namenode_id(extra, &ns)?;
+    extra
+        .get(&format!("dfs.namenode.rpc-address.{ns}.{id}"))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn host_is_local(host: &str) -> bool {
@@ -1180,7 +1201,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     let service = Arc::new(Mutex::new(service));
     if !http_addr.is_empty() {
         let http_service = Arc::clone(&service);
-        thread::spawn(move || serve_http(&http_addr, &http_service));
+        thread::spawn(move || serve_http(&http_addr, http_service));
     }
     let fatal = {
         let guard = service.lock().unwrap_or_else(|err| err.into_inner());
@@ -1825,25 +1846,231 @@ impl FailoverController for FailoverLease {
     }
 }
 
-fn serve_http<C: FailoverController>(addr: &str, service: &Mutex<Service<C>>) {
+/// Idle browser sockets must not occupy a worker. Boards have 483 MB RAM, so
+/// both the pending set and the worker pool stay small.
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_MAX_CONNECTIONS: usize = 32;
+const HTTP_WORKERS: usize = 4;
+const HTTP_HEADER_LIMIT: usize = 64 * 1024;
+const HTTP_WORKER_STACK: usize = 256 * 1024;
+
+struct PendingHttp {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    last_activity: Instant,
+}
+
+struct HttpJob {
+    stream: TcpStream,
+    head: String,
+    rest: Vec<u8>,
+}
+
+fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<Mutex<Service<C>>>) {
     let Ok(listener) = TcpListener::bind(addr) else {
         tracing::error!(%addr, "namenode http bind failed");
         return;
     };
-    for incoming in listener.incoming() {
-        let Ok(mut stream) = incoming else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = handle_http(&mut stream, service);
+    if listener.set_nonblocking(true).is_err() {
+        tracing::error!(%addr, "namenode http could not become nonblocking");
+        return;
+    }
+    let pool = Arc::new(HttpPool {
+        jobs: Mutex::new(VecDeque::new()),
+        ready: Condvar::new(),
+    });
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    for index in 0..HTTP_WORKERS {
+        let pool = Arc::clone(&pool);
+        let service = Arc::clone(&service);
+        let in_flight = Arc::clone(&in_flight);
+        let spawned = thread::Builder::new()
+            .name(format!("nn-http-{index}"))
+            .stack_size(HTTP_WORKER_STACK)
+            .spawn(move || loop {
+                let job = {
+                    let mut jobs = pool.jobs.lock().unwrap_or_else(|err| err.into_inner());
+                    while jobs.is_empty() {
+                        jobs = pool.ready.wait(jobs).unwrap_or_else(|err| err.into_inner());
+                    }
+                    jobs.pop_front()
+                };
+                let Some(job) = job else {
+                    continue;
+                };
+                let mut stream = job.stream;
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(HTTP_READ_TIMEOUT));
+                let _ = handle_http_ready(&mut stream, &service, &job.head, job.rest);
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            tracing::error!(%addr, "namenode http worker did not start");
+            return;
+        }
+    }
+    let mut pending: Vec<PendingHttp> = Vec::new();
+    let mut ready: Vec<HttpJob> = Vec::new();
+    loop {
+        let mut progressed = false;
+        while pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < HTTP_MAX_CONNECTIONS
+        {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_nonblocking(true);
+                    pending.push(PendingHttp {
+                        stream,
+                        buf: Vec::new(),
+                        last_activity: Instant::now(),
+                    });
+                    progressed = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) >= HTTP_MAX_CONNECTIONS {
+            drop_idle_pending(&mut pending);
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst)
+                        < HTTP_MAX_CONNECTIONS
+                    {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_nonblocking(true);
+                        pending.push(PendingHttp {
+                            stream,
+                            buf: Vec::new(),
+                            last_activity: Instant::now(),
+                        });
+                        progressed = true;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {}
+            }
+        }
+        let mut still = Vec::new();
+        for mut conn in pending.drain(..) {
+            if conn.last_activity.elapsed() > HTTP_READ_TIMEOUT {
+                progressed = true;
+                continue;
+            }
+            match read_pending_http(&mut conn) {
+                PendingRead::Closed => {
+                    progressed = true;
+                }
+                PendingRead::Idle => still.push(conn),
+                PendingRead::Progress => {
+                    progressed = true;
+                    let complete = conn.buf.windows(4).any(|window| window == b"\r\n\r\n");
+                    if !complete {
+                        if conn.buf.len() > HTTP_HEADER_LIMIT {
+                            continue;
+                        }
+                        still.push(conn);
+                        continue;
+                    }
+                    if let Some(job) = finish_http_headers(conn) {
+                        ready.push(job);
+                    }
+                }
+            }
+        }
+        pending = still;
+        dispatch_ready(&pool, &mut ready, &in_flight);
+        if !ready.is_empty() {
+            progressed = true;
+        }
+        if !progressed {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
-fn handle_http<C: FailoverController>(
+fn drop_idle_pending(pending: &mut Vec<PendingHttp>) {
+    if let Some(index) = pending.iter().position(|conn| conn.buf.is_empty()) {
+        pending.remove(index);
+    }
+}
+
+enum PendingRead {
+    Closed,
+    Idle,
+    Progress,
+}
+
+fn read_pending_http(conn: &mut PendingHttp) -> PendingRead {
+    let mut progressed = false;
+    let mut tmp = [0u8; 1024];
+    loop {
+        match conn.stream.read(&mut tmp) {
+            Ok(0) => return PendingRead::Closed,
+            Ok(n) => {
+                conn.buf.extend_from_slice(&tmp[..n]);
+                conn.last_activity = Instant::now();
+                progressed = true;
+                if conn.buf.windows(4).any(|window| window == b"\r\n\r\n")
+                    || conn.buf.len() > HTTP_HEADER_LIMIT
+                {
+                    return PendingRead::Progress;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return if progressed {
+                    PendingRead::Progress
+                } else {
+                    PendingRead::Idle
+                };
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return PendingRead::Closed,
+        }
+    }
+}
+
+fn finish_http_headers(conn: PendingHttp) -> Option<HttpJob> {
+    let split = conn
+        .buf
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&conn.buf[..split]).into_owned();
+    let rest = conn.buf.get(split + 4..).unwrap_or(&[]).to_vec();
+    Some(HttpJob {
+        stream: conn.stream,
+        head,
+        rest,
+    })
+}
+
+struct HttpPool {
+    jobs: Mutex<VecDeque<HttpJob>>,
+    ready: Condvar,
+}
+
+fn dispatch_ready(pool: &HttpPool, ready: &mut Vec<HttpJob>, in_flight: &AtomicUsize) {
+    if ready.is_empty() {
+        return;
+    }
+    let mut jobs = pool.jobs.lock().unwrap_or_else(|err| err.into_inner());
+    while !ready.is_empty() {
+        if jobs.len() >= HTTP_MAX_CONNECTIONS {
+            break;
+        }
+        jobs.push_back(ready.remove(0));
+        in_flight.fetch_add(1, Ordering::SeqCst);
+        pool.ready.notify_one();
+    }
+}
+
+fn handle_http_ready<C: FailoverController>(
     stream: &mut std::net::TcpStream,
     service: &Mutex<Service<C>>,
+    head: &str,
+    rest: Vec<u8>,
 ) -> Result<(), HdfsError> {
-    let (head, rest) = read_http_head(stream)?;
     let line = head.lines().next().unwrap_or("");
     let path = line.split_whitespace().nth(1).unwrap_or("");
     if line.starts_with("PUT ") && path.starts_with("/imagetransfer") {
@@ -1852,7 +2079,7 @@ fn handle_http<C: FailoverController>(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let body = read_http_body(stream, &head, rest)?;
+        let body = read_http_body(stream, head, rest)?;
         let status = {
             let guard = service.lock().unwrap_or_else(|err| err.into_inner());
             let status = guard.namesystem().admit_upload(txid, now);
@@ -1862,7 +2089,7 @@ fn handle_http<C: FailoverController>(
             write_http(stream, status, b"")?;
             return Ok(());
         }
-        let saved = persist_image(service, txid, &head, &body);
+        let saved = persist_image(service, txid, head, &body);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
@@ -1875,7 +2102,7 @@ fn handle_http<C: FailoverController>(
         }
         return Ok(());
     }
-    if crate::http::handle_ui(stream, service, &head, &rest)? {
+    if crate::http::handle_ui(stream, service, head, &rest)? {
         return Ok(());
     }
     write_http(stream, 404, b"")
@@ -1916,27 +2143,6 @@ fn persist_image<C: FailoverController>(
     )
     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     Ok(())
-}
-
-fn read_http_head(stream: &mut std::net::TcpStream) -> Result<(String, Vec<u8>), HdfsError> {
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while !buf.windows(4).any(|window| window == b"\r\n\r\n") {
-        stream
-            .read_exact(&mut byte)
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        buf.push(byte[0]);
-        if buf.len() > 64 * 1024 {
-            return Err(HdfsError::Protocol("http header is too large".into()));
-        }
-    }
-    let split = buf
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .unwrap_or(buf.len());
-    let head = String::from_utf8_lossy(&buf[..split]).into_owned();
-    let rest = buf.get(split + 4..).unwrap_or(&[]).to_vec();
-    Ok((head, rest))
 }
 
 fn read_http_body(
@@ -3159,7 +3365,7 @@ mod tests {
         drop(http_probe);
         let active_http_addr = format!("127.0.0.1:{active_http_port}");
         let http_svc = Arc::clone(&active_service);
-        let _http_thread = thread::spawn(move || serve_http(&active_http_addr, &http_svc));
+        let _http_thread = thread::spawn(move || serve_http(&active_http_addr, http_svc));
         thread::sleep(Duration::from_millis(50));
 
         // Start the standby HA NameNode with checkpointing + upload to active.
@@ -4033,5 +4239,85 @@ mod tests {
             reply.signature.cur_segment_tx_id
         );
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn start_test_http() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let addr = format!("127.0.0.1:{port}");
+        let service = Arc::new(Mutex::new(new_service(
+            Vec::new(),
+            String::new(),
+            JournalFormat::hadoop_3_5(0, "CID-http"),
+            0,
+            FailoverLease::held(),
+            None,
+            DU_RESERVED_DEFAULT,
+            SUPERGROUP,
+        )));
+        thread::spawn(move || serve_http(&addr, service));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return port;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("namenode http did not listen on {port}");
+    }
+
+    fn http_get(port: u16, path: &str) -> String {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut response = String::new();
+        client
+            .read_to_string(&mut response)
+            .unwrap_or_else(|err| panic!("GET {path} did not finish: {err}"));
+        response
+    }
+
+    #[test]
+    fn idle_http_connection_does_not_delay_jmx() {
+        let port = start_test_http();
+        let _idle = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        let response = http_get(port, "/jmx?qry=Hadoop:service=NameNode,name=NameNodeInfo");
+        let elapsed = started.elapsed();
+        assert!(
+            response.contains("HTTP/1.1 200"),
+            "jmx response was {response}"
+        );
+        assert!(response.contains("NameNodeInfo"), "jmx body was {response}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "idle connection delayed /jmx for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn slow_http_headers_do_not_delay_jmx() {
+        let port = start_test_http();
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow.write_all(b"GET /jmx").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        let response = http_get(port, "/jmx?qry=Hadoop:service=NameNode,name=NameNodeStatus");
+        let elapsed = started.elapsed();
+        assert!(
+            response.contains("HTTP/1.1 200"),
+            "jmx response was {response}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "slow headers delayed /jmx for {elapsed:?}"
+        );
+        drop(slow);
     }
 }
