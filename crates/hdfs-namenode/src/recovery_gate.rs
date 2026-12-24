@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
@@ -172,11 +172,19 @@ fn lease_and_block_recovery_end_to_end() {
     ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    let nn_rpc = free_port();
-    let nn_http = free_port();
-    let dn_xfer = free_port();
-    let dn_ipc = free_port();
-    let dn_http = free_port();
+    // Hold the sockets until the matching process is about to bind. Dropping
+    // them at allocation time lets a parallel test steal the port while this
+    // test is still formatting the journal or starting the NameNode.
+    let mut nn_rpc_hold = HeldPort::bind();
+    let mut nn_http_hold = HeldPort::bind();
+    let mut dn_xfer_hold = HeldPort::bind();
+    let mut dn_ipc_hold = HeldPort::bind();
+    let mut dn_http_hold = HeldPort::bind();
+    let nn_rpc = nn_rpc_hold.port;
+    let nn_http = nn_http_hold.port;
+    let dn_xfer = dn_xfer_hold.port;
+    let dn_ipc = dn_ipc_hold.port;
+    let dn_http = dn_http_hold.port;
 
     let journal = root.join("jn").join("leasejn");
     fs::create_dir_all(journal.parent().unwrap()).unwrap();
@@ -201,6 +209,8 @@ fn lease_and_block_recovery_end_to_end() {
         ),
     )
     .unwrap();
+    nn_rpc_hold.release();
+    nn_http_hold.release();
     let mut namenode = Command::new(&bin_nn)
         .args([
             "--allow-xml",
@@ -213,11 +223,15 @@ fn lease_and_block_recovery_end_to_end() {
         .env("HADOOP_USER_NAME", "hdfs")
         .env("RUST_LOG", "info")
         .stdout(fs::File::create(root.join("nn.log")).unwrap())
-        .stderr(std::process::Stdio::null())
+        .stderr(fs::File::create(root.join("nn.err")).unwrap())
         .spawn()
         .unwrap();
     let _kill_nn = KillOnDrop(&mut namenode);
-    wait_port(nn_rpc, Duration::from_secs(15));
+    wait_port(
+        nn_rpc,
+        Duration::from_secs(15),
+        &[root.join("nn.log"), root.join("nn.err")],
+    );
 
     let mut rpc = TcpStream::connect(("127.0.0.1", nn_rpc)).unwrap();
     rpc.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -257,6 +271,9 @@ fn lease_and_block_recovery_end_to_end() {
         ),
     )
     .unwrap();
+    dn_xfer_hold.release();
+    dn_ipc_hold.release();
+    dn_http_hold.release();
     let mut datanode = Command::new(&bin_dn)
         .args([
             "--allow-xml",
@@ -268,11 +285,15 @@ fn lease_and_block_recovery_end_to_end() {
         .env("USER", "hdfs")
         .env("HDFS_RS_DATANODE_UUID", DN_UUID)
         .stdout(fs::File::create(root.join("dn.log")).unwrap())
-        .stderr(std::process::Stdio::null())
+        .stderr(fs::File::create(root.join("dn.err")).unwrap())
         .spawn()
         .unwrap();
     let _kill_dn = KillOnDrop(&mut datanode);
-    wait_port(dn_xfer, Duration::from_secs(15));
+    wait_port(
+        dn_xfer,
+        Duration::from_secs(15),
+        &[root.join("dn.log"), root.join("dn.err")],
+    );
     thread::sleep(Duration::from_secs(2));
 
     let pool = version_pool(&mut rpc);
@@ -576,12 +597,27 @@ fn workspace_bin(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+struct HeldPort {
+    listener: Option<TcpListener>,
+    port: u16,
 }
 
-fn wait_port(port: u16, budget: Duration) {
+impl HeldPort {
+    fn bind() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        Self {
+            listener: Some(listener),
+            port,
+        }
+    }
+
+    fn release(&mut self) {
+        self.listener.take();
+    }
+}
+
+fn wait_port(port: u16, budget: Duration, logs: &[PathBuf]) {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -589,7 +625,17 @@ fn wait_port(port: u16, budget: Duration) {
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("port {port} did not open");
+    panic!("port {port} did not open\n{}", read_logs(logs));
+}
+
+fn read_logs(logs: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for path in logs {
+        out.push_str(&format!("--- {} ---\n", path.display()));
+        out.push_str(&fs::read_to_string(path).unwrap_or_default());
+        out.push('\n');
+    }
+    out
 }
 
 fn call(
