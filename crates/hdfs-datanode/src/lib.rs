@@ -13,6 +13,7 @@ mod commands;
 mod data_xceiver;
 mod endpoints;
 mod heartbeat;
+mod http;
 mod ipc;
 mod java_layout;
 mod messages;
@@ -21,6 +22,7 @@ mod nn_blocks;
 mod replica;
 mod rpc;
 mod runtime;
+mod status;
 mod storage;
 mod transfer;
 

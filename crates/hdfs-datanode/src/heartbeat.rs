@@ -23,6 +23,7 @@ use crate::messages::{
 };
 use crate::metrics::DnMetrics;
 use crate::rpc::NamenodeRpc;
+use crate::status::DnStatus;
 
 #[derive(Debug)]
 pub struct BpServiceActor<C> {
@@ -35,6 +36,7 @@ pub struct BpServiceActor<C> {
     started: bool,
     announced_heartbeat: bool,
     metrics: DnMetrics,
+    status: DnStatus,
     adopted_cluster_id: String,
     adopted_pools: Vec<String>,
     /// When set, registration checks this list instead of asking the NameNode.
@@ -55,6 +57,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             started: false,
             announced_heartbeat: false,
             metrics: DnMetrics::new(),
+            status: DnStatus::new(),
             adopted_cluster_id: String::new(),
             adopted_pools: Vec::new(),
             live_stub: None,
@@ -86,6 +89,13 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
     /// Use the process-wide counters the HTTP `/jmx` page renders.
     pub fn share_metrics(&mut self, metrics: DnMetrics) {
         self.metrics = metrics;
+    }
+
+    /// Use the process-wide DataNodeInfo state the HTTP pages render.
+    pub fn share_status(&mut self, status: DnStatus) {
+        self.status = status;
+        self.status
+            .note_actor(&self.endpoint.rpc_address, "CONNECTING");
     }
 
     #[must_use]
@@ -141,6 +151,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let started = Instant::now();
         let info = decode_version(&self.rpc.call("versionRequest", &version_request())?)?;
         apply_namespace(&mut self.registration, &info);
+        self.status.set_cluster_id(&self.registration.cluster_id);
         self.ensure_adopted_volume()?;
         self.refuse_copied_uuid()?;
         // Register before any peer read. The NameNode's expiry clock starts
@@ -161,11 +172,19 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let report_started = Instant::now();
         let reported = self.blocks_for_report(&blocks);
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
+        let report_bytes = u64::try_from(report.len()).unwrap_or(u64::MAX);
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
         if let Some(replicas) = replicas {
             replicas.note_block_report_sent();
         }
+        self.status.note_registration(
+            &self.endpoint.rpc_address,
+            &self.registration.block_pool_id,
+            &self.registration.cluster_id,
+        );
+        self.status
+            .note_block_report(&self.endpoint.rpc_address, report_bytes);
         let block_report_ms =
             u64::try_from(report_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         info!(
@@ -194,9 +213,12 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
     ) -> Result<ActorBeat, HdfsError> {
         let reported = self.blocks_for_report(&replicas.block_report());
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
+        let report_bytes = u64::try_from(report.len()).unwrap_or(u64::MAX);
         self.report_id = self.report_id.saturating_add(1);
         let response = decode_block_report(&self.rpc.call("blockReport", &report)?)?;
         replicas.note_block_report_sent();
+        self.status
+            .note_block_report(&self.endpoint.rpc_address, report_bytes);
         tracing::info!(blocks = reported.len(), "full block report sent");
         let mut effects = Vec::new();
         if let Some(cmd) = response.cmd {
@@ -292,10 +314,13 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         }
         let previous = self.role;
         let request = encode_heartbeat(&self.registration, stats);
+        self.status.note_heartbeat_sent(&self.endpoint.rpc_address);
         let response = decode_heartbeat(&self.rpc.call("sendHeartbeat", &request)?)?;
         let (role, txid) = ha_role(&response.ha_status);
         self.role = role;
         self.txid = txid;
+        self.status
+            .note_heartbeat_response(&self.endpoint.rpc_address, role);
         let became_active = role == HaRole::Active && previous != HaRole::Active;
         if !self.announced_heartbeat {
             self.announced_heartbeat = true;
@@ -368,6 +393,11 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
                 .call("registerDatanode", &encode_register(&self.registration))?,
         )?;
         apply_register_response(&mut self.registration, &response);
+        self.status.note_registration(
+            &self.endpoint.rpc_address,
+            &self.registration.block_pool_id,
+            &self.registration.cluster_id,
+        );
         Ok(())
     }
 

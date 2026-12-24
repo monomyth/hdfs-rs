@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DataNode Information</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body data-page="overview">
+  <div class="shell">
+    <nav>
+      <h1>hdfs-rs DataNode</h1>
+      <div class="sub">Read-only node view</div>
+      <a class="item" href="#overview">Overview</a>
+      <a class="item" href="#blockpools">Block Pools</a>
+      <a class="item" href="#volumes">Volume Information</a>
+      <a class="item" href="/logs">Logs</a>
+      <a class="item" href="/logLevel">Log Level</a>
+      <a class="item" href="/jmx">JMX</a>
+      <a class="item" href="/prom">Prometheus</a>
+      <a class="item" href="/conf">Configuration</a>
+      <a class="item" href="/stacks">Thread dump</a>
+    </nav>
+    <main>
+      <div id="alert" class="alert" hidden></div>
+      <section id="overview">
+        <div class="top">
+          <div>
+            <h2>DataNode on <span id="host-port"></span></h2>
+            <div class="muted" id="version-line"></div>
+          </div>
+        </div>
+        <div class="cards" id="cards"></div>
+        <div class="section">Summary</div>
+        <table><tbody id="overview-table"></tbody></table>
+      </section>
+      <section id="blockpools">
+        <div class="section">Block Pools</div>
+        <table>
+          <thead>
+            <tr>
+              <th>Namenode Address</th>
+              <th>Namenode HA State</th>
+              <th>Block Pool ID</th>
+              <th>Actor State</th>
+              <th>Last Heartbeat Sent</th>
+              <th>Last Heartbeat Response</th>
+              <th>Last Block Report</th>
+              <th>Last Block Report Size (Max Size)</th>
+            </tr>
+          </thead>
+          <tbody id="pool-table"></tbody>
+        </table>
+      </section>
+      <section id="volumes">
+        <div class="section">Volume Information</div>
+        <table>
+          <thead>
+            <tr>
+              <th>Directory</th>
+              <th>StorageType</th>
+              <th>Capacity Used</th>
+              <th>Capacity Left</th>
+              <th>Capacity Reserved</th>
+              <th>Reserved Space for Replicas</th>
+              <th>Blocks</th>
+            </tr>
+          </thead>
+          <tbody id="volume-table"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
