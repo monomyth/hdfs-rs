@@ -346,6 +346,7 @@ inside_main() {
   [[ "${gate_qjm:-0}" == "1" ]] && slow+=(qjm)
   [[ "${gate_namespace:-0}" == "1" ]] && slow+=(namespace)
   [[ "${gate_parity:-0}" == "1" ]] && slow+=(parity)
+  [[ "${gate_ui:-0}" == "1" ]] && slow+=(ui)
   if [[ ${#slow[@]} -gt 0 && "$failed" == "0" ]]; then
     local name pid
     local -a pids=()
@@ -366,6 +367,9 @@ inside_main() {
           ;;
         parity)
           "$root/crates/hdfs-namenode/harness/run-wire-parity.sh" "$logs/parity-work" >"$logs/parity.log" 2>&1 &
+          ;;
+        ui)
+          "$root/crates/hdfs-namenode/harness/run-ui-compare.sh" "$logs/ui-work" >"$logs/ui.log" 2>&1 &
           ;;
         *)
           echo "run-gates: unknown gate $name" >&2
@@ -401,6 +405,15 @@ inside_main() {
           if [[ "$status" == "0" ]]; then
             checks="$(sed -n 's/^parity checks=\([0-9]*\).*/\1/p' "$logs/parity.log" | tail -1)"
             if ! python3 "$check" parity --checks "${checks:-0}" >>"$logs/parity.log" 2>&1; then
+              status=1
+            fi
+          fi
+          ;;
+        ui)
+          detail="$(grep -E '^ui checks=' "$logs/ui.log" | tail -1 || true)"
+          if [[ "$status" == "0" ]]; then
+            checks="$(sed -n 's/^ui checks=\([0-9]*\).*/\1/p' "$logs/ui.log" | tail -1)"
+            if ! python3 "$check" ui --checks "${checks:-0}" >>"$logs/ui.log" 2>&1; then
               status=1
             fi
           fi

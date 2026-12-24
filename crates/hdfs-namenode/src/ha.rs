@@ -74,7 +74,7 @@ enum Role {
     Observer,
 }
 
-struct Service<C: FailoverController> {
+pub(crate) struct Service<C: FailoverController> {
     journals: Vec<std::path::PathBuf>,
     journal_id: String,
     format: JournalFormat,
@@ -190,7 +190,7 @@ fn new_service<C: FailoverController>(
 }
 
 impl<C: FailoverController> Service<C> {
-    fn namesystem(&self) -> std::sync::MutexGuard<'_, crate::process::NameNodeProcess> {
+    pub(crate) fn namesystem(&self) -> std::sync::MutexGuard<'_, crate::process::NameNodeProcess> {
         self.process.lock().unwrap_or_else(|err| err.into_inner())
     }
 }
@@ -1831,6 +1831,7 @@ fn serve_http<C: FailoverController>(addr: &str, service: &Mutex<Service<C>>) {
         let Ok(mut stream) = incoming else {
             continue;
         };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = handle_http(&mut stream, service);
     }
 }
@@ -1871,32 +1872,7 @@ fn handle_http<C: FailoverController>(
         }
         return Ok(());
     }
-    if line.starts_with("GET ") && path.starts_with("/jmx") {
-        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
-        guard.namesystem().absorb_published();
-        let (files, blocks, cap, used, rem, live) = guard.namesystem().stats();
-        let stale = u64::try_from(guard.namesystem().stale_storages()).unwrap_or(u64::MAX);
-        let payload = crate::hajmx::jmx_document(
-            guard.namesystem().jmx_state(),
-            files,
-            blocks,
-            cap,
-            used,
-            rem,
-            live,
-            stale,
-        );
-        drop(guard);
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            payload.len()
-        );
-        stream
-            .write_all(header.as_bytes())
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        stream
-            .write_all(payload.as_bytes())
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if crate::http::handle_ui(stream, service, &head, &rest)? {
         return Ok(());
     }
     write_http(stream, 404, b"")

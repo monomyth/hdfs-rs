@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Browse the file system</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body data-page="browse">
+  <div class="shell">
+    <nav>
+      <h1>hdfs-rs NameNode</h1>
+      <div class="sub">Read-only cluster view</div>
+      <a class="item" href="/dfshealth.html#overview">Overview</a>
+      <a class="item" href="/dfshealth.html#datanodes">Datanodes</a>
+      <a class="item" href="/dfshealth.html#snapshots">Snapshot</a>
+      <a class="item" href="/dfshealth.html#startup">Startup Progress</a>
+      <a class="item" href="/explorer.html">Browse the file system</a>
+      <a class="item" href="/logs">Logs</a>
+      <a class="item" href="/logLevel">Log Level</a>
+      <a class="item" href="/jmx">JMX</a>
+      <a class="item" href="/prom">Prometheus</a>
+      <a class="item" href="/conf">Configuration</a>
+      <a class="item" href="/stacks">Thread dump</a>
+      <a class="item" href="/topology">Network Topology</a>
+      <a class="item" href="/fsck?path=/">FSCK</a>
+    </nav>
+    <main>
+      <div id="alert" class="alert" hidden></div>
+      <section id="overview" class="tab" hidden></section>
+      <section id="datanodes" class="tab" hidden></section>
+      <section id="snapshots" class="tab" hidden></section>
+      <section id="startup" class="tab" hidden></section>
+      <section id="browse" class="tab">
+        <h2>Browse the file system</h2>
+        <p class="muted">Read-only listing. Create, delete, rename, and upload are refused.</p>
+        <div class="crumb" id="crumb">/</div>
+        <table>
+          <thead><tr><th>Type</th><th>Name</th><th>Size</th><th>Owner</th><th>Mode</th><th>Modified</th></tr></thead>
+          <tbody id="browse-table"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

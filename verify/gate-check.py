@@ -63,6 +63,7 @@ MERGE_STEPS = 120
 PROC_STEPS = 340
 PROMO_STEPS = 20
 PARITY_CHECKS = 20
+UI_CHECKS = 111
 PROMO_COVERAGE = {
     "write": 20,
     "catchup": 20,
@@ -326,6 +327,13 @@ def check_parity(checks: int) -> int:
     return 0
 
 
+def check_ui(checks: int) -> int:
+    print(f"ui checks={checks}")
+    if checks < UI_CHECKS:
+        return fail(f"ui checks {checks} < {UI_CHECKS}")
+    return 0
+
+
 def check_namespace(fields: int) -> int:
     print(f"namespace fields={fields}")
     if fields < NAMESPACE_FIELDS:
@@ -458,6 +466,7 @@ def main() -> int:
             "process",
             "promotion",
             "parity",
+            "ui",
             "classify",
         ),
     )
@@ -509,6 +518,8 @@ def main() -> int:
         return check_namespace(args.fields if args.fields is not None else 0)
     if gate == "parity":
         return check_parity(args.checks if args.checks is not None else 0)
+    if gate == "ui":
+        return check_ui(args.checks if args.checks is not None else 0)
     if gate == "datanode":
         coverage: dict[str, int] = {}
         for item in args.coverage:

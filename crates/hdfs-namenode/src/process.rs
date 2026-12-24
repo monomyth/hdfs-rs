@@ -75,6 +75,10 @@ pub struct NameNodeProcess {
     checkpoint_txid: u64,
     /// Wall time of the stored fsimage. Zero means there is no image.
     checkpoint_ms: u64,
+    /// Wall clock when this process object was created.
+    started_ms: u64,
+    /// Wall clock of the last HA role change. Zero means none yet.
+    last_ha_ms: u64,
     upload_txid: Option<u64>,
     identity: crate::standby::ServedIdentity,
     exclude_file: Option<PathBuf>,
@@ -93,6 +97,7 @@ pub struct NodeAddr {
     pub ip: String,
     pub host: String,
     pub xfer: u32,
+    pub info: u32,
 }
 
 static SERVED: Mutex<Option<Arc<Mutex<NameNodeProcess>>>> = Mutex::new(None);
@@ -197,6 +202,8 @@ impl NameNodeProcess {
             // recent-checkpoint window starts now. A loaded name directory
             // replaces this with the fsimage mtime.
             checkpoint_ms: wall_ms(),
+            started_ms: wall_ms(),
+            last_ha_ms: 0,
             upload_txid: None,
             identity: crate::standby::ServedIdentity {
                 namespace_id: 0,
@@ -269,6 +276,10 @@ impl NameNodeProcess {
     }
 
     pub fn register_addr(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32) {
+        self.register_addr_info(uuid, ip, host, xfer, 9864);
+    }
+
+    pub fn register_addr_info(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32, info: u32) {
         self.register(uuid);
         self.nodes.insert(
             uuid.to_string(),
@@ -276,6 +287,7 @@ impl NameNodeProcess {
                 ip: ip.to_string(),
                 host: host.to_string(),
                 xfer,
+                info: if info == 0 { 9864 } else { info },
             },
         );
     }
@@ -681,6 +693,7 @@ impl NameNodeProcess {
         self.ns.set_txid(start);
         self.note_txid(start);
         self.role = ProcessRole::Active;
+        self.last_ha_ms = wall_ms();
         self.segment_open = true;
         self.lease_monitor = true;
         Ok(())
@@ -708,6 +721,7 @@ impl NameNodeProcess {
     /// Become active after the writer has synced `OP_START_LOG_SEGMENT`.
     pub fn become_active(&mut self, start_txid: u64) -> Result<(), HdfsError> {
         self.role = ProcessRole::Active;
+        self.last_ha_ms = wall_ms();
         self.segment_open = true;
         self.lease_monitor = true;
         self.note_txid(start_txid);
@@ -722,6 +736,7 @@ impl NameNodeProcess {
             self.segment_open = true;
         }
         self.role = ProcessRole::Active;
+        self.last_ha_ms = wall_ms();
         self.lease_monitor = true;
         self.drain_pending()
     }
@@ -733,12 +748,14 @@ impl NameNodeProcess {
             self.segment_open = false;
         }
         self.role = ProcessRole::Standby;
+        self.last_ha_ms = wall_ms();
         self.lease_monitor = false;
         self.ns.stand_down();
     }
 
     pub fn become_observer(&mut self) {
         self.role = ProcessRole::Observer;
+        self.last_ha_ms = wall_ms();
         self.lease_monitor = false;
     }
 
@@ -1204,6 +1221,74 @@ impl NameNodeProcess {
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<crate::client::FileInfo>, HdfsError> {
         self.ns.get_file_info(path)
+    }
+
+    /// First live replica HTTP URL for a read-only WebHDFS `OPEN` redirect.
+    pub fn open_redirect(&self, path: &str) -> Option<String> {
+        let located = self.ns.get_block_locations(path).ok()?;
+        let first = located.first()?;
+        let uuid = first.dns.first()?;
+        let addr = self.nodes.get(uuid)?;
+        Some(format!(
+            "http://{}:{}/webhdfs/v1{}?op=OPEN&namenoderpcaddress=localhost:8020&offset=0",
+            addr.host, addr.info, path
+        ))
+    }
+
+    pub fn ui_status(&self, path: &str) -> Result<Option<crate::client::UiStatus>, HdfsError> {
+        self.ns.ui_status(path)
+    }
+
+    pub fn ui_listing(&self, path: &str) -> Result<Vec<crate::client::UiStatus>, HdfsError> {
+        self.ns.ui_listing(path)
+    }
+
+    #[must_use]
+    pub fn inode_count(&self) -> u64 {
+        self.ns.inode_count()
+    }
+
+    #[must_use]
+    pub fn started_ms(&self) -> u64 {
+        self.started_ms
+    }
+
+    #[must_use]
+    pub fn last_ha_ms(&self) -> u64 {
+        self.last_ha_ms
+    }
+
+    #[must_use]
+    pub fn checkpoint_ms(&self) -> u64 {
+        self.checkpoint_ms
+    }
+
+    #[must_use]
+    pub fn node_storage(&self, uuid: &str) -> (u64, u64, u64) {
+        self.ns.node_storage(uuid)
+    }
+
+    #[must_use]
+    pub fn node_alive(&self, uuid: &str) -> bool {
+        self.ns.node_alive(uuid)
+    }
+
+    #[must_use]
+    pub fn node_last(&self, uuid: &str) -> u64 {
+        self.ns.node_last(uuid)
+    }
+
+    #[must_use]
+    pub fn live_node_count(&self) -> u64 {
+        self.ns.datanode_report().len() as u64
+    }
+
+    #[must_use]
+    pub fn dead_node_count(&self) -> u64 {
+        self.nodes
+            .keys()
+            .filter(|uuid| !self.ns.node_alive(uuid))
+            .count() as u64
     }
 
     fn drain_pending(&mut self) -> Result<(), HdfsError> {

@@ -17,6 +17,7 @@ These checks compare the Rust JournalNode with Hadoop 3.5.0. `verify/run-gates.s
 | qjm | `crates/hdfs-journalnode/harness/run-qjm-tests.sh` | `TestQuorumJournalManager` is 32/32 with the paxos failpoint armed. With the failpoint off, that one crash test fails and the harness exits nonzero. |
 | namespace | `crates/hdfs-namenode/harness/run-namespace-state.sh` | Java and Rust load the same edit log onto the same formatted image. The saved namespaces match field by field, and the Rust image matches again after save and load. |
 | parity | `crates/hdfs-namenode/harness/run-wire-parity.sh` | Real Hadoop 3.5.0 clients and DataNodes run the same workload against a Java NameNode and the Rust NameNode. Client results, edit-log transactions, and the saved namespace match. |
+| ui | `crates/hdfs-namenode/harness/run-ui-compare.sh` | Hadoop 3.5.0 and the Rust NameNode serve the same UI paths. JMX bean names and the fields the overview and datanode pages read are present on both. |
 
 The four cross targets are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `i686-unknown-linux-gnu`.
 
@@ -48,6 +49,7 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | process | proc steps 340, proc coverage addblock 20, proc coverage complete 20, proc coverage create 20, proc coverage heartbeat 20, proc coverage image 20, proc coverage jmx 20, proc coverage journal 20, proc coverage lease-monitor 20, proc coverage mkdir 20, proc coverage placement 20, proc coverage register 20, proc coverage report-applied 20, proc coverage report-full 20, proc coverage report-queued 20, proc coverage roll 20, proc coverage safemode 20, proc coverage standby-write 20, proc coverage to-active 20 |
 | promotion | promo steps 20, promo coverage write 20, promo coverage catchup 20, promo coverage stale 20, promo coverage lease 20, promo coverage recover 20 |
 | parity | parity checks 20 |
+| ui | ui checks 111 |
 
 ## Selftest
 
@@ -80,7 +82,7 @@ The script checks out `~/hdfs-rs-gate/<commit>`, strips any token from that chec
 - Docs, README, and LIMITS only: no gates.
 - Harness only (`crates/hdfs-journalnode/harness/`, `crates/hdfs-journalnode/verify/`, `verify/`, `jevtest.toml`, `.github/workflows/ci.yml`): build plus crash-images, differential, and qjm. Portcheck also runs when a file under `verify/` changes.
 - Rust in `crates/hdfs-journalnode`: build, unit, portcheck, and the three journal gates.
-- Rust in another crate: build and that crate's reached tests. Journal gates stay off.
+- Rust in another crate: build and that crate's reached tests. Journal gates stay off. A NameNode change also runs the UI comparison.
 - `--all`: every row, and the unit filter is `all()`.
 
 Unit selection is keyless. `jevtest.toml` sets `without_jev = "reach"`. `verify/affected.sh` unsets `TYPESAFE_API_KEY` and `AI_GATEWAY_API_KEY` and passes `--no-jev`.
