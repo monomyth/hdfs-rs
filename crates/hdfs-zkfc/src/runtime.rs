@@ -124,7 +124,12 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
     elector.set_epoch_fence(move || {
         crate::epoch::fence_streams(&streams, &nameservice, &version, &user, timeout)
     });
-    let rpc = ZkfcRpc::start(&config.zkfc_bind, config.zkfc_port)?;
+    let rpc = ZkfcRpc::start(
+        &config.zkfc_bind,
+        config.zkfc_port,
+        crate::zkfc_rpc::AdminAcl::parse(&config.admin_acl),
+        config.user.clone(),
+    )?;
     let mut monitor = HealthMonitor::new();
     let mut delay_until: Option<Instant> = None;
     let mut last_attempt: Option<(Instant, bool, String)> = None;

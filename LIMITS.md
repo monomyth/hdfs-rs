@@ -52,7 +52,8 @@ them. PR 16 is open and is not deployed. Do not read this repository as
 
 `hdfs-zkfc` is in this tree and is not installed. Java ZKFC stays in charge
 of failover until that process is started. When it runs, it monitors health,
-joins the ZooKeeper election, serves `ZKFCProtocol`, and fences with a
+joins the ZooKeeper election, serves `ZKFCProtocol` to `dfs.cluster.administrators`
+and the ZKFC login user, and fences with a
 graceful standby transition or with `sshfence` / `shell`, then promises a
 higher journal epoch, so a demoted NameNode cannot keep appending.
 `hdfs haadmin -failover` is still refused. Kerberos and ZooKeeper TLS are

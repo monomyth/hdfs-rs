@@ -29,6 +29,9 @@ pub const GRACEFUL_TIMEOUT: &str = "ha.failover-controller.graceful-fence.rpc-ti
 pub const PROMOTION_TOKEN: &str = "dfs.ha.zkfc.promotion-token";
 pub const SHARED_EDITS: &str = "dfs.namenode.shared.edits.dir";
 pub const NAME_DIR: &str = "dfs.namenode.name.dir";
+/// Hadoop 3.5.0 `DFSConfigKeys.DFS_ADMIN`. The constant name is `DFS_ADMIN`;
+/// the configuration key is `dfs.cluster.administrators`.
+pub const DFS_ADMIN: &str = "dfs.cluster.administrators";
 
 const SESSION_TIMEOUT_DEFAULT_MS: u64 = 10_000;
 const ZKFC_PORT_DEFAULT: i32 = 8019;
@@ -64,6 +67,8 @@ pub struct ZkfcConfig {
     pub shared_edits: Vec<EditStream>,
     pub name_dirs: String,
     pub shell_env: Vec<(String, String)>,
+    /// `dfs.cluster.administrators`. Absent means the Java default, a single space.
+    pub admin_acl: String,
 }
 
 /// Absent `ha.zookeeper.acl` is Java's world default. An explicit empty list
@@ -225,6 +230,9 @@ impl ZkfcConfig {
             shared_edits,
             name_dirs,
             shell_env: shell_environment(map),
+            admin_acl: extra(map, DFS_ADMIN, &nameservice, &namenode_id)
+                .unwrap_or(" ")
+                .to_string(),
         })
     }
 }
@@ -546,6 +554,15 @@ mod tests {
         assert_eq!(config.peers[1].zkfc_port, 8019);
         assert_eq!(info.namenode_id, "nn1");
         assert!(config.zk_auth.is_none());
+        assert_eq!(config.admin_acl, " ");
+    }
+
+    #[test]
+    fn reads_dfs_cluster_administrators() {
+        let mut map = chip_site();
+        map.insert(DFS_ADMIN.into(), "alice,bob hdfs-admins".into());
+        let config = ZkfcConfig::parse(&map, None, "hdfs").unwrap();
+        assert_eq!(config.admin_acl, "alice,bob hdfs-admins");
     }
 
     #[test]
