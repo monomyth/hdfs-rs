@@ -24,7 +24,7 @@ If no XML path is passed and `HADOOP_CONF_DIR` is set, `core-site.xml` and `hdfs
 
 `hdfs_config::config_schema()` renders the schema from `HdfsSettings` (schemars). A unit test checks that `schemas/hdfs-config.schema.json` matches that output, and that `examples/hdfs.json` validates. Additional properties must be strings.
 
-JSON numbers are bytes or seconds, not the suffixed strings XML allows. `dfs.blocksize` in JSON is an integer byte count.
+JSON numbers are bytes or seconds, not the suffixed strings XML allows. `dfs.blocksize` in JSON is an integer byte count. `dfs.bytes-per-checksum` is the Hadoop checksum chunk size and defaults to 512.
 
 ## `hdfs config convert`
 

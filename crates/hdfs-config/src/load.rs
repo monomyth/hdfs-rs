@@ -398,6 +398,11 @@ fn parse_loaded(
             keys::DFS_BLOCKSIZE,
             &require(&expanded, keys::DFS_BLOCKSIZE, false)?,
         )?,
+        dfs_bytes_per_checksum: parse_bytes_per_checksum(&require(
+            &expanded,
+            keys::DFS_BYTES_PER_CHECKSUM,
+            false,
+        )?)?,
         dfs_namenode_rpc_address: require(&expanded, keys::DFS_NAMENODE_RPC_ADDRESS, true)?,
         dfs_namenode_name_dir: require(&expanded, keys::DFS_NAMENODE_NAME_DIR, false)?,
         dfs_datanode_data_dir: require(&expanded, keys::DFS_DATANODE_DATA_DIR, false)?,
@@ -545,6 +550,20 @@ fn parse_seconds(key: &str, raw: &str) -> Result<u64, ConfigError> {
     Ok(seconds)
 }
 
+fn parse_bytes_per_checksum(raw: &str) -> Result<u32, ConfigError> {
+    let value: u32 = raw.trim().parse().map_err(|_| ConfigError::InvalidValue {
+        key: keys::DFS_BYTES_PER_CHECKSUM.to_string(),
+        message: format!("expected an integer, got {raw}"),
+    })?;
+    if value == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: keys::DFS_BYTES_PER_CHECKSUM.to_string(),
+            message: "must be at least 1".into(),
+        });
+    }
+    Ok(value)
+}
+
 fn parse_checksum(raw: &str) -> Result<String, ConfigError> {
     match raw.trim().to_ascii_uppercase().as_str() {
         "CRC32C" => Ok("CRC32C".to_string()),
@@ -574,6 +593,8 @@ mod tests {
         assert_eq!(loaded.settings.fs_default_fs, "file:///");
         assert_eq!(loaded.settings.dfs_replication, 3);
         assert_eq!(loaded.settings.dfs_blocksize, 134_217_728);
+        assert_eq!(loaded.settings.dfs_bytes_per_checksum, 512);
+        assert_eq!(loaded.settings.dfs_checksum_type, "CRC32C");
         assert_eq!(loaded.settings.dfs_datanode_address, "0.0.0.0:9866");
         assert_eq!(loaded.settings.dfs_datanode_ipc_address, "0.0.0.0:9867");
         assert_eq!(
@@ -670,5 +691,19 @@ mod tests {
             load(&[site], None, &LoadOptions::for_user("ada")).unwrap_err(),
             ConfigError::BadReference { .. }
         ));
+    }
+
+    #[test]
+    fn checksum_defaults_and_overrides_load() {
+        let loaded = load(&[], None, &LoadOptions::for_user("ada")).unwrap();
+        assert_eq!(loaded.settings.dfs_bytes_per_checksum, 512);
+        assert_eq!(loaded.settings.dfs_checksum_type, "CRC32C");
+        let site = xml(
+            "hdfs-site.xml",
+            "<configuration><property><name>dfs.bytes-per-checksum</name><value>1024</value></property><property><name>dfs.checksum.type</name><value>CRC32</value></property></configuration>",
+        );
+        let loaded = load(&[site], None, &LoadOptions::for_user("ada")).unwrap();
+        assert_eq!(loaded.settings.dfs_bytes_per_checksum, 1024);
+        assert_eq!(loaded.settings.dfs_checksum_type, "CRC32");
     }
 }

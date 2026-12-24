@@ -1,6 +1,7 @@
 pub const FS_DEFAULT_FS: &str = "fs.defaultFS";
 pub const DFS_REPLICATION: &str = "dfs.replication";
 pub const DFS_BLOCKSIZE: &str = "dfs.blocksize";
+pub const DFS_BYTES_PER_CHECKSUM: &str = "dfs.bytes-per-checksum";
 pub const DFS_NAMENODE_RPC_ADDRESS: &str = "dfs.namenode.rpc-address";
 pub const DFS_NAMENODE_NAME_DIR: &str = "dfs.namenode.name.dir";
 pub const DFS_DATANODE_DATA_DIR: &str = "dfs.datanode.data.dir";
@@ -18,7 +19,7 @@ pub const HADOOP_TMP_DIR: &str = "hadoop.tmp.dir";
 pub fn is_numeric(key: &str) -> bool {
     matches!(
         key,
-        DFS_REPLICATION | DFS_BLOCKSIZE | DFS_HEARTBEAT_INTERVAL
+        DFS_REPLICATION | DFS_BLOCKSIZE | DFS_BYTES_PER_CHECKSUM | DFS_HEARTBEAT_INTERVAL
     )
 }
 
@@ -28,6 +29,7 @@ pub fn is_typed(key: &str) -> bool {
         FS_DEFAULT_FS
             | DFS_REPLICATION
             | DFS_BLOCKSIZE
+            | DFS_BYTES_PER_CHECKSUM
             | DFS_NAMENODE_RPC_ADDRESS
             | DFS_NAMENODE_NAME_DIR
             | DFS_DATANODE_DATA_DIR

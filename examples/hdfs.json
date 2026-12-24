@@ -1,5 +1,6 @@
 {
   "dfs.blocksize": 134217728,
+  "dfs.bytes-per-checksum": 512,
   "dfs.checksum.type": "CRC32C",
   "dfs.datanode.address": "127.0.0.1:9866",
   "dfs.datanode.data.dir": "file:///tmp/hdfs-rs/data",
