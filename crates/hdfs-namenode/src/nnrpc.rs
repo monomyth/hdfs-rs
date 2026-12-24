@@ -341,7 +341,13 @@ pub fn dispatch(
         "registerDatanode" => {
             let request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
             let id = &request.registration.datanode_id;
-            process.register_addr(&id.datanode_uuid, &id.ip_addr, &id.host_name, id.xfer_port);
+            process.register_addr_info(
+                &id.datanode_uuid,
+                &id.ip_addr,
+                &id.host_name,
+                id.xfer_port,
+                id.info_port,
+            );
             let mut out = Vec::new();
             RegisterDatanodeResponseProto {
                 registration: request.registration,

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Namenode information</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body data-page="overview">
+  <div class="shell">
+    <nav>
+      <h1>hdfs-rs NameNode</h1>
+      <div class="sub">Read-only cluster view</div>
+      <a class="item" href="#overview">Overview</a>
+      <a class="item" href="#datanodes">Datanodes</a>
+      <a class="item" href="#volumefailures">Datanode Volume Failures</a>
+      <a class="item" href="#snapshots">Snapshot</a>
+      <a class="item" href="#startup">Startup Progress</a>
+      <a class="item" href="/explorer.html">Browse the file system</a>
+      <a class="item" href="/logs">Logs</a>
+      <a class="item" href="/logLevel">Log Level</a>
+      <a class="item" href="/jmx">JMX</a>
+      <a class="item" href="/prom">Prometheus</a>
+      <a class="item" href="/conf">Configuration</a>
+      <a class="item" href="/stacks">Thread dump</a>
+      <a class="item" href="/topology">Network Topology</a>
+      <a class="item" href="/fsck?path=/">FSCK</a>
+    </nav>
+    <main>
+      <div id="alert" class="alert" hidden></div>
+      <section id="overview" class="tab">
+        <div class="top">
+          <div>
+            <h2>Overview <span id="title-state"></span></h2>
+            <div class="muted" id="host"></div>
+            <div class="muted" id="ha-line"></div>
+          </div>
+        </div>
+        <div class="cards" id="cards"></div>
+        <div class="section">Summary</div>
+        <table><tbody id="overview-table"></tbody></table>
+        <div class="section">NameNode Journal Status</div>
+        <p class="muted" id="journal-txid"></p>
+        <table>
+          <thead><tr><th>Journal Manager</th><th>State</th></tr></thead>
+          <tbody id="journal-table"></tbody>
+        </table>
+        <div class="section">NameNode Storage</div>
+        <table>
+          <thead><tr><th>Storage Directory</th><th>Type</th><th>State</th></tr></thead>
+          <tbody id="storage-table"></tbody>
+        </table>
+        <div class="section">DFS Storage Types</div>
+        <table>
+          <thead><tr><th>Storage Type</th><th>Configured Capacity</th><th>Capacity Used</th><th>Capacity Remaining</th><th>Block Pool Used</th><th>Nodes In Service</th></tr></thead>
+          <tbody id="storage-types"></tbody>
+        </table>
+      </section>
+      <section id="datanodes" class="tab" hidden>
+        <h2>Datanode Information</h2>
+        <p class="muted">Live, dead, decommissioning, and maintenance nodes from NameNodeInfo.</p>
+        <div class="section">In operation</div>
+        <table>
+          <thead><tr><th>State</th><th>Node</th><th>Http Address</th><th>Last contact</th><th>Last Block Report</th><th>Used</th><th>Non DFS Used</th><th>Capacity</th><th>Blocks</th><th>Block pool used</th><th>Version</th></tr></thead>
+          <tbody id="live-table"></tbody>
+        </table>
+        <div class="section">Dead nodes</div>
+        <table>
+          <thead><tr><th>State</th><th>Node</th><th>Http Address</th><th>Last contact</th><th>Last Block Report</th><th>Used</th><th>Non DFS Used</th><th>Capacity</th><th>Blocks</th><th>Block pool used</th><th>Version</th></tr></thead>
+          <tbody id="dead-table"></tbody>
+        </table>
+        <div class="section">Decommissioning</div>
+        <p class="muted" id="decom-note"></p>
+        <table>
+          <thead><tr><th>Node</th><th>Under replicated blocks</th><th>Blocks with no live replicas</th><th>Under replicated blocks in files under construction</th><th>Decommission duration</th></tr></thead>
+          <tbody id="decom-table"></tbody>
+        </table>
+        <div class="section">Entering Maintenance</div>
+        <p class="muted" id="maint-note"></p>
+        <table>
+          <thead><tr><th>Node</th><th>Under replicated blocks</th><th>Blocks with no live replicas</th><th>Under replicated blocks in files under construction</th></tr></thead>
+          <tbody id="maint-table"></tbody>
+        </table>
+      </section>
+      <section id="volumefailures" class="tab" hidden>
+        <h2>Datanode Volume Failures</h2>
+        <p class="muted" id="volume-note"></p>
+        <table>
+          <thead><tr><th>Node</th><th>Last Failure Date</th><th>Failed Volumes</th><th>Estimated Capacity Lost</th><th>Failed Storage Locations</th></tr></thead>
+          <tbody id="volume-table"></tbody>
+        </table>
+      </section>
+      <section id="snapshots" class="tab" hidden>
+        <h2>Snapshot</h2>
+        <p id="snap-summary" class="muted"></p>
+        <table>
+          <thead><tr><th>Path</th><th>Snapshots Count</th><th>Snapshot Quota</th><th>Modification Time</th><th>Permission</th><th>Owner</th><th>Group</th></tr></thead>
+          <tbody id="snap-table"></tbody>
+        </table>
+      </section>
+      <section id="startup" class="tab" hidden>
+        <h2>Startup Progress</h2>
+        <p id="startup-summary" class="muted"></p>
+        <table>
+          <thead><tr><th>Phase</th><th>Completion</th><th>Elapsed</th></tr></thead>
+          <tbody id="startup-table"></tbody>
+        </table>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

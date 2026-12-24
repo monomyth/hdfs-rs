@@ -68,6 +68,31 @@ const DEFAULT_CHECKSUM: u32 = 512;
 const OWNER: &str = "hdfs";
 const GROUP: &str = "supergroup";
 
+/// One WebHDFS `FileStatus` for the read-only browser.
+#[derive(Clone, Debug)]
+pub struct UiStatus {
+    pub path_suffix: String,
+    pub kind: &'static str,
+    pub length: u64,
+    pub replication: u32,
+    pub block_size: u64,
+    pub mode: u16,
+    pub owner: String,
+    pub group: String,
+    pub mtime: u64,
+    pub atime: u64,
+    pub file_id: u64,
+    pub children: u64,
+}
+
+fn join_path(parent: &str, name: &str) -> String {
+    if parent == "/" {
+        format!("/{name}")
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileInfo {
     pub path: String,
@@ -338,6 +363,79 @@ impl ClientNamesystem {
     #[must_use]
     pub fn datanode_report(&self) -> Vec<String> {
         self.blocks.live_nodes()
+    }
+
+    #[must_use]
+    pub fn node_storage(&self, uuid: &str) -> (u64, u64, u64) {
+        self.storage.get(uuid).copied().unwrap_or((0, 0, 0))
+    }
+
+    #[must_use]
+    pub fn node_alive(&self, uuid: &str) -> bool {
+        self.blocks.node_alive(uuid).unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn node_blocks(&self, uuid: &str) -> u64 {
+        self.blocks.node_blocks(uuid)
+    }
+
+    #[must_use]
+    pub fn node_last(&self, uuid: &str) -> u64 {
+        self.blocks.node_last(uuid)
+    }
+
+    #[must_use]
+    pub fn inode_count(&self) -> u64 {
+        self.namespace.inode_count()
+    }
+
+    pub fn ui_status(&self, path: &str) -> Result<Option<UiStatus>, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.ui_status_id(id, path)?))
+    }
+
+    pub fn ui_listing(&self, path: &str) -> Result<Vec<UiStatus>, HdfsError> {
+        let names = self.namespace.list_names(path)?;
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let child = join_path(path, &name);
+            if let Some(status) = self.ui_status(&child)? {
+                out.push(status);
+            }
+        }
+        Ok(out)
+    }
+
+    fn ui_status_id(&self, id: u64, path: &str) -> Result<UiStatus, HdfsError> {
+        let node = self.namespace.node(id)?;
+        let kind = match node.kind {
+            Kind::Directory => "DIRECTORY",
+            Kind::File => "FILE",
+            Kind::Symlink => "SYMLINK",
+        };
+        let suffix = path.rsplit('/').next().unwrap_or("").to_string();
+        let children = if node.kind == Kind::Directory {
+            node.child_ids.len() as u64
+        } else {
+            0
+        };
+        Ok(UiStatus {
+            path_suffix: if path == "/" { String::new() } else { suffix },
+            kind,
+            length: node.blocks.iter().map(|block| block.num_bytes).sum(),
+            replication: node.replication,
+            block_size: node.block_size,
+            mode: node.mode,
+            owner: node.user.clone(),
+            group: node.group.clone(),
+            mtime: node.mtime,
+            atime: node.atime,
+            file_id: node.id,
+            children,
+        })
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {

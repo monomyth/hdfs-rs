@@ -342,6 +342,7 @@ def main() -> None:
         "gate_qjm": "0",
         "gate_namespace": "0",
         "gate_parity": "0",
+        "gate_ui": "0",
         "test_count": "0",
     }
     if run_all:
@@ -360,6 +361,7 @@ def main() -> None:
                 "gate_qjm": "1",
                 "gate_namespace": "1",
                 "gate_parity": "1",
+                "gate_ui": "1",
                 "test_count": "-1",
             }
         )
@@ -413,6 +415,7 @@ def main() -> None:
                 "gate_qjm": "1",
                 "gate_namespace": "1",
                 "gate_parity": "1",
+                "gate_ui": "1",
                 "test_count": "-1",
             }
         )
@@ -434,6 +437,7 @@ def main() -> None:
     )
     values["gate_namespace"] = "1" if slow or namenode else "0"
     values["gate_parity"] = "1" if slow or namenode else "0"
+    values["gate_ui"] = "1" if namenode else "0"
     if not crate_code:
         values["selection"] = "harness"
         values["reason"] = "harness"
