@@ -112,6 +112,12 @@ for token in \
   "promo coverage stale 20" \
   "promo coverage lease 20" \
   "promo coverage recover 20" \
+  "live steps 100" \
+  "live coverage standby-report 20" \
+  "live coverage standby-dead 20" \
+  "live coverage stale-marked 20" \
+  "live coverage stale-cleared 20" \
+  "live coverage dead-stale 20" \
   "last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories"
 do
   if ! grep -q -F "$token" "$GATES"; then
@@ -194,6 +200,8 @@ expect_fail process process --steps 0
 expect_fail process-coverage process --steps 340
 expect_fail promotion promotion --steps 0
 expect_fail promotion-coverage promotion --steps 20
+expect_fail liveness liveness --steps 0
+expect_fail liveness-coverage liveness --steps 100
 expect_fail parity parity --checks 0
 
 exit "$fail"

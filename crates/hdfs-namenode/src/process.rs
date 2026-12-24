@@ -179,7 +179,7 @@ pub fn publish_namespace(namespace: Namespace, txid: u64) {
 impl NameNodeProcess {
     #[must_use]
     pub fn new() -> Self {
-        Self {
+        let mut process = Self {
             role: ProcessRole::Standby,
             // Threshold 0 matches the Java walk: the NameNode is not in
             // safe mode once the standby has resources.
@@ -206,7 +206,9 @@ impl NameNodeProcess {
                 block_pool: "BP-0".into(),
             },
             exclude_file: None,
-        }
+        };
+        process.touch_clock();
+        process
     }
 
     /// Load the newest fsimage and the committed edits after it.
@@ -234,8 +236,13 @@ impl NameNodeProcess {
     }
 
     /// Monotonic milliseconds, the same clock for grants and the monitor.
+    /// The clock does not move backwards, so a test that advanced it stays
+    /// ahead of the process start.
     pub fn touch_clock(&mut self) {
-        self.ns.set_now(monotonic_ms());
+        let now = monotonic_ms();
+        if now > self.ns.now_ms() {
+            self.ns.set_now(now);
+        }
     }
 
     pub fn set_hard_limit_ms(&mut self, hard_ms: u64) {
@@ -328,7 +335,8 @@ impl NameNodeProcess {
         }
     }
 
-    pub fn stats(&self) -> (u64, u64, u64, u64, u64, u64) {
+    pub fn stats(&mut self) -> (u64, u64, u64, u64, u64, u64) {
+        self.touch_clock();
         let (cap, used, rem) = self.ns.stats();
         (
             self.ns.file_count(),
@@ -336,7 +344,7 @@ impl NameNodeProcess {
             cap,
             used,
             rem,
-            self.ns.datanode_report().len() as u64,
+            self.ns.live_datanode_count() as u64,
         )
     }
 
@@ -695,9 +703,22 @@ impl NameNodeProcess {
         self.ns.note_failover_block_report(uuid, storage);
     }
 
-    #[must_use]
-    pub fn stale_storages(&self) -> usize {
+    pub fn stale_storages(&mut self) -> usize {
+        self.touch_clock();
         self.ns.stale_storage_count()
+    }
+
+    /// Advance the namesystem clock. Tests use this instead of sleeping
+    /// through the heartbeat expire interval.
+    pub fn advance_ms(&mut self, ms: u64) {
+        self.ns.advance_ms(ms);
+    }
+
+    /// Expire DataNodes whose heartbeats timed out. Runs on standby as well
+    /// as active (`HeartbeatManager` is a common service).
+    pub fn heartbeat_tick(&mut self) {
+        self.touch_clock();
+        self.ns.heartbeat_tick();
     }
 
     #[must_use]

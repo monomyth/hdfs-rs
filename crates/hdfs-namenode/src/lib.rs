@@ -19,6 +19,7 @@ mod fsimage;
 mod ha;
 mod hajmx;
 mod lease;
+mod liveness;
 mod longnn;
 mod md5;
 mod namespace;
@@ -53,6 +54,7 @@ pub use ha::{
     serve_ha_without_resources, set_ha_tail, set_http_address, FailoverLease, HaTailSettings,
 };
 pub use lease::LeaseManager;
+pub use liveness::liveness_walk;
 pub use namespace::Namespace;
 pub use process::{
     install_served, peek_served, prepare_served, process_walk, set_served_exclude_file,

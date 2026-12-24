@@ -1200,6 +1200,9 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                 tracing::warn!(%err, "lease monitor did not sync the edit log");
             }
             guard.namesystem().redundancy_tick();
+        } else {
+            // Hadoop `HeartbeatManager` is started from `startCommonServices`.
+            guard.namesystem().heartbeat_tick();
         }
     });
     let tail_uri = {
