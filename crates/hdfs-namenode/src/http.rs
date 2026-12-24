@@ -31,10 +31,43 @@ struct HttpMeta {
 }
 
 /// Configuration and addresses the UI pages read. Called from `main`.
-pub fn set_http_meta(props: BTreeMap<String, String>, rpc: &str, log_dir: &str) {
+pub fn set_http_meta(mut props: BTreeMap<String, String>, rpc: &str, log_dir: &str) {
+    if props
+        .get("dfs.nameservice.id")
+        .map(|value| value.trim().is_empty())
+        .unwrap_or(true)
+    {
+        if let Some(ns) = crate::ha::nameservice_id(&props) {
+            props.insert("dfs.nameservice.id".into(), ns);
+        }
+    }
+    if props
+        .get("dfs.ha.namenode.id")
+        .map(|value| value.trim().is_empty())
+        .unwrap_or(true)
+    {
+        if let Some(ns) = crate::ha::nameservice_id(&props) {
+            if let Some(id) = crate::ha::local_namenode_id(&props, &ns) {
+                props.insert("dfs.ha.namenode.id".into(), id);
+            }
+        }
+    }
+    let rpc = if let Some(addr) = props
+        .get("dfs.namenode.rpc-address")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        addr.to_string()
+    } else if let Some(addr) = crate::ha::advertised_rpc_address(&props) {
+        addr
+    } else if rpc.is_empty() {
+        "0.0.0.0:8020".to_string()
+    } else {
+        rpc.to_string()
+    };
     let mut meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
     meta.props = props;
-    meta.rpc = rpc.to_string();
+    meta.rpc = rpc;
     meta.log_dir = log_dir.to_string();
 }
 
@@ -1101,6 +1134,33 @@ mod tests {
         assert!(response.contains("Overview"));
         assert!(response.contains("Datanodes"));
         assert!(DFSHEALTH_HTML.contains("Volume Failures"));
+    }
+
+    #[test]
+    fn ha_config_fills_overview_nameservice_and_rpc_address() {
+        let mut props = BTreeMap::new();
+        props.insert("dfs.nameservices".into(), "chip-hdfs".into());
+        props.insert("dfs.ha.namenodes.chip-hdfs".into(), "nn1,nn2".into());
+        props.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn1".into(),
+            "127.0.0.1:8020".into(),
+        );
+        props.insert(
+            "dfs.namenode.rpc-address.chip-hdfs.nn2".into(),
+            "192.0.2.42:8020".into(),
+        );
+        set_http_meta(props, "0.0.0.0:8020", "");
+        let xml = conf_xml();
+        assert!(
+            xml.contains("<name>dfs.nameservice.id</name><value>chip-hdfs</value>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<name>dfs.ha.namenode.id</name><value>nn1</value>"),
+            "{xml}"
+        );
+        let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
+        assert_eq!(meta.rpc, "127.0.0.1:8020");
     }
 
     fn filter_named(body: &str, qry: &str) -> String {
