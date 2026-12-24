@@ -74,6 +74,8 @@ pub struct PeerNn {
     pub id: String,
     pub host: String,
     pub port: u16,
+    /// `dfs.ha.zkfc.port` for this NameNode. Graceful failover talks here.
+    pub zkfc_port: u16,
     /// Fencing methods for this NameNode, not the controller's local one.
     pub methods: Vec<FenceMethod>,
     pub ssh_timeout: Duration,
@@ -569,6 +571,7 @@ mod tests {
             id: id.to_string(),
             host: host.to_string(),
             port,
+            zkfc_port: 8019,
             methods,
             ssh_timeout: Duration::from_secs(30),
             ssh_keys: vec![PathBuf::from("/var/lib/hadoop-hdfs/.ssh/id_rsa")],
@@ -626,6 +629,22 @@ mod tests {
         assert!(matches!(methods[2], FenceMethod::Unsupported(_)));
         assert!(parse_fencing_methods("sshfence()").is_err());
         assert!(parse_fencing_methods("com.example.Custom").is_err());
+    }
+
+    #[test]
+    fn a_successful_graceful_standby_is_a_fence() {
+        let mut fence = fencer(
+            vec![FenceMethod::Shell {
+                active: "false".into(),
+                standby: None,
+            }],
+            Script {
+                codes: vec![1],
+                specs: Vec::new(),
+            },
+            true,
+        );
+        fence.fence(&info()).unwrap();
     }
 
     #[test]
@@ -719,12 +738,16 @@ mod tests {
     #[test]
     fn a_failed_socket_listing_is_not_a_fence() {
         let script = port_closed_command(9);
-        let status = std::process::Command::new("bash")
+        let empty = std::env::temp_dir().join(format!("hdfs-zkfc-noss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&empty);
+        std::fs::create_dir_all(&empty).unwrap();
+        let status = std::process::Command::new("/bin/bash")
             .arg("-c")
             .arg(&script)
-            .env("PATH", "/bin")
+            .env("PATH", empty.as_os_str())
             .status()
             .unwrap();
+        let _ = std::fs::remove_dir_all(&empty);
         assert_ne!(status.code(), Some(0), "missing ss must not look fenced");
         assert_eq!(
             probe_with_grep_status(&script, 2),

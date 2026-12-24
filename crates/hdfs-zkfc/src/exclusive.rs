@@ -59,6 +59,14 @@ impl Coordination for SharedMem {
         self.mem.borrow().lock_owner(self.session.get())
     }
 
+    fn lock_data(&self) -> Result<Option<Vec<u8>>, ZkErr> {
+        self.mem.borrow().lock_data(self.session.get())
+    }
+
+    fn parent_exists(&self) -> Result<bool, ZkErr> {
+        Ok(true)
+    }
+
     fn read_breadcrumb(&self) -> Result<Option<(i32, Vec<u8>)>, ZkErr> {
         self.mem.borrow().read_breadcrumb(self.session.get())
     }
