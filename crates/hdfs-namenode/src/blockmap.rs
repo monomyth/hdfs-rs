@@ -792,6 +792,15 @@ impl BlockManager {
             .unwrap_or(0)
     }
 
+    /// Replicas stored on one DataNode.
+    #[must_use]
+    pub fn node_blocks(&self, uuid: &str) -> u64 {
+        self.blocks
+            .values()
+            .filter(|tracked| tracked.replicas.contains_key(uuid))
+            .count() as u64
+    }
+
     /// Every node that still holds the block, excess and corrupt included.
     #[must_use]
     pub fn holders(&self, block: u64) -> Vec<String> {

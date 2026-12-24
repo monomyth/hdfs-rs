@@ -18,6 +18,7 @@ mod follow;
 mod fsimage;
 mod ha;
 mod hajmx;
+mod http;
 mod lease;
 mod liveness;
 mod longnn;
@@ -53,6 +54,7 @@ pub use ha::{
     serve_ha_qjournal_with_supergroup, serve_ha_tail_only, serve_ha_with_supergroup,
     serve_ha_without_resources, set_ha_tail, set_http_address, FailoverLease, HaTailSettings,
 };
+pub use http::set_http_meta;
 pub use lease::LeaseManager;
 pub use liveness::liveness_walk;
 pub use namespace::Namespace;

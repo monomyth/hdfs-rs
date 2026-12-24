@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Browsing HDFS</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body data-page="browse">
+  <div class="shell">
+    <nav>
+      <h1>hdfs-rs NameNode</h1>
+      <div class="sub">Read-only cluster view</div>
+      <a class="item" href="/dfshealth.html#overview">Overview</a>
+      <a class="item" href="/dfshealth.html#datanodes">Datanodes</a>
+      <a class="item" href="/dfshealth.html#volumefailures">Datanode Volume Failures</a>
+      <a class="item" href="/dfshealth.html#snapshots">Snapshot</a>
+      <a class="item" href="/dfshealth.html#startup">Startup Progress</a>
+      <a class="item" href="/explorer.html">Browse the file system</a>
+      <a class="item" href="/logs">Logs</a>
+      <a class="item" href="/logLevel">Log Level</a>
+      <a class="item" href="/jmx">JMX</a>
+      <a class="item" href="/prom">Prometheus</a>
+      <a class="item" href="/conf">Configuration</a>
+      <a class="item" href="/stacks">Thread dump</a>
+      <a class="item" href="/topology">Network Topology</a>
+      <a class="item" href="/fsck?path=/">FSCK</a>
+    </nav>
+    <main>
+      <div id="alert" class="alert" hidden></div>
+      <section id="browse" class="tab">
+        <h2>Browse the file system</h2>
+        <p class="muted">Read-only listing. Create, delete, rename, and upload are refused.</p>
+        <div class="crumb" id="crumb">/</div>
+        <table>
+          <thead><tr><th>Type</th><th>Name</th><th>Size</th><th>Replication</th><th>Block Size</th><th>Owner</th><th>Mode</th><th>Modified</th></tr></thead>
+          <tbody id="browse-table"></tbody>
+        </table>
+        <div class="section">Directory summary</div>
+        <table><tbody id="browse-summary"></tbody></table>
+        <div id="file-info" hidden>
+          <div class="section">File information</div>
+          <p><a id="file-download" href="#">Download</a></p>
+          <table><tbody id="file-info-table"></tbody></table>
+          <div class="section">Block information</div>
+          <table>
+            <thead><tr><th>Block</th><th>Offset</th><th>Length</th><th>Replicas</th></tr></thead>
+            <tbody id="file-blocks"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

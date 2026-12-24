@@ -215,6 +215,11 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
             .unwrap_or_else(|| "0.0.0.0:9870".into());
         hdfs_namenode::set_http_address(&http);
+        hdfs_namenode::set_http_meta(
+            loaded.extra.clone(),
+            addr,
+            &std::env::var("HADOOP_LOG_DIR").unwrap_or_default(),
+        );
         let follow = hdfs_namenode::config_from_extra(&loaded.extra)?;
         hdfs_namenode::set_ha_tail(hdfs_namenode::HaTailSettings {
             period: follow.period,
@@ -278,6 +283,11 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             .cloned()
             .unwrap_or_else(|| "0.0.0.0:9870".into());
         hdfs_namenode::set_http_address(&http);
+        hdfs_namenode::set_http_meta(
+            loaded.extra.clone(),
+            addr,
+            &std::env::var("HADOOP_LOG_DIR").unwrap_or_default(),
+        );
         warn_standalone_ha();
         tracing::info!(%addr, %journal_id, last_applied, "namenode ha service");
         let stop = AtomicBool::new(false);

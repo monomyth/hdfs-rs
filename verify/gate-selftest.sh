@@ -203,5 +203,6 @@ expect_fail promotion-coverage promotion --steps 20
 expect_fail liveness liveness --steps 0
 expect_fail liveness-coverage liveness --steps 100
 expect_fail parity parity --checks 0
+expect_fail ui ui --checks 0
 
 exit "$fail"
