@@ -148,6 +148,8 @@ pages = [
     "/robots.txt",
     "/webhdfs/v1/?op=LISTSTATUS",
     "/webhdfs/v1/?op=GETFILESTATUS",
+    "/webhdfs/v1/?op=GETCONTENTSUMMARY",
+    "/logs/",
 ]
 for path in pages:
     js, _, jb = fetch(19070, path)
@@ -156,19 +158,20 @@ for path in pages:
     ok(rs == 200, f"rust {path} status {rs}")
     ok(len(jb) > 0 and len(rb) > 0, f"empty body {path}")
 
-# / redirects on both
-j = urllib.request.Request("http://127.0.0.1:19070/")
-r = urllib.request.Request("http://127.0.0.1:19170/")
+# / and /logs redirect on both
 class NoRedir(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 opener = urllib.request.build_opener(NoRedir)
 for port in (19070, 19170):
-    try:
-        opener.open(f"http://127.0.0.1:{port}/", timeout=5)
-        raise SystemExit(f"{port} / did not redirect")
-    except urllib.error.HTTPError as err:
-        ok(err.code in (301, 302), f"{port} / status {err.code}")
+    for path in ("/", "/logs"):
+        try:
+            opener.open(f"http://127.0.0.1:{port}{path}", timeout=5)
+            raise SystemExit(f"{port} {path} did not redirect")
+        except urllib.error.HTTPError as err:
+            ok(err.code in (301, 302), f"{port} {path} status {err.code}")
+    _, _, index = fetch(port, "/index.html")
+    ok(b"dfshealth.html" in index, f"{port} index.html points at dfshealth.html")
 
 # Standby Java is not this cluster; both NameNodes here start active or standby.
 # isActive is 200 on active and 405 on standby.
@@ -185,6 +188,8 @@ beans_needed = [
     "Hadoop:service=NameNode,name=ReplicatedBlocksState",
     "Hadoop:service=NameNode,name=ECBlockGroupsState",
     "Hadoop:service=NameNode,name=BlockStats",
+    "Hadoop:service=NameNode,name=SnapshotInfo",
+    "Hadoop:service=NameNode,name=StartupProgress",
     "java.lang:type=Memory",
 ]
 status_fields = ["State", "NNRole", "SecurityEnabled", "LastHATransitionTime", "HostAndPort"]
@@ -213,22 +218,40 @@ for port, label in ((19070, "java"), (19170, "rust")):
     live = json.loads(bean["LiveNodes"])
     dead = json.loads(bean["DeadNodes"])
     ok(isinstance(live, dict) and isinstance(dead, dict), f"{label} node maps")
+    journals = json.loads(bean["NameJournalStatus"])
+    ok(isinstance(journals, list), f"{label} NameJournalStatus")
+    _, _, raw = fetch(port, "/jmx?qry=Hadoop:service=NameNode,name=SnapshotInfo")
+    snap = json.loads(raw)["beans"][0]
+    ok(isinstance(snap["SnapshottableDirectories"], list), f"{label} snapshot dirs")
+    ok(isinstance(snap["Snapshots"], list), f"{label} snapshots")
+    _, _, raw = fetch(port, "/webhdfs/v1/?op=GETFILESTATUS")
+    status_doc = json.loads(raw)["FileStatus"]
+    for field in ("pathSuffix", "type", "permission", "owner", "group", "modificationTime"):
+        ok(field in status_doc, f"{label} GETFILESTATUS missing {field}")
+    _, _, raw = fetch(port, "/webhdfs/v1/?op=GETCONTENTSUMMARY")
+    summary = json.loads(raw)["ContentSummary"]
+    for field in ("directoryCount", "fileCount", "length", "spaceConsumed"):
+        ok(field in summary, f"{label} GETCONTENTSUMMARY missing {field}")
+    status, _, body = fetch(port, "/prom")
+    ok(status == 200 and b"fs_namesystem_files_total" in body, f"{label} /prom")
+    status, _, body = fetch(port, "/dfshealth.html")
+    ok(b"Datanode" in body and b"Overview" in body, f"{label} overview html")
 
 _, _, listing = fetch(19170, "/webhdfs/v1/?op=LISTSTATUS")
 ok(b"FileStatuses" in listing, "rust LISTSTATUS shape")
 status, _, _ = fetch(19170, "/webhdfs/v1/x?op=MKDIRS", method="PUT")
 ok(status == 403, f"rust MKDIRS status {status}")
-status, _, body = fetch(19170, "/prom")
-ok(status == 200 and b"hadoop_namenode_filestotal" in body, "rust /prom")
 status, _, body = fetch(19170, "/metrics")
-ok(status == 200 and b"hadoop_namenode_filestotal" in body, "rust /metrics")
+ok(status == 200 and b"fs_namesystem_files_total" in body, "rust /metrics")
 status, _, body = fetch(19170, "/dfshealth.html")
-ok(b"Datanodes" in body and b"Overview" in body, "rust overview html")
+ok(b"Volume Failures" in body and b"Startup Progress" in body, "rust health tabs")
 status, _, _ = fetch(19170, "/not-a-page")
 ok(status == 404, "rust unknown path stays 404")
+status, _, _ = fetch(19170, "/logLevel", method="POST")
+ok(status == 405, f"rust logLevel POST {status}")
 
 print(f"ui checks={checks}")
-if checks < 111:
-    raise SystemExit(f"ui checks {checks} < 111")
+if checks < 155:
+    raise SystemExit(f"ui checks {checks} < 155")
 PY
 echo "PASS ui"

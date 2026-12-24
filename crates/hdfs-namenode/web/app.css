@@ -67,6 +67,8 @@ tr:last-child td { border-bottom: 0; }
 .alert { background: #3a1d1d; color: #ffd0d0; padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; }
 pre { background: var(--panel); border: 1px solid var(--line); padding: 12px; overflow: auto; border-radius: 10px; font-size: 12px; }
 .crumb { margin-bottom: 12px; }
+.wrap { padding: 24px 28px 48px; }
+.wrap pre { white-space: pre-wrap; }
 input[type=text] {
   background: var(--panel-2);
   color: var(--text);

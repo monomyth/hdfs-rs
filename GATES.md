@@ -17,7 +17,7 @@ These checks compare the Rust JournalNode with Hadoop 3.5.0. `verify/run-gates.s
 | qjm | `crates/hdfs-journalnode/harness/run-qjm-tests.sh` | `TestQuorumJournalManager` is 32/32 with the paxos failpoint armed. With the failpoint off, that one crash test fails and the harness exits nonzero. |
 | namespace | `crates/hdfs-namenode/harness/run-namespace-state.sh` | Java and Rust load the same edit log onto the same formatted image. The saved namespaces match field by field, and the Rust image matches again after save and load. |
 | parity | `crates/hdfs-namenode/harness/run-wire-parity.sh` | Real Hadoop 3.5.0 clients and DataNodes run the same workload against a Java NameNode and the Rust NameNode. Client results, edit-log transactions, and the saved namespace match. |
-| ui | `crates/hdfs-namenode/harness/run-ui-compare.sh` | Hadoop 3.5.0 and the Rust NameNode serve the same UI paths. JMX bean names and the fields the overview and datanode pages read are present on both. |
+| ui | `crates/hdfs-namenode/harness/run-ui-compare.sh` | Hadoop 3.5.0 and the Rust NameNode serve the same UI paths. JMX bean names and the fields the overview, datanode, snapshot, and browse pages read are present on both. `/prom` uses Hadoop metric names. |
 
 The four cross targets are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `i686-unknown-linux-gnu`.
 
@@ -49,7 +49,7 @@ A passing gate prints its count and fails when the count is zero or below the fl
 | process | proc steps 340, proc coverage addblock 20, proc coverage complete 20, proc coverage create 20, proc coverage heartbeat 20, proc coverage image 20, proc coverage jmx 20, proc coverage journal 20, proc coverage lease-monitor 20, proc coverage mkdir 20, proc coverage placement 20, proc coverage register 20, proc coverage report-applied 20, proc coverage report-full 20, proc coverage report-queued 20, proc coverage roll 20, proc coverage safemode 20, proc coverage standby-write 20, proc coverage to-active 20 |
 | promotion | promo steps 20, promo coverage write 20, promo coverage catchup 20, promo coverage stale 20, promo coverage lease 20, promo coverage recover 20 |
 | parity | parity checks 20 |
-| ui | ui checks 111 |
+| ui | ui checks 155 |
 
 ## Selftest
 

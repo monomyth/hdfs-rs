@@ -12,7 +12,7 @@ use crate::active::FailoverController;
 use crate::ha::Service;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
-const DFSHEALTH_HTML: &str = include_str!("../web/index.html");
+const DFSHEALTH_HTML: &str = include_str!("../web/dfshealth.html");
 const EXPLORER_HTML: &str = include_str!("../web/explorer.html");
 const APP_CSS: &str = include_str!("../web/app.css");
 const APP_JS: &str = include_str!("../web/app.js");
@@ -100,12 +100,10 @@ fn route<C: FailoverController>(
             write_text(stream, "text/plain; version=0.0.4", &body, head_only)
         }
         "/conf" => write_text(stream, "text/xml; charset=utf-8", &conf_xml(), head_only),
-        "/startupProgress" => write_text(
-            stream,
-            "application/json; charset=utf-8",
-            startup_json(),
-            head_only,
-        ),
+        "/startupProgress" => {
+            let body = startup_json(service);
+            write_text(stream, "application/json; charset=utf-8", &body, head_only)
+        }
         "/isActive" => {
             let active = {
                 let guard = service.lock().unwrap_or_else(|err| err.into_inner());
@@ -140,10 +138,12 @@ fn route<C: FailoverController>(
             );
             write_text(stream, "text/plain; charset=utf-8", &body, head_only)
         }
-        "/stacks" => write_text(
+        "/stacks" => write_html(
             stream,
-            "text/plain; charset=utf-8",
-            &thread_dump(),
+            &page(
+                "Thread dump",
+                &format!("<pre>{}</pre>", html_escape(&thread_dump())),
+            ),
             head_only,
         ),
         "/logLevel" => write_html(stream, LOG_LEVEL_HTML, head_only),
@@ -155,7 +155,14 @@ fn route<C: FailoverController>(
         other if other.starts_with("/logs/") => {
             let name = other.trim_start_matches("/logs/");
             match read_log(name) {
-                Some(body) => write_text(stream, "text/plain; charset=utf-8", &body, head_only),
+                Some(body) => write_html(
+                    stream,
+                    &page(
+                        &format!("Log {name}"),
+                        &format!("<pre>{}</pre>", html_escape(&body)),
+                    ),
+                    head_only,
+                ),
                 None => {
                     write_resp(stream, 404, "text/plain", b"not found\n")?;
                     Ok(true)
@@ -172,7 +179,7 @@ fn route<C: FailoverController>(
     }
 }
 
-const LOG_LEVEL_HTML: &str = "<html><body><h1>Log Level</h1><p>hdfs-rs uses the process tracing filter. This page is read-only.</p></body></html>";
+const LOG_LEVEL_HTML: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>Log Level</title><link rel=\"stylesheet\" href=\"/static/app.css\" /></head><body><div class=\"wrap\"><h1>Log Level</h1><p>hdfs-rs uses the process tracing filter. This page is read-only. Log-level changes are refused.</p><p><a href=\"/dfshealth.html\">Back to overview</a></p></div></body></html>";
 
 fn write_html(stream: &mut TcpStream, body: &str, head_only: bool) -> Result<bool, HdfsError> {
     write_text(stream, "text/html; charset=utf-8", body, head_only)
@@ -394,7 +401,7 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
         let key = format!("{host}:{xfer}");
         let info_addr = format!("{host}:{info}");
         let row = format!(
-            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":0,\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{}}}",
+            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":0,\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":0,\"lastVolumeFailureDate\":0,\"estimatedCapacityLostTotal\":0,\"failedStorageIDs\":[]}}",
             json_escape(&key),
             json_escape(&info_addr),
             json_escape(&ip),
@@ -476,6 +483,23 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
     let name_dir = json_escape(&snap.name_dir);
     let live = json_escape(&snap.live_json);
     let dead = json_escape(&snap.dead_json);
+    let journal = json_escape(&format!(
+        "[{{\"manager\":\"QJM or local journal for {}\",\"stream\":\"edits\"}}]",
+        snap.name_dir
+    ));
+    let dir_size = json_escape(&format!(
+        "{{\"{}\":{}}}",
+        snap.name_dir,
+        name_dir_size(&snap.name_dir)
+    ));
+    let storage_types = if snap.live == 0 {
+        "[]".to_string()
+    } else {
+        format!(
+            "[ {{ \"key\" : \"DISK\", \"value\" : {{ \"capacityTotal\" : {}, \"capacityUsed\" : {}, \"capacityRemaining\" : {}, \"blockPoolUsed\" : {}, \"nodesInService\" : {} }} }} ]",
+            snap.cap, snap.used, snap.rem, snap.used, snap.live
+        )
+    };
     vec![
         bean(
             "Hadoop:service=NameNode,name=NameNodeStatus",
@@ -507,7 +531,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=NameNodeInfo",
             &format!(
-                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : 0,\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : 0,\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"[]\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"[]\",\n    \"CorruptFilesCount\" : 0,\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 1,\n    \"DistinctVersions\" : {{}},\n    \"NameDirSize\" : \"{{}}\"",
+                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : 0,\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : 0,\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"[]\",\n    \"CorruptFilesCount\" : 0,\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
                 json_escape(&snap.cluster_id),
                 json_escape(&snap.block_pool),
                 snap.used,
@@ -550,11 +574,27 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         ),
         bean(
             "Hadoop:service=NameNode,name=BlockStats",
-            "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.blockmanagement.BlockManager\",\n    \"StorageTypeStats\" : [ { \"key\" : \"DISK\", \"value\" : { \"capacityTotal\" : 0, \"capacityUsed\" : 0, \"capacityRemaining\" : 0, \"blockPoolUsed\" : 0, \"nodesInService\" : 0 } } ]",
+            &format!(
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.blockmanagement.BlockManager\",\n    \"StorageTypeStats\" : {storage_types}"
+            ),
         ),
         bean(
             "Hadoop:service=NameNode,name=SnapshotInfo",
-            "    \"modelerType\" : \"SnapshotManager\",\n    \"SnapshottableDirectories\" : 0,\n    \"Snapshots\" : 0",
+            "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectories\" : [],\n    \"Snapshots\" : []",
+        ),
+        bean(
+            "Hadoop:service=NameNode,name=NameNode",
+            &format!(
+                "    \"modelerType\" : \"NameNode\",\n    \"tag.Context\" : \"dfs\",\n    \"NameNodeState\" : {}",
+                if snap.state == "active" { 1 } else { 0 }
+            ),
+        ),
+        bean(
+            "Hadoop:service=NameNode,name=StartupProgress",
+            &format!(
+                "    \"modelerType\" : \"StartupProgress\",\n    \"ElapsedTime\" : {},\n    \"PercentComplete\" : 1.0,\n    \"LoadingFsImagePercentComplete\" : 1.0,\n    \"LoadingEditsPercentComplete\" : 1.0,\n    \"SavingCheckpointPercentComplete\" : 1.0,\n    \"SafeModePercentComplete\" : 1.0",
+                now_ms().saturating_sub(snap.started_ms)
+            ),
         ),
         bean(
             "java.lang:type=Memory",
@@ -578,22 +618,45 @@ fn prometheus<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
     let snap = snapshot(service);
     let mut out = String::new();
     let rows = [
-        ("FSNamesystemState", "FilesTotal", snap.files),
-        ("FSNamesystemState", "BlocksTotal", snap.blocks),
-        ("FSNamesystemState", "CapacityTotal", snap.cap),
-        ("FSNamesystemState", "CapacityUsed", snap.used),
-        ("FSNamesystemState", "CapacityRemaining", snap.rem),
-        ("FSNamesystemState", "NumLiveDataNodes", snap.live),
-        ("FSNamesystemState", "NumDeadDataNodes", snap.dead),
-        ("FSNamesystemState", "NumStaleStorages", snap.stale),
-        ("NameNodeStatus", "LastHATransitionTime", snap.last_ha_ms),
-        ("JvmMetrics", "MemHeapUsedM", rss_bytes() / (1024 * 1024)),
+        ("fs_namesystem_files_total", "FilesTotal", snap.files),
+        ("fs_namesystem_blocks_total", "BlocksTotal", snap.blocks),
+        ("fs_namesystem_capacity_total", "CapacityTotal", snap.cap),
+        ("fs_namesystem_capacity_used", "CapacityUsed", snap.used),
+        (
+            "fs_namesystem_capacity_remaining",
+            "CapacityRemaining",
+            snap.rem,
+        ),
+        (
+            "fs_namesystem_num_live_data_nodes",
+            "NumLiveDataNodes",
+            snap.live,
+        ),
+        (
+            "fs_namesystem_num_dead_data_nodes",
+            "NumDeadDataNodes",
+            snap.dead,
+        ),
+        (
+            "fs_namesystem_num_stale_storages",
+            "NumStaleStorages",
+            snap.stale,
+        ),
+        (
+            "namenode_last_ha_transition_time",
+            "LastHATransitionTime",
+            snap.last_ha_ms,
+        ),
+        (
+            "jvm_metrics_mem_heap_used_m",
+            "MemHeapUsedM",
+            rss_bytes() / (1024 * 1024),
+        ),
     ];
-    for (bean, field, value) in rows {
-        let metric = format!("hadoop_namenode_{}", field.to_ascii_lowercase());
-        out.push_str(&format!("# HELP {metric} {bean} {field}\n"));
+    for (metric, help, value) in rows {
+        out.push_str(&format!("# HELP {metric} {help}\n"));
         out.push_str(&format!("# TYPE {metric} gauge\n"));
-        out.push_str(&format!("{metric} {value}\n"));
+        out.push_str(&format!("{metric}{{context=\"dfs\"}} {value}\n"));
     }
     out
 }
@@ -626,8 +689,54 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn startup_json() -> &'static str {
-    "{\"elapsedTime\":0,\"percentComplete\":1.0,\"phases\":[{\"name\":\"LoadingFsImage\",\"desc\":\"Loading fsimage\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]},{\"name\":\"LoadingEdits\",\"desc\":\"Loading edits\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]},{\"name\":\"SavingCheckpoint\",\"desc\":\"Saving checkpoint\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]},{\"name\":\"SafeMode\",\"desc\":\"Safe mode\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]}]}"
+fn startup_json<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
+    let started = {
+        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        let started = guard.namesystem().started_ms();
+        started
+    };
+    let elapsed = now_ms().saturating_sub(started);
+    format!(
+        "{{\"elapsedTime\":{elapsed},\"percentComplete\":1.0,\"phases\":[{{\"name\":\"LoadingFsImage\",\"desc\":\"Loading fsimage\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":{elapsed},\"steps\":[]}},{{\"name\":\"LoadingEdits\",\"desc\":\"Loading edits\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]}},{{\"name\":\"SavingCheckpoint\",\"desc\":\"Saving checkpoint\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]}},{{\"name\":\"SafeMode\",\"desc\":\"Safe mode\",\"status\":\"COMPLETE\",\"percentComplete\":1.0,\"elapsedTime\":0,\"steps\":[]}}]}}"
+    )
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn name_dir_size(dir: &str) -> u64 {
+    if dir.is_empty() {
+        return 0;
+    }
+    let current = std::path::Path::new(dir).join("current");
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn page(title: &str, body: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\" /><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" /><title>{}</title><link rel=\"stylesheet\" href=\"/static/app.css\" /></head><body><div class=\"wrap\"><p><a href=\"/dfshealth.html\">Overview</a></p><h1>{}</h1>{}</div></body></html>",
+        html_escape(title),
+        html_escape(title),
+        body
+    )
 }
 
 fn topology<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
@@ -648,7 +757,7 @@ fn fsck<C: FailoverController>(service: &Mutex<Service<C>>, path: &str) -> Strin
     let nn = guard.namesystem();
     let (files, blocks, _, _, _, live) = nn.stats();
     format!(
-        "FSCK started for path {path}\n\nStatus: HEALTHY\n Number of data-nodes:\t{live}\n Total files:\t{files}\n Total blocks (validated):\t{blocks}\n Missing blocks:\t\t0\n\nThe filesystem under path '{path}' is HEALTHY\n"
+        "FSCK started for path {path}\n\nStatus: HEALTHY\n Number of data-nodes:\t{live}\n Number of racks:\t\t1\n Total dirs:\t\t\t{files}\n Total symlinks:\t\t0\n\nReplicated Blocks:\n Total size:\t0 B\n Total files:\t{files}\n Total blocks (validated):\t{blocks}\n Minimally replicated blocks:\t{blocks}\n Over-replicated blocks:\t0\n Under-replicated blocks:\t0\n Mis-replicated blocks:\t\t0\n Default replication factor:\t1\n Average block replication:\t1.0\n Missing blocks:\t\t0\n Corrupt blocks:\t\t0\n Missing replicas:\t\t0\n\nThe filesystem under path '{path}' is HEALTHY\n"
     )
 }
 
@@ -684,7 +793,7 @@ fn logs_index() -> String {
     if rows.is_empty() {
         rows.push_str("<li>No log directory is configured. Set HADOOP_LOG_DIR.</li>");
     }
-    format!("<html><body><h1>Logs</h1><ul>{rows}</ul></body></html>")
+    page("Directory: /logs/", &format!("<ul>{rows}</ul>"))
 }
 
 fn read_log(name: &str) -> Option<String> {
@@ -710,7 +819,12 @@ fn webhdfs<C: FailoverController>(
     let op = query_param(query, "op").unwrap_or_else(|| "GETFILESTATUS".into());
     let op_upper = op.to_ascii_uppercase();
     match op_upper.as_str() {
-        "GETFILESTATUS" | "LISTSTATUS" | "GETCONTENTSUMMARY" | "GETBLOCKLOCATIONS" | "OPEN"
+        "GETFILESTATUS"
+        | "LISTSTATUS"
+        | "GETCONTENTSUMMARY"
+        | "GETBLOCKLOCATIONS"
+        | "GET_BLOCK_LOCATIONS"
+        | "OPEN"
         | "GETFILECHECKSUM" => {}
         _ => {
             write_resp(
@@ -787,13 +901,43 @@ fn webhdfs<C: FailoverController>(
                 }
             }
         }
+        "GETBLOCKLOCATIONS" | "GET_BLOCK_LOCATIONS" => match nn.block_locations(&fs_path) {
+            Ok(blocks) => {
+                let mut body = String::from("{\"LocatedBlocks\":{\"locatedBlocks\":[");
+                let mut offset = 0u64;
+                for (index, (block, dns)) in blocks.iter().enumerate() {
+                    if index > 0 {
+                        body.push(',');
+                    }
+                    body.push_str(&format!(
+                        "{{\"offset\":{},\"block\":{{\"blockId\":{},\"numBytes\":{},\"generationStamp\":{}}},\"locations\":[",
+                        offset, block.id, block.num_bytes, block.gen_stamp
+                    ));
+                    for (loc_index, uuid) in dns.iter().enumerate() {
+                        if loc_index > 0 {
+                            body.push(',');
+                        }
+                        let host = nn.node(uuid).map(|node| node.host.as_str()).unwrap_or("");
+                        body.push_str(&format!("{{\"hostName\":\"{}\"}}", json_escape(host)));
+                    }
+                    body.push_str("]}");
+                    offset = offset.saturating_add(block.num_bytes);
+                }
+                body.push_str("]}}");
+                write_text(stream, "application/json", &body, head_only)
+            }
+            Err(_) => {
+                write_resp(stream, 404, "application/json", b"{}")?;
+                Ok(true)
+            }
+        },
         _ => write_text(stream, "application/json", "{}", head_only),
     }
 }
 
 fn file_status_json(item: &crate::client::UiStatus) -> String {
     format!(
-        "{{\"accessTime\":{},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"type\":\"{}\"}}",
+        "{{\"accessTime\":{},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"snapshotEnabled\":false,\"storagePolicy\":0,\"type\":\"{}\"}}",
         item.atime,
         item.block_size,
         item.children,
@@ -856,7 +1000,7 @@ fn content_summary(nn: &crate::process::NameNodeProcess, path: &str) -> Option<S
         length = status.length;
     }
     Some(format!(
-        "{{\"ContentSummary\":{{\"directoryCount\":{dirs},\"fileCount\":{files},\"length\":{length},\"quota\":-1,\"spaceConsumed\":{length},\"spaceQuota\":-1}}}}"
+        "{{\"ContentSummary\":{{\"directoryCount\":{dirs},\"ecPolicy\":\"\",\"fileCount\":{files},\"length\":{length},\"quota\":9223372036854775807,\"snapshotDirectoryCount\":0,\"snapshotFileCount\":0,\"snapshotLength\":0,\"snapshotSpaceConsumed\":0,\"spaceConsumed\":{length},\"spaceQuota\":-1,\"typeQuota\":{{}}}}}}"
     ))
 }
 
@@ -925,7 +1069,7 @@ mod tests {
                 &mut stream,
                 200,
                 "text/html; charset=utf-8",
-                INDEX_HTML.as_bytes(),
+                DFSHEALTH_HTML.as_bytes(),
             )
             .unwrap();
         });
@@ -936,8 +1080,10 @@ mod tests {
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         handle.join().unwrap();
+        assert!(INDEX_HTML.contains("dfshealth.html"));
         assert!(response.contains("Overview"));
         assert!(response.contains("Datanodes"));
+        assert!(DFSHEALTH_HTML.contains("Volume Failures"));
     }
 
     fn filter_named(body: &str, qry: &str) -> String {
