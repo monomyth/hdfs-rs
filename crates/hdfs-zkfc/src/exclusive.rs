@@ -491,6 +491,47 @@ fn the_winner_fences_the_expired_active_before_becoming_active() {
 }
 
 #[test]
+fn java_hostname_breadcrumb_for_this_namenode_is_not_a_self_fence() {
+    let local = ActiveNodeInfo::try_new("chip-hdfs", "nn1", "127.0.0.1", 8020, 8019).unwrap();
+    let java = ActiveNodeInfo::try_new("chip-hdfs", "nn1", "localhost", 8020, 8019).unwrap();
+    assert_ne!(local.encode(), java.encode());
+    let mem = Rc::new(RefCell::new(MemInner::new()));
+    let session = mem.borrow_mut().open_session();
+    mem.borrow_mut()
+        .create_breadcrumb(session, &java.encode())
+        .unwrap();
+    let cluster = Rc::new(RefCell::new(Cluster {
+        active: [false, false],
+        generation: [0, 0],
+        fail_fence: [false, false],
+        preserve_process: false,
+    }));
+    let peer = ActiveNodeInfo::try_new("chip-hdfs", "nn2", "chip002", 8020, 8019).unwrap();
+    let mut elector = Elector::new(
+        SharedMem {
+            mem: Rc::clone(&mem),
+            session: Cell::new(0),
+        },
+        SharedFence {
+            cluster: Rc::clone(&cluster),
+            index: 0,
+            info: [local.clone(), peer],
+        },
+        SharedNn {
+            cluster: Rc::clone(&cluster),
+            index: 0,
+            hook: Rc::new(RefCell::new(None)),
+        },
+        local.encode(),
+    );
+    elector.join().unwrap();
+    assert_eq!(elector.role(), Role::Active);
+    assert!(cluster.borrow().active[0]);
+    assert_eq!(cluster.borrow().generation[0], 0);
+    assert_eq!(mem.borrow().breadcrumb_raw().unwrap(), local.encode());
+}
+
+#[test]
 fn our_own_breadcrumb_is_not_a_self_fence() {
     let mut live = Live::new();
     live.act(Act::Join(0));

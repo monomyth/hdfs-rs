@@ -1,0 +1,7 @@
+# Install as /etc/default/hdfs-rs-zkfc. The systemd unit passes this value
+# as --namenode-id. The chip HA site does not set dfs.ha.namenode.id.
+#
+# chip001 (nn1):
+HDFS_RS_NAMENODE_ID=nn1
+# chip002 (nn2):
+# HDFS_RS_NAMENODE_ID=nn2

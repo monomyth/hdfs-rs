@@ -8,9 +8,15 @@ Conflicts=hdfs@zkfc.service
 Type=simple
 User=hdfs
 Group=hdfs
-Environment=HADOOP_CONF_DIR=/opt/hadoop/etc/hadoop
+# HA on the chip boards lives here. /opt/hadoop/etc/hadoop leaves
+# dfs.ha.automatic-failover.enabled off, so this controller would refuse to start.
+Environment=HADOOP_CONF_DIR=/etc/hadoop-chip-ha
 Environment=USER=hdfs
-ExecStart=/usr/local/bin/hdfs-zkfc
+# Per-board NameNode id. The boards do not set dfs.ha.namenode.id.
+# chip001: HDFS_RS_NAMENODE_ID=nn1
+# chip002: HDFS_RS_NAMENODE_ID=nn2
+EnvironmentFile=/etc/default/hdfs-rs-zkfc
+ExecStart=/usr/local/bin/hdfs-zkfc --namenode-id ${HDFS_RS_NAMENODE_ID}
 Restart=on-failure
 RestartSec=10
 

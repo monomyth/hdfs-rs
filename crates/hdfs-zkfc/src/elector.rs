@@ -301,9 +301,16 @@ where
                 if bytes != self.data {
                     let info =
                         ActiveNodeInfo::decode(&bytes).map_err(|_| ElectorError::Breadcrumb)?;
-                    self.fencer
-                        .fence(&info)
-                        .map_err(|_| ElectorError::FenceFailed)?;
+                    // Java skips the fence when the breadcrumb bytes are ours.
+                    // A Java writer stores `InetSocketAddress.getHostName()`,
+                    // which can be a hostname while this process records the
+                    // configured IP. Same NameNode and resolved address is
+                    // still our record; fencing it would refuse the local node.
+                    if !own_breadcrumb(&self.data, &info) {
+                        self.fencer
+                            .fence(&info)
+                            .map_err(|_| ElectorError::FenceFailed)?;
+                    }
                 }
                 self.zk
                     .set_breadcrumb(&self.data, version)
@@ -372,7 +379,11 @@ where
         let Ok(Some((version, bytes))) = self.zk.read_breadcrumb() else {
             return;
         };
-        if bytes == self.data {
+        if bytes == self.data
+            || ActiveNodeInfo::decode(&bytes)
+                .ok()
+                .is_some_and(|info| own_breadcrumb(&self.data, &info))
+        {
             let _ = self.zk.delete_breadcrumb(version);
         }
     }
@@ -469,6 +480,17 @@ pub(crate) struct ElectorSave {
     pub role: Role,
     pub in_election: bool,
     pub session: i64,
+}
+
+fn own_breadcrumb(local: &[u8], recorded: &ActiveNodeInfo) -> bool {
+    let Ok(ours) = ActiveNodeInfo::decode(local) else {
+        return false;
+    };
+    ours.nameservice_id == recorded.nameservice_id
+        && ours.namenode_id == recorded.namenode_id
+        && ours.port == recorded.port
+        && ours.zkfc_port == recorded.zkfc_port
+        && crate::fence::hosts_equivalent(&ours.hostname, &recorded.hostname)
 }
 
 fn map_zk(err: ZkErr) -> ElectorError {

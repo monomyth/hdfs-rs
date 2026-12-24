@@ -3,8 +3,8 @@
 //! Field numbers are the ones on tag `rel/release-3.5.0`:
 //! `nameserviceId = 1`, `namenodeId = 2`, `hostname = 3`, `port = 4`,
 //! `zkfcPort = 5`. All five are required. Java parses this with
-//! `ActiveNodeInfo.parseFrom` and rejects a record that does not match the
-//! configured NameNode address.
+//! `ActiveNodeInfo.parseFrom` and rejects a record whose resolved address
+//! does not match the configured NameNode address.
 
 use crate::ZkfcError;
 
