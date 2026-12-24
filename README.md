@@ -6,26 +6,155 @@ The license is the Apache License, Version 2.0. [NOTICE](NOTICE) credits Apache 
 
 The Hadoop tree this code is checked against is release 3.5.0, commit `dbcc7cd797100e6b32cd84f85b53a5193a5f9af0`, recorded in `crates/hdfs-journalnode/verify/hadoop-3.5.0/PIN`. The vendored protocol buffers are the same release (`crates/hdfs-proto/vendor/VERSION`).
 
-## What is running
+This page describes what the repository implements on `main`. It is not a claim about which processes a live cluster is running today. [LIMITS.md](LIMITS.md) is the older limits note. Where that file and this page disagree, this page follows the current source.
 
-The cluster has 10 nodes.
+## What is converted to Rust
 
-- A Rust DataNode is running on all 10. It registers with the NameNode, sends heartbeats and block reports, and serves reads and pipeline writes. An existing Java data directory can be used in place. A directory without Java's `current/VERSION` still uses the earlier `blocks/` layout.
-- A Rust JournalNode is running on 3 of the nodes. It serves Hadoop's quorum journal protocol (`QJournalProtocol`) on `dfs.journalnode.rpc-address` until the process is stopped.
-- The `hdfs` client is in use. The commands it accepts are listed below.
-- A Rust NameNode is running as a read-only standby: `hdfs-namenode --standby --follow`. It tails `dfs.namenode.shared.edits.dir` (a `qjournal://` address) and writes namespace images under `dfs.namenode.name.dir`. On `dfs.namenode.rpc-address` it answers the failover controller: `monitorHealth`, `getServiceStatus`, and `transitionToStandby`. `getServiceStatus` stays standby and not ready to become active. `transitionToActive` returns `ServiceFailedException` ("The NameNode cannot become active.") and does not take a journal epoch, fence a writer, or open a segment. On main, after a save it also sends that image to the other NameNodes' HTTP addresses (`crates/hdfs-namenode/src/follow.rs`). HTTP 409 means the active already has this transaction or a newer one. HTTP 417 means the peer is not active. Both are ordinary results (`crates/hdfs-namenode/src/standby.rs`). Any other status is a failed upload. An empty address list skips the upload.
+These Hadoop HDFS pieces have a Rust implementation in this repository.
 
-`hdfs-namenode` with no extra flags loads configuration and exits. It does not listen. `--standby` without `--follow` writes one image and exits.
+| Piece | Binary | What it does |
+| --- | --- | --- |
+| NameNode | `hdfs-namenode` | High-availability NameNode, standby checkpoint, client and DataNode RPC, web UI, metrics |
+| DataNode | `hdfs-datanode` | Register, heartbeat, block reports, reads, pipeline writes, Java data directory, web UI, metrics |
+| JournalNode | `hdfs-journalnode` | Quorum journal protocol and edit-log storage in the Hadoop 3.5.0 layout |
+| Failover controller | `hdfs-zkfc` | ZooKeeper election, health checks, fencing, and `ZKFCProtocol` |
+| Client library | (library) | Hadoop 3.5.0 NameNode and HA calls used by the `hdfs` command |
+| Command line | `hdfs` | A subset of Hadoop's `hdfs` command, plus the server entry points |
+| Configuration | (library) | Hadoop XML and JSON, same property names |
+| Protocol types | (library) | Block ids, errors, and Hadoop 3.5.0 protocol buffers |
 
-The NameNode mode without `--standby --follow` is a different program. While it is standby it tails `dfs.namenode.shared.edits.dir` and applies those edits, and it does not write journals, fence, or save a checkpoint. `transitionToActive` can take over the journals. That is not the process running on the cluster. The Rust failover controller in this tree is not installed. The standby answers the controller that is already running. See [docs/ZKFC.md](docs/ZKFC.md).
+`hdfs datanode`, `hdfs journalnode`, and `hdfs zkfc` start the same long-running servers. `hdfs namenode` only loads configuration and exits. The NameNode that listens is `hdfs-namenode`.
 
-## Client
+### NameNode
 
-`hdfs dfs` accepts `-ls`, `-put`, `-get`, `-mkdir`, `-rm`, and `-cat`. `hdfs dfsadmin` accepts `-report`, `-safemode`, and `-rollEdits`. `hdfs fsck` and `hdfs haadmin` talk to the NameNodes named in Hadoop XML or JSON.
+Without extra flags, `hdfs-namenode` loads configuration and exits. It does not listen.
 
-These commands are refused: `-setrep`, `fsck -delete`, `fsck -move`, and `haadmin -failover`.
+`--standby` reads the journals and writes one `fsimage_<txid>`. `--standby --follow` keeps tailing `dfs.namenode.shared.edits.dir` (a `qjournal://` address), writes later images under `dfs.namenode.name.dir`, and answers the failover controller with `monitorHealth`, `getServiceStatus`, and `transitionToStandby`. That read-only process refuses `transitionToActive`. Its HTTP port returns a small JSON status document. After a save it can upload the image to the other NameNodes. HTTP 409 means the peer already has this transaction or a newer one. HTTP 417 means the peer is not active.
 
-`dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config (`dfs.namenode.rpc-address`, or the high-availability keys). With no address they exit non-zero and do not open a socket.
+Without `--standby`, and with either `qjournal://` shared edits or `--journal` directories, the process starts as standby, tails the journals, and can become active on `transitionToActive`. Promotion recovers unclosed journal segments, takes a new journal epoch, and opens a writer. While it is active it serves client and DataNode RPC, writes edits to the journals, and can roll the edit log.
+
+The HA HTTP address (`dfs.namenode.http-address`, default port 9870) serves:
+
+- `/` and `/dfshealth.html` — overview
+- `/explorer.html` — read-only file browser
+- `/jmx` — Hadoop JSON metrics
+- `/prom` and `/metrics` — Prometheus text
+- `/conf`, `/startupProgress`, `/isActive`, `/topology`, `/fsck`, `/stacks`, `/logs`
+- `/logLevel` — read-only
+- `/webhdfs/v1` — read operations `GETFILESTATUS`, `LISTSTATUS`, `GETCONTENTSUMMARY`, `GETBLOCKLOCATIONS`, `OPEN`, and `GETFILECHECKSUM`
+
+Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `setReplication`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `addBlock`, `complete`, `abandonBlock`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `setSafeMode`, `saveNamespace`, `rollEdits`, and `rollEditLog`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
+
+The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applies the common namespace edits, including permissions, owner, quotas, storage-type quotas, cache pools, cache directives, concat, append, truncate, and storage policy. Images that already contain access-control lists, extended attributes, snapshots, or delegation-token records can be loaded and written back. See [What is not implemented](#what-is-not-implemented-inside-the-converted-hdfs-components) for the edits and image sections that still stop a checkpoint.
+
+### DataNode
+
+The DataNode registers with each configured NameNode, sends heartbeats and block reports, and serves block reads, pipeline writes, and block checksums. Packet bodies are streamed. A directory that already has Java's `current/VERSION` is used in place, including `blk_<id>` and `.meta` files. A directory without that file still uses the earlier `blocks/` layout.
+
+Heartbeat commands that this process carries out: transfer a block to another DataNode, delete an invalidated block, recover a replica, re-register, and shut down. The inter-DataNode port answers `getReplicaVisibleLength`, `initReplicaRecovery`, and `updateReplicaUnderRecovery`.
+
+The HTTP address (`dfs.datanode.http.address`) serves `/` and `/datanode.html`, `/jmx`, `/prom`, `/metrics`, `/conf`, `/stacks`, `/logs`, and a read-only `/logLevel` page.
+
+Set `HDFS_RS_DATANODE_UUID` to the Java `datanodeUuid` when the transfer address is already known to the NameNode. A new identifier at that address makes the NameNode drop the old replicas. `HDFS_RS_NEW_DATANODE=1` is only for an address that is not already a DataNode.
+
+### JournalNode
+
+`hdfs-journalnode` binds `dfs.journalnode.rpc-address` and serves Hadoop 3.5.0 `QJournalProtocol`: format, epoch, journal writes, heartbeats, segment start and finalize, purge, manifests, journaled edits, and recovery. HTTP `GET /getJournal` streams a segment for NameNode recovery. Edit files use the Hadoop 3.5.0 layout.
+
+### Failover controller
+
+`hdfs-zkfc` is the Hadoop 3.5.0 ZooKeeper failover controller for one NameNode. It joins the same election Java uses (`ActiveStandbyElectorLock` and `ActiveBreadCrumb`), checks NameNode health, fences the previous active with a graceful standby transition or with `sshfence` / `shell`, promises a higher journal epoch, and calls `transitionToActive`. It listens on `dfs.ha.zkfc.port` and serves `cedeActive` and `gracefulFailover` to `dfs.cluster.administrators` and the controller's own login user. Details are in [docs/ZKFC.md](docs/ZKFC.md).
+
+The parent ZooKeeper path must already exist. This process does not run `hdfs zkfc -formatZK`. [deploy/README.md](deploy/README.md) has the unit file. Installing that unit is a separate operations step from landing the code.
+
+### Client and configuration
+
+The Rust `hdfs` command accepts:
+
+- `hdfs dfs -ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`
+- `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`
+- `hdfs fsck` with `-files`, `-blocks`, `-locations`
+- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`
+- `hdfs config convert` from Hadoop XML to JSON
+
+Hadoop 3.5.0 Java clients can also talk to these servers. The parity gate runs that Java client against the Rust NameNode.
+
+Configuration loading is described in [docs/CONFIG.md](docs/CONFIG.md). Protocol notes are in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## What is not converted from the original Hadoop stack
+
+These pieces stay outside this repository. A cluster that uses hdfs-rs still needs the original software for them, or a later project.
+
+| Piece | Status |
+| --- | --- |
+| Apache ZooKeeper | Still the Java ZooKeeper server. A Rust ZooKeeper is planned as a separate `zookeeper-rs` repository. `hdfs-zkfc` is a ZooKeeper client, not a ZooKeeper server. |
+| YARN | Not in this repository. |
+| MapReduce | Not in this repository. |
+| HDFS Router-Based Federation | Not in this repository. |
+| HttpFS | Not in this repository. The NameNode web UI has a read-only WebHDFS subset. That is not the HttpFS gateway. |
+| NFS Gateway | Not in this repository. |
+| KMS | Not in this repository. |
+| Balancer and Mover | Not in this repository. |
+| Secondary NameNode | Not in this repository. Checkpointing here is the HA standby path. |
+| Hadoop `hdfs` command | The full Hadoop 3.5.0 client is still Java. Operators can keep using that client against hdfs-rs. The Rust `hdfs` command covers only the subset listed above. |
+
+This repository is an HDFS server and a small client. It is not a Hadoop distribution.
+
+## What is not implemented inside the converted HDFS components
+
+Each item below was checked against the current source on `main`.
+
+### NameNode
+
+- `hdfs-namenode` with no flags, and `hdfs namenode`, do not serve RPC.
+- `--standby --follow` never becomes active. Its HTTP port is a JSON status page, not `dfshealth.html`.
+- There is no `hdfs namenode -format` in this tree. A served NameNode expects an existing name directory with `current/VERSION`.
+- Edit replay refuses delegation-token opcodes, snapshot opcodes, `OP_SET_ACL`, `OP_SET_XATTR`, `OP_REMOVE_XATTR`, and erasure-coding policy opcodes. The checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`).
+- Image load refuses `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` sections, compressed images, striped files, and snapshot diffs that are not empty directory-root records (`crates/hdfs-namenode/src/fsimage.rs`).
+- Copy-on-truncate is refused. Striped block ids are refused.
+- The RPC port does not implement `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setPermission`, `setOwner`, `append`, `truncate`, `concat`, snapshot methods, ACL methods, xattr methods, or delegation-token methods. A call to one of those names returns `no such method`.
+- `getServerDefaults` always reports replication 1, block size 128 MiB, and no checksum type (`crates/hdfs-namenode/src/nnrpc.rs`). The Rust `hdfs dfs -put` path requires CRC32C from that reply, so that Rust put does not complete against this NameNode. A Hadoop 3.5.0 Java client is the client the parity gate uses.
+- Located blocks carry empty block tokens. File status carries no encryption info.
+- Authentication is Hadoop `SIMPLE`. Kerberos is not implemented.
+- Safe-mode tip strings, striped safe-block counts, and `dfs.namenode.safemode.min.datanodes` are not implemented (`crates/hdfs-namenode/src/blockmap.rs`).
+- The read-only standby does not purge edit logs (`crates/hdfs-namenode/src/follow.rs`).
+- WebHDFS writes are refused. Log-level changes from the UI are refused.
+
+### DataNode
+
+- Authentication is Hadoop `SIMPLE`. Kerberos is not implemented (`crates/hdfs-datanode/src/rpc.rs`).
+- Block tokens are off. Encrypted data transfer is off (`crates/hdfs-datanode/src/messages.rs`).
+- Short-circuit reads are off (`short_circuit_access_version` is unset).
+- Incoming writes with stage `TRANSFER_RBW` or `TRANSFER_FINALIZED` are refused. Replication copies from this DataNode use the create stage.
+- Data-transfer operations other than write, read, and block checksum return "op is not implemented".
+- Heartbeat commands for balancer bandwidth, finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
+- There is no directory scanner, disk balancer, or volume failure UI beyond the overview page.
+- `previous/` is left untouched. This is not Hadoop's DataNode upgrade rollback (`crates/hdfs-datanode/src/java_layout.rs`).
+- `JvmMetrics.MemHeapUsedM` is resident memory in megabytes. `GcCount` and `GcTimeMillis` are 0.
+
+### JournalNode
+
+- Layout upgrade, finalize, and pre-upgrade are refused. `canRollBack` returns false.
+- `doRollback` succeeds only when `previous/` is absent. If `previous/` exists, the call returns an error and leaves the disk unchanged (`crates/hdfs-journalnode/src/service.rs`).
+- There is no JournalNode web UI, `/jmx` page, or Prometheus page. HTTP serves `GET /getJournal` only.
+- The JournalNode syncer thread, journaled-edits cache, and lag metrics are not served (`crates/hdfs-journalnode/verify/NOT_PORTED`).
+- Authentication is Hadoop `SIMPLE`.
+
+### Failover controller
+
+- The controller does not format ZooKeeper.
+- ZooKeeper TLS is refused. If `hadoop.zk.ssl.enabled` or `dfs.ha.zkfc.client.ssl.enabled` is true, the process exits before connecting (`crates/hdfs-zkfc/src/config.rs`).
+- Kerberos is not implemented. Health and RPC identity follow Hadoop `SIMPLE`.
+- `hdfs haadmin -failover` is refused in the Rust client. A Java `haadmin` can still call `gracefulFailover` on a running controller.
+
+### Rust `hdfs` command
+
+- `hdfs dfs -setrep` is refused.
+- `hdfs fsck -delete` and `hdfs fsck -move` are refused.
+- `hdfs haadmin -failover` is refused.
+- Other Hadoop `dfs`, `dfsadmin`, `fsck`, and `haadmin` verbs are not accepted.
+- `dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config. With no address they exit non-zero and do not open a socket.
+- `dfsadmin -report` and `hdfs fsck` call `getFsStats`, and `fsck` also calls `getContentSummary` and `listCorruptFileBlocks`. Those methods are present on a Java NameNode. They are not present on the Rust NameNode RPC port.
 
 ## Build
 
@@ -57,7 +186,7 @@ Block ids are 64-bit integers (`BlockId` in `crates/hdfs-proto/src/ids.rs`). Kee
 
 ## Run
 
-`examples/hdfs.json`, `examples/core-site.xml`, and `examples/hdfs-site.xml` are localhost samples. They are not the live cluster.
+`examples/hdfs.json`, `examples/core-site.xml`, and `examples/hdfs-site.xml` are localhost samples. They are not a live cluster.
 
 ```sh
 cargo run -p hdfs-datanode -- --config examples/hdfs.json
@@ -69,9 +198,9 @@ cargo run -p hdfs-cli -- config convert \
   --out /tmp/hdfs.json
 ```
 
-`hdfs-journalnode` binds `dfs.journalnode.rpc-address`. `hdfs-namenode --standby --follow` is the long-lived read-only standby described above. Configuration, including Hadoop XML, is described in [docs/CONFIG.md](docs/CONFIG.md).
+`hdfs-journalnode` binds `dfs.journalnode.rpc-address`. `hdfs-namenode --standby --follow` is the long-lived read-only standby. `hdfs-namenode` with `qjournal://` shared edits, or with `--journal` directories, is the HA NameNode that can become active. `hdfs-zkfc` is the failover controller. Configuration, including Hadoop XML, is described in [docs/CONFIG.md](docs/CONFIG.md).
 
-Server binaries are `hdfs-datanode`, `hdfs-namenode`, and `hdfs-journalnode`. The same entry points run as `hdfs datanode`, `hdfs namenode`, and `hdfs journalnode`.
+Server binaries are `hdfs-datanode`, `hdfs-namenode`, `hdfs-journalnode`, and `hdfs-zkfc`. The same DataNode, JournalNode, and failover-controller entry points run as `hdfs datanode`, `hdfs journalnode`, and `hdfs zkfc`.
 
 ## Gates
 
@@ -90,15 +219,11 @@ Continuous integration is `.github/workflows/ci.yml`. On a normal push or pull r
 
 DataNode throughput has not been measured yet. `bench/datanode-perf.sh` can record read and write rates and resident memory, and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says how to run it. No result file from that script is in this tree. Journal sync latency has not been measured yet.
 
-The numbers below are from one full gate, `verify/run-gates.sh --all`, journal-gate `cr_01ma05308se8f9c78x9hjb27g5`, on commit `fc0f3c32fbefeb82e32320d588b223ff0b96a5bf`. Main contains that commit. They are not a measurement of the later checkpoint-upload commits. The published summary says exit code 0, 11 gates passed, 0 failed, after 18 minutes. It does not name the processor. Memory is the Rust process high-water mark (`VmHWM`, kilobytes) inside the journal-gate container, image `eclipse-temurin:17-jdk-jammy` in `verify/run-gates.sh`.
+The numbers below are from one full gate, `verify/run-gates.sh --all`, journal-gate `cr_01ma05308se8f9c78x9hjb27g5`, on commit `fc0f3c32fbefeb82e32320d588b223ff0b96a5bf`. Main contains that commit. They are not a measurement of later NameNode, web UI, or failover-controller commits. The published summary says exit code 0, 11 gates passed, 0 failed, after 18 minutes. It does not name the processor. Memory is the Rust process high-water mark (`VmHWM`, kilobytes) inside the journal-gate container, image `eclipse-temurin:17-jdk-jammy` in `verify/run-gates.sh`.
 
 - Read-only merge walk, same summary (`merge steps=120`, `merge rss=13092`): 120 steps, high-water mark 13092 kB. The harness prints those lines (`crates/hdfs-namenode/harness/run-standby-ha.sh`).
 - Tail-only standby, same summary (`standby steps=140`, `standby rss=11068`): 140 steps, high-water mark 11068 kB. The process prints `standby rss` from `VmHWM` (`crates/hdfs-namenode/src/follow.rs`).
 - Unit tests, same summary (`unit PASS tests=367`): 367.
-
-## NameNode replacement
-
-Replacing the Java NameNode is still open. There is no date. The Rust NameNode on main is the read-only standby above. It does not become active. Sending a saved checkpoint to the other NameNode is on main. Still open, and not on main: pull request 31 asks the active NameNode to roll its edit log.
 
 ## Roll back a DataNode
 
@@ -109,7 +234,7 @@ systemctl disable hdfs-rs-datanode
 systemctl enable hdfs@datanode
 ```
 
-That changes which DataNode unit is enabled for the next boot. It does not change the JournalNode or the standby. Example unit files are under [deploy/](deploy/README.md). Copy them into `/etc/systemd/system/` and point `RequiresMountsFor` at that host's data directory. The drop-ins in this repository use example paths.
+That changes which DataNode unit is enabled for the next boot. Example unit files are under [deploy/](deploy/README.md). Copy them into `/etc/systemd/system/` and point `RequiresMountsFor` at that host's data directory. The drop-ins in this repository use example paths.
 
 Do not start a DataNode with a freshly generated identifier on an address the NameNode already has. That registration makes the NameNode drop the old node's replicas. Set `HDFS_RS_DATANODE_UUID` to the Java `datanodeUuid`, or set `HDFS_RS_NEW_DATANODE=1` only when the address is new.
 
@@ -118,10 +243,10 @@ Do not start a DataNode with a freshly generated identifier on an address the Na
 ```
 crates/hdfs-proto        block ids, errors, Hadoop protocol buffers
 crates/hdfs-config       Hadoop XML and JSON, one typed config
-crates/hdfs-datanode     DataNode
-crates/hdfs-namenode     read-only standby, and other NameNode work
+crates/hdfs-datanode     DataNode, datanode.html, /jmx, /metrics
+crates/hdfs-namenode     HA NameNode, standby checkpoint, dfshealth.html, /jmx, /metrics
 crates/hdfs-journalnode  quorum journal in the Hadoop 3.5.0 edit layout
 crates/hdfs-client       client library
 crates/hdfs-cli          hdfs command
-crates/hdfs-zkfc         failover controller, not installed
+crates/hdfs-zkfc         ZooKeeper failover controller
 ```
