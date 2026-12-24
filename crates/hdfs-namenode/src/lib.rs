@@ -15,6 +15,7 @@ mod duration;
 mod editlog;
 mod edits;
 mod follow;
+mod fsck;
 mod fsimage;
 mod ha;
 mod hajmx;
@@ -60,7 +61,7 @@ pub use liveness::liveness_walk;
 pub use namespace::Namespace;
 pub use process::{
     install_served, peek_served, prepare_served, process_walk, set_served_exclude_file,
-    set_served_hard_limit_ms, set_served_replication_timing, NameNodeProcess,
+    set_served_hard_limit_ms, set_served_replication_timing, set_served_settings, NameNodeProcess,
 };
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;

@@ -103,6 +103,25 @@ struct Tracked {
     pending: Vec<Pending>,
 }
 
+/// Replica counts for one block, matching Hadoop `NumberReplicas` plus the
+/// stored corrupt copies `LocatedBlock.corrupt` uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplicaCensus {
+    pub live: usize,
+    pub corrupt: usize,
+    pub stored: usize,
+    pub decommissioned: usize,
+    pub decommissioning: usize,
+}
+
+impl ReplicaCensus {
+    /// Replicas `NamenodeFsck` counts toward the file's replication.
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.live + self.decommissioned + self.decommissioning
+    }
+}
+
 /// `DatanodeInfo.AdminStates` values this NameNode uses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminState {
@@ -227,6 +246,11 @@ impl BlockManager {
     #[must_use]
     pub fn default_replication(&self) -> u32 {
         self.default_replication
+    }
+
+    /// Install the configured `dfs.replication` after the process loads config.
+    pub fn set_default_replication(&mut self, default_replication: u32) {
+        self.default_replication = default_replication;
     }
 
     /// `(long)(total * threshold)` with Java's `float` multiply.
@@ -790,6 +814,65 @@ impl BlockManager {
             .get(&block)
             .map(|tracked| self.service_replicas(tracked))
             .unwrap_or(0)
+    }
+
+    /// Replica counts `NamenodeFsck` and `LocatedBlock.corrupt` read.
+    ///
+    /// `live` is alive, in service, and not corrupt, including excess copies.
+    /// `corrupt` is every stored replica whose length or stamp disagrees.
+    /// Hadoop marks a replicated `LocatedBlock` corrupt only when every stored
+    /// replica is corrupt.
+    #[must_use]
+    pub fn replica_census(&self, block: u64) -> ReplicaCensus {
+        let Some(tracked) = self.blocks.get(&block) else {
+            return ReplicaCensus::default();
+        };
+        let mut census = ReplicaCensus {
+            stored: tracked.replicas.len(),
+            ..ReplicaCensus::default()
+        };
+        for (uuid, replica) in &tracked.replicas {
+            if replica.corrupt {
+                census.corrupt += 1;
+                continue;
+            }
+            let Some(node) = self.nodes.get(uuid) else {
+                continue;
+            };
+            if !node.alive {
+                continue;
+            }
+            match node.admin {
+                AdminState::Normal => census.live += 1,
+                AdminState::DecommissionInProgress => census.decommissioning += 1,
+                AdminState::Decommissioned => census.decommissioned += 1,
+            }
+        }
+        census
+    }
+
+    /// `BlockManager.createLocatedBlock`: corrupt when every stored replica is
+    /// corrupt. An empty replica set is missing, not corrupt.
+    #[must_use]
+    pub fn block_corrupt(&self, block: u64) -> bool {
+        let census = self.replica_census(block);
+        census.stored > 0 && census.corrupt == census.stored
+    }
+
+    /// Locations a client may read. Corrupt replicas are omitted unless the
+    /// whole block is corrupt, matching Hadoop 3.5.0 `createLocatedBlock`.
+    #[must_use]
+    pub fn readable_holders(&self, block: u64) -> Vec<String> {
+        let Some(tracked) = self.blocks.get(&block) else {
+            return Vec::new();
+        };
+        let all_corrupt = self.block_corrupt(block);
+        tracked
+            .replicas
+            .iter()
+            .filter(|(_, replica)| all_corrupt || !replica.corrupt)
+            .map(|(uuid, _)| uuid.clone())
+            .collect()
     }
 
     /// Replicas stored on one DataNode.

@@ -11,6 +11,12 @@
       "minimum": 0.0,
       "type": "integer"
     },
+    "dfs.bytes-per-checksum": {
+      "default": 512,
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
     "dfs.checksum.type": {
       "default": "CRC32C",
       "type": "string"

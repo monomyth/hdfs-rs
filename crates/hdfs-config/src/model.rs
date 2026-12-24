@@ -17,6 +17,11 @@ pub struct HdfsSettings {
     #[serde(rename = "dfs.blocksize", default = "defaults::dfs_blocksize")]
     pub dfs_blocksize: u64,
     #[serde(
+        rename = "dfs.bytes-per-checksum",
+        default = "defaults::dfs_bytes_per_checksum"
+    )]
+    pub dfs_bytes_per_checksum: u32,
+    #[serde(
         rename = "dfs.namenode.rpc-address",
         default = "defaults::dfs_namenode_rpc_address"
     )]
@@ -85,6 +90,9 @@ mod defaults {
     pub fn dfs_blocksize() -> u64 {
         134_217_728
     }
+    pub fn dfs_bytes_per_checksum() -> u32 {
+        512
+    }
     pub fn dfs_namenode_rpc_address() -> String {
         String::new()
     }
@@ -135,6 +143,7 @@ impl Default for HdfsSettings {
             fs_default_fs: defaults::fs_default_fs(),
             dfs_replication: defaults::dfs_replication(),
             dfs_blocksize: defaults::dfs_blocksize(),
+            dfs_bytes_per_checksum: defaults::dfs_bytes_per_checksum(),
             dfs_namenode_rpc_address: defaults::dfs_namenode_rpc_address(),
             dfs_namenode_name_dir: defaults::dfs_namenode_name_dir(),
             dfs_datanode_data_dir: defaults::dfs_datanode_data_dir(),
@@ -159,6 +168,7 @@ impl HdfsSettings {
             (keys::FS_DEFAULT_FS, "file:///"),
             (keys::DFS_REPLICATION, "3"),
             (keys::DFS_BLOCKSIZE, "134217728"),
+            (keys::DFS_BYTES_PER_CHECKSUM, "512"),
             (keys::DFS_NAMENODE_RPC_ADDRESS, ""),
             (
                 keys::DFS_NAMENODE_NAME_DIR,
