@@ -343,7 +343,7 @@ impl NameNodeProcess {
     pub fn stats(&self) -> (u64, u64, u64, u64, u64, u64) {
         let (cap, used, rem) = self.ns.stats();
         (
-            self.ns.file_count(),
+            self.ns.inode_count(),
             self.ns.block_count(),
             cap,
             used,
@@ -1271,6 +1271,11 @@ impl NameNodeProcess {
     #[must_use]
     pub fn node_alive(&self, uuid: &str) -> bool {
         self.ns.node_alive(uuid)
+    }
+
+    #[must_use]
+    pub fn node_blocks(&self, uuid: &str) -> u64 {
+        self.ns.node_blocks(uuid)
     }
 
     #[must_use]

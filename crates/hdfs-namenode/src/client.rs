@@ -374,6 +374,11 @@ impl ClientNamesystem {
     }
 
     #[must_use]
+    pub fn node_blocks(&self, uuid: &str) -> u64 {
+        self.blocks.node_blocks(uuid)
+    }
+
+    #[must_use]
     pub fn node_last(&self, uuid: &str) -> u64 {
         self.blocks.node_last(uuid)
     }

@@ -398,10 +398,11 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
         let (cap, used, rem) = nn.node_storage(&uuid);
         let last = nn.node_last(&uuid);
         let contact = now.saturating_sub(last) / 1000;
+        let blocks = nn.node_blocks(&uuid);
         let key = format!("{host}:{xfer}");
         let info_addr = format!("{host}:{info}");
         let row = format!(
-            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":0,\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":0,\"lastVolumeFailureDate\":0,\"estimatedCapacityLostTotal\":0,\"failedStorageIDs\":[]}}",
+            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":{},\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":0,\"lastVolumeFailureDate\":0,\"estimatedCapacityLostTotal\":0,\"failedStorageIDs\":[]}}",
             json_escape(&key),
             json_escape(&info_addr),
             json_escape(&ip),
@@ -412,6 +413,7 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
             rem,
             used,
             used.saturating_mul(100).checked_div(cap).unwrap_or(0),
+            blocks,
             used
         );
         if nn.node_alive(&uuid) {
@@ -791,7 +793,11 @@ fn logs_index() -> String {
         }
     }
     if rows.is_empty() {
-        rows.push_str("<li>No log directory is configured. Set HADOOP_LOG_DIR.</li>");
+        if dir.is_empty() {
+            rows.push_str("<li>No log directory is configured. Set HADOOP_LOG_DIR.</li>");
+        } else {
+            rows.push_str("<li>No log files in the configured directory.</li>");
+        }
     }
     page("Directory: /logs/", &format!("<ul>{rows}</ul>"))
 }
@@ -840,6 +846,7 @@ fn webhdfs<C: FailoverController>(
     let guard = service.lock().unwrap_or_else(|err| err.into_inner());
     let mut nn = guard.namesystem();
     nn.absorb_published();
+    let started_ms = nn.started_ms();
     match op_upper.as_str() {
         "LISTSTATUS" => match nn.ui_listing(&fs_path) {
             Ok(list) => {
@@ -848,7 +855,7 @@ fn webhdfs<C: FailoverController>(
                     if index > 0 {
                         body.push(',');
                     }
-                    body.push_str(&file_status_json(item));
+                    body.push_str(&file_status_json(item, started_ms));
                 }
                 body.push_str("]}}");
                 write_text(stream, "application/json", &body, head_only)
@@ -865,7 +872,7 @@ fn webhdfs<C: FailoverController>(
         },
         "GETFILESTATUS" => match nn.ui_status(&fs_path) {
             Ok(Some(item)) => {
-                let body = format!("{{\"FileStatus\":{}}}", file_status_json(&item));
+                let body = format!("{{\"FileStatus\":{}}}", file_status_json(&item, started_ms));
                 write_text(stream, "application/json", &body, head_only)
             }
             _ => {
@@ -935,16 +942,26 @@ fn webhdfs<C: FailoverController>(
     }
 }
 
-fn file_status_json(item: &crate::client::UiStatus) -> String {
+fn wall_stamp(started_ms: u64, stamp: u64) -> u64 {
+    // The namesystem clock is monotonic from process start. WebHDFS times are
+    // wall-clock milliseconds, matching Hadoop.
+    if stamp == 0 || stamp > 1_000_000_000_000 {
+        stamp
+    } else {
+        started_ms.saturating_add(stamp)
+    }
+}
+
+fn file_status_json(item: &crate::client::UiStatus, started_ms: u64) -> String {
     format!(
         "{{\"accessTime\":{},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"snapshotEnabled\":false,\"storagePolicy\":0,\"type\":\"{}\"}}",
-        item.atime,
+        wall_stamp(started_ms, item.atime),
         item.block_size,
         item.children,
         item.file_id,
         json_escape(&item.group),
         item.length,
-        item.mtime,
+        wall_stamp(started_ms, item.mtime),
         json_escape(&item.owner),
         json_escape(&item.path_suffix),
         item.mode,
