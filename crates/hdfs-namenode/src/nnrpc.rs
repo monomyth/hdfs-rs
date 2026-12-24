@@ -16,12 +16,15 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, BlockProto,
     CompleteRequestProto, CompleteResponseProto, CreateRequestProto, CreateResponseProto,
     DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, ExtendedBlockProto, FsPermissionProto,
-    FsServerDefaultsProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
-    GetFileInfoRequestProto, GetFileInfoResponseProto, GetServerDefaultsRequestProto,
-    GetServerDefaultsResponseProto, HdfsFileStatusProto, LocatedBlockProto, LocatedBlocksProto,
-    MkdirsRequestProto, MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
+    FsServerDefaultsProto, GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
+    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
+    GetFileInfoResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+    HdfsFileStatusProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
+    MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
     RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
     RefreshNodesResponseProto, SetReplicationRequestProto, SetReplicationResponseProto,
+    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -45,6 +48,9 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "abandonBlock"
             | "create"
             | "addBlock"
+            | "getAdditionalDatanode"
+            | "updateBlockForPipeline"
+            | "updatePipeline"
             | "complete"
             | "recoverLease"
             | "commitBlockSynchronization"
@@ -291,6 +297,67 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "getAdditionalDatanode" => {
+            let request = GetAdditionalDatanodeRequestProto::decode(body).map_err(proto)?;
+            let existings: Vec<String> = request
+                .existings
+                .iter()
+                .map(|node| node.id.datanode_uuid.clone())
+                .collect();
+            let excludes: Vec<String> = request
+                .excludes
+                .iter()
+                .map(|node| node.id.datanode_uuid.clone())
+                .collect();
+            let (block, targets) = process.get_additional_datanode(
+                &request.src,
+                &request.client_name,
+                request.blk.block_id,
+                &existings,
+                &excludes,
+                request.num_additional_nodes,
+            )?;
+            let mut out = Vec::new();
+            GetAdditionalDatanodeResponseProto {
+                block: located_block(process, &block, &targets, u64::MAX),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "updateBlockForPipeline" => {
+            let request = UpdateBlockForPipelineRequestProto::decode(body).map_err(proto)?;
+            let (block, targets, edits) = process
+                .bump_block_generation_stamp(request.block.block_id, &request.client_name)?;
+            let mut out = Vec::new();
+            UpdateBlockForPipelineResponseProto {
+                block: located_block(process, &block, &targets, 0),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "updatePipeline" => {
+            let request = UpdatePipelineRequestProto::decode(body).map_err(proto)?;
+            let targets: Vec<String> = request
+                .new_nodes
+                .iter()
+                .map(|node| node.datanode_uuid.clone())
+                .collect();
+            let edits = process.update_pipeline(
+                &request.client_name,
+                request.old_block.block_id,
+                request.new_block.block_id,
+                request.new_block.generation_stamp,
+                request.new_block.num_bytes.unwrap_or(0),
+                &targets,
+            )?;
+            let mut out = Vec::new();
+            UpdatePipelineResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, edits))
         }
         "complete" => {
@@ -678,6 +745,34 @@ fn block_command(
         register_cmd: None,
         blk_id_cmd: None,
         blk_ec_reconstruction_cmd: None,
+    }
+}
+
+fn located_block(
+    process: &NameNodeProcess,
+    block: &crate::namespace::BlockMeta,
+    holders: &[String],
+    offset: u64,
+) -> LocatedBlockProto {
+    LocatedBlockProto {
+        b: ExtendedBlockProto {
+            pool_id: process.block_pool().to_string(),
+            block_id: block.id,
+            generation_stamp: block.gen_stamp,
+            num_bytes: Some(block.num_bytes),
+        },
+        offset,
+        locs: holders
+            .iter()
+            .map(|uuid| datanode(uuid, process.node(uuid)))
+            .collect(),
+        corrupt: false,
+        block_token: empty_token(),
+        is_cached: Vec::new(),
+        storage_types: storage_types(holders.len()),
+        storage_i_ds: storage_ids(process, holders),
+        block_indices: None,
+        block_tokens: Vec::new(),
     }
 }
 

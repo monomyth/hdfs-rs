@@ -43,7 +43,7 @@ The HA HTTP address (`dfs.namenode.http-address`, default port 9870) serves:
 - `/logLevel` — read-only
 - `/webhdfs/v1` — read operations `GETFILESTATUS`, `LISTSTATUS`, `GETCONTENTSUMMARY`, `GETBLOCKLOCATIONS`, `OPEN`, and `GETFILECHECKSUM`
 
-Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `setReplication`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `addBlock`, `complete`, `abandonBlock`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `setSafeMode`, `saveNamespace`, `rollEdits`, and `rollEditLog`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
+Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `setReplication`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `setSafeMode`, `saveNamespace`, `rollEdits`, and `rollEditLog`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
 
 The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applies the common namespace edits, including permissions, owner, quotas, storage-type quotas, cache pools, cache directives, concat, append, truncate, and storage policy. Images that already contain access-control lists, extended attributes, snapshots, or delegation-token records can be loaded and written back. See [What is not implemented](#what-is-not-implemented-inside-the-converted-hdfs-components) for the edits and image sections that still stop a checkpoint.
 
@@ -125,8 +125,7 @@ Each item below was checked against the current source on `main`.
 - Authentication is Hadoop `SIMPLE`. Kerberos is not implemented (`crates/hdfs-datanode/src/rpc.rs`).
 - Block tokens are off. Encrypted data transfer is off (`crates/hdfs-datanode/src/messages.rs`).
 - Short-circuit reads are off (`short_circuit_access_version` is unset).
-- Incoming writes with stage `TRANSFER_RBW` or `TRANSFER_FINALIZED` are refused. Replication copies from this DataNode use the create stage.
-- Data-transfer operations other than write, read, and block checksum return "op is not implemented".
+- Data-transfer operations other than write, read, transfer, and block checksum return "op is not implemented".
 - Heartbeat commands for balancer bandwidth, finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
 - There is no directory scanner, disk balancer, or volume failure UI beyond the overview page.
 - `previous/` is left untouched. This is not Hadoop's DataNode upgrade rollback (`crates/hdfs-datanode/src/java_layout.rs`).

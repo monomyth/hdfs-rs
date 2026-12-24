@@ -25,6 +25,8 @@ mod longnn;
 mod md5;
 mod namespace;
 mod nnrpc;
+#[cfg(test)]
+mod pipeline_recovery_gate;
 mod process;
 mod qtail;
 mod qwriter;
