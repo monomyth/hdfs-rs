@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::messages::StorageStats;
+use crate::status::InfoView;
 
 pub const MAX_XCEIVERS: u32 = 32;
 
@@ -53,6 +54,7 @@ struct Snapshot {
     mem_heap_max_m: u64,
     threads_runnable: u64,
     cpu_nanos: u64,
+    xmits_in_progress: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -123,8 +125,22 @@ impl DnMetrics {
             remaining: snap.remaining,
             block_pool_used: snap.dfs_used,
             blocks: snap.num_blocks,
-            xmits_in_progress: 0,
+            xmits_in_progress: snap.xmits_in_progress,
             xceiver_count: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn xmits_in_progress(&self) -> u32 {
+        self.lock().xmits_in_progress
+    }
+
+    pub fn add_xmits_in_progress(&self, delta: i32) {
+        let mut snap = self.lock();
+        if delta >= 0 {
+            snap.xmits_in_progress = snap.xmits_in_progress.saturating_add(delta as u32);
+        } else {
+            snap.xmits_in_progress = snap.xmits_in_progress.saturating_sub(delta.unsigned_abs());
         }
     }
 
@@ -172,6 +188,17 @@ impl DnMetrics {
     /// Prometheus text, Hadoop 3.5 `PrometheusMetricsSink` names.
     #[must_use]
     pub fn prometheus(&self, hostname: &str, xfer_port: u32) -> String {
+        self.prometheus_with_info(hostname, xfer_port, None)
+    }
+
+    /// Prometheus text, including numeric `DataNodeInfo` series.
+    #[must_use]
+    pub fn prometheus_with_info(
+        &self,
+        hostname: &str,
+        xfer_port: u32,
+        info: Option<&InfoView>,
+    ) -> String {
         let snap = self.lock();
         let activity = format!("DataNodeActivity-{hostname}-{xfer_port}");
         let mut out = String::new();
@@ -272,6 +299,48 @@ impl DnMetrics {
             hostname,
             snap.threads_runnable,
         );
+        if let Some(info) = info {
+            prom_gauge(
+                &mut out,
+                "DataNodeInfo",
+                "XceiverCount",
+                "DataNodeInfo",
+                hostname,
+                u64::from(info.xceiver_count),
+            );
+            prom_gauge(
+                &mut out,
+                "DataNodeInfo",
+                "ActiveTransferThreadCount",
+                "DataNodeInfo",
+                hostname,
+                u64::from(info.active_transfer_threads),
+            );
+            prom_gauge(
+                &mut out,
+                "DataNodeInfo",
+                "XmitsInProgress",
+                "DataNodeInfo",
+                hostname,
+                u64::from(info.xmits_in_progress),
+            );
+            prom_gauge(
+                &mut out,
+                "DataNodeInfo",
+                "DNStartedTimeInMillis",
+                "DataNodeInfo",
+                hostname,
+                info.started_ms,
+            );
+            prom_gauge(
+                &mut out,
+                "DataNodeInfo",
+                "SecurityEnabled",
+                "DataNodeInfo",
+                hostname,
+                0,
+            );
+        }
         out
     }
 
@@ -283,6 +352,19 @@ impl DnMetrics {
         xfer_port: u32,
         datanode_uuid: &str,
         qry: Option<&str>,
+    ) -> String {
+        self.jmx_with_info(hostname, xfer_port, datanode_uuid, qry, None)
+    }
+
+    /// Hadoop `/jmx` document, optionally including `DataNodeInfo`.
+    #[must_use]
+    pub fn jmx_with_info(
+        &self,
+        hostname: &str,
+        xfer_port: u32,
+        datanode_uuid: &str,
+        qry: Option<&str>,
+        info: Option<&InfoView>,
     ) -> String {
         let snap = self.lock();
         let activity = format!("DataNodeActivity-{hostname}-{xfer_port}");
@@ -357,6 +439,10 @@ impl DnMetrics {
                 snap.cpu_nanos
             ),
         ];
+        let mut beans: Vec<String> = beans.into_iter().collect();
+        if let Some(info) = info {
+            beans.insert(0, datanode_info_bean(info));
+        }
         let kept: Vec<&str> = beans
             .iter()
             .map(String::as_str)
@@ -588,6 +674,46 @@ pub fn process_sample() -> ProcessSample {
     sample
 }
 
+fn datanode_info_bean(info: &InfoView) -> String {
+    format!(
+        concat!(
+            "{{\"name\":\"Hadoop:service=DataNode,name=DataNodeInfo\",",
+            "\"modelerType\":\"org.apache.hadoop.hdfs.server.datanode.DataNode\",",
+            "\"Version\":\"3.5.0, rhdfs-rs\",",
+            "\"SoftwareVersion\":\"3.5.0\",",
+            "\"RpcPort\":\"{rpc}\",",
+            "\"HttpPort\":\"{http}\",",
+            "\"DataPort\":\"{data}\",",
+            "\"NamenodeAddresses\":\"{nn}\",",
+            "\"DatanodeHostname\":\"{host}\",",
+            "\"BPServiceActorInfo\":\"{actors}\",",
+            "\"VolumeInfo\":\"{volumes}\",",
+            "\"ClusterId\":\"{cluster}\",",
+            "\"XceiverCount\":{xceivers},",
+            "\"ActiveTransferThreadCount\":{threads},",
+            "\"XmitsInProgress\":{xmits},",
+            "\"DatanodeNetworkCounts\":[],",
+            "\"DiskBalancerStatus\":\"\",",
+            "\"SendPacketDownstreamAvgInfo\":null,",
+            "\"SlowDisks\":null,",
+            "\"SecurityEnabled\":false,",
+            "\"DNStartedTimeInMillis\":{started}}}"
+        ),
+        rpc = info.ipc_port,
+        http = info.http_port,
+        data = info.data_port,
+        nn = json_escape(&info.namenode_addresses),
+        host = json_escape(&info.hostname),
+        actors = json_escape(&info.bp_service_actor_info),
+        volumes = json_escape(&info.volume_info),
+        cluster = json_escape(&info.cluster_id),
+        xceivers = info.xceiver_count,
+        threads = info.active_transfer_threads,
+        xmits = info.xmits_in_progress,
+        started = info.started_ms,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +739,14 @@ mod tests {
         assert_eq!(
             prometheus_name("DataNodeActivity-nodea-9866", "BytesRead"),
             "data_node_activity_nodea_9866_bytes_read"
+        );
+        assert_eq!(
+            prometheus_name("DataNodeInfo", "XceiverCount"),
+            "data_node_info_xceiver_count"
+        );
+        assert_eq!(
+            prometheus_name("DataNodeInfo", "DNStartedTimeInMillis"),
+            "data_node_info_dn_started_time_in_millis"
         );
     }
 
@@ -658,5 +792,67 @@ mod tests {
         assert!(filtered.contains("BlocksRemoved"));
         assert!(!filtered.contains("FSDatasetState"));
         assert!(!filtered.contains("ProcessCpuTime"));
+    }
+
+    #[test]
+    fn jmx_and_prom_include_datanode_info() {
+        let metrics = DnMetrics::new();
+        let info = InfoView {
+            hostname: "nodea.example".into(),
+            data_port: 9866,
+            http_port: 9864,
+            ipc_port: 9867,
+            cluster_id: "CID-1".into(),
+            started_ms: 1_700_000_000_000,
+            namenode_addresses: "{\"nn1\":\"BP-1\"}".into(),
+            bp_service_actor_info: "[{\"NamenodeAddress\":\"nn1:8020\"}]".into(),
+            volume_info: "{\"/data\":{\"usedSpace\":40}}".into(),
+            xceiver_count: 2,
+            active_transfer_threads: 2,
+            xmits_in_progress: 1,
+        };
+        let jmx = metrics.jmx_with_info("nodea.example", 9866, "dn-1", None, Some(&info));
+        assert!(jmx.contains("Hadoop:service=DataNode,name=DataNodeInfo"));
+        for field in [
+            "Version",
+            "SoftwareVersion",
+            "RpcPort",
+            "HttpPort",
+            "DataPort",
+            "NamenodeAddresses",
+            "DatanodeHostname",
+            "BPServiceActorInfo",
+            "VolumeInfo",
+            "ClusterId",
+            "XceiverCount",
+            "ActiveTransferThreadCount",
+            "XmitsInProgress",
+            "DatanodeNetworkCounts",
+            "DiskBalancerStatus",
+            "SendPacketDownstreamAvgInfo",
+            "SlowDisks",
+            "SecurityEnabled",
+            "DNStartedTimeInMillis",
+        ] {
+            assert!(jmx.contains(&format!("\"{field}\"")), "missing {field}");
+        }
+        assert!(jmx.contains("\"DataPort\":\"9866\""));
+        assert!(jmx.contains("\"ClusterId\":\"CID-1\""));
+        assert!(jmx.contains("\"XceiverCount\":2"));
+        let filtered = metrics.jmx_with_info(
+            "nodea.example",
+            9866,
+            "dn-1",
+            Some("Hadoop:service=DataNode,name=DataNodeInfo"),
+            Some(&info),
+        );
+        assert!(filtered.contains("DataNodeInfo"));
+        assert!(!filtered.contains("FSDatasetState"));
+        let prom = metrics.prometheus_with_info("nodea.example", 9866, Some(&info));
+        assert!(prom.contains("data_node_info_xceiver_count"));
+        assert!(prom.contains("data_node_info_active_transfer_thread_count"));
+        assert!(prom.contains("data_node_info_xmits_in_progress"));
+        assert!(prom.contains("data_node_info_dn_started_time_in_millis"));
+        assert!(prom.contains("} 2\n"));
     }
 }

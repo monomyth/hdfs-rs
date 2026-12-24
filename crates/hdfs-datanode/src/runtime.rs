@@ -4,7 +4,7 @@
 //! used by tests. A real `hdfs-site.xml` has the HA pair and this loop stays up.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::Duration;
@@ -17,11 +17,13 @@ use crate::commands::CommandEffect;
 use crate::data_xceiver::handle_connection;
 use crate::endpoints::{namenode_endpoints, registration_from_settings};
 use crate::heartbeat::BpServiceActor;
+use crate::http::{serve_http, HttpState};
 use crate::ipc::ipc_loop;
 use crate::messages::{BlockChange, BlockEvent, HaRole, Registration, DATANODE_PROTOCOL};
-use crate::metrics::{process_sample, DnMetrics};
+use crate::metrics::DnMetrics;
 use crate::replica::ReplicaSet;
 use crate::rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN};
+use crate::status::DnStatus;
 use crate::storage::BlockStorage;
 
 pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
@@ -60,10 +62,12 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     let (dn_uuid, storage_uuid) = load_or_create_ids(&storage)?;
     let registration = registration_from_settings(settings, &dn_uuid, &storage_uuid)?;
     let metrics = DnMetrics::new();
+    let status = DnStatus::new();
     let replicas = ReplicaSet::new(storage.clone());
+    let reserved = reserved_bytes(&loaded.extra);
+    status.set_identity(&registration, storage.data_dir(), reserved);
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
     let report_every = block_report_interval(&loaded.extra);
-    let reserved = reserved_bytes(&loaded.extra);
     let block_size = settings.dfs_blocksize;
     let data_listener = TcpListener::bind(&settings.dfs_datanode_address).map_err(|err| {
         HdfsError::Protocol(format!(
@@ -86,6 +90,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     for endpoint in endpoints {
         let reg = registration.clone();
         let metrics = metrics.clone();
+        let status = status.clone();
         let replicas = replicas.clone();
         thread::Builder::new()
             .name(format!("bp-{}", endpoint.namenode_id))
@@ -97,7 +102,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
                     report_every,
                     reserved,
                     replicas,
-                    metrics,
+                    ActorShared { metrics, status },
                 )
             })
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -105,13 +110,20 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     let data_addr = settings.dfs_datanode_address.clone();
     let http_addr = settings.dfs_datanode_http_address.clone();
     let ipc_addr = settings.dfs_datanode_ipc_address.clone();
-    let metrics_http = metrics.clone();
-    let host = registration.hostname.clone();
-    let xfer = registration.xfer_port;
-    let uuid = registration.uuid.clone();
+    let http_state = HttpState {
+        hostname: registration.hostname.clone(),
+        xfer_port: registration.xfer_port,
+        uuid: registration.uuid.clone(),
+        metrics: metrics.clone(),
+        status: status.clone(),
+        replicas: replicas.clone(),
+        settings: settings.clone(),
+        extra: loaded.extra.clone(),
+        log_dir: std::env::var("HADOOP_LOG_DIR").unwrap_or_default(),
+    };
     thread::Builder::new()
         .name("http".into())
-        .spawn(move || http_loop(http_listener, &host, xfer, &uuid, metrics_http))
+        .spawn(move || serve_http(http_listener, http_state))
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let ipc_replicas = replicas.clone();
     let ipc_identity = registration.clone();
@@ -123,6 +135,11 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     data_loop(data_listener, replicas, metrics, registration, block_size)
 }
 
+struct ActorShared {
+    metrics: DnMetrics,
+    status: DnStatus,
+}
+
 fn actor_loop(
     endpoint: crate::endpoints::NamenodeEndpoint,
     registration: Registration,
@@ -130,8 +147,10 @@ fn actor_loop(
     report_every: Duration,
     reserved: u64,
     replicas: ReplicaSet,
-    metrics: DnMetrics,
+    shared: ActorShared,
 ) {
+    let metrics = shared.metrics;
+    let status = shared.status;
     let user = std::env::var("USER").unwrap_or_else(|_| "hdfs".into());
     let addr = endpoint.rpc_address.clone();
     loop {
@@ -140,6 +159,7 @@ fn actor_loop(
                 let wake = replicas.register_actor(&addr);
                 let mut actor = BpServiceActor::new(endpoint.clone(), rpc, registration.clone());
                 actor.share_metrics(metrics.clone());
+                actor.share_status(status.clone());
                 actor.guard_copied_uuid();
                 if let Some(identity) = replicas.storage().java_identity() {
                     actor.expect_java_volume(&identity);
@@ -156,6 +176,7 @@ fn actor_loop(
                         }
                     }
                     Err(err) => {
+                        status.note_actor(&addr, "INIT_FAILED");
                         warn!(namenode = %addr, %err, "register failed");
                         thread::sleep(interval);
                         continue;
@@ -226,7 +247,7 @@ fn actor_loop(
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
                                 replicas.flush_deferred_invalidates();
-                                apply_transfer(&replicas, &beat.effects);
+                                apply_transfer(&replicas, &metrics, &beat.effects);
                                 apply_recovery(&mut actor, &replicas, &beat.effects);
                             }
                         }
@@ -240,8 +261,10 @@ fn actor_loop(
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                status.note_actor(&addr, "EXITED");
             }
             Err(err) => {
+                status.note_actor(&addr, "CONNECTING");
                 warn!(namenode = %addr, %err, "namenode connect failed");
                 thread::sleep(interval);
             }
@@ -304,88 +327,6 @@ fn data_loop(
             }
         }
     }
-}
-
-fn http_loop(
-    listener: TcpListener,
-    hostname: &str,
-    xfer_port: u32,
-    uuid: &str,
-    metrics: DnMetrics,
-) {
-    info!("metrics listening on /prom /metrics /jmx");
-    for conn in listener.incoming() {
-        let Ok(mut stream) = conn else { continue };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        let mut buf = [0u8; 2048];
-        let n = stream.read(&mut buf).unwrap_or(0);
-        let req = String::from_utf8_lossy(&buf[..n]);
-        let mut parts = req.split_whitespace();
-        let method = parts.next().unwrap_or("");
-        let path = parts.next().unwrap_or("/");
-        let route = path.split('?').next().unwrap_or("/");
-        if method != "GET" {
-            let _ = write_http(&mut stream, 405, "text/plain", "method not allowed\n");
-            continue;
-        }
-        let sample = process_sample();
-        metrics.set_process(&sample);
-        match route {
-            "/jmx" => {
-                let qry = jmx_query(path);
-                let body = metrics.jmx(hostname, xfer_port, uuid, qry.as_deref());
-                let _ = write_http(&mut stream, 200, "application/json", &body);
-            }
-            "/prom" | "/metrics" => {
-                let body = metrics.prometheus(hostname, xfer_port);
-                let _ = write_http(&mut stream, 200, "text/plain; version=0.0.4", &body);
-            }
-            _ => {
-                let _ = write_http(&mut stream, 404, "text/plain", "not found\n");
-            }
-        }
-    }
-}
-
-fn write_http(
-    stream: &mut TcpStream,
-    status: u16,
-    content: &str,
-    body: &str,
-) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Error",
-    };
-    let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(resp.as_bytes())
-}
-
-fn jmx_query(path: &str) -> Option<String> {
-    let query = path.split_once('?')?.1;
-    for part in query.split('&') {
-        let mut piece = part;
-        if let Some(rest) = piece.strip_prefix("qry=") {
-            piece = rest;
-        } else {
-            continue;
-        }
-        return Some(
-            piece
-                .replace("%2A", "*")
-                .replace("%2a", "*")
-                .replace("%3A", ":")
-                .replace("%3a", ":")
-                .replace("%2C", ",")
-                .replace("%2c", ","),
-        );
-    }
-    None
 }
 
 fn apply_recovery<C: NamenodeRpc>(
@@ -471,13 +412,16 @@ fn apply_recovery<C: NamenodeRpc>(
     }
 }
 
-fn apply_transfer(replicas: &ReplicaSet, effects: &[CommandEffect]) {
+fn apply_transfer(replicas: &ReplicaSet, metrics: &DnMetrics, effects: &[CommandEffect]) {
     for effect in effects {
         let CommandEffect::Transfer { jobs } = effect else {
             continue;
         };
         for job in jobs {
-            if let Err(err) = transfer_one(replicas, job) {
+            metrics.add_xmits_in_progress(1);
+            let result = transfer_one(replicas, job);
+            metrics.add_xmits_in_progress(-1);
+            if let Err(err) = result {
                 warn!(block_id = job.block_id, %err, "block transfer failed");
             }
         }

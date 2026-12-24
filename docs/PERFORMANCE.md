@@ -42,9 +42,10 @@ Diff the two files. Idle RSS and the MB/s lines are the comparison.
 
 ## Metrics the Rust process exposes
 
-The HTTP server speaks the Hadoop pages a scraper already expects:
-`/prom`, `/metrics`, and `/jmx` (`DataNodeActivity`, `FSDatasetState`,
-`JvmMetrics`). It does not open an extra port.
+The HTTP server speaks the Hadoop pages a browser and a scraper already
+expect: `/`, `/datanode.html`, `/prom`, `/metrics`, and `/jmx`
+(`DataNodeInfo`, `DataNodeActivity`, `FSDatasetState`, `JvmMetrics`). It
+does not open an extra port.
 
 `JvmMetrics.MemHeapUsedM` is resident set in megabytes, not a JVM heap.
 `GcCount` and `GcTimeMillis` are 0. There is no garbage collector.
