@@ -11,6 +11,7 @@
 //! active.
 
 use std::io::{self, ErrorKind};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -209,7 +210,11 @@ impl<R: CommandRunner> HadoopFencer<R> {
             ));
         }
         let port = u16::try_from(info.port).unwrap_or(0);
-        if peer.host != info.hostname || peer.port != port {
+        // Hadoop 3.5.0 `DFSZKFailoverController.dataToTarget` builds
+        // `InetSocketAddress` values and compares those, so a Java breadcrumb
+        // hostname and a configured IP can name the same NameNode. Fence the
+        // configured address, never the breadcrumb spelling.
+        if peer.port != port || !hosts_equivalent(&peer.host, &info.hostname) {
             return Err(ZkfcError::msg(format!(
                 "breadcrumb address {}:{} does not match configured {}:{} for {}",
                 info.hostname, info.port, peer.host, peer.port, peer.id
@@ -290,6 +295,51 @@ impl<R: CommandRunner> HadoopFencer<R> {
         // `ss` probe exits 11 and must not be treated as success.
         Ok(self.runner.run(&check).ok() == Some(0))
     }
+}
+
+/// True when both strings name the same host after DNS, matching Java
+/// `InetSocketAddress.equals` for resolved addresses.
+///
+/// Equal spellings match even when neither name resolves, so a configured
+/// host that is offline still matches its own breadcrumb. Different
+/// spellings match only when both resolve and share an address. A failed
+/// lookup is not a match.
+pub(crate) fn hosts_equivalent(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    match (resolved_ips(left), resolved_ips(right)) {
+        (Some(left_ips), Some(right_ips)) => left_ips.iter().any(|addr| right_ips.contains(addr)),
+        _ => false,
+    }
+}
+
+fn resolved_ips(host: &str) -> Option<Vec<IpAddr>> {
+    let host = unbracket(host);
+    if host.is_empty() {
+        return None;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(vec![ip]);
+    }
+    let mut ips = Vec::new();
+    for addr in (host, 0).to_socket_addrs().ok()? {
+        let ip = addr.ip();
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    if ips.is_empty() {
+        None
+    } else {
+        Some(ips)
+    }
+}
+
+fn unbracket(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 pub fn parse_fencing_methods(spec: &str) -> Result<Vec<FenceMethod>, ZkfcError> {
@@ -873,5 +923,59 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("local"));
+    }
+
+    #[test]
+    fn java_breadcrumb_hostname_matches_configured_ip_of_the_same_host() {
+        // Java DFSZKFailoverController writes addr.getHostName() and later
+        // compares InetSocketAddress values, so a reverse-DNS or configured
+        // hostname can name the same NameNode as an IP in hdfs-site.xml.
+        let mut fence = fencer(
+            vec![FenceMethod::Shell {
+                active: "true".into(),
+                standby: None,
+            }],
+            Script {
+                codes: vec![0],
+                specs: Vec::new(),
+            },
+            false,
+        );
+        fence.peers[1].host = "127.0.0.1".into();
+        let java = ActiveNodeInfo::try_new("chip-hdfs", "nn2", "localhost", 8020, 8019).unwrap();
+        fence.fence(&java).unwrap();
+        assert_eq!(fence.runner.specs.len(), 1);
+        assert_eq!(
+            fence.runner.specs[0]
+                .env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "target_host")
+                .map(|(_, value)| value.as_str()),
+            Some("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn breadcrumb_that_names_a_different_host_is_not_fenced() {
+        let mut fence = fencer(
+            vec![FenceMethod::Shell {
+                active: "true".into(),
+                standby: None,
+            }],
+            Script {
+                codes: vec![0],
+                specs: Vec::new(),
+            },
+            false,
+        );
+        fence.peers[1].host = "127.0.0.1".into();
+        let other = ActiveNodeInfo::try_new("chip-hdfs", "nn2", "192.0.2.1", 8020, 8019).unwrap();
+        let err = fence.fence(&other).unwrap_err();
+        assert!(
+            err.to_string().contains("does not match configured"),
+            "{err}"
+        );
+        assert!(fence.runner.specs.is_empty());
     }
 }

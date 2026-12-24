@@ -72,4 +72,6 @@ systemctl disable hdfs-rs-zkfc
 systemctl enable hdfs@zkfc
 ```
 
-The unit sets `Conflicts=hdfs@zkfc.service`, `Wants=network-online.target`, `After=network-online.target`, `Restart=on-failure`, and `RestartSec=10`. ZKFC has no data directory. The election records stay in ZooKeeper. See `docs/ZKFC.md`.
+The unit sets `Conflicts=hdfs@zkfc.service`, `Wants=network-online.target`, `After=network-online.target`, `Restart=on-failure`, and `RestartSec=10`. It loads Hadoop XML from `HADOOP_CONF_DIR=/etc/hadoop-chip-ha`, which is the HA configuration on the chip boards. `/opt/hadoop/etc/hadoop` leaves automatic failover off.
+
+The boards do not set `dfs.ha.namenode.id`. Each board needs `/etc/default/hdfs-rs-zkfc` with `HDFS_RS_NAMENODE_ID=nn1` on chip001 or `HDFS_RS_NAMENODE_ID=nn2` on chip002. The unit passes that value as `--namenode-id`. `deploy/hdfs-rs-zkfc.default` is the example file. ZKFC has no data directory. The election records stay in ZooKeeper. See `docs/ZKFC.md`.
