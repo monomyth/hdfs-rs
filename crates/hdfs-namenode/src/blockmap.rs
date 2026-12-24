@@ -460,8 +460,12 @@ impl BlockManager {
 
     #[must_use]
     pub fn stale_storage_count(&self) -> usize {
+        // `HeartbeatManager.heartbeatCheck` walks the live heartbeat set.
+        // A node removed by `removeDeadDatanode` is not counted, even if
+        // its storages were still marked stale.
         self.nodes
             .values()
+            .filter(|node| node.alive && !self.is_datanode_dead(node))
             .map(|node| node.contents_stale.len())
             .sum()
     }
@@ -807,6 +811,24 @@ impl BlockManager {
             .collect()
     }
 
+    /// `DatanodeManager.getNumLiveDataNodes`: last heartbeat inside the
+    /// expire interval. Does not wait for `alive` to be cleared.
+    #[must_use]
+    pub fn live_heartbeat_count(&self) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| !self.is_datanode_dead(node))
+            .count()
+    }
+
+    /// `DatanodeManager.isDatanodeDead`.
+    #[must_use]
+    pub fn datanode_dead(&self, uuid: &str) -> bool {
+        self.nodes
+            .get(uuid)
+            .is_none_or(|node| self.is_datanode_dead(node))
+    }
+
     pub fn node_alive(&self, uuid: &str) -> Option<bool> {
         self.nodes.get(uuid).map(|node| node.alive)
     }
@@ -866,6 +888,11 @@ impl BlockManager {
 
     fn expire_ms(&self) -> u64 {
         self.recheck_ms.saturating_mul(2) + 10 * 1000 * self.heartbeat_sec
+    }
+
+    /// Hadoop `isDatanodeDead`: last heartbeat older than the expire interval.
+    fn is_datanode_dead(&self, node: &Node) -> bool {
+        self.now_ms.saturating_sub(node.last) >= self.expire_ms()
     }
 
     fn thresholds_met(&self) -> bool {

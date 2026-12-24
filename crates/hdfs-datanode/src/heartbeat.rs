@@ -268,6 +268,14 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
     }
 
     /// Incremental report, if any, then `sendHeartbeat`.
+    ///
+    /// Hadoop 3.5.0 `BPServiceActor.offerService` updates the actor state
+    /// when the heartbeat reports a new HA role. Registration schedules a
+    /// full block report (`scheduleBlockReport`), and the offer loop sends
+    /// a heartbeat before a due report so `heartbeatedSinceFailover` is
+    /// set first (HDFS-6772). After this NameNode becomes active, the
+    /// caller sends that report on the same heartbeat so stale storages
+    /// clear without waiting for `dfs.blockreport.intervalMsec`.
     pub fn heartbeat(
         &mut self,
         stats: &StorageStats,
@@ -282,11 +290,13 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         if !events.is_empty() {
             self.send_incremental(events)?;
         }
+        let previous = self.role;
         let request = encode_heartbeat(&self.registration, stats);
         let response = decode_heartbeat(&self.rpc.call("sendHeartbeat", &request)?)?;
         let (role, txid) = ha_role(&response.ha_status);
         self.role = role;
         self.txid = txid;
+        let became_active = role == HaRole::Active && previous != HaRole::Active;
         if !self.announced_heartbeat {
             self.announced_heartbeat = true;
             info!(
@@ -308,7 +318,11 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         if reregister {
             self.register()?;
         }
-        Ok(self.beat(effects))
+        let mut beat = self.beat(effects);
+        // First heartbeat to an active NameNode, or the heartbeat that sees
+        // standby become active: send a full report after this heartbeat.
+        beat.report_after_active = became_active || reregister;
+        Ok(beat)
     }
 
     /// Tell the NameNode that lease recovery finished at `new_length`.
@@ -365,6 +379,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             role: self.role,
             txid: self.txid,
             effects,
+            report_after_active: false,
         }
     }
 }
@@ -435,6 +450,9 @@ pub struct ActorBeat {
     pub role: HaRole,
     pub txid: u64,
     pub effects: Vec<CommandEffect>,
+    /// Send a full block report after this heartbeat. Set when this
+    /// NameNode became active, or when a register command ran.
+    pub report_after_active: bool,
 }
 
 #[cfg(test)]
@@ -748,6 +766,38 @@ mod tests {
             ["versionRequest", "registerDatanode", "blockReport"]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heartbeat_that_sees_standby_become_active_asks_for_a_full_report() {
+        let mut actor = actor(
+            "nn2",
+            "192.0.2.42:8020",
+            nnha_status_heartbeat_proto::State::Standby as i32,
+            Vec::new(),
+        );
+        actor.startup().unwrap();
+        let stats = StorageStats::default();
+        let standby = actor.heartbeat(&stats, &[]).unwrap();
+        assert_eq!(standby.role, HaRole::Standby);
+        assert!(
+            !standby.report_after_active,
+            "standby heartbeat asked for a full report"
+        );
+        actor.rpc.role = nnha_status_heartbeat_proto::State::Active as i32;
+        let active = actor.heartbeat(&stats, &[]).unwrap();
+        assert_eq!(active.role, HaRole::Active);
+        assert!(
+            active.report_after_active,
+            "standby-to-active heartbeat did not ask for a full report"
+        );
+        let reports = actor
+            .rpc
+            .calls
+            .iter()
+            .filter(|(method, _)| method == "blockReport")
+            .count();
+        assert_eq!(reports, 1, "startup already sent the first report");
     }
 
     #[test]

@@ -62,6 +62,7 @@ DURATION_CASES = 37
 MERGE_STEPS = 120
 PROC_STEPS = 340
 PROMO_STEPS = 20
+LIVE_STEPS = 100
 PARITY_CHECKS = 20
 PROMO_COVERAGE = {
     "write": 20,
@@ -69,6 +70,13 @@ PROMO_COVERAGE = {
     "stale": 20,
     "lease": 20,
     "recover": 20,
+}
+LIVE_COVERAGE = {
+    "dead-stale": 20,
+    "stale-cleared": 20,
+    "stale-marked": 20,
+    "standby-dead": 20,
+    "standby-report": 20,
 }
 PROC_COVERAGE = {
     "addblock": 20,
@@ -457,6 +465,7 @@ def main() -> int:
             "merge",
             "process",
             "promotion",
+            "liveness",
             "parity",
             "classify",
         ),
@@ -559,6 +568,21 @@ def main() -> int:
             print(f"proc coverage {name}={count}")
             if count < PROC_COVERAGE[name]:
                 return fail(f"proc coverage {name} {count} < {PROC_COVERAGE[name]}")
+        return 0
+    if gate == "liveness":
+        coverage: dict[str, int] = {}
+        for item in args.coverage:
+            name, _, raw = item.partition("=")
+            coverage[name] = int(raw or "0")
+        steps = args.steps if args.steps is not None else 0
+        print(f"live steps={steps}")
+        if steps < LIVE_STEPS:
+            return fail(f"live steps {steps} < {LIVE_STEPS}")
+        for name in sorted(LIVE_COVERAGE):
+            count = coverage.get(name, 0)
+            print(f"live coverage {name}={count}")
+            if count < LIVE_COVERAGE[name]:
+                return fail(f"live coverage {name} {count} < {LIVE_COVERAGE[name]}")
         return 0
     if gate == "promotion":
         coverage: dict[str, int] = {}

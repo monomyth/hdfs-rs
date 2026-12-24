@@ -208,6 +208,21 @@ fn actor_loop(
                                     }
                                 }
                             }
+                            if beat.report_after_active {
+                                match actor.send_full_report(&replicas) {
+                                    Ok(report) => {
+                                        last_report = std::time::Instant::now();
+                                        if report.role == HaRole::Active {
+                                            apply_invalidate(&replicas, &report.effects);
+                                            replicas.flush_deferred_invalidates();
+                                        }
+                                    }
+                                    Err(err) => {
+                                        warn!(namenode = %addr, %err, "full block report failed");
+                                        break;
+                                    }
+                                }
+                            }
                             if beat.role == HaRole::Active {
                                 apply_invalidate(&replicas, &beat.effects);
                                 replicas.flush_deferred_invalidates();

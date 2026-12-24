@@ -150,6 +150,7 @@ impl ClientNamesystem {
 
     /// `sendHeartbeat` updates `lastUpdateMonotonic` used to pick a primary.
     pub fn datanode_heartbeat(&mut self, uuid: &str) {
+        self.blocks.set_now_ms(self.now);
         self.blocks.note_heartbeat_at(uuid, self.now);
     }
 
@@ -173,6 +174,7 @@ impl ClientNamesystem {
     }
 
     pub fn register_datanode(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.blocks.set_now_ms(self.now);
         self.blocks.register_datanode(uuid);
         self.capacity = self.capacity.saturating_add(capacity);
         self.used = self.used.saturating_add(used);
@@ -1163,6 +1165,24 @@ impl ClientNamesystem {
         self.blocks.expire_dead();
         self.blocks.schedule();
         self.blocks.finish_decommission();
+    }
+
+    /// `HeartbeatManager.heartbeatCheck`. Hadoop starts this in
+    /// `startCommonServices`, so a standby expires silent DataNodes too.
+    /// Startup safe mode skips the removal, matching `heartbeatCheck`.
+    pub fn heartbeat_tick(&mut self) {
+        self.blocks.set_now_ms(self.now);
+        if self.blocks.in_safemode() {
+            return;
+        }
+        self.blocks.expire_dead();
+    }
+
+    /// Live DataNode count at `now`, matching `getNumLiveDataNodes`.
+    #[must_use]
+    pub fn live_datanode_count(&mut self) -> usize {
+        self.blocks.set_now_ms(self.now);
+        self.blocks.live_heartbeat_count()
     }
 
     pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
