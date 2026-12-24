@@ -96,6 +96,10 @@ impl RpcNn {
     }
 
     pub fn transition(&mut self, active: bool) -> Result<(), ZkfcError> {
+        // Fencing and the journal epoch can outlast the NameNode HA idle
+        // timeout (30s). Health probes cache `self.client`; drop it so the
+        // state change always uses a fresh TCP connection.
+        self.client = None;
         let method = if active {
             "transitionToActive"
         } else {
@@ -112,22 +116,56 @@ impl RpcNn {
     }
 
     fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, ZkfcError> {
+        let reused = self.client.is_some();
         if self.client.is_none() {
             self.client = Some(dial(&self.address, &self.user, self.timeout)?);
         }
         match self.client.as_mut().unwrap().call(method, request) {
             Ok(body) => Ok(body),
+            Err(err) if reused && stale_connection(&err) => {
+                // Hadoop 3.5.0 `Client.getConnection` drops a closed cached
+                // connection and opens another. One retry is enough for an
+                // idle socket the NameNode already closed.
+                self.client = None;
+                self.client = Some(dial(&self.address, &self.user, self.timeout)?);
+                match self.client.as_mut().unwrap().call(method, request) {
+                    Ok(body) => Ok(body),
+                    Err(err) => {
+                        self.client = None;
+                        Err(rpc_error(err))
+                    }
+                }
+            }
             Err(err) => {
                 self.client = None;
-                Err(ZkfcError::msg(match err {
-                    hdfs_proto::HdfsError::Remote { class, message } => {
-                        format!("{class}: {message}")
-                    }
-                    other => other.to_string(),
-                }))
+                Err(rpc_error(err))
             }
         }
     }
+}
+
+fn rpc_error(err: hdfs_proto::HdfsError) -> ZkfcError {
+    ZkfcError::msg(match err {
+        hdfs_proto::HdfsError::Remote { class, message } => {
+            format!("{class}: {message}")
+        }
+        other => other.to_string(),
+    })
+}
+
+/// True when a cached RPC socket was closed by the peer. `HdfsError::from_io`
+/// keeps the I/O text: Broken pipe, Connection reset, and the UnexpectedEof
+/// message `failed to fill whole buffer`.
+fn stale_connection(err: &hdfs_proto::HdfsError) -> bool {
+    let hdfs_proto::HdfsError::Protocol(message) = err else {
+        return false;
+    };
+    let text = message.to_ascii_lowercase();
+    text.contains("broken pipe")
+        || text.contains("connection reset")
+        || text.contains("connection aborted")
+        || text.contains("failed to fill whole buffer")
+        || text.contains("unexpected eof")
 }
 
 pub fn dial(
@@ -184,6 +222,22 @@ pub(crate) fn client_id() -> [u8; CLIENT_ID_LEN] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Instant;
+
+    use hdfs_proto::vendor::hadoop::common::{
+        rpc_response_header_proto, GetServiceStatusResponseProto, MonitorHealthResponseProto,
+        RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
+        TransitionToActiveResponseProto,
+    };
+
+    const RPC_VERSION: u8 = 9;
+    const PING_CALL_ID: i32 = -4;
+    const CONNECTION_CONTEXT_CALL_ID: i32 = -3;
 
     #[test]
     fn transition_requests_are_from_the_zkfc() {
@@ -200,5 +254,235 @@ mod tests {
             message.req_info.req_source,
             HaRequestSource::RequestByZkfc as i32
         );
+    }
+
+    /// The NameNode HA server closes an idle RPC socket after 30 seconds
+    /// (`ha.rs` read timeout). Fencing can take longer than that, so the
+    /// socket cached by `probe` is already gone when `transition(true)` runs.
+    #[test]
+    fn transition_to_active_succeeds_after_the_idle_rpc_connection_closes() {
+        let server = IdleCloseHa::start();
+        let mut nn = RpcNn::new(
+            format!("127.0.0.1:{}", server.port),
+            "hdfs",
+            Duration::from_secs(2),
+        );
+        assert_eq!(nn.probe(), crate::health::Probe::Healthy(Reported::Standby));
+        server.close_idle();
+        nn.transition(true)
+            .expect("transitionToActive after the idle RPC connection closed");
+        assert!(nn.is_active());
+        assert!(
+            server.connections.load(Ordering::SeqCst) >= 2,
+            "transition should open a new RPC connection"
+        );
+    }
+
+    /// `getServiceStatus` and `monitorHealth` reuse the same cached socket.
+    /// After the NameNode closes it, one reconnect lets the next probe succeed.
+    #[test]
+    fn probe_reconnects_once_after_the_idle_rpc_connection_closes() {
+        let server = IdleCloseHa::start();
+        let mut nn = RpcNn::new(
+            format!("127.0.0.1:{}", server.port),
+            "hdfs",
+            Duration::from_secs(2),
+        );
+        assert_eq!(nn.probe(), crate::health::Probe::Healthy(Reported::Standby));
+        server.close_idle();
+        assert_eq!(nn.probe(), crate::health::Probe::Healthy(Reported::Standby));
+        assert!(
+            server.connections.load(Ordering::SeqCst) >= 2,
+            "probe should open a new RPC connection"
+        );
+    }
+
+    struct IdleCloseHa {
+        port: u16,
+        connections: Arc<AtomicUsize>,
+        close_idle: Arc<AtomicBool>,
+        idle_closed: Arc<AtomicBool>,
+    }
+
+    impl IdleCloseHa {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let close_idle = Arc::new(AtomicBool::new(false));
+            let idle_closed = Arc::new(AtomicBool::new(false));
+            let connections_flag = Arc::clone(&connections);
+            let close_flag = Arc::clone(&close_idle);
+            let closed_flag = Arc::clone(&idle_closed);
+            thread::spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(stream) = incoming else {
+                        continue;
+                    };
+                    connections_flag.fetch_add(1, Ordering::SeqCst);
+                    let close_idle = Arc::clone(&close_flag);
+                    let idle_closed = Arc::clone(&closed_flag);
+                    thread::spawn(move || {
+                        let _ = serve_ha(stream, &close_idle, &idle_closed);
+                    });
+                }
+            });
+            Self {
+                port,
+                connections,
+                close_idle,
+                idle_closed,
+            }
+        }
+
+        fn close_idle(&self) {
+            self.close_idle.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if self.idle_closed.load(Ordering::SeqCst) {
+                    // Leave later connections open so the reconnect can land.
+                    self.close_idle.store(false, Ordering::SeqCst);
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("idle HA RPC connection did not close");
+        }
+    }
+
+    fn serve_ha(
+        mut stream: TcpStream,
+        close_idle: &AtomicBool,
+        idle_closed: &AtomicBool,
+    ) -> Result<(), String> {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(20)));
+        let mut preamble = [0u8; 7];
+        stream
+            .read_exact(&mut preamble)
+            .map_err(|err| err.to_string())?;
+        if &preamble[0..4] != b"hrpc" || preamble[4] != RPC_VERSION {
+            return Err("ha rpc preamble is not hrpc version 9".into());
+        }
+        loop {
+            if close_idle.load(Ordering::SeqCst) {
+                idle_closed.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            let frame = match read_frame(&mut stream) {
+                Ok(frame) => frame,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::TimedOut
+                        || err.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => return Ok(()),
+            };
+            handle_ha_frame(&mut stream, &frame)?;
+        }
+    }
+
+    fn handle_ha_frame(stream: &mut TcpStream, frame: &[u8]) -> Result<(), String> {
+        let (header_bytes, header_end) = split_delimited(frame)?;
+        let header = RpcRequestHeaderProto::decode(header_bytes).map_err(|err| err.to_string())?;
+        if header.call_id == PING_CALL_ID {
+            return write_success(stream, header.call_id, &[]);
+        }
+        if header.call_id == CONNECTION_CONTEXT_CALL_ID || header.call_id < 0 {
+            return Ok(());
+        }
+        let rest = frame.get(header_end..).unwrap_or_default();
+        let (request_bytes, _) = split_delimited(rest)?;
+        let request = RequestHeaderProto::decode(request_bytes).map_err(|err| err.to_string())?;
+        let body = match request.method_name.as_str() {
+            "getServiceStatus" => GetServiceStatusResponseProto {
+                state: HaServiceStateProto::Standby as i32,
+                ready_to_become_active: Some(true),
+                not_ready_reason: None,
+            }
+            .encode_to_vec(),
+            "monitorHealth" => MonitorHealthResponseProto {}.encode_to_vec(),
+            "transitionToActive" => TransitionToActiveResponseProto {}.encode_to_vec(),
+            other => return Err(format!("unexpected HA method {other}")),
+        };
+        write_success(stream, header.call_id, &body)
+    }
+
+    fn write_success(stream: &mut TcpStream, call_id: i32, body: &[u8]) -> Result<(), String> {
+        let mut payload = Vec::new();
+        RpcResponseHeaderProto {
+            call_id: u32::try_from(call_id).unwrap_or(0),
+            status: rpc_response_header_proto::RpcStatusProto::Success as i32,
+            server_ipc_version_num: Some(u32::from(RPC_VERSION)),
+            exception_class_name: None,
+            error_msg: None,
+            error_detail: None,
+            client_id: None,
+            retry_count: None,
+            state_id: None,
+            router_federated_state: None,
+        }
+        .encode_length_delimited(&mut payload)
+        .map_err(|err| err.to_string())?;
+        write_delimited(&mut payload, body);
+        write_frame(stream, &payload)
+    }
+
+    fn write_delimited(out: &mut Vec<u8>, bytes: &[u8]) {
+        let mut value = bytes.len();
+        loop {
+            let mut byte = u8::try_from(value & 0x7f).unwrap_or(0x7f);
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(bytes);
+    }
+
+    fn write_frame(stream: &mut TcpStream, bytes: &[u8]) -> Result<(), String> {
+        let len = u32::try_from(bytes.len()).map_err(|_| "rpc frame is too large".to_string())?;
+        stream
+            .write_all(&len.to_be_bytes())
+            .map_err(|err| err.to_string())?;
+        stream.write_all(bytes).map_err(|err| err.to_string())?;
+        stream.flush().map_err(|err| err.to_string())
+    }
+
+    fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf)?;
+        let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+        if len > 16 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "rpc frame is too large",
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn split_delimited(data: &[u8]) -> Result<(&[u8], usize), String> {
+        let mut value = 0usize;
+        let mut consumed = 0usize;
+        for (index, byte) in data.iter().enumerate().take(10) {
+            value |= usize::from(byte & 0x7f) << (index * 7);
+            consumed = index + 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let end = consumed
+            .checked_add(value)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| "rpc message is truncated".to_string())?;
+        Ok((&data[consumed..end], end))
     }
 }
