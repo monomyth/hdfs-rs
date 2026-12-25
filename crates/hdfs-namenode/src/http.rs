@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use hdfs_proto::HdfsError;
 
@@ -73,7 +73,7 @@ pub fn set_http_meta(mut props: BTreeMap<String, String>, rpc: &str, log_dir: &s
 
 pub(crate) fn handle_ui<C: FailoverController>(
     stream: &mut TcpStream,
-    service: &Mutex<Service<C>>,
+    service: &RwLock<Service<C>>,
     head: &str,
     rest: &[u8],
 ) -> Result<bool, HdfsError> {
@@ -103,7 +103,7 @@ pub(crate) fn handle_ui<C: FailoverController>(
 
 fn route<C: FailoverController>(
     stream: &mut TcpStream,
-    service: &Mutex<Service<C>>,
+    service: &RwLock<Service<C>>,
     path: &str,
     query: &str,
     head_only: bool,
@@ -139,7 +139,7 @@ fn route<C: FailoverController>(
         }
         "/isActive" => {
             let active = {
-                let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+                let guard = service.read().unwrap_or_else(|err| err.into_inner());
                 let state = guard.namesystem().jmx_state() == "active";
                 state
             };
@@ -377,8 +377,8 @@ struct Snap {
     host_port: String,
 }
 
-fn snapshot<C: FailoverController>(service: &Mutex<Service<C>>) -> Snap {
-    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
     let mut nn = guard.namesystem();
     nn.absorb_published();
     let (files, blocks, cap, used, rem, live) = nn.stats();
@@ -468,7 +468,7 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
     (live, dead)
 }
 
-fn jmx_document<C: FailoverController>(service: &Mutex<Service<C>>, qry: Option<&str>) -> String {
+fn jmx_document<C: FailoverController>(service: &RwLock<Service<C>>, qry: Option<&str>) -> String {
     let snap = snapshot(service);
     let beans = all_beans(&snap);
     let selected: Vec<&str> = match qry {
@@ -649,7 +649,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
     ]
 }
 
-fn prometheus<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
+fn prometheus<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
     let snap = snapshot(service);
     let mut out = String::new();
     let rows = [
@@ -724,9 +724,9 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn startup_json<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
+fn startup_json<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
     let started = {
-        let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
         let started = guard.namesystem().started_ms();
         started
     };
@@ -774,8 +774,8 @@ fn page(title: &str, body: &str) -> String {
     )
 }
 
-fn topology<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
-    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+fn topology<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
     let nodes = guard.namesystem().datanode_report();
     if nodes.is_empty() {
         return "No DataNodes".to_string();
@@ -787,8 +787,8 @@ fn topology<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
     out
 }
 
-fn fsck<C: FailoverController>(service: &Mutex<Service<C>>, path: &str) -> String {
-    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+fn fsck<C: FailoverController>(service: &RwLock<Service<C>>, path: &str) -> String {
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
     let mut nn = guard.namesystem();
     nn.fsck_report(path)
 }
@@ -847,7 +847,7 @@ fn read_log(name: &str) -> Option<String> {
 
 fn webhdfs<C: FailoverController>(
     stream: &mut TcpStream,
-    service: &Mutex<Service<C>>,
+    service: &RwLock<Service<C>>,
     path: &str,
     query: &str,
     head_only: bool,
@@ -873,7 +873,7 @@ fn webhdfs<C: FailoverController>(
         }
     }
     let fs_path = webhdfs_path(path);
-    let guard = service.lock().unwrap_or_else(|err| err.into_inner());
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
     let mut nn = guard.namesystem();
     nn.absorb_published();
     let started_ms = nn.started_ms();

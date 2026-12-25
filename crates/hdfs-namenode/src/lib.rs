@@ -12,6 +12,7 @@ mod active;
 mod blockmap;
 mod client;
 mod duration;
+mod editcommit;
 mod editlog;
 mod edits;
 mod follow;
