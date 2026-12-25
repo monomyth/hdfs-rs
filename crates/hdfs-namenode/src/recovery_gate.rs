@@ -34,7 +34,7 @@ fn block_recovery_commits_and_replays() {
     ns.mkdirs("/lease", 0o755).unwrap();
     ns.create("/lease/open", "writer", "127.0.0.1", 1, 0o644)
         .unwrap();
-    let (block, targets) = ns.add_block("/lease/open", "writer").unwrap();
+    let (block, targets) = ns.add_block("/lease/open", "writer", None).unwrap();
     assert_eq!(targets, vec![DN_UUID.to_string()]);
     let (closed, started) = ns.recover_lease("/lease/open", "other").unwrap();
     assert!(!closed, "a located block stays open until commit");
@@ -85,7 +85,7 @@ fn a_timed_out_recovery_rotates_to_the_other_live_primary() {
     ns.mkdirs("/lease", 0o755).unwrap();
     ns.create("/lease/open", "writer", "127.0.0.1", 2, 0o644)
         .unwrap();
-    let (block, targets) = ns.add_block("/lease/open", "writer").unwrap();
+    let (block, targets) = ns.add_block("/lease/open", "writer", None).unwrap();
     assert_eq!(targets.len(), 2);
     assert!(!ns.recover_lease("/lease/open", "other").unwrap().0);
     let first = ns.take_block_recoveries("dn-a");
@@ -132,7 +132,7 @@ fn deleting_the_named_block_still_logs_update_blocks() {
     ns.mkdirs("/lease", 0o755).unwrap();
     ns.create("/lease/drop", "writer", "127.0.0.1", 1, 0o644)
         .unwrap();
-    let (block, _) = ns.add_block("/lease/drop", "writer").unwrap();
+    let (block, _) = ns.add_block("/lease/drop", "writer", None).unwrap();
     let _ = ns.recover_lease("/lease/drop", "other").unwrap();
     let queued = ns.take_block_recoveries("dn-a");
     let edits = ns

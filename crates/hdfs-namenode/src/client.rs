@@ -116,6 +116,20 @@ fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// Counts `NameNode.getStats` returns for `getFsStats`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsStats {
+    pub capacity: u64,
+    pub used: u64,
+    pub remaining: u64,
+    pub under_replicated: u64,
+    pub corrupt_blocks: u64,
+    pub missing_blocks: u64,
+    pub missing_repl_one_blocks: u64,
+    pub blocks_in_future: u64,
+    pub pending_deletion_blocks: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileInfo {
     pub path: String,
@@ -420,6 +434,11 @@ impl ClientNamesystem {
     }
 
     #[must_use]
+    pub fn lease_last(&self, holder: &str) -> Option<u64> {
+        self.leases.last(holder)
+    }
+
+    #[must_use]
     pub fn stats(&self) -> (u64, u64, u64) {
         (self.capacity, self.used, self.remaining)
     }
@@ -592,22 +611,71 @@ impl ClientNamesystem {
         &mut self,
         path: &str,
         client: &str,
+        previous: Option<&BlockMeta>,
     ) -> Result<(BlockMeta, Vec<String>), HdfsError> {
         self.write_allowed(path)?;
         self.require_holder(path, client)?;
         let replication = self.file_replication(path)?;
         let targets = self.choose_targets(replication)?;
+        // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
+        // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
+        let penultimate = self.commit_previous(path, previous)?;
         let block = self.namespace.alloc_block();
-        self.namespace.add_block(path, None, block.clone())?;
+        self.namespace.add_block(path, penultimate, block.clone())?;
         self.blocks.expect_under_construction(block.id, replication);
         self.pipeline.insert(block.id, targets.clone());
+        self.seed_blocks_from_namespace();
         Ok((block, targets))
+    }
+
+    fn commit_previous(
+        &self,
+        path: &str,
+        previous: Option<&BlockMeta>,
+    ) -> Result<Option<BlockMeta>, HdfsError> {
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
+        let id = self.namespace.file_id_of(path)?;
+        let last = self
+            .namespace
+            .node(id)?
+            .blocks
+            .last()
+            .cloned()
+            .ok_or_else(|| {
+                HdfsError::Protocol(format!(
+                    "Cannot allocate block in {path}: passed 'previous' block {} does not match actual last block in file",
+                    previous.id
+                ))
+            })?;
+        if last.id != previous.id {
+            return Err(HdfsError::Protocol(format!(
+                "Cannot allocate block in {path}: passed 'previous' block {} does not match actual last block in file {}",
+                previous.id, last.id
+            )));
+        }
+        let gen_stamp = if previous.gen_stamp == 0 {
+            last.gen_stamp
+        } else {
+            previous.gen_stamp
+        };
+        Ok(Some(BlockMeta {
+            id: previous.id,
+            num_bytes: previous.num_bytes,
+            gen_stamp,
+        }))
     }
 
     /// `false` is a too-early complete: the last block is not minimally
     /// replicated (`FSDirWriteFileOp.completeFileInternal` 732-740). The
     /// committed length is kept and the file stays open.
-    pub fn complete(&mut self, path: &str, client: &str, len: u64) -> Result<bool, HdfsError> {
+    pub fn complete(
+        &mut self,
+        path: &str,
+        client: &str,
+        len: Option<u64>,
+    ) -> Result<bool, HdfsError> {
         self.write_allowed(path)?;
         self.require_holder(path, client)?;
         let id = self.namespace.file_id_of(path)?;
@@ -624,7 +692,9 @@ impl ClientNamesystem {
         }
         let last_id = blocks.last().expect("last block").id;
         let replicated = !self.blocks.holders(last_id).is_empty();
-        {
+        // Hadoop `commitOrCompleteLastBlock` is a no-op when `last` is null
+        // (`BlockManager.java` 1209-1210). Keep an already-committed length.
+        if let Some(len) = len {
             let node = self.namespace.node_mut_of(id)?;
             if let Some(block) = node.blocks.last_mut() {
                 block.num_bytes = len;
@@ -640,6 +710,59 @@ impl ClientNamesystem {
 
     pub fn renew_lease(&mut self, client: &str) -> Result<(), HdfsError> {
         self.leases.renew(client, self.now)
+    }
+
+    /// Live capacity and replica counts for `getFsStats`.
+    #[must_use]
+    pub fn fs_stats(&self) -> FsStats {
+        let mut under_replicated = 0u64;
+        let mut corrupt_blocks = 0u64;
+        let mut missing_blocks = 0u64;
+        let mut missing_repl_one_blocks = 0u64;
+        for node in self.namespace.nodes.values() {
+            if node.kind != Kind::File {
+                continue;
+            }
+            let open = node
+                .client_name
+                .as_ref()
+                .is_some_and(|client| !client.is_empty());
+            let last = node.blocks.len().saturating_sub(1);
+            for (index, block) in node.blocks.iter().enumerate() {
+                if open && index == last {
+                    continue;
+                }
+                if self.blocks.block_complete(block.id) == Some(false) {
+                    continue;
+                }
+                let census = self.blocks.replica_census(block.id);
+                if self.blocks.block_corrupt(block.id) {
+                    corrupt_blocks = corrupt_blocks.saturating_add(1);
+                    continue;
+                }
+                if census.stored == 0 {
+                    missing_blocks = missing_blocks.saturating_add(1);
+                    if node.replication == 1 {
+                        missing_repl_one_blocks = missing_repl_one_blocks.saturating_add(1);
+                    }
+                    continue;
+                }
+                if (census.live as u32) < node.replication {
+                    under_replicated = under_replicated.saturating_add(1);
+                }
+            }
+        }
+        FsStats {
+            capacity: self.capacity,
+            used: self.used,
+            remaining: self.remaining,
+            under_replicated,
+            corrupt_blocks,
+            missing_blocks,
+            missing_repl_one_blocks,
+            blocks_in_future: 0,
+            pending_deletion_blocks: self.blocks.pending_deletion_blocks(),
+        }
     }
 
     pub fn fsync(&mut self, path: &str, client: &str, len: u64) -> Result<(), HdfsError> {
@@ -1657,7 +1780,7 @@ fn client_protocol_trace() -> String {
         ns.get_listing("/").unwrap().join(",")
     ));
     ns.create("/data/a", "client", "chip", 1, 0o644).unwrap();
-    let (block, targets) = ns.add_block("/data/a", "client").unwrap();
+    let (block, targets) = ns.add_block("/data/a", "client", None).unwrap();
     lines.push(format!(
         "STATE add /data/a id={} stamp={} targets={}",
         block.id,
@@ -1680,20 +1803,20 @@ fn client_protocol_trace() -> String {
         .unwrap();
     ns.block_received("dn-a", "stor-a", updated.id, 5, updated.gen_stamp)
         .unwrap();
-    ns.complete("/data/a", "client", 5).unwrap();
+    ns.complete("/data/a", "client", Some(5)).unwrap();
     push_info(&ns, "/data/a", &mut lines);
     ns.set_permission("/data/a", 0o777).unwrap();
     ns.set_owner("/data/a", "alice", "staff").unwrap();
     ns.set_times("/data/a", 10, 11).unwrap();
     push_info(&ns, "/data/a", &mut lines);
     ns.create("/data/b", "client", "chip", 1, 0o644).unwrap();
-    let (abandoned, _) = ns.add_block("/data/b", "client").unwrap();
+    let (abandoned, _) = ns.add_block("/data/b", "client", None).unwrap();
     ns.abandon_block("/data/b", "client", abandoned.id).unwrap();
     push_info(&ns, "/data/b", &mut lines);
     ns.rename("/data/b", "/data/c", false).unwrap();
     push_info(&ns, "/data/c", &mut lines);
     ns.create("/data/keep", "client", "chip", 1, 0o644).unwrap();
-    ns.complete("/data/keep", "client", 0).unwrap();
+    ns.complete("/data/keep", "client", Some(0)).unwrap();
     ns.rename("/data/c", "/data/keep", true).unwrap();
     push_info(&ns, "/data/keep", &mut lines);
     ns.delete("/data/keep").unwrap();
@@ -1702,7 +1825,7 @@ fn client_protocol_trace() -> String {
         Some(_) => "STATE info /data/keep present".into(),
     });
     ns.create("/data/e", "client", "chip", 1, 0o644).unwrap();
-    let _ = ns.add_block("/data/e", "client").unwrap();
+    let _ = ns.add_block("/data/e", "client", None).unwrap();
     ns.advance_ms(600);
     ns.recover_lease("/data/e", "other").unwrap();
     push_info(&ns, "/data/e", &mut lines);
@@ -1878,7 +2001,7 @@ impl RandomWalk {
     }
 
     fn allocate(&mut self, path: &str, client: &str, kind: &str) {
-        let code = match self.ns.add_block(path, client) {
+        let code = match self.ns.add_block(path, client, None) {
             Ok(_) => "ok".to_string(),
             Err(err) => outcome(&err),
         };
@@ -1907,7 +2030,7 @@ impl RandomWalk {
             .map(|locs| !locs.is_empty())
             .unwrap_or(false);
         let len = if has_block { 5 } else { 0 };
-        let code = match self.ns.complete(path, client, len) {
+        let code = match self.ns.complete(path, client, Some(len)) {
             Ok(true) => "ok".to_string(),
             Ok(false) => "early".to_string(),
             Err(err) => outcome(&err),
@@ -2066,7 +2189,7 @@ mod tests {
         ns.mkdirs("/pipe", 0o755).unwrap();
         ns.create("/pipe/f", "writer", "127.0.0.1", 3, 0o644)
             .unwrap();
-        let (block, targets) = ns.add_block("/pipe/f", "writer").unwrap();
+        let (block, targets) = ns.add_block("/pipe/f", "writer", None).unwrap();
         assert_eq!(targets.len(), 3);
         let stored = ns.file_blocks("/pipe/f").unwrap()[0].gen_stamp;
         let (_path, bumped, locs) = ns.bump_block_generation_stamp(block.id, "writer").unwrap();

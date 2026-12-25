@@ -798,6 +798,15 @@ impl BlockManager {
             .count()
     }
 
+    /// Blocks queued for invalidation, matching `getPendingDeletionBlocksCount`.
+    #[must_use]
+    pub fn pending_deletion_blocks(&self) -> u64 {
+        self.nodes
+            .values()
+            .map(|node| node.invalidates.len() as u64)
+            .sum()
+    }
+
     /// Blocks with at least one excess replica.
     #[must_use]
     pub fn excess_blocks(&self) -> usize {

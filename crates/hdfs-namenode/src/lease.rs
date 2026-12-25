@@ -91,12 +91,13 @@ impl LeaseManager {
         self.by_holder.get(holder).map(|lease| lease.last)
     }
 
+    /// `LeaseManager.renewLease` (`LeaseManager.java` 421-428). An unknown
+    /// holder is a no-op: Hadoop looks the lease up and renews it only when
+    /// the holder is present.
     pub fn renew(&mut self, holder: &str, now: u64) -> Result<(), HdfsError> {
-        let lease = self
-            .by_holder
-            .get_mut(holder)
-            .ok_or_else(|| HdfsError::NotFound(holder.to_string()))?;
-        lease.last = now;
+        if let Some(lease) = self.by_holder.get_mut(holder) {
+            lease.last = now;
+        }
         Ok(())
     }
 
@@ -192,5 +193,17 @@ mod tests {
         leases.grant("ha-client", "/clock", 10).unwrap();
         leases.renew_all(25);
         assert_eq!(leases.last("ha-client"), Some(25));
+    }
+
+    /// Hadoop 3.5.0 `LeaseManager.renewLease` ignores an unknown holder.
+    #[test]
+    fn renew_unknown_holder_is_a_noop() {
+        let mut leases = LeaseManager::new();
+        leases.grant("holder", "/a", 10).unwrap();
+        leases.renew("missing", 40).unwrap();
+        assert_eq!(leases.last("holder"), Some(10));
+        assert_eq!(leases.last("missing"), None);
+        leases.renew("holder", 40).unwrap();
+        assert_eq!(leases.last("holder"), Some(40));
     }
 }
