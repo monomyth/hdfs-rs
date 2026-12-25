@@ -13,6 +13,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use std::os::unix::fs::FileExt;
@@ -32,7 +34,7 @@ use crate::checksum::{
 use crate::java_layout::{self, ReplicaState};
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
-use crate::replica::{self, ReplicaSet, Sidecar};
+use crate::replica::{self, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar};
 use crate::transfer::{PacketReader, PacketWriter, DEFAULT_PACKET_DATA};
 
 /// Window for comparing a peer replica with the local file.
@@ -218,20 +220,35 @@ fn write_block(
             return Err(err);
         }
     };
-    if let Err(err) = write_rbw_meta(
+    let create = op.stage == STAGE_CREATE
+        || op.stage == STAGE_TRANSFER_RBW
+        || op.stage == STAGE_TRANSFER_FINALIZED;
+    let recovery = matches!(
+        op.stage,
+        STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
+    );
+    let mut meta = match open_rbw_meta(RbwSetup {
         replicas,
         block_id,
-        &rbw_sidecar(
-            generation,
-            kind,
-            bpc,
-            on_disk,
-            &sums,
-            &op.header.base_header.block.pool_id,
-        ),
-    ) {
-        write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
-        return Err(err);
+        generation,
+        kind,
+        bpc,
+        len: on_disk,
+        sums: &sums,
+        pool: &op.header.base_header.block.pool_id,
+        create,
+    }) {
+        Ok(meta) => meta,
+        Err(err) => {
+            write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
+            return Err(err);
+        }
+    };
+    if recovery {
+        // Generation-stamp bump and pipeline recovery persist the truncated
+        // replica before more packets arrive.
+        file.sync_data()?;
+        meta.sync()?;
     }
     // Hadoop sends the connect ack for a client write that is not a
     // TRANSFER_RBW / TRANSFER_FINALIZED. Those stages reply after the last
@@ -246,6 +263,14 @@ fn write_block(
         change: BlockChange::Receiving,
         block_pool_id: op.header.base_header.block.pool_id.clone(),
     });
+
+    let mut ack_pipe = if transfer {
+        None
+    } else if let Some(next) = downstream.as_ref() {
+        Some(AckPipeline::start(upstream, next)?)
+    } else {
+        None
+    };
 
     let mut read_half = upstream.try_clone()?;
     let mut reader = PacketReader::new(&mut read_half, kind, bpc)?;
@@ -281,33 +306,31 @@ fn write_block(
                 on_disk = on_disk.saturating_add(u64::try_from(new_bytes.len()).unwrap_or(0));
             }
         }
-        if packet.sync_block || packet.last_in_block {
-            file.sync_data()?;
-        }
         // hflush acks a packet with syncBlock false. The meta has to cover
         // those bytes before the ack, or a restart has no checksums for them.
         if !heartbeat && (!packet.data.is_empty() || packet.sync_block || packet.last_in_block) {
-            write_rbw_meta(
-                replicas,
+            meta.append_checksums(&sums, on_disk)?;
+            replicas.storage().retarget_rbw(
                 block_id,
-                &rbw_sidecar(
-                    generation,
-                    kind,
-                    bpc,
-                    on_disk,
-                    &sums,
-                    &op.header.base_header.block.pool_id,
-                ),
-            )?;
+                meta.path().to_path_buf(),
+                generation,
+                on_disk,
+            );
         }
-        let mut replies = vec![Status::Success as i32];
+        if packet.sync_block || packet.last_in_block {
+            file.sync_data()?;
+            meta.sync()?;
+        }
         if let Some(next) = downstream.as_mut() {
             next.write_all(&packet.wire)?;
-            let ack = read_ack(next)?;
-            replies.extend(ack.reply);
         }
-        if packet.last_in_block && !heartbeat {
-            if op.stage != STAGE_TRANSFER_RBW {
+        if packet.last_in_block {
+            if let Some(pipe) = ack_pipe.as_ref() {
+                pipe.expect_last(packet.seqno)?;
+                pipe.wait_last_downstream()?;
+            }
+            if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
+                drop(meta);
                 finalize_replica(replicas, block_id)?;
                 replicas.publish(BlockEvent {
                     block_id,
@@ -316,15 +339,27 @@ fn write_block(
                     change: BlockChange::Received,
                     block_pool_id: op.header.base_header.block.pool_id.clone(),
                 });
+            } else if !heartbeat {
+                drop(meta);
             }
-            metrics.add_bytes_written(on_disk);
-        }
-        if !transfer {
-            write_ack(upstream, packet.seqno, &replies)?;
-        }
-        if packet.last_in_block {
+            if !heartbeat {
+                metrics.add_bytes_written(on_disk);
+            }
+            if let Some(pipe) = ack_pipe.as_ref() {
+                pipe.release_last()?;
+            } else if !transfer {
+                write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
+            }
             break;
         }
+        if let Some(pipe) = ack_pipe.as_ref() {
+            pipe.expect_ack(packet.seqno)?;
+        } else if !transfer {
+            write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
+        }
+    }
+    if let Some(pipe) = ack_pipe.take() {
+        pipe.finish()?;
     }
     if transfer {
         write_response(upstream, Status::Success, None, None, None)?;
@@ -508,38 +543,203 @@ fn copy_regular(from: &Path, to: &Path) -> io::Result<u64> {
     io::copy(&mut source, &mut dest)
 }
 
-fn rbw_sidecar(
+struct RbwSetup<'a> {
+    replicas: &'a ReplicaSet,
+    block_id: u64,
     generation: u64,
     kind: ChecksumKind,
     bpc: u32,
     len: u64,
-    sums: &ChunkChecksum,
-    pool: &str,
-) -> Sidecar {
-    Sidecar {
-        generation,
-        kind,
-        bpc,
-        len,
-        crcs: sums.snapshot(),
-        block_pool_id: pool.to_string(),
-    }
+    sums: &'a ChunkChecksum,
+    pool: &'a str,
+    create: bool,
 }
 
-fn write_rbw_meta(replicas: &ReplicaSet, block_id: u64, meta: &Sidecar) -> io::Result<()> {
+fn open_rbw_meta(setup: RbwSetup<'_>) -> io::Result<RbwMeta> {
+    let replicas = setup.replicas;
+    let block_id = setup.block_id;
+    let generation = setup.generation;
+    let len = setup.len;
+    let pool = setup.pool;
     let _guard = replicas.storage().lock_disk();
     let path = io_path(replicas.storage().rbw_sidecar(block_id))?;
-    replica::write_sidecar(&path, meta)?;
+    let meta = RbwMeta::open(RbwMetaOpen {
+        path: &path,
+        generation,
+        kind: setup.kind,
+        bpc: setup.bpc,
+        pool,
+        existing: setup.sums,
+        len,
+        create: setup.create,
+    })?;
     // A new generation stamp is a new filename. Java refuses a directory
     // that still has the previous `blk_<id>_<stamp>.meta`.
     if let Some(dir) = path.parent() {
         remove_block_metas_in(dir, block_id, &path);
     }
+    let data = io_path(replicas.storage().rbw_file(block_id))?;
     replicas
         .storage()
-        .retarget_rbw(block_id, path, meta.generation, meta.len);
+        .note_rbw(block_id, generation, len, pool, data, path.clone());
+    replicas
+        .storage()
+        .retarget_rbw(block_id, path, generation, len);
     replicas.storage().bump_epoch();
-    Ok(())
+    Ok(meta)
+}
+
+/// Forwards downstream ACKs upstream without stalling packet receive.
+///
+/// Hadoop `PacketResponder` reads the mirror ACK on its own thread. This
+/// process does the same so a pipeline is not stop-and-wait on every packet.
+struct AckPipeline {
+    expect: Sender<AckCmd>,
+    last_ready: Receiver<io::Result<()>>,
+    release: Sender<()>,
+    done: Receiver<io::Result<()>>,
+    worker: Option<JoinHandle<()>>,
+    pending: std::sync::Arc<AtomicUsize>,
+}
+
+enum AckCmd {
+    Packet(i64),
+    Last(i64),
+    Stop,
+}
+
+impl AckPipeline {
+    fn start(upstream: &TcpStream, downstream: &TcpStream) -> io::Result<Self> {
+        let mut up = upstream.try_clone()?;
+        let mut down = downstream.try_clone()?;
+        let (expect_tx, expect_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let pending = std::sync::Arc::new(AtomicUsize::new(0));
+        let pending_bg = pending.clone();
+        let worker = thread::Builder::new()
+            .name("dn-ack".into())
+            .spawn(move || {
+                let result = ack_loop(
+                    &mut up,
+                    &mut down,
+                    &expect_rx,
+                    &ready_tx,
+                    &release_rx,
+                    &pending_bg,
+                );
+                let _ = done_tx.send(result);
+            })?;
+        Ok(Self {
+            expect: expect_tx,
+            last_ready: ready_rx,
+            release: release_tx,
+            done: done_rx,
+            worker: Some(worker),
+            pending,
+        })
+    }
+
+    fn expect_ack(&self, seqno: i64) -> io::Result<()> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.expect
+            .send(AckCmd::Packet(seqno))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ack pipeline stopped"))
+    }
+
+    fn expect_last(&self, seqno: i64) -> io::Result<()> {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.expect
+            .send(AckCmd::Last(seqno))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ack pipeline stopped"))
+    }
+
+    fn wait_last_downstream(&self) -> io::Result<()> {
+        self.last_ready.recv().unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ack pipeline stopped",
+            ))
+        })
+    }
+
+    fn release_last(&self) -> io::Result<()> {
+        self.release
+            .send(())
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ack pipeline stopped"))
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        let started = std::time::Instant::now();
+        while self.pending.load(Ordering::SeqCst) > 0 {
+            if started.elapsed() > Duration::from_secs(60) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "downstream ack timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _ = self.expect.send(AckCmd::Stop);
+        let result = self.done.recv().unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ack pipeline stopped",
+            ))
+        });
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        result
+    }
+}
+
+impl Drop for AckPipeline {
+    fn drop(&mut self) {
+        let _ = self.release.send(());
+        let _ = self.expect.send(AckCmd::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn ack_loop(
+    up: &mut TcpStream,
+    down: &mut TcpStream,
+    expect: &Receiver<AckCmd>,
+    last_ready: &Sender<io::Result<()>>,
+    release: &Receiver<()>,
+    pending: &AtomicUsize,
+) -> io::Result<()> {
+    loop {
+        match expect.recv() {
+            Ok(AckCmd::Packet(seqno)) => {
+                let ack = read_ack(down)?;
+                let mut replies = vec![Status::Success as i32];
+                replies.extend(ack.reply);
+                write_ack(up, seqno, &replies)?;
+                pending.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(AckCmd::Last(seqno)) => {
+                let ack = match read_ack(down) {
+                    Ok(ack) => ack,
+                    Err(err) => {
+                        let _ = last_ready.send(Err(io::Error::new(err.kind(), err.to_string())));
+                        return Err(err);
+                    }
+                };
+                let mut replies = vec![Status::Success as i32];
+                replies.extend(ack.reply);
+                let _ = last_ready.send(Ok(()));
+                let _ = release.recv();
+                write_ack(up, seqno, &replies)?;
+                pending.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(AckCmd::Stop) | Err(_) => return Ok(()),
+        }
+    }
 }
 
 /// Delete every other `blk_<id>_*.meta` in `dir`. Data files and other blocks
@@ -695,7 +895,7 @@ fn read_block(
     let op = OpReadBlockProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let block_id = op.header.base_header.block.block_id;
-    let Some(located) = replicas.storage().locate(block_id) else {
+    let Some(located) = locate_readable(replicas, block_id, &op) else {
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
         return Ok(());
     };
@@ -712,7 +912,10 @@ fn read_block(
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
         return Ok(());
     };
-    let file_len = fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    let file_len = replica::open_read_nofollow(&path)
+        .and_then(|file| file.metadata())
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     let end = op.offset.saturating_add(op.len);
     if op.header.base_header.block.generation_stamp != meta.generation
         || op.offset > file_len
@@ -762,6 +965,33 @@ fn read_block(
     writer.finish(false)?;
     metrics.add_bytes_read(sent);
     Ok(())
+}
+
+/// Find a replica the reader can open.
+///
+/// After a partial native-to-Java adoption the process may restart with
+/// `current/VERSION` present while some replicas still live only as
+/// `blocks/<id>`. `locate` falls back to those native files. If the Java
+/// index has a stale generation, the native pair with the requested stamp
+/// is used instead.
+fn locate_readable(
+    replicas: &ReplicaSet,
+    block_id: u64,
+    op: &OpReadBlockProto,
+) -> Option<crate::java_layout::StoredReplica> {
+    let want = op.header.base_header.block.generation_stamp;
+    let indexed = replicas.storage().locate(block_id);
+    if indexed.as_ref().is_some_and(|located| {
+        replica::read_sidecar(&located.meta).is_some_and(|meta| meta.generation == want)
+    }) {
+        return indexed;
+    }
+    if let Some(native) = crate::replica::locate_native(&replicas.storage().root(), block_id) {
+        if replica::read_sidecar(&native.meta).is_some_and(|meta| meta.generation == want) {
+            return Some(native);
+        }
+    }
+    indexed
 }
 
 fn checksums_match(path: &Path, meta: &Sidecar) -> bool {
@@ -2871,5 +3101,187 @@ mod tests {
         let resp = BlockOpResponseProto::decode(bytes.as_slice()).unwrap();
         assert_eq!(resp.status, Status::Success as i32);
         resp.checksum_response.unwrap()
+    }
+
+    #[test]
+    fn concurrent_streams_write_crc32c_meta_without_quadratic_rewrite() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-stream-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ident = identity();
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(sock) = incoming else {
+                    continue;
+                };
+                let replicas = replicas.clone();
+                let metrics = metrics.clone();
+                let ident = ident.clone();
+                thread::spawn(move || {
+                    handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                });
+            }
+        });
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let streams = 4usize;
+        let block_len = 32 * 1024 * 1024usize;
+        let pool_id = sample.pool_id.clone();
+        let started = std::time::Instant::now();
+        let mut joins = Vec::new();
+        for index in 0..streams {
+            let node = node.clone();
+            let pool_id = pool_id.clone();
+            joins.push(thread::spawn(move || {
+                let block_id = 80_000 + index as u64;
+                let mut payload = vec![0u8; block_len];
+                for (offset, byte) in payload.iter_mut().enumerate() {
+                    *byte = ((offset + index) % 251) as u8;
+                }
+                client_write_block(
+                    "hdfs-rs",
+                    &pool_id,
+                    block_id,
+                    1001,
+                    512,
+                    std::slice::from_ref(&node),
+                    &payload,
+                )
+                .unwrap();
+                let got = client_read_block(
+                    "hdfs-rs",
+                    &pool_id,
+                    block_id,
+                    1001,
+                    std::slice::from_ref(&node),
+                    0,
+                    block_len as u64,
+                )
+                .unwrap();
+                assert_eq!(got, payload);
+                (block_id, payload)
+            }));
+        }
+        let mut written = Vec::new();
+        for join in joins {
+            written.push(join.join().unwrap());
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(45),
+            "concurrent 32 MiB streams took {elapsed:?}; per-packet meta rewrite or fsync is still on the hot path"
+        );
+        for (block_id, payload) in written {
+            let (outer, inner) = crate::java_layout::subdir_indexes(block_id, -58).unwrap();
+            let data = sample
+                .root
+                .join("current")
+                .join(&sample.pool_id)
+                .join("current")
+                .join("finalized")
+                .join(format!("subdir{outer}"))
+                .join(format!("subdir{inner}"))
+                .join(format!("blk_{block_id}"));
+            let meta = data.with_file_name(format!("blk_{block_id}_1001.meta"));
+            let bytes = fs::read(&meta).unwrap();
+            assert!(bytes.len() >= 7, "meta header missing for {block_id}");
+            assert_eq!(&bytes[0..2], &1i16.to_be_bytes());
+            assert_eq!(bytes[2], 2, "CRC32C type id");
+            assert_eq!(&bytes[3..7], &512u32.to_be_bytes());
+            let chunks = payload.len().div_ceil(512);
+            assert_eq!(bytes.len(), 7 + chunks * 4);
+            crate::java_layout::verify_block(&data, &meta).unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_reads_native_replica_after_partial_java_version() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-restart-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        let block_id = 91u64;
+        let payload = vec![0x3c; 2 * 1024 * 1024];
+        let port = serve_concurrent(&dir);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        client_write_block(
+            "hdfs-rs",
+            "BP-restart",
+            block_id,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            &payload,
+        )
+        .unwrap();
+        // A partial adoption writes VERSION before every native replica has a
+        // blk_ hard link. Restart then opens the volume as Java layout.
+        fs::create_dir_all(dir.join("current").join("BP-restart").join("current")).unwrap();
+        fs::write(
+            dir.join("current").join("VERSION"),
+            "storageType=DATA_NODE\nclusterID=CID\ncTime=1\nlayoutVersion=-57\nstorageID=DS\ndatanodeUuid=dn\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("current")
+                .join("BP-restart")
+                .join("current")
+                .join("VERSION"),
+            "namespaceID=1\ncTime=1\nlayoutVersion=-57\nblockpoolID=BP-restart\n",
+        )
+        .unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        assert!(storage.is_java());
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let restart_port = listener.local_addr().unwrap().port();
+        let ident = identity();
+        thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+        });
+        let restarted = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(restart_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP-restart",
+            block_id,
+            1001,
+            std::slice::from_ref(&restarted),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(got, payload);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

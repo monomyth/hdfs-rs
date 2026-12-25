@@ -371,6 +371,22 @@ impl ChunkChecksum {
         }
         out
     }
+
+    /// Completed chunk checksums only. The open tail is not included.
+    #[must_use]
+    pub fn completed(&self) -> &[u8] {
+        &self.crcs
+    }
+
+    /// Checksum of the short tail, when the last chunk is still open.
+    #[must_use]
+    pub fn partial_checksum(&self) -> Option<[u8; 4]> {
+        if self.kind == ChecksumKind::Null || self.partial.is_empty() {
+            None
+        } else {
+            Some(self.kind.of_chunk(&self.partial).to_be_bytes())
+        }
+    }
 }
 
 fn read_chunk(data: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -423,6 +439,21 @@ mod tests {
         assert_eq!(ChecksumKind::Crc32.of_chunk(data), 0xCBF4_3926);
         assert_eq!(ChecksumKind::Crc32c.of_chunk(data), 0xE306_9283);
         assert_eq!(ChecksumKind::Null.of_chunk(data), 0);
+    }
+
+    #[test]
+    fn chunk_checksum_snapshot_includes_a_short_tail() {
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 4);
+        sums.push(b"123456");
+        assert_eq!(sums.completed().len(), 4);
+        assert_eq!(
+            sums.partial_checksum(),
+            Some(ChecksumKind::Crc32c.of_chunk(b"56").to_be_bytes())
+        );
+        assert_eq!(
+            sums.snapshot(),
+            checksum_bytes(ChecksumKind::Crc32c, 4, b"123456")
+        );
     }
 
     #[test]

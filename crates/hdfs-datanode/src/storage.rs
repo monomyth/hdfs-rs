@@ -138,6 +138,23 @@ impl BlockStorage {
         }
     }
 
+    /// Record an RBW replica this process is receiving so `locate` can serve it
+    /// before finalize, including after a Java-layout restart that has not yet
+    /// scanned a native leftover.
+    pub fn note_rbw(
+        &self,
+        block_id: u64,
+        generation: u64,
+        length: u64,
+        pool: &str,
+        data: PathBuf,
+        meta: PathBuf,
+    ) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.note_rbw(block_id, generation, length, pool, data, meta);
+        }
+    }
+
     /// Finalize an RBW replica at `new_generation` without rewriting a finalized
     /// block that was already on disk.
     pub fn recover_open_replica(
@@ -184,7 +201,9 @@ impl BlockStorage {
     #[must_use]
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
         match &self.layout {
-            Layout::Java(volume) => volume.locate(block_id),
+            Layout::Java(volume) => volume
+                .locate(block_id)
+                .or_else(|| native_locate(self, block_id)),
             Layout::Native => native_locate(self, block_id),
         }
     }
