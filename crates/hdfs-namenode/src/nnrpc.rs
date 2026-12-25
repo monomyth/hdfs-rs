@@ -28,6 +28,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     SetReplicationResponseProto, UpdateBlockForPipelineRequestProto,
     UpdateBlockForPipelineResponseProto, UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
+use std::net::IpAddr;
+
 use hdfs_proto::HdfsError;
 use prost::Message;
 
@@ -71,10 +73,16 @@ pub fn is_namesystem_method(method: &str) -> bool {
     )
 }
 
+/// Handle one namesystem RPC.
+///
+/// `peer_ip` is the TCP peer of the incoming connection. Hadoop 3.5.0
+/// `DatanodeManager.registerDatanode` uses `Server.getRemoteIp()`; an empty
+/// or unspecified DataNode `ip_addr` is replaced with that peer IP.
 pub fn dispatch(
     method: &str,
     body: &[u8],
     process: &mut NameNodeProcess,
+    peer_ip: Option<&str>,
 ) -> Result<(Vec<u8>, Vec<PendingEdit>), HdfsError> {
     match method {
         "getServerDefaults" => {
@@ -459,7 +467,8 @@ pub fn dispatch(
             Ok((out, edits))
         }
         "registerDatanode" => {
-            let request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
+            let mut request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
+            rewrite_unspecified_registration(&mut request.registration.datanode_id, peer_ip);
             let id = &request.registration.datanode_id;
             process.register_addr_info(
                 &id.datanode_uuid,
@@ -972,6 +981,42 @@ fn proto(err: impl std::fmt::Display) -> HdfsError {
     HdfsError::Protocol(err.to_string())
 }
 
+fn rewrite_unspecified_registration(id: &mut DatanodeIdProto, peer_ip: Option<&str>) {
+    let Some(peer) = peer_ip.filter(|ip| !ip.is_empty()) else {
+        return;
+    };
+    let peer = canonical_peer_ip(peer);
+    if is_unspecified_ip(&id.ip_addr) {
+        id.ip_addr = peer.clone();
+    }
+    if is_unspecified_ip(&id.host_name) {
+        id.host_name = peer;
+    }
+}
+
+fn is_unspecified_ip(value: &str) -> bool {
+    let host = value
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(value);
+    host.is_empty()
+        || host
+            .parse::<IpAddr>()
+            .map(|ip| ip.is_unspecified())
+            .unwrap_or(false)
+}
+
+fn canonical_peer_ip(peer: &str) -> String {
+    match peer.parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.to_string())
+            .unwrap_or_else(|| v6.to_string()),
+        Ok(ip) => ip.to_string(),
+        Err(_) => peer.to_string(),
+    }
+}
+
 /// `BlockListAsLongs` buffer form: zigzag block id, length, stamp, state.
 fn decode_buffers(buffers: &[Vec<u8>]) -> Result<Vec<(u64, u64, u64)>, HdfsError> {
     let mut out = Vec::new();
@@ -1039,13 +1084,25 @@ mod tests {
     use super::*;
     use crate::process::NameNodeProcess;
     use hdfs_config::HdfsSettings;
+    use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+        DatanodeRegistrationProto, RegisterDatanodeRequestProto,
+    };
     use hdfs_proto::vendor::hadoop::hdfs::{
-        ChecksumTypeProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
-        GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+        BlockKeyProto, ChecksumTypeProto, DatanodeIdProto, ExportedBlockKeysProto,
+        GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+        GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, StorageInfoProto,
     };
 
+    fn rpc(
+        method: &str,
+        body: &[u8],
+        nn: &mut NameNodeProcess,
+    ) -> Result<(Vec<u8>, Vec<PendingEdit>), HdfsError> {
+        dispatch(method, body, nn, None)
+    }
+
     fn defaults_of(nn: &mut NameNodeProcess) -> FsServerDefaultsProto {
-        let (bytes, edits) = dispatch(
+        let (bytes, edits) = rpc(
             "getServerDefaults",
             &GetServerDefaultsRequestProto {}.encode_to_vec(),
             nn,
@@ -1122,7 +1179,7 @@ mod tests {
             offset: 0,
             length: 10,
         };
-        let (bytes, _) = dispatch("getBlockLocations", &request.encode_to_vec(), &mut nn).unwrap();
+        let (bytes, _) = rpc("getBlockLocations", &request.encode_to_vec(), &mut nn).unwrap();
         let located = GetBlockLocationsResponseProto::decode(bytes.as_slice())
             .unwrap()
             .locations
@@ -1131,7 +1188,7 @@ mod tests {
 
         nn.received("dn-a", "s1", block.id, 9, block.gen_stamp)
             .unwrap();
-        let (bytes, _) = dispatch("getBlockLocations", &request.encode_to_vec(), &mut nn).unwrap();
+        let (bytes, _) = rpc("getBlockLocations", &request.encode_to_vec(), &mut nn).unwrap();
         let located = GetBlockLocationsResponseProto::decode(bytes.as_slice())
             .unwrap()
             .locations
@@ -1152,7 +1209,7 @@ mod tests {
         src: &str,
         previous: Option<ExtendedBlockProto>,
     ) -> (LocatedBlockProto, Vec<PendingEdit>) {
-        let (bytes, edits) = dispatch(
+        let (bytes, edits) = rpc(
             "addBlock",
             &AddBlockRequestProto {
                 src: src.into(),
@@ -1176,7 +1233,7 @@ mod tests {
     }
 
     fn locations(nn: &mut NameNodeProcess, src: &str) -> LocatedBlocksProto {
-        let (bytes, _) = dispatch(
+        let (bytes, _) = rpc(
             "getBlockLocations",
             &GetBlockLocationsRequestProto {
                 src: src.into(),
@@ -1215,7 +1272,7 @@ mod tests {
     #[test]
     fn renew_lease_rpc_matches_hadoop() {
         let mut standby = NameNodeProcess::new();
-        let refused = dispatch(
+        let refused = rpc(
             "renewLease",
             &RenewLeaseRequestProto {
                 client_name: "client".into(),
@@ -1235,7 +1292,7 @@ mod tests {
         nn.create("/lease/f", "client", 1, 0o644, true, 1024)
             .unwrap();
         let before = nn.lease_last("client").expect("lease granted");
-        let (bytes, edits) = dispatch(
+        let (bytes, edits) = rpc(
             "renewLease",
             &RenewLeaseRequestProto {
                 client_name: "client".into(),
@@ -1250,7 +1307,7 @@ mod tests {
         let after = nn.lease_last("client").expect("lease still held");
         assert!(after >= before);
 
-        dispatch(
+        rpc(
             "renewLease",
             &RenewLeaseRequestProto {
                 client_name: "nobody".into(),
@@ -1262,7 +1319,7 @@ mod tests {
         .expect("unknown holder is a no-op");
         assert_eq!(nn.lease_last("nobody"), None);
 
-        let namespaced = dispatch(
+        let namespaced = rpc(
             "renewLease",
             &RenewLeaseRequestProto {
                 client_name: "client".into(),
@@ -1333,7 +1390,7 @@ mod tests {
 
         let mut last = third.b.clone();
         last.num_bytes = Some(24);
-        let (done, edits) = dispatch(
+        let (done, edits) = rpc(
             "complete",
             &CompleteRequestProto {
                 src: "/multi/f".into(),
@@ -1380,7 +1437,7 @@ mod tests {
         nn.create("/keep/f", "client", 1, 0o644, true, 1024)
             .unwrap();
         let (block, _) = add_block_rpc(&mut nn, "/keep/f", None);
-        let (early, _) = dispatch(
+        let (early, _) = rpc(
             "complete",
             &CompleteRequestProto {
                 src: "/keep/f".into(),
@@ -1405,7 +1462,7 @@ mod tests {
         let kept = locations(&mut nn, "/keep/f");
         assert_eq!(kept.blocks[0].b.num_bytes, Some(10));
 
-        let (again, _) = dispatch(
+        let (again, _) = rpc(
             "complete",
             &CompleteRequestProto {
                 src: "/keep/f".into(),
@@ -1428,7 +1485,7 @@ mod tests {
 
         nn.received("dn-a", "s1", block.b.block_id, 10, block.b.generation_stamp)
             .unwrap();
-        let (closed, _) = dispatch(
+        let (closed, _) = rpc(
             "complete",
             &CompleteRequestProto {
                 src: "/keep/f".into(),
@@ -1457,7 +1514,7 @@ mod tests {
             .unwrap();
         nn.complete("/data/f", "client", Some(0)).unwrap();
 
-        let (bytes, _) = dispatch(
+        let (bytes, _) = rpc(
             "getFileInfo",
             &GetFileInfoRequestProto {
                 src: "/data/f".into(),
@@ -1472,7 +1529,7 @@ mod tests {
             .unwrap();
         assert!(info.path.is_empty(), "{:?}", info.path);
 
-        let (bytes, _) = dispatch(
+        let (bytes, _) = rpc(
             "getListing",
             &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
                 src: "/data".into(),
@@ -1495,7 +1552,7 @@ mod tests {
     #[test]
     fn get_fs_stats_reports_live_capacity() {
         let mut nn = active_with_dn();
-        let (bytes, edits) = dispatch(
+        let (bytes, edits) = rpc(
             "getFsStats",
             &GetFsStatusRequestProto {}.encode_to_vec(),
             &mut nn,
@@ -1509,5 +1566,66 @@ mod tests {
         assert_eq!(stats.under_replicated, 0);
         assert_eq!(stats.corrupt_blocks, 0);
         assert_eq!(stats.missing_blocks, 0);
+    }
+
+    fn registration_request(uuid: &str, ip_addr: &str, host_name: &str) -> Vec<u8> {
+        RegisterDatanodeRequestProto {
+            registration: DatanodeRegistrationProto {
+                datanode_id: DatanodeIdProto {
+                    ip_addr: ip_addr.into(),
+                    host_name: host_name.into(),
+                    datanode_uuid: uuid.into(),
+                    xfer_port: 9866,
+                    info_port: 9864,
+                    ipc_port: 9867,
+                    info_secure_port: Some(0),
+                },
+                storage_info: StorageInfoProto {
+                    layout_version: 0,
+                    namespce_id: 0,
+                    cluster_id: String::new(),
+                    c_time: 0,
+                },
+                keys: ExportedBlockKeysProto {
+                    is_block_token_enabled: false,
+                    key_update_interval: 0,
+                    token_life_time: 0,
+                    current_key: BlockKeyProto {
+                        key_id: 0,
+                        expiry_date: 0,
+                        key_bytes: None,
+                    },
+                    all_keys: Vec::new(),
+                },
+                software_version: "3.5.0".into(),
+            },
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn register_datanode_replaces_unspecified_ip_with_rpc_peer() {
+        let mut nn = NameNodeProcess::new();
+        dispatch(
+            "registerDatanode",
+            &registration_request("dn-wild", "0.0.0.0", ""),
+            &mut nn,
+            Some("192.0.2.77"),
+        )
+        .unwrap();
+        let node = nn.node("dn-wild").expect("registered datanode");
+        assert_eq!(node.ip, "192.0.2.77");
+        assert_eq!(node.host, "192.0.2.77");
+
+        dispatch(
+            "registerDatanode",
+            &registration_request("dn-explicit", "10.0.0.8", "dn-a.example"),
+            &mut nn,
+            Some("192.0.2.77"),
+        )
+        .unwrap();
+        let explicit = nn.node("dn-explicit").expect("explicit datanode");
+        assert_eq!(explicit.ip, "10.0.0.8");
+        assert_eq!(explicit.host, "dn-a.example");
     }
 }
