@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -23,8 +23,10 @@ use std::os::unix::fs::MetadataExt;
 use hdfs_proto::HdfsError;
 use rustix::fs::{open, openat, Mode, OFlags};
 
-use crate::checksum::{self, ChecksumKind};
-use crate::java_layout::{self, MetaHeader, ReplicaState, StoredReplica, META_VERSION};
+use crate::checksum::{self, ChecksumKind, ChunkChecksum};
+use crate::java_layout::{
+    self, MetaHeader, ReplicaState, StoredReplica, META_HEADER_LEN, META_VERSION,
+};
 use crate::messages::{BlockChange, BlockEvent, ReportedBlock};
 use crate::storage::BlockStorage;
 
@@ -718,6 +720,283 @@ pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
     replace_exclusive(path, text.as_bytes())
 }
 
+/// Setup for [`RbwMeta::open`].
+pub struct RbwMetaOpen<'a> {
+    pub path: &'a Path,
+    pub generation: u64,
+    pub kind: ChecksumKind,
+    pub bpc: u32,
+    pub pool: &'a str,
+    pub existing: &'a ChunkChecksum,
+    pub len: u64,
+    pub create: bool,
+}
+
+/// Open RBW checksum file that appends only the checksums a packet adds.
+///
+/// Hadoop `BlockReceiver` keeps the `.meta` stream open and writes the
+/// 7-byte header once. A short tail checksum is overwritten when that chunk
+/// grows or completes. Native `.chk` files keep the same text layout, with a
+/// fixed-width `len=` field so the length can be updated without rewriting
+/// the checksum trailer.
+pub struct RbwMeta {
+    file: File,
+    path: PathBuf,
+    java: bool,
+    crc_bytes: usize,
+    partial_on_disk: bool,
+    len_offset: u64,
+    crc_offset: u64,
+}
+
+impl RbwMeta {
+    /// Create or reopen the RBW sidecar for `block_id`.
+    ///
+    /// `existing` is the checksum state already on disk. Create writes a new
+    /// header. Append and recovery keep the prefix that still matches.
+    pub fn open(spec: RbwMetaOpen<'_>) -> io::Result<Self> {
+        if let Some(parent) = spec.path.parent() {
+            ensure_real_directory(parent)?;
+        }
+        let java = spec.path.extension().and_then(|ext| ext.to_str()) == Some("meta");
+        let mut file = if spec.create || !spec.path.exists() {
+            open_write_nofollow(spec.path, true, true)?
+        } else {
+            open_rw_nofollow(spec.path)?
+        };
+        let mut meta = if java {
+            Self::open_java(&mut file, spec.path, spec.kind, spec.bpc, spec.create)?
+        } else {
+            Self::open_native(
+                &mut file,
+                spec.path,
+                spec.generation,
+                spec.kind,
+                spec.bpc,
+                spec.pool,
+                spec.create,
+            )?
+        };
+        meta.file = file;
+        meta.rewrite_checksums(spec.existing, spec.len)?;
+        Ok(meta)
+    }
+
+    fn open_java(
+        file: &mut File,
+        path: &Path,
+        kind: ChecksumKind,
+        bpc: u32,
+        create: bool,
+    ) -> io::Result<Self> {
+        if create || file.metadata()?.len() < META_HEADER_LEN as u64 {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            let header = java_layout::encode_meta(&MetaHeader {
+                version: META_VERSION,
+                kind,
+                bytes_per_checksum: bpc,
+                crcs: Vec::new(),
+            })
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            file.write_all(&header)?;
+        } else {
+            let mut header = [0u8; META_HEADER_LEN];
+            file.seek(SeekFrom::Start(0))?;
+            file.read_exact(&mut header)?;
+            let stored_kind = match header[2] {
+                0 => ChecksumKind::Null,
+                1 => ChecksumKind::Crc32,
+                2 => ChecksumKind::Crc32c,
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "meta checksum type",
+                    ))
+                }
+            };
+            let stored_bpc = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+            if stored_kind != kind || stored_bpc != bpc {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "meta checksum does not match the write request",
+                ));
+            }
+        }
+        Ok(Self {
+            file: file.try_clone()?,
+            path: path.to_path_buf(),
+            java: true,
+            crc_bytes: 0,
+            partial_on_disk: false,
+            len_offset: 0,
+            crc_offset: META_HEADER_LEN as u64,
+        })
+    }
+
+    fn open_native(
+        file: &mut File,
+        path: &Path,
+        generation: u64,
+        kind: ChecksumKind,
+        bpc: u32,
+        pool: &str,
+        create: bool,
+    ) -> io::Result<Self> {
+        let header = format!(
+            "gen={generation}\nchecksum={}\nbpc={bpc}\nlen=",
+            checksum_name(kind)
+        );
+        let body_prefix = format!("\npool={pool}\ncrcs=");
+        if create || file.metadata()?.len() == 0 {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(header.as_bytes())?;
+            let len_offset = header.len() as u64;
+            file.write_all(b"00000000000000000000")?;
+            file.write_all(body_prefix.as_bytes())?;
+            let crc_offset = file.stream_position()?;
+            return Ok(Self {
+                file: file.try_clone()?,
+                path: path.to_path_buf(),
+                java: false,
+                crc_bytes: 0,
+                partial_on_disk: false,
+                len_offset,
+                crc_offset,
+            });
+        }
+        // Rebuild a padded sidecar once so later packets only append hex.
+        let Some(side) = read_sidecar(path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rbw sidecar could not be read",
+            ));
+        };
+        if side.generation != generation || side.kind != kind || side.bpc != bpc {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.write_all(header.as_bytes())?;
+            let len_offset = header.len() as u64;
+            file.write_all(b"00000000000000000000")?;
+            file.write_all(body_prefix.as_bytes())?;
+            let crc_offset = file.stream_position()?;
+            return Ok(Self {
+                file: file.try_clone()?,
+                path: path.to_path_buf(),
+                java: false,
+                crc_bytes: 0,
+                partial_on_disk: false,
+                len_offset,
+                crc_offset,
+            });
+        }
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(header.as_bytes())?;
+        let len_offset = header.len() as u64;
+        file.write_all(format!("{:020}", side.len).as_bytes())?;
+        file.write_all(format!("\npool={}\ncrcs=", side.block_pool_id).as_bytes())?;
+        let crc_offset = file.stream_position()?;
+        file.write_all(hex_encode(&side.crcs).as_bytes())?;
+        file.write_all(b"\n")?;
+        Ok(Self {
+            file: file.try_clone()?,
+            path: path.to_path_buf(),
+            java: false,
+            crc_bytes: side.crcs.len(),
+            partial_on_disk: false,
+            len_offset,
+            crc_offset,
+        })
+    }
+
+    /// Replace the checksum trailer with `sums` truncated to `len`.
+    pub fn rewrite_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
+        self.crc_bytes = 0;
+        self.partial_on_disk = false;
+        if self.java {
+            self.file.set_len(META_HEADER_LEN as u64)?;
+            self.file.seek(SeekFrom::Start(META_HEADER_LEN as u64))?;
+        } else {
+            self.write_native_len(len)?;
+            let end = self.file.seek(SeekFrom::End(0))?;
+            // Drop the previous hex trailer and the trailing newline.
+            self.file.set_len(self.crc_offset)?;
+            self.file.seek(SeekFrom::Start(self.crc_offset))?;
+            let _ = end;
+        }
+        let crcs = sums.snapshot();
+        if self.java {
+            self.file.write_all(&crcs)?;
+        } else {
+            self.write_native_len(len)?;
+            self.file.seek(SeekFrom::Start(self.crc_offset))?;
+            self.file.write_all(hex_encode(&crcs).as_bytes())?;
+            self.file.write_all(b"\n")?;
+        }
+        self.crc_bytes = crcs.len();
+        self.partial_on_disk = sums.partial_checksum().is_some();
+        Ok(())
+    }
+
+    /// Append checksums for bytes written since the previous packet.
+    pub fn append_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
+        let completed = sums.completed();
+        let partial = sums.partial_checksum();
+        let stable = if self.partial_on_disk {
+            self.crc_bytes.saturating_sub(4)
+        } else {
+            self.crc_bytes
+        };
+        if stable > completed.len() {
+            return self.rewrite_checksums(sums, len);
+        }
+        let mut chunk = Vec::with_capacity(completed.len().saturating_sub(stable) + 4);
+        chunk.extend_from_slice(&completed[stable..]);
+        if let Some(partial) = partial {
+            chunk.extend_from_slice(&partial);
+        }
+        if self.java {
+            let offset = META_HEADER_LEN as u64 + stable as u64;
+            self.file.seek(SeekFrom::Start(offset))?;
+            if !chunk.is_empty() {
+                self.file.write_all(&chunk)?;
+            }
+            let new_len =
+                META_HEADER_LEN as u64 + completed.len() as u64 + u64::from(partial.is_some()) * 4;
+            self.file.set_len(new_len)?;
+        } else {
+            self.write_native_len(len)?;
+            let hex_at = self.crc_offset + (stable as u64).saturating_mul(2);
+            self.file.seek(SeekFrom::Start(hex_at))?;
+            if !chunk.is_empty() {
+                self.file.write_all(hex_encode(&chunk).as_bytes())?;
+            }
+            self.file.write_all(b"\n")?;
+            let hex_len = (completed.len() + usize::from(partial.is_some()) * 4) * 2;
+            let end = self.crc_offset + hex_len as u64 + 1;
+            self.file.set_len(end)?;
+        }
+        self.crc_bytes = completed.len() + usize::from(partial.is_some()) * 4;
+        self.partial_on_disk = partial.is_some();
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.file.sync_data()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_native_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.len_offset))?;
+        self.file.write_all(format!("{len:020}").as_bytes())
+    }
+}
+
 pub fn read_sidecar(path: &Path) -> Option<Sidecar> {
     if path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
         return read_meta_sidecar(path);
@@ -977,6 +1256,11 @@ pub fn open_write_nofollow(path: &Path, create: bool, truncate: bool) -> io::Res
         flags |= OFlags::TRUNC;
     }
     open_nofollow(path, flags, create)
+}
+
+/// Open an existing replica file for read-write without truncating it.
+pub fn open_rw_nofollow(path: &Path) -> io::Result<File> {
+    open_nofollow(path, OFlags::RDWR, false)
 }
 
 fn open_nofollow(path: &Path, flags: OFlags, create: bool) -> io::Result<File> {
@@ -1342,11 +1626,12 @@ fn import_java_visible(root: &Path, pool: &str, pair: &NativePair) -> bool {
     if ensure_real_directory(dir).is_err() {
         return false;
     }
-    if !same_or_link(&pair.data, &blk) {
+    if !same_or_link(&pair.data, &blk) && !java_copy_matches(&pair.data, &blk, &side) {
         return false;
     }
     if is_regular(&meta) {
-        return true;
+        return java_layout::verify_block(&blk, &meta).is_ok()
+            || java_layout::verify_block(&pair.data, &meta).is_ok();
     }
     if fs::symlink_metadata(&meta).is_ok() {
         return false;
@@ -1393,7 +1678,9 @@ fn java_replica_visible(root: &Path, block: &ReportedBlock) -> bool {
     dirs.iter().any(|dir| {
         let linked = dir.join(&name);
         let meta = dir.join(&meta_name);
-        same_inode(&numeric, &linked) && is_regular(&meta)
+        is_regular(&linked)
+            && is_regular(&meta)
+            && (same_inode(&numeric, &linked) || regular_len(&linked) == regular_len(&numeric))
     })
 }
 
@@ -1418,6 +1705,23 @@ fn same_or_link(source: &Path, dest: &Path) -> bool {
         return source_meta.ino() == dest_meta.ino();
     }
     fs::hard_link(source, dest).is_ok()
+}
+
+/// A `blk_` file that is not the native inode is still readable when its
+/// bytes and length match the native replica. Adoption used to fail forever
+/// in that case and leave the replica hidden after restart.
+fn java_copy_matches(source: &Path, dest: &Path, side: &Sidecar) -> bool {
+    if !is_regular(dest) {
+        return false;
+    }
+    let Some(dest_len) = regular_len(dest) else {
+        return false;
+    };
+    if dest_len != side.len {
+        return false;
+    }
+    matching_prefix(dest, side, side.len) == Some(side.len)
+        && matching_prefix(source, side, side.len) == Some(side.len)
 }
 
 fn ensure_java_volume(root: &Path, pool: &str, adoption: &NativeAdoption) -> bool {

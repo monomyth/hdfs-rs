@@ -232,6 +232,42 @@ impl JavaVolume {
         self.lock().pending_generation.insert(block_id, generation);
     }
 
+    /// Index an RBW replica this process created. Startup-adopted files stay
+    /// protected; a block this process is writing is visible to `locate`.
+    pub fn note_rbw(
+        &self,
+        block_id: u64,
+        generation: u64,
+        length: u64,
+        pool: &str,
+        data: PathBuf,
+        meta: PathBuf,
+    ) {
+        let pool = self
+            .pool_for(block_id)
+            .map(|found| found.block_pool_id)
+            .unwrap_or_else(|_| pool.to_string());
+        let replica = StoredReplica {
+            block_id,
+            generation,
+            length,
+            state: ReplicaState::Rbw,
+            block_pool_id: pool,
+            data,
+            meta,
+        };
+        let mut inner = self.lock();
+        if let Some(slot) = inner
+            .replicas
+            .iter_mut()
+            .find(|existing| existing.block_id == block_id && existing.state == ReplicaState::Rbw)
+        {
+            *slot = replica;
+        } else {
+            inner.replicas.push(replica);
+        }
+    }
+
     /// Point an in-memory RBW replica at the meta file just written.
     pub fn retarget_rbw(&self, block_id: u64, meta: PathBuf, generation: u64, length: u64) {
         let mut inner = self.lock();
