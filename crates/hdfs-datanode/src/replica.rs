@@ -879,6 +879,12 @@ pub struct RbwMeta {
     partial_on_disk: bool,
     len_offset: u64,
     crc_offset: u64,
+    /// Native `.chk` checksums stay in memory until [`Self::flush`].
+    pending_len: u64,
+    pending_crcs: Vec<u8>,
+    pending_partial: bool,
+    dirty: bool,
+    hex_buf: Vec<u8>,
 }
 
 impl RbwMeta {
@@ -963,6 +969,11 @@ impl RbwMeta {
             partial_on_disk: false,
             len_offset: 0,
             crc_offset: META_HEADER_LEN as u64,
+            pending_len: 0,
+            pending_crcs: Vec::new(),
+            pending_partial: false,
+            dirty: false,
+            hex_buf: Vec::new(),
         })
     }
 
@@ -996,6 +1007,11 @@ impl RbwMeta {
                 partial_on_disk: false,
                 len_offset,
                 crc_offset,
+                pending_len: 0,
+                pending_crcs: Vec::new(),
+                pending_partial: false,
+                dirty: false,
+                hex_buf: Vec::new(),
             });
         }
         // Rebuild a padded sidecar once so later packets only append hex.
@@ -1021,6 +1037,11 @@ impl RbwMeta {
                 partial_on_disk: false,
                 len_offset,
                 crc_offset,
+                pending_len: 0,
+                pending_crcs: Vec::new(),
+                pending_partial: false,
+                dirty: false,
+                hex_buf: Vec::new(),
             });
         }
         file.set_len(0)?;
@@ -1040,6 +1061,11 @@ impl RbwMeta {
             partial_on_disk: false,
             len_offset,
             crc_offset,
+            pending_len: side.len,
+            pending_crcs: side.crcs,
+            pending_partial: false,
+            dirty: false,
+            hex_buf: Vec::new(),
         })
     }
 
@@ -1047,6 +1073,7 @@ impl RbwMeta {
     pub fn rewrite_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
         self.crc_bytes = 0;
         self.partial_on_disk = false;
+        self.dirty = false;
         if self.java {
             self.file.set_len(META_HEADER_LEN as u64)?;
             self.file.seek(SeekFrom::Start(META_HEADER_LEN as u64))?;
@@ -1069,20 +1096,111 @@ impl RbwMeta {
         }
         self.crc_bytes = crcs.len();
         self.partial_on_disk = sums.partial_checksum().is_some();
+        self.pending_len = len;
+        self.pending_crcs = crcs;
+        self.pending_partial = self.partial_on_disk;
         Ok(())
     }
 
-    /// Append checksums for bytes written since the previous packet.
+    /// Stage checksums for bytes written since the previous packet.
+    ///
+    /// Native `.chk` updates stay in memory until [`Self::flush`]. Java `.meta`
+    /// files still write through, matching the previous layout, because those
+    /// checksums are raw bytes rather than a rewritten hex trailer.
     pub fn append_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
+        if self.java {
+            return self.write_checksums(sums, len);
+        }
+        self.pending_len = len;
+        self.pending_crcs = sums.snapshot();
+        self.pending_partial = sums.partial_checksum().is_some();
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Write staged native checksums. Call before acknowledging `hflush`,
+    /// `hsync`, or the last packet.
+    pub fn flush(&mut self) -> io::Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        let sums_len = self.pending_len;
+        let crcs = std::mem::take(&mut self.pending_crcs);
+        let partial = self.pending_partial;
+        let result = self.write_staged_native(sums_len, &crcs, partial);
+        self.pending_crcs = crcs;
+        result?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.flush()?;
+        self.file.sync_data()
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_native_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.len_offset))?;
+        self.file.write_all(format!("{len:020}").as_bytes())
+    }
+
+    fn write_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
         let completed = sums.completed();
         let partial = sums.partial_checksum();
+        let snapshot = sums.snapshot();
+        self.write_staged(len, completed, partial, &snapshot)
+    }
+
+    fn write_staged_native(&mut self, len: u64, crcs: &[u8], partial: bool) -> io::Result<()> {
+        let completed_len = if partial {
+            crcs.len().saturating_sub(4)
+        } else {
+            crcs.len()
+        };
+        let completed = &crcs[..completed_len.min(crcs.len())];
+        let partial_bytes = if partial {
+            crcs.get(completed_len..)
+                .and_then(|tail| (tail.len() == 4).then_some([tail[0], tail[1], tail[2], tail[3]]))
+        } else {
+            None
+        };
+        self.write_staged(len, completed, partial_bytes, crcs)
+    }
+
+    fn write_staged(
+        &mut self,
+        len: u64,
+        completed: &[u8],
+        partial: Option<[u8; 4]>,
+        snapshot: &[u8],
+    ) -> io::Result<()> {
         let stable = if self.partial_on_disk {
             self.crc_bytes.saturating_sub(4)
         } else {
             self.crc_bytes
         };
         if stable > completed.len() {
-            return self.rewrite_checksums(sums, len);
+            self.crc_bytes = 0;
+            self.partial_on_disk = false;
+            if self.java {
+                self.file.set_len(META_HEADER_LEN as u64)?;
+                self.file.seek(SeekFrom::Start(META_HEADER_LEN as u64))?;
+                self.file.write_all(snapshot)?;
+            } else {
+                self.write_native_len(len)?;
+                self.file.set_len(self.crc_offset)?;
+                self.file.seek(SeekFrom::Start(self.crc_offset))?;
+                self.encode_hex(snapshot);
+                self.file.write_all(&self.hex_buf)?;
+                self.file.write_all(b"\n")?;
+            }
+            self.crc_bytes = snapshot.len();
+            self.partial_on_disk = partial.is_some();
+            return Ok(());
         }
         let mut chunk = Vec::with_capacity(completed.len().saturating_sub(stable) + 4);
         chunk.extend_from_slice(&completed[stable..]);
@@ -1097,35 +1215,45 @@ impl RbwMeta {
             }
             let new_len =
                 META_HEADER_LEN as u64 + completed.len() as u64 + u64::from(partial.is_some()) * 4;
-            self.file.set_len(new_len)?;
+            let current = self.file.metadata()?.len();
+            if new_len < current {
+                self.file.set_len(new_len)?;
+            }
         } else {
             self.write_native_len(len)?;
             let hex_at = self.crc_offset + (stable as u64).saturating_mul(2);
             self.file.seek(SeekFrom::Start(hex_at))?;
             if !chunk.is_empty() {
-                self.file.write_all(hex_encode(&chunk).as_bytes())?;
+                self.encode_hex(&chunk);
+                self.file.write_all(&self.hex_buf)?;
             }
             self.file.write_all(b"\n")?;
             let hex_len = (completed.len() + usize::from(partial.is_some()) * 4) * 2;
             let end = self.crc_offset + hex_len as u64 + 1;
-            self.file.set_len(end)?;
+            let current = self.file.seek(SeekFrom::End(0))?;
+            if end < current {
+                self.file.set_len(end)?;
+            }
         }
         self.crc_bytes = completed.len() + usize::from(partial.is_some()) * 4;
         self.partial_on_disk = partial.is_some();
         Ok(())
     }
 
-    pub fn sync(&mut self) -> io::Result<()> {
-        self.file.sync_data()
+    fn encode_hex(&mut self, bytes: &[u8]) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        self.hex_buf.clear();
+        self.hex_buf.reserve(bytes.len().saturating_mul(2));
+        for byte in bytes {
+            self.hex_buf.push(HEX[(byte >> 4) as usize]);
+            self.hex_buf.push(HEX[(byte & 0xf) as usize]);
+        }
     }
+}
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn write_native_len(&mut self, len: u64) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.len_offset))?;
-        self.file.write_all(format!("{len:020}").as_bytes())
+impl Drop for RbwMeta {
+    fn drop(&mut self) {
+        let _ = self.flush();
     }
 }
 
@@ -2011,6 +2139,15 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 fn load_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
+    load_native_sidecar(root, block_id).map(|(replica, _)| replica)
+}
+
+/// Same lookup as [`locate_native`], and the sidecar decoded for that replica.
+pub fn locate_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
+    load_native_sidecar(root, block_id)
+}
+
+fn load_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
     finish_split_finalize(root, block_id);
     let mut found = Vec::new();
     consider_pair(
@@ -2043,7 +2180,7 @@ fn load_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
             &mut found,
         );
     }
-    found.into_iter().max_by_key(|replica| {
+    found.into_iter().max_by_key(|(replica, _)| {
         (
             replica.generation,
             replica.length,
@@ -2058,7 +2195,7 @@ fn consider_pair(
     data: &Path,
     meta: &Path,
     state: ReplicaState,
-    found: &mut Vec<StoredReplica>,
+    found: &mut Vec<(StoredReplica, Sidecar)>,
 ) {
     if !is_regular(data) || !is_regular(meta) {
         return;
@@ -2083,15 +2220,18 @@ fn consider_pair(
             return;
         }
     }
-    found.push(StoredReplica {
-        block_id,
-        generation: side.generation,
-        length: verified,
-        state,
-        block_pool_id: side.block_pool_id,
-        data: data.to_path_buf(),
-        meta: meta.to_path_buf(),
-    });
+    found.push((
+        StoredReplica {
+            block_id,
+            generation: side.generation,
+            length: verified,
+            state,
+            block_pool_id: side.block_pool_id.clone(),
+            data: data.to_path_buf(),
+            meta: meta.to_path_buf(),
+        },
+        side,
+    ));
 }
 
 fn read_prefix(path: &Path, len: u64) -> Option<Vec<u8>> {
@@ -2156,11 +2296,19 @@ fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 /// `rbw/<id>.chk`. That checksum is moved only when it fully matches the
 /// data and is newer than the checksum it would replace.
 fn finish_split_finalize(root: &Path, block_id: u64) {
+    let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
+    // The common finalized replica has no `rbw/<id>.chk`. Skip the rest of
+    // the split-finalize stats when that file is absent.
+    if !is_regular(&rbw_meta) {
+        return;
+    }
+    let rbw_data = root.join("rbw").join(block_id.to_string());
+    if is_regular(&rbw_data) {
+        return;
+    }
     let data = root.join("blocks").join(block_id.to_string());
     let final_meta = root.join("blocks").join(format!("{block_id}.chk"));
-    let rbw_data = root.join("rbw").join(block_id.to_string());
-    let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
-    if !is_regular(&data) || is_regular(&rbw_data) || !is_regular(&rbw_meta) {
+    if !is_regular(&data) {
         return;
     }
     let Some(side) = read_sidecar(&rbw_meta) else {
@@ -2275,8 +2423,11 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::thread;
 
-    use super::{write_sidecar, ReplicaSet, Sidecar};
-    use crate::checksum::{checksum_bytes, ChecksumKind};
+    use super::{
+        locate_native_sidecar, read_sidecar, write_sidecar, RbwMeta, RbwMetaOpen, ReplicaSet,
+        Sidecar,
+    };
+    use crate::checksum::{checksum_bytes, ChecksumKind, ChunkChecksum};
     use crate::data_xceiver::remote_matches_reader;
     use crate::data_xceiver::{client_write_block, handle_connection, TransferNode};
     use crate::java_layout::ReplicaState;
@@ -3505,5 +3656,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn native_checksums_stay_buffered_until_flush() {
+        let dir = scratch("chk-buffer");
+        let path = dir.join("rbw").join("9.chk");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        let first = vec![1u8; 512];
+        sums.push(&first);
+        let mut meta = RbwMeta::open(RbwMetaOpen {
+            path: &path,
+            generation: 7,
+            kind: ChecksumKind::Crc32c,
+            bpc: 512,
+            pool: "BP",
+            existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
+            len: 0,
+            create: true,
+        })
+        .unwrap();
+        meta.append_checksums(&sums, 512).unwrap();
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            before.contains("len=00000000000000000000"),
+            "buffered sidecar wrote the length before flush: {before}"
+        );
+        assert!(
+            !before.contains(&super::hex_encode(&sums.snapshot())),
+            "buffered sidecar wrote checksums before flush: {before}"
+        );
+        meta.flush().unwrap();
+        let after = read_sidecar(&path).unwrap();
+        assert_eq!(after.len, 512);
+        assert_eq!(after.crcs, sums.snapshot());
+        let second = vec![2u8; 100];
+        sums.push(&second);
+        meta.append_checksums(&sums, 612).unwrap();
+        meta.flush().unwrap();
+        let grown = read_sidecar(&path).unwrap();
+        assert_eq!(grown.len, 612);
+        assert_eq!(grown.crcs, sums.snapshot());
+        meta.sync().unwrap();
+        drop(meta);
+        let restarted = read_sidecar(&path).unwrap();
+        assert_eq!(restarted.crcs, sums.snapshot());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_split_finalize_is_skipped_when_no_rbw_checksum_exists() {
+        let dir = scratch("no-rbw-chk");
+        write_native(&dir, "blocks", 4, 11, b"final-bytes", "BP-native");
+        let started = start_datanode(&dir);
+        let located = started.storage().locate(4).unwrap();
+        assert_eq!(located.generation, 11);
+        assert_eq!(located.length, b"final-bytes".len() as u64);
+        let pair = locate_native_sidecar(&dir, 4).unwrap();
+        assert_eq!(
+            pair.1.crcs,
+            checksum_bytes(ChecksumKind::Crc32c, 512, b"final-bytes")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
