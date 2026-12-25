@@ -14,9 +14,10 @@ use hdfs_proto::vendor::hadoop::hdfs::datanode::{
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
     hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, BlockProto,
-    CompleteRequestProto, CompleteResponseProto, CreateRequestProto, CreateResponseProto,
-    DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, ExtendedBlockProto, FsPermissionProto,
-    FsServerDefaultsProto, GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
+    ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto, CreateRequestProto,
+    CreateResponseProto, DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto,
+    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
+    GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
     GetFileInfoResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
     HdfsFileStatusProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
@@ -75,17 +76,18 @@ pub fn dispatch(
     match method {
         "getServerDefaults" => {
             let _ = GetServerDefaultsRequestProto::decode(body);
+            let defaults = process.configured_defaults();
             let mut out = Vec::new();
             GetServerDefaultsResponseProto {
                 server_defaults: FsServerDefaultsProto {
-                    block_size: 134_217_728,
-                    bytes_per_checksum: 512,
+                    block_size: defaults.block_size,
+                    bytes_per_checksum: defaults.bytes_per_checksum,
                     write_packet_size: 64 * 1024,
-                    replication: 1,
+                    replication: defaults.replication,
                     file_buffer_size: 4096,
                     encrypt_data_transfer: Some(false),
                     trash_interval: Some(0),
-                    checksum_type: None,
+                    checksum_type: Some(checksum_type_proto(&defaults.checksum_type)),
                     key_provider_uri: None,
                     policy_id: Some(0),
                     snapshot_trash_root_enabled: Some(false),
@@ -116,7 +118,7 @@ pub fn dispatch(
                             .iter()
                             .map(|uuid| datanode(uuid, process.node(uuid)))
                             .collect(),
-                        corrupt: false,
+                        corrupt: process.block_corrupt(block.id),
                         block_token: empty_token(),
                         is_cached: Vec::new(),
                         storage_types: storage_types(holders.len()),
@@ -766,13 +768,21 @@ fn located_block(
             .iter()
             .map(|uuid| datanode(uuid, process.node(uuid)))
             .collect(),
-        corrupt: false,
+        corrupt: process.block_corrupt(block.id),
         block_token: empty_token(),
         is_cached: Vec::new(),
         storage_types: storage_types(holders.len()),
         storage_i_ds: storage_ids(process, holders),
         block_indices: None,
         block_tokens: Vec::new(),
+    }
+}
+
+fn checksum_type_proto(name: &str) -> i32 {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "CRC32" => ChecksumTypeProto::ChecksumCrc32 as i32,
+        "NULL" => ChecksumTypeProto::ChecksumNull as i32,
+        _ => ChecksumTypeProto::ChecksumCrc32c as i32,
     }
 }
 
@@ -802,7 +812,7 @@ fn status(info: &crate::client::FileInfo) -> HdfsFileStatusProto {
         access_time: 0,
         symlink: None,
         block_replication: Some(info.replication),
-        blocksize: Some(134_217_728),
+        blocksize: Some(info.block_size),
         locations: None,
         file_id: Some(0),
         children_num: Some(-1),
@@ -966,4 +976,110 @@ fn read_varint(data: &[u8], at: &mut usize) -> Result<u64, HdfsError> {
     Err(HdfsError::Protocol(
         "block report varint is too long".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::process::NameNodeProcess;
+    use hdfs_config::HdfsSettings;
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        ChecksumTypeProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+        GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+    };
+
+    fn defaults_of(nn: &mut NameNodeProcess) -> FsServerDefaultsProto {
+        let (bytes, edits) = dispatch(
+            "getServerDefaults",
+            &GetServerDefaultsRequestProto {}.encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        assert!(edits.is_empty());
+        GetServerDefaultsResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .server_defaults
+    }
+
+    #[test]
+    fn get_server_defaults_returns_hadoop_defaults() {
+        let mut nn = NameNodeProcess::new();
+        nn.apply_settings(&HdfsSettings::default());
+        let defaults = defaults_of(&mut nn);
+        assert_eq!(defaults.replication, 3);
+        assert_eq!(defaults.block_size, 134_217_728);
+        assert_eq!(defaults.bytes_per_checksum, 512);
+        assert_eq!(
+            defaults.checksum_type,
+            Some(ChecksumTypeProto::ChecksumCrc32c as i32)
+        );
+    }
+
+    #[test]
+    fn get_server_defaults_returns_overridden_config() {
+        let mut nn = NameNodeProcess::new();
+        let settings = HdfsSettings {
+            dfs_replication: 2,
+            dfs_blocksize: 64 * 1024 * 1024,
+            dfs_bytes_per_checksum: 1024,
+            dfs_checksum_type: "CRC32".into(),
+            ..HdfsSettings::default()
+        };
+        nn.apply_settings(&settings);
+        let defaults = defaults_of(&mut nn);
+        assert_eq!(defaults.replication, 2);
+        assert_eq!(defaults.block_size, 64 * 1024 * 1024);
+        assert_eq!(defaults.bytes_per_checksum, 1024);
+        assert_eq!(
+            defaults.checksum_type,
+            Some(ChecksumTypeProto::ChecksumCrc32 as i32)
+        );
+
+        let settings = HdfsSettings {
+            dfs_checksum_type: "NULL".into(),
+            ..HdfsSettings::default()
+        };
+        nn.apply_settings(&settings);
+        let defaults = defaults_of(&mut nn);
+        assert_eq!(
+            defaults.checksum_type,
+            Some(ChecksumTypeProto::ChecksumNull as i32)
+        );
+    }
+
+    #[test]
+    fn located_block_corrupt_follows_replica_state() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register("dn-a");
+        nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+        nn.mkdirs("/data", 0o755).unwrap();
+        nn.create("/data/f", "client", 1, 0o644, true, 134_217_728)
+            .unwrap();
+        let (block, _, _) = nn.add_block("/data/f", "client").unwrap();
+        nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
+            .unwrap();
+        nn.complete("/data/f", "client", 10).unwrap();
+
+        let request = GetBlockLocationsRequestProto {
+            src: "/data/f".into(),
+            offset: 0,
+            length: 10,
+        };
+        let (bytes, _) = dispatch("getBlockLocations", &request.encode_to_vec(), &mut nn).unwrap();
+        let located = GetBlockLocationsResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .locations
+            .unwrap();
+        assert!(!located.blocks[0].corrupt);
+
+        nn.received("dn-a", "s1", block.id, 9, block.gen_stamp)
+            .unwrap();
+        let (bytes, _) = dispatch("getBlockLocations", &request.encode_to_vec(), &mut nn).unwrap();
+        let located = GetBlockLocationsResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .locations
+            .unwrap();
+        assert!(located.blocks[0].corrupt);
+    }
 }

@@ -138,6 +138,17 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
     Ok(())
 }
 
+/// Install loaded configuration on the served process.
+pub fn set_served_settings(settings: &hdfs_config::HdfsSettings) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .apply_settings(settings);
+}
+
 /// `dfs.namenode.lease-hard-limit-sec`, in milliseconds, on the served process.
 /// `dfs.hosts.exclude` path. `refreshNodes` re-reads this file.
 pub fn set_served_exclude_file(path: PathBuf) {
@@ -188,7 +199,7 @@ impl NameNodeProcess {
             role: ProcessRole::Standby,
             // Threshold 0 matches the Java walk: the NameNode is not in
             // safe mode once the standby has resources.
-            ns: ClientNamesystem::new(1),
+            ns: ClientNamesystem::new(crate::client::ServerDefaults::default().replication),
             pending: Vec::new(),
             next_txid: 1,
             segment_open: false,
@@ -897,6 +908,32 @@ impl NameNodeProcess {
         self.ns.block_locations(path)
     }
 
+    #[must_use]
+    pub fn block_corrupt(&self, block: u64) -> bool {
+        self.ns.block_corrupt(block)
+    }
+
+    #[must_use]
+    pub fn replica_census(&self, block: u64) -> crate::blockmap::ReplicaCensus {
+        self.ns.replica_census(block)
+    }
+
+    #[must_use]
+    pub fn configured_defaults(&self) -> crate::client::ServerDefaults {
+        self.ns.configured_defaults()
+    }
+
+    /// Install loaded `HdfsSettings` so `getServerDefaults`, `create`, and
+    /// `/fsck` use `dfs.replication`, `dfs.blocksize`, and checksum settings.
+    pub fn apply_settings(&mut self, settings: &hdfs_config::HdfsSettings) {
+        self.ns.set_server_defaults(crate::client::ServerDefaults {
+            replication: settings.dfs_replication,
+            block_size: settings.dfs_blocksize,
+            bytes_per_checksum: settings.dfs_bytes_per_checksum,
+            checksum_type: settings.dfs_checksum_type.clone(),
+        });
+    }
+
     pub fn block_meta(&self, block: u64) -> (u64, u64) {
         self.ns.block_meta(block)
     }
@@ -1122,6 +1159,20 @@ impl NameNodeProcess {
         self.ns.file_block_size(path)
     }
 
+    pub(crate) fn file_blocks(&self, path: &str) -> Result<Vec<BlockMeta>, HdfsError> {
+        self.ns.file_blocks(path)
+    }
+
+    #[must_use]
+    pub fn block_complete_flag(&self, block: u64) -> bool {
+        self.ns.block_complete_flag(block)
+    }
+
+    /// Hadoop 3.5.0 `NamenodeFsck` text for `path`.
+    pub fn fsck_report(&mut self, path: &str) -> String {
+        crate::fsck::report(self, path)
+    }
+
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("mkdirs")?;
         let mut edits = Vec::new();
@@ -1165,14 +1216,34 @@ impl NameNodeProcess {
                 edits.extend(self.mkdirs(parent, 0o755)?);
             }
         }
+        let replication = if replication == 0 {
+            self.ns.default_replication()
+        } else {
+            replication
+        };
+        let block_size = if block_size == 0 {
+            self.ns.default_block_size()
+        } else {
+            block_size
+        };
         self.ns
             .open_file(path, client, "127.0.0.1", replication, mode, false)?;
         self.ns.set_block_size(path, block_size)?;
         let id = self.ns.inode_id(path)?;
-        let block_size = self.ns.file_block_size(path)?;
+        let stored = self
+            .ns
+            .get_file_info(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
         edits.push(PendingEdit {
             code: OP_ADD,
-            body: add_body(id, path, replication, mode, client, block_size),
+            body: add_body(
+                id,
+                path,
+                stored.replication,
+                mode,
+                client,
+                stored.block_size,
+            ),
         });
         Ok(edits)
     }
@@ -2194,6 +2265,51 @@ mod tests {
         assert!(err.to_string().contains("not one past"), "{err}");
         assert_eq!(nn.txid(), 1);
         assert_eq!(nn.role(), ProcessRole::Standby);
+    }
+
+    #[test]
+    fn create_honors_configured_defaults_and_client_overrides_across_restart() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-create-defaults-{}-{}",
+            std::process::id(),
+            wall_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        crate::standby::write_fresh_name_dir(&scratch).unwrap();
+        let settings = hdfs_config::HdfsSettings {
+            dfs_replication: 2,
+            dfs_blocksize: 64 * 1024 * 1024,
+            ..hdfs_config::HdfsSettings::default()
+        };
+
+        let mut nn = NameNodeProcess::load(&scratch, &[]).unwrap();
+        nn.apply_settings(&settings);
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/data", 0o755).unwrap();
+        nn.create("/data/defaults", "client", 0, 0o644, true, 0)
+            .unwrap();
+        nn.complete("/data/defaults", "client", 0).unwrap();
+        nn.create("/data/explicit", "client", 1, 0o644, true, 32 * 1024 * 1024)
+            .unwrap();
+        nn.complete("/data/explicit", "client", 0).unwrap();
+
+        let defaults = nn.get_file_info("/data/defaults").unwrap().unwrap();
+        assert_eq!(defaults.replication, 2);
+        assert_eq!(defaults.block_size, 64 * 1024 * 1024);
+        let explicit = nn.get_file_info("/data/explicit").unwrap().unwrap();
+        assert_eq!(explicit.replication, 1);
+        assert_eq!(explicit.block_size, 32 * 1024 * 1024);
+
+        nn.save_namespace().unwrap();
+        let mut loaded = NameNodeProcess::load(&scratch, &[]).unwrap();
+        loaded.apply_settings(&settings);
+        let defaults = loaded.get_file_info("/data/defaults").unwrap().unwrap();
+        assert_eq!(defaults.replication, 2);
+        assert_eq!(defaults.block_size, 64 * 1024 * 1024);
+        let explicit = loaded.get_file_info("/data/explicit").unwrap().unwrap();
+        assert_eq!(explicit.replication, 1);
+        assert_eq!(explicit.block_size, 32 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]

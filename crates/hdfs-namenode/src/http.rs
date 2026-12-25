@@ -790,10 +790,7 @@ fn topology<C: FailoverController>(service: &Mutex<Service<C>>) -> String {
 fn fsck<C: FailoverController>(service: &Mutex<Service<C>>, path: &str) -> String {
     let guard = service.lock().unwrap_or_else(|err| err.into_inner());
     let mut nn = guard.namesystem();
-    let (files, blocks, _, _, _, live) = nn.stats();
-    format!(
-        "FSCK started for path {path}\n\nStatus: HEALTHY\n Number of data-nodes:\t{live}\n Number of racks:\t\t1\n Total dirs:\t\t\t{files}\n Total symlinks:\t\t0\n\nReplicated Blocks:\n Total size:\t0 B\n Total files:\t{files}\n Total blocks (validated):\t{blocks}\n Minimally replicated blocks:\t{blocks}\n Over-replicated blocks:\t0\n Under-replicated blocks:\t0\n Mis-replicated blocks:\t\t0\n Default replication factor:\t1\n Average block replication:\t1.0\n Missing blocks:\t\t0\n Corrupt blocks:\t\t0\n Missing replicas:\t\t0\n\nThe filesystem under path '{path}' is HEALTHY\n"
-    )
+    nn.fsck_report(path)
 }
 
 fn thread_dump() -> String {

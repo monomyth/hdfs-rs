@@ -65,8 +65,31 @@ struct LeaseRelease {
 
 const DEFAULT_BLOCK: u64 = 134_217_728;
 const DEFAULT_CHECKSUM: u32 = 512;
+const DEFAULT_REPLICATION: u32 = 3;
+const DEFAULT_CHECKSUM_TYPE: &str = "CRC32C";
 const OWNER: &str = "hdfs";
 const GROUP: &str = "supergroup";
+
+/// Values `getServerDefaults` returns and `create` uses when the client
+/// passes 0 for replication or block size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerDefaults {
+    pub replication: u32,
+    pub block_size: u64,
+    pub bytes_per_checksum: u32,
+    pub checksum_type: String,
+}
+
+impl Default for ServerDefaults {
+    fn default() -> Self {
+        Self {
+            replication: DEFAULT_REPLICATION,
+            block_size: DEFAULT_BLOCK,
+            bytes_per_checksum: DEFAULT_CHECKSUM,
+            checksum_type: DEFAULT_CHECKSUM_TYPE.to_string(),
+        }
+    }
+}
 
 /// One WebHDFS `FileStatus` for the read-only browser.
 #[derive(Clone, Debug)]
@@ -99,6 +122,7 @@ pub struct FileInfo {
     pub kind: &'static str,
     pub len: u64,
     pub replication: u32,
+    pub block_size: u64,
     pub mode: u16,
     pub owner: String,
     pub group: String,
@@ -122,6 +146,9 @@ pub struct ClientNamesystem {
     blocks: BlockManager,
     now: u64,
     default_replication: u32,
+    default_block_size: u64,
+    bytes_per_checksum: u32,
+    checksum_type: String,
     manual_safe: bool,
     pipeline: BTreeMap<u64, Vec<String>>,
     capacity: u64,
@@ -155,6 +182,9 @@ impl ClientNamesystem {
             blocks: BlockManager::new(default_replication).with_safemode(0.0, 1),
             now: 0,
             default_replication,
+            default_block_size: DEFAULT_BLOCK,
+            bytes_per_checksum: DEFAULT_CHECKSUM,
+            checksum_type: DEFAULT_CHECKSUM_TYPE.to_string(),
             manual_safe: false,
             pipeline: BTreeMap::new(),
             capacity: 0,
@@ -330,7 +360,41 @@ impl ClientNamesystem {
 
     #[must_use]
     pub fn server_defaults(&self) -> (u32, u64, u32) {
-        (self.default_replication, DEFAULT_BLOCK, DEFAULT_CHECKSUM)
+        (
+            self.default_replication,
+            self.default_block_size,
+            self.bytes_per_checksum,
+        )
+    }
+
+    #[must_use]
+    pub fn configured_defaults(&self) -> ServerDefaults {
+        ServerDefaults {
+            replication: self.default_replication,
+            block_size: self.default_block_size,
+            bytes_per_checksum: self.bytes_per_checksum,
+            checksum_type: self.checksum_type.clone(),
+        }
+    }
+
+    /// Install `dfs.replication`, `dfs.blocksize`, `dfs.bytes-per-checksum`,
+    /// and `dfs.checksum.type` from the loaded configuration.
+    pub fn set_server_defaults(&mut self, defaults: ServerDefaults) {
+        self.default_replication = defaults.replication;
+        self.default_block_size = defaults.block_size;
+        self.bytes_per_checksum = defaults.bytes_per_checksum;
+        self.checksum_type = defaults.checksum_type;
+        self.blocks.set_default_replication(defaults.replication);
+    }
+
+    #[must_use]
+    pub fn default_replication(&self) -> u32 {
+        self.default_replication
+    }
+
+    #[must_use]
+    pub fn default_block_size(&self) -> u64 {
+        self.default_block_size
     }
 
     #[must_use]
@@ -510,7 +574,7 @@ impl ClientNamesystem {
             replication,
             mtime: self.now,
             atime: self.now,
-            block_size: DEFAULT_BLOCK,
+            block_size: self.default_block_size,
             blocks: Vec::new(),
             user: OWNER.to_string(),
             group: GROUP.to_string(),
@@ -831,7 +895,7 @@ impl ClientNamesystem {
 
     pub fn set_block_size(&mut self, path: &str, block_size: u64) -> Result<(), HdfsError> {
         let size = if block_size == 0 {
-            DEFAULT_BLOCK
+            self.default_block_size
         } else {
             block_size
         };
@@ -869,7 +933,7 @@ impl ClientNamesystem {
         let mut offset = 0u64;
         let mut out = Vec::new();
         for block in &node.blocks {
-            let stored = self.blocks.holders(block.id);
+            let stored = self.blocks.readable_holders(block.id);
             let dns = if stored.is_empty() {
                 self.pipeline.get(&block.id).cloned().unwrap_or_default()
             } else {
@@ -1454,8 +1518,23 @@ impl ClientNamesystem {
         Ok(node
             .blocks
             .iter()
-            .map(|block| (block.clone(), self.blocks.holders(block.id)))
+            .map(|block| (block.clone(), self.blocks.readable_holders(block.id)))
             .collect())
+    }
+
+    #[must_use]
+    pub fn replica_census(&self, block: u64) -> crate::blockmap::ReplicaCensus {
+        self.blocks.replica_census(block)
+    }
+
+    #[must_use]
+    pub fn block_corrupt(&self, block: u64) -> bool {
+        self.blocks.block_corrupt(block)
+    }
+
+    #[must_use]
+    pub fn block_complete_flag(&self, block: u64) -> bool {
+        self.blocks.block_complete(block).unwrap_or(true)
     }
 
     /// Transfer and invalidate commands for one heartbeat. Empty on standby
@@ -1508,6 +1587,7 @@ impl ClientNamesystem {
             kind,
             len,
             replication: node.replication,
+            block_size: node.block_size,
             mode: node.mode,
             owner: node.user.clone(),
             group: node.group.clone(),
