@@ -60,7 +60,11 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         );
     }
     let (dn_uuid, storage_uuid) = load_or_create_ids(&storage)?;
-    let registration = registration_from_settings(settings, &dn_uuid, &storage_uuid)?;
+    let namenode_rpc = endpoints
+        .first()
+        .map(|endpoint| endpoint.rpc_address.clone());
+    let registration =
+        registration_from_settings(settings, &dn_uuid, &storage_uuid, namenode_rpc.as_deref())?;
     let metrics = DnMetrics::new();
     let status = DnStatus::new();
     let replicas = ReplicaSet::new(storage.clone());

@@ -1281,12 +1281,19 @@ fn serve_connection<C: FailoverController + Clone>(
         ));
     }
     let mut caller = None;
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, service, &mut caller)?;
+        handle_frame(
+            &mut stream,
+            &frame,
+            service,
+            &mut caller,
+            peer_ip.as_deref(),
+        )?;
     }
 }
 
@@ -1295,6 +1302,7 @@ fn handle_frame<C: FailoverController + Clone>(
     frame: &[u8],
     service: &Mutex<Service<C>>,
     caller: &mut Option<String>,
+    peer_ip: Option<&str>,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
@@ -1330,7 +1338,7 @@ fn handle_frame<C: FailoverController + Clone>(
             return write_failure(stream, header.call_id, class, &message);
         }
     }
-    match dispatch(&request.method_name, &body, service) {
+    match dispatch(&request.method_name, &body, service, peer_ip) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
         Err(err) => {
             let (class, message) = match err {
@@ -1346,6 +1354,7 @@ fn dispatch<C: FailoverController + Clone>(
     method: &str,
     body: &[u8],
     service: &Mutex<Service<C>>,
+    peer_ip: Option<&str>,
 ) -> Result<Vec<u8>, HdfsError> {
     match method {
         "getServiceStatus" => {
@@ -1540,13 +1549,15 @@ fn dispatch<C: FailoverController + Clone>(
         }
         "refreshNodes" => {
             let guard = service.lock().unwrap_or_else(|err| err.into_inner());
-            let (bytes, _) = crate::nnrpc::dispatch("refreshNodes", body, &mut guard.namesystem())?;
+            let (bytes, _) =
+                crate::nnrpc::dispatch("refreshNodes", body, &mut guard.namesystem(), peer_ip)?;
             Ok(bytes)
         }
         other if crate::nnrpc::is_namesystem_method(other) => {
             let mut guard = service.lock().unwrap_or_else(|err| err.into_inner());
             guard.namesystem().absorb_published();
-            let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut guard.namesystem())?;
+            let (bytes, edits) =
+                crate::nnrpc::dispatch(other, body, &mut guard.namesystem(), peer_ip)?;
             for edit in edits {
                 let txid = if let Some(writer) = guard.writer.as_mut() {
                     writer.log_edit(edit.code, &edit.body)?
@@ -2269,7 +2280,7 @@ pub(crate) fn tail_only_active_is_refused() {
         service
     });
     let status = GetServiceStatusResponseProto::decode(
-        dispatch("getServiceStatus", &[], &service)
+        dispatch("getServiceStatus", &[], &service, None)
             .unwrap()
             .as_slice(),
     )
@@ -2280,14 +2291,14 @@ pub(crate) fn tail_only_active_is_refused() {
         status.not_ready_reason.as_deref(),
         Some(CANNOT_BECOME_ACTIVE)
     );
-    let err = dispatch("transitionToActive", &[], &service).unwrap_err();
+    let err = dispatch("transitionToActive", &[], &service, None).unwrap_err();
     let HdfsError::Remote { class, message } = err else {
         panic!("expected a remote failure, got {err}");
     };
     assert!(class.ends_with("ServiceFailedException"), "{class}");
     assert_eq!(message, CANNOT_BECOME_ACTIVE);
-    dispatch("transitionToStandby", &[], &service).unwrap();
-    dispatch("monitorHealth", &[], &service).unwrap();
+    dispatch("transitionToStandby", &[], &service, None).unwrap();
+    dispatch("monitorHealth", &[], &service, None).unwrap();
 }
 
 #[cfg(test)]
@@ -2503,7 +2514,7 @@ mod tests {
             guard.safemode = true;
         }
         let status = GetServiceStatusResponseProto::decode(
-            dispatch("getServiceStatus", &[], &service)
+            dispatch("getServiceStatus", &[], &service, None)
                 .unwrap()
                 .as_slice(),
         )
@@ -2524,12 +2535,12 @@ mod tests {
             guard.manual_safemode = true;
             guard.safemode = true;
         }
-        let refused = dispatch("transitionToActive", &[], &service).unwrap_err();
+        let refused = dispatch("transitionToActive", &[], &service, None).unwrap_err();
         assert!(
             refused.to_string().contains("still not leave safemode"),
             "{refused}"
         );
-        let observer = dispatch("transitionToObserver", &[], &service).unwrap_err();
+        let observer = dispatch("transitionToObserver", &[], &service, None).unwrap_err();
         assert!(
             observer.to_string().contains("still not leave safemode"),
             "{observer}"
@@ -2541,7 +2552,7 @@ mod tests {
             guard.refuse_active_in_safemode = false;
             guard.volumes[0].reserved = u64::MAX;
         }
-        let health = dispatch("monitorHealth", &[], &service).unwrap_err();
+        let health = dispatch("monitorHealth", &[], &service, None).unwrap_err();
         assert!(
             health.to_string().contains("HealthCheckFailedException"),
             "{health}"
