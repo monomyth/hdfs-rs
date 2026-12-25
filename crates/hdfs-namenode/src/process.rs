@@ -1172,9 +1172,21 @@ impl NameNodeProcess {
         ))
     }
 
-    pub fn abandon_block(&mut self, path: &str, client: &str, block: u64) -> Result<(), HdfsError> {
+    /// Hadoop 3.5.0 `FSDirWriteFileOp.abandonBlock` removes the block and
+    /// `persistBlocks` logs `OP_UPDATE_BLOCKS` (`FSDirWriteFileOp.java` 118-140).
+    pub fn abandon_block(
+        &mut self,
+        path: &str,
+        client: &str,
+        block: u64,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("abandonBlock")?;
-        self.ns.abandon_block(path, client, block)
+        self.ns.abandon_block(path, client, block)?;
+        let blocks = self.ns.file_blocks(path)?;
+        Ok(vec![PendingEdit {
+            code: OP_UPDATE_BLOCKS,
+            body: update_blocks_body(path, &blocks),
+        }])
     }
 
     pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {
