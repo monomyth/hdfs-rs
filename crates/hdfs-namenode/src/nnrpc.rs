@@ -249,12 +249,12 @@ pub fn dispatch(
         "abandonBlock" => {
             let request = hdfs_proto::vendor::hadoop::hdfs::AbandonBlockRequestProto::decode(body)
                 .map_err(proto)?;
-            process.abandon_block(&request.src, &request.holder, request.b.block_id)?;
+            let edits = process.abandon_block(&request.src, &request.holder, request.b.block_id)?;
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::AbandonBlockResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
-            Ok((out, Vec::new()))
+            Ok((out, edits))
         }
         "mkdirs" => {
             let request = MkdirsRequestProto::decode(body).map_err(proto)?;
@@ -1096,8 +1096,8 @@ mod tests {
         DatanodeRegistrationProto, RegisterDatanodeRequestProto,
     };
     use hdfs_proto::vendor::hadoop::hdfs::{
-        BlockKeyProto, ChecksumTypeProto, DatanodeIdProto, ExportedBlockKeysProto,
-        GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+        AbandonBlockRequestProto, BlockKeyProto, ChecksumTypeProto, DatanodeIdProto,
+        ExportedBlockKeysProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
         GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, StorageInfoProto,
     };
 
@@ -1438,6 +1438,146 @@ mod tests {
         assert_eq!(replayed[2].offset, 24);
         let info = replay.get_file_info("/multi/f").unwrap().unwrap();
         assert_eq!(info.len, 48);
+    }
+
+    const OP_UPDATE_BLOCKS: u8 = 25;
+
+    fn abandon_block_rpc(
+        nn: &mut NameNodeProcess,
+        src: &str,
+        block: &ExtendedBlockProto,
+    ) -> Vec<PendingEdit> {
+        let (_, edits) = rpc(
+            "abandonBlock",
+            &AbandonBlockRequestProto {
+                b: block.clone(),
+                src: src.into(),
+                holder: "client".into(),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        edits
+    }
+
+    fn journal_segment(edits: &[PendingEdit]) -> (Vec<u8>, u64) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-67i32).to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        let mut txid = 1u64;
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::Start,
+            txid,
+        ));
+        txid += 1;
+        journal(edits, &mut bytes, &mut txid);
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::End,
+            txid,
+        ));
+        (bytes, txid)
+    }
+
+    fn replay_on_standby(bytes: Vec<u8>, end_txid: u64) -> NameNodeProcess {
+        let mut standby = NameNodeProcess::new();
+        assert_eq!(standby.role(), ProcessRole::Standby);
+        standby
+            .apply_remote_tail(&crate::qtail::Tail {
+                segments: vec![crate::qtail::SegmentBytes {
+                    start: 1,
+                    end: end_txid,
+                    bytes,
+                }],
+                limit: end_txid,
+            })
+            .expect("standby replay");
+        standby
+    }
+
+    fn assert_update_blocks(edits: &[PendingEdit]) {
+        assert_eq!(edits.len(), 1, "abandonBlock edits {edits:?}");
+        assert_eq!(edits[0].code, OP_UPDATE_BLOCKS);
+    }
+
+    fn block_ids(nn: &NameNodeProcess, path: &str) -> Vec<u64> {
+        nn.file_blocks(path)
+            .unwrap()
+            .into_iter()
+            .map(|block| block.id)
+            .collect()
+    }
+
+    /// Hadoop 3.5.0 `persistBlocks` after abandoning the last of two blocks.
+    /// The next `addBlock` names the earlier block as penultimate; Standby
+    /// replay must accept that and keep `[b1, b3]`.
+    #[test]
+    fn abandon_block_logs_update_blocks_so_standby_replays_the_next_add() {
+        let mut nn = active_with_dn();
+        let mut edits = Vec::new();
+        edits.extend(nn.mkdirs("/abandon", 0o755).unwrap());
+        edits.extend(
+            nn.create("/abandon/f", "client", 1, 0o644, true, 16)
+                .unwrap(),
+        );
+
+        let (first, add) = add_block_rpc(&mut nn, "/abandon/f", None);
+        edits.extend(add);
+        let mut previous = first.b.clone();
+        previous.num_bytes = Some(0);
+        let (second, add) = add_block_rpc(&mut nn, "/abandon/f", Some(previous));
+        edits.extend(add);
+
+        let abandoned = abandon_block_rpc(&mut nn, "/abandon/f", &second.b);
+        assert_update_blocks(&abandoned);
+        edits.extend(abandoned);
+        assert_eq!(block_ids(&nn, "/abandon/f"), vec![first.b.block_id]);
+
+        let mut previous = first.b.clone();
+        previous.num_bytes = Some(0);
+        let (third, add) = add_block_rpc(&mut nn, "/abandon/f", Some(previous));
+        edits.extend(add);
+        assert_eq!(
+            block_ids(&nn, "/abandon/f"),
+            vec![first.b.block_id, third.b.block_id]
+        );
+
+        let (bytes, end_txid) = journal_segment(&edits);
+        let standby = replay_on_standby(bytes, end_txid);
+        assert_eq!(
+            block_ids(&standby, "/abandon/f"),
+            vec![first.b.block_id, third.b.block_id]
+        );
+    }
+
+    /// Abandoning the only block leaves an empty list. The next `addBlock`
+    /// has no penultimate block, and Standby replay must keep `[b2]`.
+    #[test]
+    fn abandon_single_block_logs_update_blocks_so_standby_replays_the_next_add() {
+        let mut nn = active_with_dn();
+        let mut edits = Vec::new();
+        edits.extend(nn.mkdirs("/abandon1", 0o755).unwrap());
+        edits.extend(
+            nn.create("/abandon1/f", "client", 1, 0o644, true, 16)
+                .unwrap(),
+        );
+
+        let (first, add) = add_block_rpc(&mut nn, "/abandon1/f", None);
+        edits.extend(add);
+
+        let abandoned = abandon_block_rpc(&mut nn, "/abandon1/f", &first.b);
+        assert_update_blocks(&abandoned);
+        edits.extend(abandoned);
+        assert!(block_ids(&nn, "/abandon1/f").is_empty());
+
+        let (second, add) = add_block_rpc(&mut nn, "/abandon1/f", None);
+        edits.extend(add);
+        assert_eq!(block_ids(&nn, "/abandon1/f"), vec![second.b.block_id]);
+
+        let (bytes, end_txid) = journal_segment(&edits);
+        let standby = replay_on_standby(bytes, end_txid);
+        assert_eq!(block_ids(&standby, "/abandon1/f"), vec![second.b.block_id]);
     }
 
     #[test]
