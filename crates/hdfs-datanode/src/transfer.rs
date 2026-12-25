@@ -8,7 +8,10 @@
 //! One packet is in memory at a time. Block offsets and the total byte count
 //! are `u64`. The header's `sfixed64` / `sfixed32` fields are the wire types.
 
-use std::io::{self, IoSlice, Read, Write};
+use std::fs::File;
+use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::FileExt;
 
 use hdfs_proto::vendor::hadoop::hdfs::PacketHeaderProto;
 use prost::Message;
@@ -229,6 +232,278 @@ impl<W: Write> PacketWriter<W> {
         ));
         Ok(())
     }
+}
+
+/// Arguments for [`write_block_packets`].
+pub struct BlockPacketRead<'a> {
+    pub kind: ChecksumKind,
+    pub bytes_per_checksum: u32,
+    pub start: u64,
+    pub len: u64,
+    pub stored_crcs: Option<&'a [u8]>,
+    pub transfer_to: bool,
+}
+
+/// Stream one block as `DataTransferProtocol` packets.
+///
+/// On Linux, when `transfer_to` is true and `file` is a regular file, packet
+/// headers and checksums are written to the socket and the payload is sent
+/// with `sendfile`. Other platforms or a disabled
+/// `dfs.datanode.transferTo.allowed` use the buffered [`PacketWriter`] path.
+pub fn write_block_packets(
+    stream: &mut TcpStream,
+    file: &mut File,
+    request: BlockPacketRead<'_>,
+) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    if request.transfer_to && file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+        return write_block_packets_sendfile(stream, file, request);
+    }
+    file.seek(SeekFrom::Start(request.start))?;
+    let mut limited = (&mut *file).take(request.len);
+    let mut writer = PacketWriter::with_packet_size(
+        stream,
+        request.kind,
+        request.bytes_per_checksum,
+        DEFAULT_PACKET_DATA,
+    )?;
+    writer.set_offset(request.start);
+    if let Some(crcs) = request.stored_crcs {
+        writer.set_stored_checksums(crcs.to_vec());
+    }
+    let sent = writer.write_from(&mut limited)?;
+    writer.finish(false)?;
+    Ok(sent)
+}
+
+#[cfg(target_os = "linux")]
+fn write_block_packets_sendfile(
+    stream: &mut TcpStream,
+    file: &mut File,
+    request: BlockPacketRead<'_>,
+) -> io::Result<u64> {
+    if request.bytes_per_checksum == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bytes per checksum must be non-zero",
+        ));
+    }
+    let chunk = u64::from(request.bytes_per_checksum.max(1));
+    let packet = u64::try_from(DEFAULT_PACKET_DATA).unwrap_or(u64::MAX);
+    let mut offset = request.start;
+    let end = request.start.saturating_add(request.len);
+    let mut seqno = 0i64;
+    let mut stored_at = 0usize;
+    let mut header_buf = Vec::with_capacity(32);
+    let mut checksum_buf = Vec::new();
+    let mut hash_buf = vec![0u8; DEFAULT_PACKET_DATA];
+    while offset < end {
+        let data_len = (end - offset).min(packet);
+        fill_packet_checksums(
+            file,
+            request.kind,
+            PacketChecksumSpan {
+                offset,
+                data_len,
+                chunk,
+                stored_crcs: request.stored_crcs,
+            },
+            &mut stored_at,
+            PacketChecksumBufs {
+                checksums: &mut checksum_buf,
+                hash: &mut hash_buf,
+            },
+        )?;
+        write_packet_prefix(
+            stream,
+            &mut header_buf,
+            offset,
+            seqno,
+            data_len,
+            &checksum_buf,
+        )?;
+        sendfile_all(stream, file, offset, data_len)?;
+        offset = offset.saturating_add(data_len);
+        seqno = seqno.saturating_add(1);
+    }
+    checksum_buf.clear();
+    write_last_packet(stream, &mut header_buf, end, seqno)?;
+    stream.flush()?;
+    Ok(request.len)
+}
+
+#[cfg(target_os = "linux")]
+struct PacketChecksumBufs<'a> {
+    checksums: &'a mut Vec<u8>,
+    hash: &'a mut [u8],
+}
+
+struct PacketChecksumSpan<'a> {
+    offset: u64,
+    data_len: u64,
+    chunk: u64,
+    stored_crcs: Option<&'a [u8]>,
+}
+
+fn fill_packet_checksums(
+    file: &File,
+    kind: ChecksumKind,
+    span: PacketChecksumSpan<'_>,
+    stored_at: &mut usize,
+    bufs: PacketChecksumBufs<'_>,
+) -> io::Result<()> {
+    let PacketChecksumBufs {
+        checksums: checksum_buf,
+        hash: hash_buf,
+    } = bufs;
+    checksum_buf.clear();
+    if kind == ChecksumKind::Null || span.data_len == 0 {
+        return Ok(());
+    }
+    let chunk_usize = usize::try_from(span.chunk).unwrap_or(usize::MAX).max(1);
+    let data_len_usize = usize::try_from(span.data_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet does not fit"))?;
+    let mut done = 0usize;
+    while done < data_len_usize {
+        let end = (done + chunk_usize).min(data_len_usize);
+        let piece_len = end - done;
+        let stored = span
+            .stored_crcs
+            .and_then(|crcs| crcs.get(*stored_at..stored_at.saturating_add(4)));
+        // Same rule as [`PacketWriter::fill_checksums`]: a stored CRC covers a
+        // full chunk, or the short last chunk of the replica. A read that
+        // stops mid-chunk still hashes that tail.
+        let use_stored = span.stored_crcs.is_some()
+            && (piece_len == chunk_usize
+                || span
+                    .stored_crcs
+                    .is_some_and(|crcs| stored_at.saturating_add(4) == crcs.len()));
+        if use_stored {
+            let Some(crc) = stored else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stored checksums are truncated",
+                ));
+            };
+            checksum_buf.extend_from_slice(crc);
+        } else {
+            let at = span
+                .offset
+                .saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
+            file.read_exact_at(&mut hash_buf[..piece_len], at)?;
+            checksum_buf.extend_from_slice(&kind.of_chunk(&hash_buf[..piece_len]).to_be_bytes());
+        }
+        if span.stored_crcs.is_some() {
+            *stored_at = stored_at.saturating_add(4);
+        }
+        done = end;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_packet_prefix(
+    stream: &mut TcpStream,
+    header_buf: &mut Vec<u8>,
+    offset: u64,
+    seqno: i64,
+    data_len: u64,
+    checksums: &[u8],
+) -> io::Result<()> {
+    let data_len_i32 = i32::try_from(data_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet longer than i32"))?;
+    let offset_i64 = i64::try_from(offset).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "block offset does not fit i64")
+    })?;
+    let header = PacketHeaderProto {
+        offset_in_block: offset_i64,
+        seqno,
+        last_packet_in_block: false,
+        data_len: data_len_i32,
+        sync_block: None,
+    };
+    header_buf.clear();
+    header
+        .encode(header_buf)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    write_packet_bytes(stream, header_buf, checksums, data_len)
+}
+
+#[cfg(target_os = "linux")]
+fn write_last_packet(
+    stream: &mut TcpStream,
+    header_buf: &mut Vec<u8>,
+    offset: u64,
+    seqno: i64,
+) -> io::Result<()> {
+    let offset_i64 = i64::try_from(offset).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "block offset does not fit i64")
+    })?;
+    let header = PacketHeaderProto {
+        offset_in_block: offset_i64,
+        seqno,
+        last_packet_in_block: true,
+        data_len: 0,
+        sync_block: None,
+    };
+    header_buf.clear();
+    header
+        .encode(header_buf)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    write_packet_bytes(stream, header_buf, &[], 0)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn write_packet_bytes(
+    stream: &mut TcpStream,
+    header_buf: &[u8],
+    checksums: &[u8],
+    data_len: u64,
+) -> io::Result<()> {
+    let header_len = u16::try_from(header_buf.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet header is too long"))?;
+    let payload_len = 4u32
+        .checked_add(u32::try_from(checksums.len()).unwrap_or(u32::MAX))
+        .and_then(|n| n.checked_add(u32::try_from(data_len).unwrap_or(u32::MAX)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "packet length overflow"))?;
+    let payload_len = payload_len.to_be_bytes();
+    let header_len = header_len.to_be_bytes();
+    let mut slices = [
+        IoSlice::new(&payload_len),
+        IoSlice::new(&header_len),
+        IoSlice::new(header_buf),
+        IoSlice::new(checksums),
+    ];
+    write_all_vectored(stream, &mut slices)
+}
+
+#[cfg(target_os = "linux")]
+fn sendfile_all(
+    stream: &TcpStream,
+    file: &File,
+    mut offset: u64,
+    mut remaining: u64,
+) -> io::Result<()> {
+    while remaining > 0 {
+        // `count` is `usize`. A 64 KiB packet fits on 32-bit ARM; clamp anyway
+        // so a larger caller cannot pass a length that does not fit `usize`.
+        let count = usize::try_from(remaining).unwrap_or(usize::MAX);
+        match rustix::fs::sendfile(stream, file, Some(&mut offset), count) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sendfile wrote 0 bytes",
+                ));
+            }
+            Ok(n) => {
+                remaining = remaining.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Ok(())
 }
 
 fn write_all_vectored(writer: &mut impl Write, mut slices: &mut [IoSlice<'_>]) -> io::Result<()> {
@@ -553,5 +828,84 @@ mod tests {
             PacketReader::new(std::io::Cursor::new(bytes), ChecksumKind::Crc32, 512).unwrap();
         let err = reader.read_packet().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn packet_bytes_from_file(
+        data: &[u8],
+        start: u64,
+        len: u64,
+        send_checksums: bool,
+        transfer_to: bool,
+    ) -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-sendfile-{}-{}-{}-{}-{}",
+            std::process::id(),
+            start,
+            len,
+            u8::from(send_checksums),
+            u8::from(transfer_to)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("blk");
+        std::fs::write(&path, data).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let kind = if send_checksums {
+            ChecksumKind::Crc32c
+        } else {
+            ChecksumKind::Null
+        };
+        let crcs = checksum_bytes(ChecksumKind::Crc32c, 512, data);
+        let chunk = 512u64;
+        let first = usize::try_from((start / chunk).saturating_mul(4)).unwrap_or(0);
+        let stored = send_checksums.then(|| crcs[first..].to_vec());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut file = File::open(&path).unwrap();
+            write_block_packets(
+                &mut stream,
+                &mut file,
+                BlockPacketRead {
+                    kind,
+                    bytes_per_checksum: 512,
+                    start,
+                    len,
+                    stored_crcs: stored.as_deref(),
+                    transfer_to,
+                },
+            )
+            .unwrap();
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reader = PacketReader::new(&mut client, kind, 512).unwrap();
+        let mut wire = Vec::new();
+        let mut payload = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            wire.extend_from_slice(&packet.wire);
+            payload.extend_from_slice(&packet.data);
+            if packet.last_in_block {
+                break;
+            }
+        }
+        assert_eq!(payload, data[start as usize..(start + len) as usize]);
+        let _ = std::fs::remove_dir_all(&dir);
+        wire
+    }
+
+    #[test]
+    fn sendfile_packets_match_buffered_wire_bytes() {
+        let data: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        let buffered = packet_bytes_from_file(&data, 0, data.len() as u64, true, false);
+        let sendfile = packet_bytes_from_file(&data, 0, data.len() as u64, true, true);
+        assert_eq!(sendfile, buffered);
+        let offset = packet_bytes_from_file(&data, 512, 600, true, true);
+        let offset_buffered = packet_bytes_from_file(&data, 512, 600, true, false);
+        assert_eq!(offset, offset_buffered);
+        let no_crc = packet_bytes_from_file(&data, 100, 50, false, true);
+        let no_crc_buffered = packet_bytes_from_file(&data, 100, 50, false, false);
+        assert_eq!(no_crc, no_crc_buffered);
+        let empty = packet_bytes_from_file(&data, 0, 0, true, true);
+        let empty_buffered = packet_bytes_from_file(&data, 0, 0, true, false);
+        assert_eq!(empty, empty_buffered);
     }
 }

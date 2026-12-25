@@ -15,7 +15,7 @@ use hdfs_proto::HdfsError;
 use tracing::{info, warn};
 
 use crate::commands::CommandEffect;
-use crate::data_xceiver::handle_connection;
+use crate::data_xceiver::{handle_connection_with_config, XceiverConfig};
 use crate::endpoints::{namenode_endpoints, registration_from_settings};
 use crate::heartbeat::BpServiceActor;
 use crate::http::{serve_http, HttpState};
@@ -74,6 +74,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
     let report_every = block_report_interval(&loaded.extra);
     let block_size = settings.dfs_blocksize;
+    let xceiver = XceiverConfig::from_extra(&loaded.extra);
     let data_listener = TcpListener::bind(&settings.dfs_datanode_address).map_err(|err| {
         HdfsError::Protocol(format!(
             "cannot bind {}: {err}",
@@ -137,7 +138,14 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         .spawn(move || ipc_loop(ipc_listener, ipc_replicas, ipc_identity))
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     info!(%data_addr, %http_addr, %ipc_addr, "datanode listening");
-    data_loop(data_listener, replicas, metrics, registration, block_size)
+    data_loop(
+        data_listener,
+        replicas,
+        metrics,
+        registration,
+        block_size,
+        xceiver,
+    )
 }
 
 struct ActorShared {
@@ -357,6 +365,7 @@ fn data_loop(
     metrics: DnMetrics,
     identity: Registration,
     block_size: u64,
+    xceiver: XceiverConfig,
 ) -> Result<(), HdfsError> {
     loop {
         for conn in listener.incoming() {
@@ -368,7 +377,9 @@ fn data_loop(
                     let _ = thread::Builder::new()
                         .name("xceiver".into())
                         .spawn(move || {
-                            handle_connection(stream, &replicas, &metrics, &identity, block_size);
+                            handle_connection_with_config(
+                                stream, &replicas, &metrics, &identity, block_size, xceiver,
+                            );
                         });
                 }
                 Err(err) => warn!(%err, "accept failed"),
