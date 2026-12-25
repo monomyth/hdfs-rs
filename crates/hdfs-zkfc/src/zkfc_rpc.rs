@@ -181,6 +181,19 @@ impl ZkfcRpc {
     pub fn try_recv(&self) -> Option<ZkfcCall> {
         self.rx.try_recv().ok()
     }
+
+    /// Wait up to `timeout` for the next RPC. Returns as soon as a call arrives
+    /// so `cedeActive` is not delayed by the health-check interval.
+    pub fn recv_timeout(&self, timeout: Duration) -> Option<ZkfcCall> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(call) => Some(call),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                thread::sleep(timeout);
+                None
+            }
+        }
+    }
 }
 
 fn accept_loop(listener: TcpListener, tx: Sender<ZkfcCall>, access: Arc<RpcAccess>) {

@@ -16,8 +16,13 @@ use crate::fence::{HadoopFencer, PeerNn, ProcessRunner};
 use crate::health::{HealthMonitor, HealthState, HealthTarget, Probe};
 use crate::service::{dial, encode_transition, Reported, RpcNn};
 use crate::zk::ZkSession;
+#[cfg(test)]
+use crate::zkfc_rpc::AdminAcl;
 use crate::zkfc_rpc::{cede_active, ZkfcCall, ZkfcRpc};
 use crate::ZkfcError;
+
+/// Poll interval while waiting to acquire the election lock after a peer cedes.
+const FAILOVER_POLL: Duration = Duration::from_millis(25);
 
 pub(crate) trait NnOps {
     fn transition(&mut self, active: bool) -> Result<(), ZkfcError>;
@@ -154,8 +159,25 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
         if elector.role() == Role::Active {
             last_attempt = Some((Instant::now(), true, "active".into()));
         }
-        thread::sleep(pause);
+        // Block on the RPC channel so `cedeActive` / `gracefulFailover` wake
+        // immediately. A timeout still preserves the health-check cadence.
+        if let Some(call) = wait_for_rpc(&rpc, pause) {
+            handle_rpc(
+                call,
+                config,
+                &nn,
+                &mut elector,
+                &monitor,
+                &mut delay_until,
+                &mut last_attempt,
+            );
+        }
     }
+}
+
+/// Wait up to `pause` for the next ZKFC RPC.
+fn wait_for_rpc(rpc: &ZkfcRpc, pause: Duration) -> Option<ZkfcCall> {
+    rpc.recv_timeout(pause)
 }
 
 pub(crate) enum Drive {
@@ -411,7 +433,11 @@ fn do_graceful<N: NnOps + HealthTarget>(
             *last_attempt = Some((Instant::now(), true, "active".into()));
             break;
         }
-        thread::sleep(config.check_interval);
+        let remaining = wait_until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(FAILOVER_POLL.min(remaining));
     }
     for peer in &others {
         let address = format!("{}:{}", peer.host, peer.zkfc_port);
@@ -680,5 +706,56 @@ mod tests {
             "this namenode stayed active after the session dropped mid-call"
         );
         assert_ne!(elector.role(), Role::Active);
+    }
+
+    #[test]
+    fn cede_active_wakes_before_the_health_check_interval() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let rpc = ZkfcRpc::start("127.0.0.1", port, AdminAcl::parse("*"), "hdfs".into()).unwrap();
+        let check_interval = Duration::from_millis(1000);
+        let waiter = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                match wait_for_rpc(&rpc, check_interval) {
+                    Some(ZkfcCall::CedeActive { reply, .. }) => {
+                        let _ = reply.send(Ok(()));
+                        return;
+                    }
+                    Some(ZkfcCall::GracefulFailover { reply }) => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    None => {}
+                }
+            }
+            panic!("cedeActive did not arrive");
+        });
+
+        let ready = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < ready {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Let the waiter enter `recv_timeout` with the 1000 ms health interval.
+        thread::sleep(Duration::from_millis(20));
+
+        let started = Instant::now();
+        cede_active(
+            &format!("127.0.0.1:{port}"),
+            "hdfs",
+            Duration::from_secs(2),
+            u32::MAX, // cedeActive(-1)
+        )
+        .expect("cedeActive");
+        let elapsed = started.elapsed();
+        waiter.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "cedeActive took {elapsed:?} with a 1000 ms check interval"
+        );
     }
 }
