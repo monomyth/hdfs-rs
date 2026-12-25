@@ -1248,6 +1248,56 @@ impl NameNodeProcess {
         Ok(edits)
     }
 
+    pub(crate) fn bump_block_generation_stamp(
+        &mut self,
+        block_id: u64,
+        client: &str,
+    ) -> Result<(BlockMeta, Vec<String>, Vec<PendingEdit>), HdfsError> {
+        self.require_active("updateBlockForPipeline")?;
+        let (_path, block, targets) = self.ns.bump_block_generation_stamp(block_id, client)?;
+        Ok((
+            block.clone(),
+            targets,
+            vec![PendingEdit {
+                code: OP_SET_GENSTAMP_V2,
+                body: block.gen_stamp.to_be_bytes().to_vec(),
+            }],
+        ))
+    }
+
+    pub(crate) fn update_pipeline(
+        &mut self,
+        client: &str,
+        old_id: u64,
+        new_id: u64,
+        new_stamp: u64,
+        new_bytes: u64,
+        targets: &[String],
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("updatePipeline")?;
+        let (path, blocks) = self
+            .ns
+            .update_pipeline_for_block(client, old_id, new_id, new_stamp, new_bytes, targets)?;
+        Ok(vec![PendingEdit {
+            code: OP_UPDATE_BLOCKS,
+            body: update_blocks_body(&path, &blocks),
+        }])
+    }
+
+    pub(crate) fn get_additional_datanode(
+        &mut self,
+        path: &str,
+        client: &str,
+        block_id: u64,
+        existings: &[String],
+        excludes: &[String],
+        num_additional: u32,
+    ) -> Result<(BlockMeta, Vec<String>), HdfsError> {
+        self.require_active("getAdditionalDatanode")?;
+        self.ns
+            .get_additional_datanode(path, client, block_id, existings, excludes, num_additional)
+    }
+
     pub(crate) fn add_block(
         &mut self,
         path: &str,
@@ -1862,6 +1912,71 @@ mod tests {
             .unwrap()
             .is_some());
         java_loads_edits(&bytes);
+    }
+
+    #[test]
+    fn pipeline_recovery_edits_replay_the_bumped_stamp() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for uuid in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            nn.register_addr(uuid, "127.0.0.1", uuid, 9866);
+            nn.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-67i32).to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        let mut txid = 1u64;
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::Start,
+            txid,
+        ));
+        txid += 1;
+        let push = |batch: Vec<PendingEdit>, bytes: &mut Vec<u8>, txid: &mut u64| {
+            for edit in batch {
+                bytes.extend(hdfs_journalnode::encode_edit(edit.code, *txid, &edit.body).unwrap());
+                *txid += 1;
+            }
+        };
+        push(nn.mkdirs("/pipe", 0o755).unwrap(), &mut bytes, &mut txid);
+        push(
+            nn.create("/pipe/f", "writer", 3, 0o644, true, 134_217_728)
+                .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        let (block, targets, add) = nn.add_block("/pipe/f", "writer").unwrap();
+        push(add, &mut bytes, &mut txid);
+        assert_eq!(targets.len(), 3);
+        let (bumped, _, stamp_edit) = nn.bump_block_generation_stamp(block.id, "writer").unwrap();
+        assert!(bumped.gen_stamp > block.gen_stamp);
+        push(stamp_edit, &mut bytes, &mut txid);
+        let recovered = vec![targets[1].clone(), targets[2].clone(), "dn-d".to_string()];
+        push(
+            nn.update_pipeline(
+                "writer",
+                block.id,
+                block.id,
+                bumped.gen_stamp,
+                8,
+                &recovered,
+            )
+            .unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::End,
+            txid,
+        ));
+        let mut replay = crate::client::ClientNamesystem::new(3);
+        replay.replay_segment(&bytes).unwrap();
+        let blocks = replay.file_blocks("/pipe/f").unwrap();
+        assert_eq!(blocks[0].gen_stamp, bumped.gen_stamp);
+        assert_eq!(blocks[0].num_bytes, 8);
+        assert_eq!(replay.generation_stamp(), bumped.gen_stamp);
+        let info = replay.get_file_info("/pipe/f").unwrap().unwrap();
+        assert!(info.under_construction);
+        assert_eq!(info.lease, "writer");
     }
 
     #[test]

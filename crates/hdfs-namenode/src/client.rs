@@ -654,6 +654,8 @@ impl ClientNamesystem {
         Ok(())
     }
 
+    /// `FSNamesystem.bumpBlockGenerationStamp`. The stored last-block stamp
+    /// stays until `updatePipeline`. The returned block carries the new stamp.
     pub fn update_block_for_pipeline(
         &mut self,
         path: &str,
@@ -663,12 +665,25 @@ impl ClientNamesystem {
         self.require_holder(path, client)?;
         let id = self.namespace.file_id_of(path)?;
         let stamp = self.namespace.next_stamp();
-        let node = self.namespace.node_mut_of(id)?;
-        let last = node.blocks.last_mut().ok_or_else(|| {
+        let node = self.namespace.node(id)?;
+        let last = node.blocks.last().ok_or_else(|| {
             HdfsError::Protocol(format!("{path} has no block for a pipeline update"))
         })?;
-        last.gen_stamp = stamp;
-        Ok(last.clone())
+        let mut located = last.clone();
+        located.gen_stamp = stamp;
+        Ok(located)
+    }
+
+    /// `NameNodeRpcServer.updateBlockForPipeline` looks the file up by block id.
+    pub fn bump_block_generation_stamp(
+        &mut self,
+        block_id: u64,
+        client: &str,
+    ) -> Result<(String, BlockMeta, Vec<String>), HdfsError> {
+        let path = self.require_uc_block(block_id, client)?;
+        let block = self.update_block_for_pipeline(&path, client)?;
+        let targets = self.pipeline_targets(block_id);
+        Ok((path, block, targets))
     }
 
     pub fn update_pipeline(
@@ -689,6 +704,141 @@ impl ClientNamesystem {
         let block_id = last.id;
         self.pipeline.insert(block_id, targets.to_vec());
         Ok(())
+    }
+
+    /// `FSNamesystem.updatePipeline`. `new_stamp` must be ahead of the stored
+    /// last block, and `new_bytes` must not shrink it.
+    pub fn update_pipeline_for_block(
+        &mut self,
+        client: &str,
+        old_id: u64,
+        new_id: u64,
+        new_stamp: u64,
+        new_bytes: u64,
+        targets: &[String],
+    ) -> Result<(String, Vec<BlockMeta>), HdfsError> {
+        if old_id != new_id {
+            return Err(HdfsError::Protocol(format!(
+                "block {new_id} and block {old_id} have different block identifiers"
+            )));
+        }
+        let path = self.require_uc_block(old_id, client)?;
+        let id = self.namespace.file_id_of(&path)?;
+        let last = self
+            .namespace
+            .node(id)?
+            .blocks
+            .last()
+            .cloned()
+            .ok_or_else(|| {
+                HdfsError::Protocol(format!("{path} has no block for a pipeline update"))
+            })?;
+        if new_stamp <= last.gen_stamp {
+            return Err(HdfsError::Protocol(format!(
+                "Update block {old_id} but the new generation stamp {new_stamp} is not larger than {}",
+                last.gen_stamp
+            )));
+        }
+        if new_bytes < last.num_bytes {
+            return Err(HdfsError::Protocol(format!(
+                "Update block {old_id} (size={}) to a smaller size {new_bytes}",
+                last.num_bytes
+            )));
+        }
+        {
+            let node = self.namespace.node_mut_of(id)?;
+            let stored = node.blocks.last_mut().expect("last block");
+            stored.gen_stamp = new_stamp;
+            stored.num_bytes = new_bytes;
+        }
+        self.pipeline.insert(old_id, targets.to_vec());
+        Ok((path.clone(), self.namespace.node(id)?.blocks.clone()))
+    }
+
+    /// `FSNamesystem.getAdditionalDatanode`. The reply lists `existings` plus
+    /// the newly chosen live nodes, matching `returnChosenNodes`.
+    pub fn get_additional_datanode(
+        &self,
+        path: &str,
+        client: &str,
+        block_id: u64,
+        existings: &[String],
+        excludes: &[String],
+        num_additional: u32,
+    ) -> Result<(BlockMeta, Vec<String>), HdfsError> {
+        self.write_allowed(path)?;
+        self.require_holder(path, client)?;
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        if node.client_name.as_deref() != Some(client) {
+            return Err(HdfsError::Protocol(format!(
+                "{path} is not under construction for {client}"
+            )));
+        }
+        let last = node
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .ok_or_else(|| HdfsError::Protocol(format!("{path} has no block {block_id}")))?;
+        let mut blocked = existings.to_vec();
+        blocked.extend(excludes.iter().cloned());
+        let mut chosen = existings.to_vec();
+        let live = self.blocks.in_service_nodes();
+        for uuid in live {
+            if chosen.len() >= existings.len().saturating_add(num_additional as usize) {
+                break;
+            }
+            if blocked.iter().any(|known| known == &uuid) {
+                continue;
+            }
+            if chosen.iter().any(|known| known == &uuid) {
+                continue;
+            }
+            chosen.push(uuid);
+        }
+        Ok((last.clone(), chosen))
+    }
+
+    #[must_use]
+    pub fn pipeline_targets(&self, block_id: u64) -> Vec<String> {
+        let stored = self.blocks.holders(block_id);
+        if stored.is_empty() {
+            self.pipeline.get(&block_id).cloned().unwrap_or_default()
+        } else {
+            stored
+        }
+    }
+
+    fn require_uc_block(&self, block_id: u64, client: &str) -> Result<String, HdfsError> {
+        let Some(path) = self.path_of_block(block_id)? else {
+            return Err(HdfsError::Protocol(format!(
+                "block {block_id} does not exist."
+            )));
+        };
+        self.write_allowed(&path)?;
+        let id = self.namespace.file_id_of(&path)?;
+        let node = self.namespace.node(id)?;
+        if node.client_name.is_none() {
+            return Err(HdfsError::Protocol(format!(
+                "The file block {block_id} belonged to is not under construction."
+            )));
+        }
+        let Some(last) = node.blocks.last() else {
+            return Err(HdfsError::Protocol(format!(
+                "{path} has no block for a pipeline update"
+            )));
+        };
+        if last.id != block_id {
+            return Err(HdfsError::Protocol(format!(
+                "block {block_id} is not the last block of {path}"
+            )));
+        }
+        match self.leases.holder(&path) {
+            Some(holder) if holder == client => Ok(path),
+            Some(_) | None => Err(HdfsError::Protocol(format!(
+                "Lease mismatch: block {block_id} is accessed by a non lease holder {client}"
+            ))),
+        }
     }
 
     pub fn abandon_block(&mut self, path: &str, client: &str, block: u64) -> Result<(), HdfsError> {
@@ -1905,6 +2055,64 @@ mod tests {
     fn replication_default_is_only_read() {
         let ns = ClientNamesystem::new(3);
         assert_eq!(ns.server_defaults().0, 3);
+    }
+
+    #[test]
+    fn pipeline_recovery_bumps_stamp_and_replays_update_blocks() {
+        let mut ns = ClientNamesystem::with_leases(3, 500, 1_000);
+        for uuid in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            ns.register_datanode(uuid, 1_000_000_000, 10, 999_999_990);
+        }
+        ns.mkdirs("/pipe", 0o755).unwrap();
+        ns.create("/pipe/f", "writer", "127.0.0.1", 3, 0o644)
+            .unwrap();
+        let (block, targets) = ns.add_block("/pipe/f", "writer").unwrap();
+        assert_eq!(targets.len(), 3);
+        let stored = ns.file_blocks("/pipe/f").unwrap()[0].gen_stamp;
+        let (_path, bumped, locs) = ns.bump_block_generation_stamp(block.id, "writer").unwrap();
+        assert!(bumped.gen_stamp > stored);
+        assert_eq!(locs, targets);
+        assert_eq!(ns.file_blocks("/pipe/f").unwrap()[0].gen_stamp, stored);
+        let (_path, updated) = ns
+            .update_pipeline_for_block(
+                "writer",
+                block.id,
+                block.id,
+                bumped.gen_stamp,
+                12,
+                &["dn-b".into(), "dn-c".into(), "dn-d".into()],
+            )
+            .unwrap();
+        assert_eq!(updated[0].gen_stamp, bumped.gen_stamp);
+        assert_eq!(updated[0].num_bytes, 12);
+        assert_eq!(
+            ns.get_block_locations("/pipe/f").unwrap()[0].dns,
+            vec!["dn-b", "dn-c", "dn-d"]
+        );
+        let (extra, chosen) = ns
+            .get_additional_datanode(
+                "/pipe/f",
+                "writer",
+                block.id,
+                &["dn-b".into(), "dn-c".into()],
+                &["dn-a".into()],
+                1,
+            )
+            .unwrap();
+        assert_eq!(extra.id, block.id);
+        assert_eq!(chosen, vec!["dn-b", "dn-c", "dn-d"]);
+        assert_eq!(
+            ns.file_blocks("/pipe/f").unwrap()[0].gen_stamp,
+            bumped.gen_stamp
+        );
+        let stale = ns
+            .update_pipeline_for_block("writer", block.id, block.id, stored, 12, &targets)
+            .expect_err("stamp must advance");
+        assert!(stale.to_string().contains("generation stamp"), "{stale}");
+        let other = ns
+            .bump_block_generation_stamp(block.id, "other")
+            .expect_err("lease holder");
+        assert!(other.to_string().contains("Lease mismatch"), "{other}");
     }
 
     /// `Lease.expiredSoftLimit` is strict (`LeaseManager.java` 472).
