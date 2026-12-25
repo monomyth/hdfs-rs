@@ -306,7 +306,15 @@ pub fn fetch_live_nodes(addr: &str) -> Result<Vec<LiveNode>, HdfsError> {
     let request = GetDatanodeReportRequestProto {
         r#type: DatanodeReportTypeProto::Live as i32,
     };
-    let bytes = rpc.call("getDatanodeReport", &request.encode_to_vec())?;
+    let bytes = match rpc.call("getDatanodeReport", &request.encode_to_vec()) {
+        Ok(bytes) => bytes,
+        // Standby rejects ClientProtocol reads. Registration still proceeds;
+        // a copied UUID is checked against the Active report.
+        Err(HdfsError::Remote { class, .. }) if class.ends_with("StandbyException") => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
     let response = GetDatanodeReportResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     Ok(response

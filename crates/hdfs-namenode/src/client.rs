@@ -177,6 +177,9 @@ pub struct ClientNamesystem {
     recovery_timeout_ms: u64,
     /// `DatanodeDescriptor.recoverBlocks`, keyed by the primary datanode.
     recover_queue: BTreeMap<String, Vec<BlockRecovery>>,
+    /// Round-robin start into `in_service_nodes` so `choose_targets` does
+    /// not pin every replica set on the lexicographically first UUID.
+    target_cursor: usize,
 }
 
 impl ClientNamesystem {
@@ -209,6 +212,7 @@ impl ClientNamesystem {
             recovery: BTreeMap::new(),
             recovery_timeout_ms: 3_000 * 30,
             recover_queue: BTreeMap::new(),
+            target_cursor: 0,
         }
     }
 
@@ -1744,13 +1748,19 @@ impl ClientNamesystem {
         Ok(self.namespace.node(id)?.replication)
     }
 
-    fn choose_targets(&self, replication: u32) -> Result<Vec<String>, HdfsError> {
+    fn choose_targets(&mut self, replication: u32) -> Result<Vec<String>, HdfsError> {
         let live = self.blocks.in_service_nodes();
         if live.is_empty() {
             return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
         }
         let count = (replication as usize).min(live.len());
-        Ok(live.into_iter().take(count).collect())
+        let start = self.target_cursor % live.len();
+        let mut chosen = Vec::with_capacity(count);
+        for offset in 0..count {
+            chosen.push(live[(start + offset) % live.len()].clone());
+        }
+        self.target_cursor = self.target_cursor.wrapping_add(1);
+        Ok(chosen)
     }
 }
 
@@ -2178,6 +2188,32 @@ mod tests {
     fn replication_default_is_only_read() {
         let ns = ClientNamesystem::new(3);
         assert_eq!(ns.server_defaults().0, 3);
+    }
+
+    #[test]
+    fn choose_targets_spreads_replication_three_across_four_datanodes() {
+        let mut ns = ClientNamesystem::new(3);
+        let nodes = ["dn-a", "dn-b", "dn-c", "dn-d"];
+        for uuid in nodes {
+            ns.register_datanode(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        ns.mkdirs("/spread", 0o755).unwrap();
+        let mut seen = BTreeSet::new();
+        for index in 0..8 {
+            let path = format!("/spread/f{index}");
+            ns.create(&path, "client", "127.0.0.1", 3, 0o644).unwrap();
+            let (_block, targets) = ns.add_block(&path, "client", None).unwrap();
+            assert_eq!(targets.len(), 3, "{path} targets {targets:?}");
+            let unique: BTreeSet<_> = targets.iter().cloned().collect();
+            assert_eq!(unique.len(), 3, "{path} reused a datanode: {targets:?}");
+            seen.extend(targets);
+        }
+        for uuid in nodes {
+            assert!(
+                seen.contains(uuid),
+                "datanode {uuid} received no replica: {seen:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! ClientProtocol and DatanodeProtocol on the NameNode RPC port.
 //!
 //! Writes run only while the process is active. A standby write is
-//! `org.apache.hadoop.ipc.StandbyException`.
+//! `org.apache.hadoop.ipc.StandbyException`. ClientProtocol reads run on
+//! Active and Observer; Standby throws the same exception so a client can
+//! fail over (`StandbyState.checkOperation`).
 
 use hdfs_proto::vendor::hadoop::common::TokenProto;
 use hdfs_proto::vendor::hadoop::hdfs::datanode::{
@@ -86,6 +88,7 @@ pub fn dispatch(
 ) -> Result<(Vec<u8>, Vec<PendingEdit>), HdfsError> {
     match method {
         "getServerDefaults" => {
+            process.require_readable("getServerDefaults")?;
             let _ = GetServerDefaultsRequestProto::decode(body);
             let defaults = process.configured_defaults();
             let mut out = Vec::new();
@@ -109,6 +112,7 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "getBlockLocations" => {
+            process.require_readable("getBlockLocations")?;
             let request = GetBlockLocationsRequestProto::decode(body).map_err(proto)?;
             let blocks = process.block_locations(&request.src)?;
             let file_length = blocks.iter().map(|(block, _)| block.num_bytes).sum();
@@ -175,6 +179,7 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "getListing" => {
+            process.require_readable("getListing")?;
             let request = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto::decode(body)
                 .map_err(proto)?;
             let mut partial = Vec::new();
@@ -200,6 +205,7 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "getFileInfo" => {
+            process.require_readable("getFileInfo")?;
             let request = GetFileInfoRequestProto::decode(body).map_err(proto)?;
             let info = process.get_file_info(&request.src)?;
             let mut out = Vec::new();
@@ -417,6 +423,7 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "getFsStats" => {
+            process.require_readable("getFsStats")?;
             let _ = GetFsStatusRequestProto::decode(body);
             let stats = process.fs_stats();
             let mut out = Vec::new();
@@ -676,6 +683,7 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "getDatanodeReport" => {
+            process.require_readable("getDatanodeReport")?;
             let _ = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(body);
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto {
@@ -1117,6 +1125,7 @@ mod tests {
     #[test]
     fn get_server_defaults_returns_hadoop_defaults() {
         let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
         nn.apply_settings(&HdfsSettings::default());
         let defaults = defaults_of(&mut nn);
         assert_eq!(defaults.replication, 3);
@@ -1131,6 +1140,7 @@ mod tests {
     #[test]
     fn get_server_defaults_returns_overridden_config() {
         let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
         let settings = HdfsSettings {
             dfs_replication: 2,
             dfs_blocksize: 64 * 1024 * 1024,
@@ -1627,5 +1637,102 @@ mod tests {
         let explicit = nn.node("dn-explicit").expect("explicit datanode");
         assert_eq!(explicit.ip, "10.0.0.8");
         assert_eq!(explicit.host, "dn-a.example");
+    }
+
+    fn assert_standby_read(nn: &mut NameNodeProcess, method: &str, body: &[u8]) {
+        let refused = rpc(method, body, nn).expect_err(method);
+        match refused {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("StandbyException"), "{class}");
+                assert!(
+                    message.contains("Operation category READ is not supported in state standby"),
+                    "{message}"
+                );
+                assert!(message.contains(method), "{message}");
+            }
+            other => panic!("{method}: {other}"),
+        }
+    }
+
+    fn read_bodies() -> Vec<(&'static str, Vec<u8>)> {
+        vec![
+            (
+                "getServerDefaults",
+                GetServerDefaultsRequestProto {}.encode_to_vec(),
+            ),
+            (
+                "getFileInfo",
+                GetFileInfoRequestProto { src: "/".into() }.encode_to_vec(),
+            ),
+            (
+                "getListing",
+                hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: "/".into(),
+                    start_after: Vec::new(),
+                    need_location: false,
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "getBlockLocations",
+                GetBlockLocationsRequestProto {
+                    src: "/".into(),
+                    offset: 0,
+                    length: 1,
+                }
+                .encode_to_vec(),
+            ),
+            ("getFsStats", GetFsStatusRequestProto {}.encode_to_vec()),
+            (
+                "getDatanodeReport",
+                hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto { r#type: 1 }
+                    .encode_to_vec(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn standby_rejects_client_protocol_reads_while_active_and_observer_serve_them() {
+        let reads = read_bodies();
+        let mut standby = NameNodeProcess::new();
+        for (method, body) in &reads {
+            assert_standby_read(&mut standby, method, body);
+        }
+        rpc(
+            "versionRequest",
+            &hdfs_proto::vendor::hadoop::hdfs::VersionRequestProto {}.encode_to_vec(),
+            &mut standby,
+        )
+        .expect("DatanodeProtocol stays allowed on standby");
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-standby", "10.0.0.9", "dn-standby"),
+            &mut standby,
+        )
+        .expect("registerDatanode stays allowed on standby");
+
+        let mut active = NameNodeProcess::new();
+        active.become_active_logged().unwrap();
+        for (method, body) in &reads {
+            match rpc(method, body, &mut active) {
+                Ok(_) => {}
+                Err(HdfsError::Remote { class, .. }) if class.ends_with("StandbyException") => {
+                    panic!("active {method} threw StandbyException");
+                }
+                Err(_) => {}
+            }
+        }
+
+        let mut observer = NameNodeProcess::new();
+        observer.become_observer();
+        for (method, body) in &reads {
+            match rpc(method, body, &mut observer) {
+                Ok(_) => {}
+                Err(HdfsError::Remote { class, .. }) if class.ends_with("StandbyException") => {
+                    panic!("observer {method} threw StandbyException");
+                }
+                Err(_) => {}
+            }
+        }
     }
 }

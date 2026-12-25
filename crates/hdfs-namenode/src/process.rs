@@ -1,10 +1,10 @@
 //! NameNode process state for the client and DataNode protocols.
 //!
-//! The process starts in standby. A client write throws
+//! The process starts in standby. A client write or read throws
 //! `StandbyException`. A block report whose generation stamp is ahead of
 //! the edits is queued (`BlockManager.shouldPostponeBlocksFromFuture`) and
-//! drained when the process becomes active. Active writes are applied here
-//! and the caller journals the returned edit bodies.
+//! drained when the edits catch up or the process becomes active. Active
+//! writes are applied here and the caller journals the returned edit bodies.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -583,6 +583,7 @@ impl NameNodeProcess {
     ) -> Result<u64, HdfsError> {
         let before = self.ns.txid();
         if tail.limit <= before || tail.segments.is_empty() {
+            self.drain_pending()?;
             return Ok(0);
         }
         for segment in &tail.segments {
@@ -596,6 +597,7 @@ impl NameNodeProcess {
             )));
         }
         self.note_txid(have);
+        self.drain_pending()?;
         Ok(have.saturating_sub(before))
     }
 
@@ -691,6 +693,9 @@ impl NameNodeProcess {
         self.ns.mark_storages_stale();
         self.ns.clear_command_queues();
         self.drain_pending()?;
+        // Unmatched future reports never appeared in the edits. Java
+        // invalidates them when the queued report is processed at promotion.
+        self.pending.clear();
         self.ns.apply_impending_generation_stamp();
         if !safemode {
             self.ns.initialize_repl_queues();
@@ -757,7 +762,9 @@ impl NameNodeProcess {
         self.segment_open = true;
         self.lease_monitor = true;
         self.note_txid(start_txid);
-        self.drain_pending()
+        self.drain_pending()?;
+        self.pending.clear();
+        Ok(())
     }
 
     /// In-process active transition used by the walk. Logs the start marker.
@@ -770,7 +777,9 @@ impl NameNodeProcess {
         self.role = ProcessRole::Active;
         self.last_ha_ms = wall_ms();
         self.lease_monitor = true;
-        self.drain_pending()
+        self.drain_pending()?;
+        self.pending.clear();
+        Ok(())
     }
 
     pub fn become_standby(&mut self) {
@@ -1458,9 +1467,10 @@ impl NameNodeProcess {
 
     fn drain_pending(&mut self) -> Result<(), HdfsError> {
         let queued = std::mem::take(&mut self.pending);
+        let mut keep = Vec::new();
         for report in queued {
-            // A future block that the edits never created is not added.
-            // Java invalidates it when the queued report is processed.
+            // A still-future stamp stays queued so a later tail can apply it
+            // once the edits catch up. Promotion drops whatever remains.
             if report.stamp <= self.ns.generation_stamp() {
                 self.ns.block_received(
                     &report.uuid,
@@ -1469,8 +1479,11 @@ impl NameNodeProcess {
                     report.bytes,
                     report.stamp,
                 )?;
+            } else {
+                keep.push(report);
             }
         }
+        self.pending = keep;
         Ok(())
     }
 
@@ -1482,6 +1495,20 @@ impl NameNodeProcess {
             class: "org.apache.hadoop.ipc.StandbyException".into(),
             message: format!("Operation category WRITE is not supported in state standby ({op})"),
         })
+    }
+
+    /// Hadoop 3.5.0 `StandbyState.checkOperation`: Active and Observer serve
+    /// `ClientProtocol` reads. Standby throws `StandbyException`.
+    pub(crate) fn require_readable(&self, op: &str) -> Result<(), HdfsError> {
+        match self.role {
+            ProcessRole::Active | ProcessRole::Observer => Ok(()),
+            ProcessRole::Standby => Err(HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.StandbyException".into(),
+                message: format!(
+                    "Operation category READ is not supported in state standby ({op})"
+                ),
+            }),
+        }
     }
 }
 
@@ -2328,6 +2355,84 @@ mod tests {
         assert_eq!(explicit.replication, 1);
         assert_eq!(explicit.block_size, 32 * 1024 * 1024);
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn journal_segment(edits: &[PendingEdit]) -> (Vec<u8>, u64) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-67i32).to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        let mut txid = 1u64;
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::Start,
+            txid,
+        ));
+        txid += 1;
+        for edit in edits {
+            bytes.extend(hdfs_journalnode::encode_edit(edit.code, txid, &edit.body).unwrap());
+            txid += 1;
+        }
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::End,
+            txid,
+        ));
+        (bytes, txid)
+    }
+
+    #[test]
+    fn apply_remote_tail_drains_ready_pending_ibrs_and_keeps_future_ones() {
+        let mut active = NameNodeProcess::new();
+        active.become_active_logged().unwrap();
+        active.register("dn-a");
+        active.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+        let mut edits = Vec::new();
+        edits.extend(active.mkdirs("/tail", 0o755).unwrap());
+        edits.extend(
+            active
+                .create("/tail/f", "client", 1, 0o644, true, 134_217_728)
+                .unwrap(),
+        );
+        let (block, _, add) = active.add_block("/tail/f", "client", None).unwrap();
+        edits.extend(add);
+        let (bytes, end_txid) = journal_segment(&edits);
+
+        let mut standby = NameNodeProcess::new();
+        standby.register("dn-a");
+        standby.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+        standby
+            .received("dn-a", "s1", block.id, 8, block.gen_stamp)
+            .unwrap();
+        let future_stamp = block.gen_stamp.saturating_add(50);
+        standby
+            .received("dn-a", "s1", block.id + 1, 4, future_stamp)
+            .unwrap();
+        assert_eq!(standby.pending_count(), 2);
+        assert!(standby.holders(block.id).is_empty());
+
+        let tail = crate::qtail::Tail {
+            segments: vec![crate::qtail::SegmentBytes {
+                start: 1,
+                end: end_txid,
+                bytes,
+            }],
+            limit: end_txid,
+        };
+        standby.apply_remote_tail(&tail).unwrap();
+        assert!(
+            standby.holders(block.id).contains(&"dn-a".to_string()),
+            "matching pending IBR was not applied after the tail"
+        );
+        assert_eq!(
+            standby.pending_count(),
+            1,
+            "still-future IBR was dropped while tailing"
+        );
+
+        standby.become_active_logged().unwrap();
+        assert_eq!(
+            standby.pending_count(),
+            0,
+            "promotion must drop unmatched future IBRs"
+        );
     }
 
     #[test]
