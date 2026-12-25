@@ -39,6 +39,29 @@ const MAX_NATIVE_SIDECAR: u64 = 8 * 1024 * 1024;
 pub struct ReplicaSet {
     storage: BlockStorage,
     inner: Arc<Mutex<Queues>>,
+    #[cfg(test)]
+    probe: Arc<ActorProbe>,
+}
+
+/// Per-volume counters for wake, heartbeat, and adoption regression tests.
+#[cfg(test)]
+pub(crate) struct ActorProbe {
+    pub adoption_scans: std::sync::atomic::AtomicU64,
+    pub heartbeats: std::sync::atomic::AtomicU64,
+    pub adoption_checks: std::sync::atomic::AtomicU64,
+    pub ibr_flushes: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+impl ActorProbe {
+    fn new() -> Self {
+        Self {
+            adoption_scans: std::sync::atomic::AtomicU64::new(0),
+            heartbeats: std::sync::atomic::AtomicU64::new(0),
+            adoption_checks: std::sync::atomic::AtomicU64::new(0),
+            ibr_flushes: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
 }
 
 struct Queues {
@@ -46,6 +69,11 @@ struct Queues {
     wake: Vec<Sender<()>>,
     /// Checksum scan plus the storage epoch it was built from.
     native_cache: Option<(u64, Vec<StoredReplica>)>,
+    /// Allocated bytes, heartbeat block count, and the epoch they were built from.
+    dataset_cache: Option<(u64, u64, u64)>,
+    /// Startup-existing pairs that still need native-to-Java adoption.
+    /// Fresh writes that already carry a pool id are not added here.
+    adoption_pending: BTreeSet<u64>,
     /// Block ids adopted into the latest block report, and the report count
     /// after which a NameNode invalidate may delete them.
     fresh_adopted: BTreeMap<u64, u32>,
@@ -65,18 +93,78 @@ impl ReplicaSet {
             let _ = ensure_real_directory(&root.join("blocks"));
             let _ = ensure_real_directory(&root.join("rbw"));
         }
+        let pending = scan_adoption_ids(&storage.root());
         Self {
             storage,
             inner: Arc::new(Mutex::new(Queues {
                 by_actor: BTreeMap::new(),
                 wake: Vec::new(),
                 native_cache: None,
+                dataset_cache: None,
+                adoption_pending: pending,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
                 deferred_invalidates: BTreeSet::new(),
                 adopting: false,
             })),
+            #[cfg(test)]
+            probe: {
+                let probe = Arc::new(ActorProbe::new());
+                probe
+                    .adoption_scans
+                    .store(1, std::sync::atomic::Ordering::Relaxed);
+                probe
+            },
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adoption_scans(&self) -> u64 {
+        self.probe
+            .adoption_scans
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_heartbeat(&self) {
+        self.probe
+            .heartbeats
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heartbeats(&self) -> u64 {
+        self.probe
+            .heartbeats
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_adoption_check(&self) {
+        self.probe
+            .adoption_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adoption_checks(&self) -> u64 {
+        self.probe
+            .adoption_checks
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_ibr_flush(&self) {
+        self.probe
+            .ibr_flushes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ibr_flushes(&self) -> u64 {
+        self.probe
+            .ibr_flushes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[must_use]
@@ -115,36 +203,9 @@ impl ReplicaSet {
     }
 
     /// Block count for a heartbeat. Does not read block bytes, even when the
-    /// checksum cache is stale.
+    /// checksum cache is stale. Cached until `storage.epoch()` changes.
     pub fn heartbeat_block_count(&self) -> u64 {
-        if self.storage.is_java() {
-            return u64::try_from(self.finalized().len()).unwrap_or(u64::MAX);
-        }
-        if let Some((_, cached)) = &self.lock().native_cache {
-            return cached
-                .iter()
-                .filter(|replica| replica.state == ReplicaState::Finalized)
-                .count() as u64;
-        }
-        let mut count = 0u64;
-        let blocks = self.storage.root().join("blocks");
-        if let Ok(entries) = fs::read_dir(blocks) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if name.ends_with(".chk") {
-                    continue;
-                }
-                if name.parse::<u64>().ok().filter(|id| *id != 0).is_some()
-                    && is_regular(&entry.path())
-                {
-                    count = count.saturating_add(1);
-                }
-            }
-        }
-        count
+        self.dataset_stats().1
     }
 
     fn report(&self, include_rbw: bool) -> Vec<ReportedBlock> {
@@ -186,8 +247,28 @@ impl ReplicaSet {
     }
 
     /// Bytes actually allocated, not the sparse logical size.
+    /// Cached until `storage.epoch()` changes.
     #[must_use]
     pub fn allocated_bytes(&self) -> u64 {
+        self.dataset_stats().0
+    }
+
+    fn dataset_stats(&self) -> (u64, u64) {
+        let epoch = self.storage.epoch();
+        if let Some((cached_epoch, bytes, blocks)) = self.lock().dataset_cache {
+            if cached_epoch == epoch {
+                return (bytes, blocks);
+            }
+        }
+        let bytes = self.scan_allocated_bytes();
+        let blocks = self.scan_block_count();
+        if self.storage.epoch() == epoch {
+            self.lock().dataset_cache = Some((epoch, bytes, blocks));
+        }
+        (bytes, blocks)
+    }
+
+    fn scan_allocated_bytes(&self) -> u64 {
         if let Some(files) = self.storage.java_data_files() {
             return files
                 .iter()
@@ -211,6 +292,31 @@ impl ReplicaSet {
             }
         }
         total
+    }
+
+    fn scan_block_count(&self) -> u64 {
+        if self.storage.is_java() {
+            return u64::try_from(self.finalized().len()).unwrap_or(u64::MAX);
+        }
+        let mut count = 0u64;
+        let blocks = self.storage.root().join("blocks");
+        if let Ok(entries) = fs::read_dir(blocks) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if name.ends_with(".chk") {
+                    continue;
+                }
+                if name.parse::<u64>().ok().filter(|id| *id != 0).is_some()
+                    && is_regular(&entry.path())
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
     }
 
     /// Record the volume's own block pool on native sidecars that have none.
@@ -252,6 +358,7 @@ impl ReplicaSet {
             self.storage.bump_epoch();
             self.clear_native_cache();
         }
+        self.prune_adoption_pending();
         adopted
     }
 
@@ -266,14 +373,14 @@ impl ReplicaSet {
             .collect()
     }
 
-    /// Untagged sidecars, plus tagged native pairs Java cannot see yet.
+    /// Startup-existing pairs that still need adoption.
+    ///
+    /// Freshly written native blocks that already carry a pool id are not
+    /// included. The set is filled once at [`ReplicaSet::new`] and then
+    /// updated as pairs are adopted or deleted, so a heartbeat does not
+    /// open every `.chk` sidecar.
     pub fn adoption_ids(&self) -> BTreeSet<u64> {
-        let root = self.storage.root();
-        native_pairs(&root)
-            .into_iter()
-            .filter(|pair| pair_needs_adoption(&root, pair))
-            .map(|pair| pair.block_id)
-            .collect()
+        self.lock().adoption_pending.clone()
     }
 
     /// Start one adoption worker. A later heartbeat can start another after this ends.
@@ -291,7 +398,21 @@ impl ReplicaSet {
     }
 
     pub fn needs_adoption(&self) -> bool {
-        !self.adoption_ids().is_empty()
+        !self.lock().adoption_pending.is_empty()
+    }
+
+    fn prune_adoption_pending(&self) {
+        let root = self.storage.root();
+        let ids: Vec<u64> = self.lock().adoption_pending.iter().copied().collect();
+        for id in ids {
+            if !id_needs_adoption(&root, id) {
+                self.forget_adoption(id);
+            }
+        }
+    }
+
+    fn forget_adoption(&self, block_id: u64) {
+        self.lock().adoption_pending.remove(&block_id);
     }
 
     /// Adopt the native pair whose generation and length match the NameNode.
@@ -313,7 +434,11 @@ impl ReplicaSet {
             return false;
         };
         let mut volume_ready = false;
-        self.adopt_pair(&root, &pool, adoption, &pair, lookup, &mut volume_ready)
+        let adopted = self.adopt_pair(&root, &pool, adoption, &pair, lookup, &mut volume_ready);
+        if adopted {
+            self.forget_adoption(block_id);
+        }
+        adopted
     }
 
     /// Data path of the pair that matches the NameNode generation and length.
@@ -407,6 +532,7 @@ impl ReplicaSet {
         let _ = fs::remove_file(&rbw_side);
         self.storage.bump_epoch();
         self.clear_native_cache();
+        self.forget_adoption(block_id);
         self.storage.forget(block_id);
         if existed {
             self.publish(BlockEvent {
@@ -436,7 +562,9 @@ impl ReplicaSet {
     }
 
     fn clear_native_cache(&self) {
-        self.lock().native_cache = None;
+        let mut queues = self.lock();
+        queues.native_cache = None;
+        queues.dataset_cache = None;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Queues> {
@@ -475,15 +603,18 @@ impl ReplicaSet {
         lookup: &mut L,
         volume_ready: &mut bool,
     ) -> bool {
+        // NameNode lookup stays outside the disk lock. A finalize of another
+        // replica must not wait on this RPC, and this lock is never held
+        // across a NameNode or peer network call.
+        let Some(nn) = lookup.lookup_block(pair.block_id) else {
+            leave_hidden(pair.block_id, "NameNode does not know this block");
+            return false;
+        };
         // Held across the re-read, the checks, and the pool-line replace so
         // a finalize cannot swap in a newer untagged sidecar underneath.
         let _guard = self.storage.lock_disk();
         let Some(side) = read_sidecar(&pair.meta) else {
             leave_hidden(pair.block_id, "sidecar could not be read");
-            return false;
-        };
-        let Some(nn) = lookup.lookup_block(pair.block_id) else {
-            leave_hidden(pair.block_id, "NameNode does not know this block");
             return false;
         };
         if side.generation != nn.generation {
@@ -601,6 +732,7 @@ impl ReplicaSet {
     fn note_adopted(&self, pair: &NativePair, pool: &str, generation: u64, len: u64) {
         self.storage.bump_epoch();
         self.clear_native_cache();
+        self.forget_adoption(pair.block_id);
         if let Some((data, meta)) = java_replica_paths(&self.storage.root(), pool, pair, generation)
         {
             self.storage.index_java_replica(StoredReplica {
@@ -1510,6 +1642,35 @@ fn property_value(path: &Path, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn scan_adoption_ids(root: &Path) -> BTreeSet<u64> {
+    native_pairs(root)
+        .into_iter()
+        .filter(|pair| pair_needs_adoption(root, pair))
+        .map(|pair| pair.block_id)
+        .collect()
+}
+
+fn id_needs_adoption(root: &Path, block_id: u64) -> bool {
+    for (sub, rbw) in [("blocks", false), ("rbw", true)] {
+        let dir = root.join(sub);
+        let data = dir.join(block_id.to_string());
+        let meta = dir.join(format!("{block_id}.chk"));
+        if !is_regular(&data) || !is_regular(&meta) {
+            continue;
+        }
+        let pair = NativePair {
+            block_id,
+            data,
+            meta,
+            rbw,
+        };
+        if pair_needs_adoption(root, &pair) {
+            return true;
+        }
+    }
+    false
 }
 
 fn pair_needs_adoption(root: &Path, pair: &NativePair) -> bool {
@@ -3298,6 +3459,44 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"java-meta-bytes");
         assert!(meta.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fresh_tagged_native_block_does_not_need_adoption() {
+        let dir = scratch("fresh-tagged");
+        let started = start_datanode(&dir);
+        assert!(!started.needs_adoption());
+        let scans = started.adoption_scans();
+        write_native(&dir, "blocks", 42, 7, b"fresh-bytes", "BP-native");
+        started.storage().bump_epoch();
+        assert!(
+            !started.needs_adoption(),
+            "a freshly written tagged replica must not start legacy adoption"
+        );
+        assert!(!started.adoption_ids().contains(&42));
+        assert_eq!(
+            started.adoption_scans(),
+            scans,
+            "needs_adoption must not open sidecars after startup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dataset_stats_follow_finalize_without_a_full_rescan_on_every_heartbeat() {
+        let dir = scratch("dataset-cache");
+        write_native(&dir, "blocks", 1, 1, b"one", "BP-native");
+        let started = start_datanode(&dir);
+        assert_eq!(started.heartbeat_block_count(), 1);
+        let used = started.allocated_bytes();
+        assert!(used > 0);
+        assert_eq!(started.heartbeat_block_count(), 1);
+        assert_eq!(started.allocated_bytes(), used);
+        write_native(&dir, "blocks", 2, 1, b"two-bytes", "BP-native");
+        started.storage().bump_epoch();
+        assert_eq!(started.heartbeat_block_count(), 2);
+        assert!(started.allocated_bytes() >= used);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

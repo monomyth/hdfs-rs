@@ -6,8 +6,9 @@
 use std::fs;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::Receiver;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hdfs_config::LoadedConfig;
 use hdfs_proto::HdfsError;
@@ -168,7 +169,6 @@ fn actor_loop(
                 if let Some(identity) = replicas.storage().java_identity() {
                     actor.expect_java_volume(&identity);
                 }
-                let mut last_report = std::time::Instant::now();
                 match actor.startup_reporting(Some(&replicas)) {
                     Ok(beat) => {
                         for effect in &beat.effects {
@@ -186,21 +186,108 @@ fn actor_loop(
                         continue;
                     }
                 }
-                loop {
-                    let events = replicas.take(&addr);
-                    if !events.is_empty() {
-                        if let Err(err) = actor.send_incremental(&events) {
-                            replicas.requeue(&addr, events);
-                            warn!(namenode = %addr, %err, "incremental block report failed");
-                            break;
+                run_actor_session(
+                    &mut actor,
+                    &addr,
+                    interval,
+                    report_every,
+                    reserved,
+                    &replicas,
+                    &metrics,
+                    wake,
+                    None,
+                );
+                status.note_actor(&addr, "EXITED");
+            }
+            Err(err) => {
+                status.note_actor(&addr, "CONNECTING");
+                warn!(namenode = %addr, %err, "namenode connect failed");
+                thread::sleep(interval);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_actor_session<C: NamenodeRpc>(
+    actor: &mut BpServiceActor<C>,
+    addr: &str,
+    interval: Duration,
+    report_every: Duration,
+    reserved: u64,
+    replicas: &ReplicaSet,
+    metrics: &DnMetrics,
+    wake: Receiver<()>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) {
+    let mut last_report = Instant::now();
+    // First pass heartbeats immediately, matching the previous loop.
+    let mut last_heartbeat = Instant::now()
+        .checked_sub(interval)
+        .unwrap_or_else(Instant::now);
+    loop {
+        if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            break;
+        }
+        let events = replicas.take(addr);
+        if !events.is_empty() {
+            #[cfg(test)]
+            replicas.note_ibr_flush();
+            if let Err(err) = actor.send_incremental(&events) {
+                replicas.requeue(addr, events);
+                warn!(namenode = %addr, %err, "incremental block report failed");
+                break;
+            }
+        }
+        if last_heartbeat.elapsed() >= interval {
+            if last_report.elapsed() >= report_every {
+                match actor.send_full_report(replicas) {
+                    Ok(beat) => {
+                        last_report = Instant::now();
+                        if beat.role == HaRole::Active {
+                            apply_invalidate(replicas, &beat.effects);
+                            replicas.flush_deferred_invalidates();
                         }
                     }
-                    if last_report.elapsed() >= report_every {
-                        match actor.send_full_report(&replicas) {
-                            Ok(beat) => {
-                                last_report = std::time::Instant::now();
-                                if beat.role == HaRole::Active {
-                                    apply_invalidate(&replicas, &beat.effects);
+                    Err(err) => {
+                        warn!(namenode = %addr, %err, "full block report failed");
+                        break;
+                    }
+                }
+            }
+            refresh_dataset(replicas, reserved, metrics);
+            let mut stats = metrics.storage_view();
+            stats.xceiver_count = metrics.xceiver_count();
+            stats.block_pool_used = stats.dfs_used;
+            #[cfg(test)]
+            replicas.note_heartbeat();
+            match actor.heartbeat(&stats, &[]) {
+                Ok(beat) => {
+                    #[cfg(test)]
+                    replicas.note_adoption_check();
+                    if replicas.needs_adoption() && replicas.try_begin_adoption() {
+                        let (adoption, me) = actor.adoption_context();
+                        let worker = replicas.clone();
+                        let namenode = addr.to_string();
+                        match thread::Builder::new().name("adopt".into()).spawn(move || {
+                            let _done = crate::replica::AdoptionDone(&worker);
+                            crate::nn_blocks::adopt_after_heartbeat(
+                                &worker, &namenode, &adoption, &me,
+                            );
+                        }) {
+                            Ok(_) => {}
+                            Err(err) => {
+                                replicas.end_adoption();
+                                warn!(%err, "adoption worker did not start");
+                            }
+                        }
+                    }
+                    if beat.report_after_active {
+                        match actor.send_full_report(replicas) {
+                            Ok(report) => {
+                                last_report = Instant::now();
+                                if report.role == HaRole::Active {
+                                    apply_invalidate(replicas, &report.effects);
                                     replicas.flush_deferred_invalidates();
                                 }
                             }
@@ -210,68 +297,25 @@ fn actor_loop(
                             }
                         }
                     }
-                    refresh_dataset(&replicas, reserved, &metrics);
-                    let mut stats = metrics.storage_view();
-                    stats.xceiver_count = metrics.xceiver_count();
-                    stats.block_pool_used = stats.dfs_used;
-                    match actor.heartbeat(&stats, &[]) {
-                        Ok(beat) => {
-                            if replicas.needs_adoption() && replicas.try_begin_adoption() {
-                                let (adoption, me) = actor.adoption_context();
-                                let worker = replicas.clone();
-                                let namenode = addr.clone();
-                                match thread::Builder::new().name("adopt".into()).spawn(move || {
-                                    let _done = crate::replica::AdoptionDone(&worker);
-                                    crate::nn_blocks::adopt_after_heartbeat(
-                                        &worker, &namenode, &adoption, &me,
-                                    );
-                                }) {
-                                    Ok(_) => {}
-                                    Err(err) => {
-                                        replicas.end_adoption();
-                                        warn!(%err, "adoption worker did not start");
-                                    }
-                                }
-                            }
-                            if beat.report_after_active {
-                                match actor.send_full_report(&replicas) {
-                                    Ok(report) => {
-                                        last_report = std::time::Instant::now();
-                                        if report.role == HaRole::Active {
-                                            apply_invalidate(&replicas, &report.effects);
-                                            replicas.flush_deferred_invalidates();
-                                        }
-                                    }
-                                    Err(err) => {
-                                        warn!(namenode = %addr, %err, "full block report failed");
-                                        break;
-                                    }
-                                }
-                            }
-                            if beat.role == HaRole::Active {
-                                apply_invalidate(&replicas, &beat.effects);
-                                replicas.flush_deferred_invalidates();
-                                apply_transfer(&replicas, &metrics, &beat.effects);
-                                apply_recovery(&mut actor, &replicas, &beat.effects);
-                            }
-                        }
-                        Err(err) => {
-                            warn!(namenode = %addr, %err, "heartbeat failed");
-                            break;
-                        }
-                    }
-                    match wake.recv_timeout(interval) {
-                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    if beat.role == HaRole::Active {
+                        apply_invalidate(replicas, &beat.effects);
+                        replicas.flush_deferred_invalidates();
+                        apply_transfer(replicas, metrics, &beat.effects);
+                        apply_recovery(actor, replicas, &beat.effects);
                     }
                 }
-                status.note_actor(&addr, "EXITED");
+                Err(err) => {
+                    warn!(namenode = %addr, %err, "heartbeat failed");
+                    break;
+                }
             }
-            Err(err) => {
-                status.note_actor(&addr, "CONNECTING");
-                warn!(namenode = %addr, %err, "namenode connect failed");
-                thread::sleep(interval);
-            }
+            last_heartbeat = Instant::now();
+        }
+        let wait = interval.saturating_sub(last_heartbeat.elapsed());
+        match wake.recv_timeout(wait) {
+            Ok(()) => while wake.try_recv().is_ok() {},
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 }
@@ -501,20 +545,17 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
 }
 
 fn disk_bytes(path: &std::path::Path) -> Option<(u64, u64)> {
-    let output = std::process::Command::new("df")
-        .args(["-B1", "--output=size,avail"])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().nth(1)?;
-    let mut nums = line.split_whitespace();
-    let size = nums.next()?.parse().ok()?;
-    let avail = nums.next()?.parse().ok()?;
-    Some((size, avail))
+    // rustix wraps `statvfs` without `unsafe`, which this crate forbids.
+    // Fields are already `u64` on every Linux target, including armv7.
+    let stat = rustix::fs::statvfs(path).ok()?;
+    let frsize = if stat.f_frsize == 0 {
+        stat.f_bsize
+    } else {
+        stat.f_frsize
+    };
+    let capacity = stat.f_blocks.saturating_mul(frsize);
+    let avail = stat.f_bavail.saturating_mul(frsize);
+    Some((capacity, avail))
 }
 
 /// `dfs.blockreport.intervalMsec`. Hadoop 3.5.0 defaults to 6 hours.
@@ -614,6 +655,92 @@ const _PROTOCOL: &str = DATANODE_PROTOCOL;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+        BlockReceivedAndDeletedResponseProto, BlockReportResponseProto, HeartbeatResponseProto,
+        RegisterDatanodeRequestProto, RegisterDatanodeResponseProto,
+    };
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        nnha_status_heartbeat_proto, NamespaceInfoProto, NnhaStatusHeartbeatProto,
+        StorageInfoProto, VersionResponseProto,
+    };
+    use prost::Message;
+
+    use crate::endpoints::NamenodeEndpoint;
+    use crate::messages::BlockChange;
+    use crate::rpc::NamenodeRpc;
+
+    struct FakeNn {
+        calls: Vec<String>,
+    }
+
+    impl NamenodeRpc for FakeNn {
+        fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
+            self.calls.push(method.to_string());
+            match method {
+                "versionRequest" => Ok(VersionResponseProto {
+                    info: NamespaceInfoProto {
+                        build_version: "3.5.0".into(),
+                        unused: 1,
+                        block_pool_id: "BP-example".into(),
+                        storage_info: StorageInfoProto {
+                            layout_version: 0xffff_ff80,
+                            namespce_id: 42,
+                            cluster_id: "CID-example".into(),
+                            c_time: 9,
+                        },
+                        software_version: "3.5.0".into(),
+                        capabilities: None,
+                        state: None,
+                    },
+                }
+                .encode_to_vec()),
+                "registerDatanode" => {
+                    let req = RegisterDatanodeRequestProto::decode(request).unwrap();
+                    Ok(RegisterDatanodeResponseProto {
+                        registration: req.registration,
+                    }
+                    .encode_to_vec())
+                }
+                "blockReport" => Ok(BlockReportResponseProto { cmd: None }.encode_to_vec()),
+                "blockReceivedAndDeleted" => {
+                    Ok(BlockReceivedAndDeletedResponseProto {}.encode_to_vec())
+                }
+                "sendHeartbeat" => Ok(HeartbeatResponseProto {
+                    cmds: Vec::new(),
+                    ha_status: NnhaStatusHeartbeatProto {
+                        state: nnha_status_heartbeat_proto::State::Active as i32,
+                        txid: 1,
+                    },
+                    rolling_upgrade_status: None,
+                    rolling_upgrade_status_v2: None,
+                    full_block_report_lease_id: None,
+                    is_slownode: None,
+                }
+                .encode_to_vec()),
+                other => Err(HdfsError::Protocol(format!("unexpected method {other}"))),
+            }
+        }
+    }
+
+    fn test_registration() -> Registration {
+        Registration {
+            ip_addr: "192.0.2.50".into(),
+            hostname: "nodea.example".into(),
+            uuid: "dn-nodea".into(),
+            xfer_port: 9866,
+            info_port: 9864,
+            ipc_port: 9867,
+            layout_version: 0,
+            namespace_id: 0,
+            cluster_id: String::new(),
+            ctime: 0,
+            block_pool_id: String::new(),
+            storage_uuid: "ds-usb".into(),
+        }
+    }
 
     #[test]
     fn adopted_version_does_not_require_a_new_datanode_flag() {
@@ -628,6 +755,107 @@ mod tests {
         assert_eq!(storage_id, sample.storage_id);
         assert!(!dir.join("dnid").exists());
         assert!(sample.existing_data.is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn statvfs_reports_nonzero_capacity_and_avail() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-statvfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (capacity, avail) = disk_bytes(&dir).expect("statvfs");
+        assert!(capacity > 0, "capacity {capacity}");
+        assert!(avail > 0, "avail {avail}");
+        assert!(avail <= capacity, "avail {avail} capacity {capacity}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_burst_of_block_events_drains_wake_without_spinning_heartbeats() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-wake-burst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let wake = replicas.register_actor("nn");
+        let endpoint = NamenodeEndpoint {
+            nameservice: "ns1".into(),
+            namenode_id: "nn1".into(),
+            rpc_address: "nn".into(),
+        };
+        let mut actor =
+            BpServiceActor::new(endpoint, FakeNn { calls: Vec::new() }, test_registration());
+        actor.startup_reporting(Some(&replicas)).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker_replicas = replicas.clone();
+        let metrics = DnMetrics::new();
+        let worker = thread::spawn(move || {
+            run_actor_session(
+                &mut actor,
+                "nn",
+                Duration::from_secs(30),
+                Duration::from_secs(3_600),
+                0,
+                &worker_replicas,
+                &metrics,
+                wake,
+                Some(worker_stop.as_ref()),
+            );
+        });
+
+        let started = Instant::now();
+        while replicas.heartbeats() == 0 && started.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(replicas.heartbeats(), 1);
+
+        for id in 1..=220u64 {
+            replicas.publish(BlockEvent {
+                block_id: id,
+                generation: 1,
+                num_bytes: 4,
+                change: BlockChange::Received,
+                block_pool_id: "BP-example".into(),
+            });
+        }
+
+        let flushed = Instant::now();
+        while replicas.ibr_flushes() == 0 && flushed.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            replicas.ibr_flushes() >= 1,
+            "incremental reports were not flushed"
+        );
+        assert!(
+            replicas.heartbeats() < 5,
+            "wake burst ran {} full heartbeats",
+            replicas.heartbeats()
+        );
+        assert!(
+            replicas.adoption_checks() < 5,
+            "wake burst ran {} adoption checks",
+            replicas.adoption_checks()
+        );
+        assert_eq!(
+            replicas.adoption_scans(),
+            1,
+            "needs_adoption rescanned sidecars on the wake burst"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        replicas.publish(BlockEvent {
+            block_id: 999,
+            generation: 1,
+            num_bytes: 1,
+            change: BlockChange::Received,
+            block_pool_id: "BP-example".into(),
+        });
+        worker.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }
