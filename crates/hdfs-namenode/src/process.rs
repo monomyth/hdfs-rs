@@ -1026,6 +1026,23 @@ impl NameNodeProcess {
         }
     }
 
+    /// Hadoop 3.5.0 `FSNamesystem.renewLease`. Unknown holders succeed.
+    pub fn renew_lease(&mut self, client: &str) -> Result<(), HdfsError> {
+        self.require_active("renewLease")?;
+        self.touch_clock();
+        self.ns.renew_lease(client)
+    }
+
+    #[must_use]
+    pub fn lease_last(&self, holder: &str) -> Option<u64> {
+        self.ns.lease_last(holder)
+    }
+
+    #[must_use]
+    pub fn fs_stats(&self) -> crate::client::FsStats {
+        self.ns.fs_stats()
+    }
+
     pub fn recover_lease(
         &mut self,
         path: &str,
@@ -1302,9 +1319,10 @@ impl NameNodeProcess {
         &mut self,
         path: &str,
         client: &str,
+        previous: Option<&BlockMeta>,
     ) -> Result<(BlockMeta, Vec<String>, Vec<PendingEdit>), HdfsError> {
         self.require_active("addBlock")?;
-        let (block, targets) = self.ns.add_block(path, client)?;
+        let (block, targets) = self.ns.add_block(path, client, previous)?;
         let blocks = self.ns.file_blocks(path)?;
         Ok((
             block.clone(),
@@ -1330,7 +1348,7 @@ impl NameNodeProcess {
         &mut self,
         path: &str,
         client: &str,
-        len: u64,
+        len: Option<u64>,
     ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
         self.require_active("complete")?;
         let closed = self.ns.complete(path, client, len)?;
@@ -1741,7 +1759,7 @@ pub fn process_walk() -> String {
 
         nn.heartbeat(&dn, 1_000_000_000, 0, 1_000_000_000);
         nn.heartbeat(&dn2, 1_000_000_000, 0, 1_000_000_000);
-        let (block, targets, edits) = nn.add_block(&file, "client").expect("addBlock");
+        let (block, targets, edits) = nn.add_block(&file, "client", None).expect("addBlock");
         note_edits(&mut nn, edits.len());
         push(
             &mut lines,
@@ -1763,7 +1781,7 @@ pub fn process_walk() -> String {
         let storage = format!("s{seed}");
         let _ = nn.received(&dn, &storage, block.id, block.num_bytes, block.gen_stamp);
         let (closed, edits) = nn
-            .complete(&file, "client", block.num_bytes)
+            .complete(&file, "client", Some(block.num_bytes))
             .expect("complete");
         note_edits(&mut nn, edits.len());
         push(
@@ -1944,7 +1962,7 @@ mod tests {
             &mut bytes,
             &mut txid,
         );
-        let (block, targets, add) = nn.add_block("/pipe/f", "writer").unwrap();
+        let (block, targets, add) = nn.add_block("/pipe/f", "writer", None).unwrap();
         push(add, &mut bytes, &mut txid);
         assert_eq!(targets.len(), 3);
         let (bumped, _, stamp_edit) = nn.bump_block_generation_stamp(block.id, "writer").unwrap();
@@ -2033,11 +2051,11 @@ mod tests {
             &mut bytes,
             &mut txid,
         );
-        let (block, _, add_block) = nn.add_block(copying, "client").unwrap();
+        let (block, _, add_block) = nn.add_block(copying, "client", None).unwrap();
         push(add_block, &mut bytes, &mut txid);
         nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
             .unwrap();
-        let (_, close) = nn.complete(copying, "client", 10).unwrap();
+        let (_, close) = nn.complete(copying, "client", Some(10)).unwrap();
         push(close, &mut bytes, &mut txid);
         push(
             nn.rename(
@@ -2064,13 +2082,13 @@ mod tests {
             &mut txid,
         );
         let (block, _, add_block) = nn
-            .add_block("/chip-data/prusa-metrics/rename2", "client")
+            .add_block("/chip-data/prusa-metrics/rename2", "client", None)
             .unwrap();
         push(add_block, &mut bytes, &mut txid);
         nn.received("dn-a", "s1", block.id, 4, block.gen_stamp)
             .unwrap();
         let (_, close) = nn
-            .complete("/chip-data/prusa-metrics/rename2", "client", 4)
+            .complete("/chip-data/prusa-metrics/rename2", "client", Some(4))
             .unwrap();
         push(close, &mut bytes, &mut txid);
         push(
@@ -2101,7 +2119,7 @@ mod tests {
             &mut txid,
         );
         let (block, _, add_block) = nn
-            .add_block("/chip-data/prusa-metrics/open", "client")
+            .add_block("/chip-data/prusa-metrics/open", "client", None)
             .unwrap();
         push(add_block, &mut bytes, &mut txid);
         nn.received("dn-a", "s1", block.id, 8, block.gen_stamp)
@@ -2288,10 +2306,10 @@ mod tests {
         nn.mkdirs("/data", 0o755).unwrap();
         nn.create("/data/defaults", "client", 0, 0o644, true, 0)
             .unwrap();
-        nn.complete("/data/defaults", "client", 0).unwrap();
+        nn.complete("/data/defaults", "client", Some(0)).unwrap();
         nn.create("/data/explicit", "client", 1, 0o644, true, 32 * 1024 * 1024)
             .unwrap();
-        nn.complete("/data/explicit", "client", 0).unwrap();
+        nn.complete("/data/explicit", "client", Some(0)).unwrap();
 
         let defaults = nn.get_file_info("/data/defaults").unwrap().unwrap();
         assert_eq!(defaults.replication, 2);
@@ -2408,7 +2426,7 @@ mod tests {
         );
         let mut last = None;
         for _ in 0..3 {
-            let (block, targets, edits) = nn.add_block("/three/f", "client").unwrap();
+            let (block, targets, edits) = nn.add_block("/three/f", "client", None).unwrap();
             assert_eq!(targets, vec!["dn-a".to_string()]);
             assert_eq!(nn.node("dn-a").unwrap().xfer, 9866);
             assert_eq!(nn.node("dn-a").unwrap().host, "dn-a.example");

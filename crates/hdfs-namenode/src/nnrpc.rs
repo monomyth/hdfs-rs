@@ -19,13 +19,14 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
     GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
-    GetFileInfoResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
-    HdfsFileStatusProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
-    MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
-    RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
-    RefreshNodesResponseProto, SetReplicationRequestProto, SetReplicationResponseProto,
-    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
-    UpdatePipelineRequestProto, UpdatePipelineResponseProto,
+    GetFileInfoResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
+    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, HdfsFileStatusProto,
+    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
+    NnhaStatusHeartbeatProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
+    RecoveringBlockProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
+    RenewLeaseRequestProto, RenewLeaseResponseProto, SetReplicationRequestProto,
+    SetReplicationResponseProto, UpdateBlockForPipelineRequestProto,
+    UpdateBlockForPipelineResponseProto, UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -41,6 +42,7 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getFileInfo"
             | "getListing"
             | "getBlockLocations"
+            | "getFsStats"
             | "setReplication"
             | "mkdirs"
             | "rename"
@@ -53,6 +55,7 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "updateBlockForPipeline"
             | "updatePipeline"
             | "complete"
+            | "renewLease"
             | "recoverLease"
             | "commitBlockSynchronization"
             | "registerDatanode"
@@ -174,7 +177,7 @@ pub fn dispatch(
                     format!("{}/{}", request.src.trim_end_matches('/'), name)
                 };
                 if let Some(info) = process.get_file_info(&child)? {
-                    partial.push(status(&info));
+                    partial.push(status(&info, true));
                 }
             }
             let mut out = Vec::new();
@@ -193,7 +196,7 @@ pub fn dispatch(
             let info = process.get_file_info(&request.src)?;
             let mut out = Vec::new();
             GetFileInfoResponseProto {
-                fs: info.map(|info| status(&info)),
+                fs: info.map(|info| status(&info, false)),
             }
             .encode(&mut out)
             .map_err(proto)?;
@@ -265,7 +268,7 @@ pub fn dispatch(
                 .ok_or_else(|| HdfsError::NotFound(request.src.clone()))?;
             let mut out = Vec::new();
             CreateResponseProto {
-                fs: Some(status(&info)),
+                fs: Some(status(&info, false)),
             }
             .encode(&mut out)
             .map_err(proto)?;
@@ -273,7 +276,23 @@ pub fn dispatch(
         }
         "addBlock" => {
             let request = AddBlockRequestProto::decode(body).map_err(proto)?;
-            let (block, targets, edits) = process.add_block(&request.src, &request.client_name)?;
+            let previous = request
+                .previous
+                .as_ref()
+                .map(|block| crate::namespace::BlockMeta {
+                    id: block.block_id,
+                    num_bytes: block.num_bytes.unwrap_or(0),
+                    gen_stamp: block.generation_stamp,
+                });
+            let (block, targets, edits) =
+                process.add_block(&request.src, &request.client_name, previous.as_ref())?;
+            let offset = process
+                .file_blocks(&request.src)?
+                .iter()
+                .rev()
+                .skip(1)
+                .map(|item| item.num_bytes)
+                .sum();
             let mut out = Vec::new();
             AddBlockResponseProto {
                 block: LocatedBlockProto {
@@ -283,7 +302,7 @@ pub fn dispatch(
                         generation_stamp: block.gen_stamp,
                         num_bytes: Some(block.num_bytes),
                     },
-                    offset: 0,
+                    offset,
                     locs: targets
                         .iter()
                         .map(|uuid| datanode(uuid, process.node(uuid)))
@@ -367,14 +386,46 @@ pub fn dispatch(
             let len = request
                 .last
                 .as_ref()
-                .and_then(|block| block.num_bytes)
-                .unwrap_or(0);
+                .map(|block| block.num_bytes.unwrap_or(0));
             let (closed, edits) = process.complete(&request.src, &request.client_name, len)?;
             let mut out = Vec::new();
             CompleteResponseProto { result: closed }
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, edits))
+        }
+        "renewLease" => {
+            let request = RenewLeaseRequestProto::decode(body).map_err(proto)?;
+            // Hadoop 3.5.0 `NameNodeRpcServer.renewLease` (1182-1192).
+            if !request.namespaces.is_empty() {
+                return Err(HdfsError::Protocol(format!(
+                    "namespaces({}) should be null or empty",
+                    request.namespaces.join(", ")
+                )));
+            }
+            process.renew_lease(&request.client_name)?;
+            let mut out = Vec::new();
+            RenewLeaseResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "getFsStats" => {
+            let _ = GetFsStatusRequestProto::decode(body);
+            let stats = process.fs_stats();
+            let mut out = Vec::new();
+            GetFsStatsResponseProto {
+                capacity: stats.capacity,
+                used: stats.used,
+                remaining: stats.remaining,
+                under_replicated: stats.under_replicated,
+                corrupt_blocks: stats.corrupt_blocks,
+                missing_blocks: stats.missing_blocks,
+                missing_repl_one_blocks: Some(stats.missing_repl_one_blocks),
+                blocks_in_future: Some(stats.blocks_in_future),
+                pending_deletion_blocks: Some(stats.pending_deletion_blocks),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
         }
         "recoverLease" => {
             let request = RecoverLeaseRequestProto::decode(body).map_err(proto)?;
@@ -786,19 +837,24 @@ fn checksum_type_proto(name: &str) -> i32 {
     }
 }
 
-fn status(info: &crate::client::FileInfo) -> HdfsFileStatusProto {
+fn status(info: &crate::client::FileInfo, listing: bool) -> HdfsFileStatusProto {
     let file_type = if info.kind == "dir" {
         hdfs_file_status_proto::FileType::IsDir as i32
     } else {
         hdfs_file_status_proto::FileType::IsFile as i32
     };
-    let name = info
-        .path
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .as_bytes()
-        .to_vec();
+    // Hadoop 3.5.0 `FSDirStatAndListingOp.createFileStatus`: only a directory
+    // listing sets the local name. `getFileInfo` and `create` send empty bytes.
+    let name = if listing {
+        info.path
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec()
+    } else {
+        Vec::new()
+    };
     HdfsFileStatusProto {
         file_type,
         path: name,
@@ -1056,10 +1112,10 @@ mod tests {
         nn.mkdirs("/data", 0o755).unwrap();
         nn.create("/data/f", "client", 1, 0o644, true, 134_217_728)
             .unwrap();
-        let (block, _, _) = nn.add_block("/data/f", "client").unwrap();
+        let (block, _, _) = nn.add_block("/data/f", "client", None).unwrap();
         nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
             .unwrap();
-        nn.complete("/data/f", "client", 10).unwrap();
+        nn.complete("/data/f", "client", Some(10)).unwrap();
 
         let request = GetBlockLocationsRequestProto {
             src: "/data/f".into(),
@@ -1081,5 +1137,377 @@ mod tests {
             .locations
             .unwrap();
         assert!(located.blocks[0].corrupt);
+    }
+
+    fn active_with_dn() -> NameNodeProcess {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register("dn-a");
+        nn.heartbeat("dn-a", 1_000_000_000, 40, 999_999_960);
+        nn
+    }
+
+    fn add_block_rpc(
+        nn: &mut NameNodeProcess,
+        src: &str,
+        previous: Option<ExtendedBlockProto>,
+    ) -> (LocatedBlockProto, Vec<PendingEdit>) {
+        let (bytes, edits) = dispatch(
+            "addBlock",
+            &AddBlockRequestProto {
+                src: src.into(),
+                client_name: "client".into(),
+                previous,
+                exclude_nodes: Vec::new(),
+                file_id: None,
+                favored_nodes: Vec::new(),
+                flags: Vec::new(),
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        (
+            AddBlockResponseProto::decode(bytes.as_slice())
+                .unwrap()
+                .block,
+            edits,
+        )
+    }
+
+    fn locations(nn: &mut NameNodeProcess, src: &str) -> LocatedBlocksProto {
+        let (bytes, _) = dispatch(
+            "getBlockLocations",
+            &GetBlockLocationsRequestProto {
+                src: src.into(),
+                offset: 0,
+                length: i64::MAX as u64,
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        GetBlockLocationsResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .locations
+            .unwrap()
+    }
+
+    fn assert_committed_blocks(located: &LocatedBlocksProto, lengths: &[u64]) {
+        assert_eq!(located.blocks.len(), lengths.len());
+        let mut offset = 0u64;
+        for (block, length) in located.blocks.iter().zip(lengths) {
+            assert_eq!(block.b.num_bytes, Some(*length));
+            assert_eq!(block.offset, offset);
+            offset = offset.saturating_add(*length);
+        }
+        assert_eq!(located.file_length, offset);
+        assert_eq!(located.file_length, lengths.iter().sum::<u64>());
+    }
+
+    fn journal(edits: &[PendingEdit], bytes: &mut Vec<u8>, txid: &mut u64) {
+        for edit in edits {
+            bytes.extend(hdfs_journalnode::encode_edit(edit.code, *txid, &edit.body).unwrap());
+            *txid += 1;
+        }
+    }
+
+    #[test]
+    fn renew_lease_rpc_matches_hadoop() {
+        let mut standby = NameNodeProcess::new();
+        let refused = dispatch(
+            "renewLease",
+            &RenewLeaseRequestProto {
+                client_name: "client".into(),
+                namespaces: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut standby,
+        )
+        .expect_err("standby renewLease");
+        assert!(
+            matches!(&refused, HdfsError::Remote { class, .. } if class.ends_with("StandbyException")),
+            "{refused}"
+        );
+
+        let mut nn = active_with_dn();
+        nn.mkdirs("/lease", 0o755).unwrap();
+        nn.create("/lease/f", "client", 1, 0o644, true, 1024)
+            .unwrap();
+        let before = nn.lease_last("client").expect("lease granted");
+        let (bytes, edits) = dispatch(
+            "renewLease",
+            &RenewLeaseRequestProto {
+                client_name: "client".into(),
+                namespaces: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(edits.is_empty());
+        RenewLeaseResponseProto::decode(bytes.as_slice()).unwrap();
+        let after = nn.lease_last("client").expect("lease still held");
+        assert!(after >= before);
+
+        dispatch(
+            "renewLease",
+            &RenewLeaseRequestProto {
+                client_name: "nobody".into(),
+                namespaces: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect("unknown holder is a no-op");
+        assert_eq!(nn.lease_last("nobody"), None);
+
+        let namespaced = dispatch(
+            "renewLease",
+            &RenewLeaseRequestProto {
+                client_name: "client".into(),
+                namespaces: vec!["ns1".into()],
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect_err("namespaces must be empty");
+        assert!(
+            namespaced
+                .to_string()
+                .contains("namespaces(ns1) should be null or empty"),
+            "{namespaced}"
+        );
+        assert!(is_namesystem_method("renewLease"));
+        assert!(is_namesystem_method("getFsStats"));
+    }
+
+    #[test]
+    fn add_block_commits_previous_lengths_across_replay() {
+        let mut nn = active_with_dn();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(-67i32).to_be_bytes());
+        bytes.extend_from_slice(&0i32.to_be_bytes());
+        let mut txid = 1u64;
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::Start,
+            txid,
+        ));
+        txid += 1;
+        journal(&nn.mkdirs("/multi", 0o755).unwrap(), &mut bytes, &mut txid);
+        journal(
+            &nn.create("/multi/f", "client", 1, 0o644, true, 16).unwrap(),
+            &mut bytes,
+            &mut txid,
+        );
+
+        let (first, edits) = add_block_rpc(&mut nn, "/multi/f", None);
+        journal(&edits, &mut bytes, &mut txid);
+        nn.received("dn-a", "s1", first.b.block_id, 8, first.b.generation_stamp)
+            .unwrap();
+
+        let mut previous = first.b.clone();
+        previous.num_bytes = Some(8);
+        let (second, edits) = add_block_rpc(&mut nn, "/multi/f", Some(previous));
+        journal(&edits, &mut bytes, &mut txid);
+        assert_eq!(second.offset, 8);
+        nn.received(
+            "dn-a",
+            "s1",
+            second.b.block_id,
+            16,
+            second.b.generation_stamp,
+        )
+        .unwrap();
+
+        let mut previous = second.b.clone();
+        previous.num_bytes = Some(16);
+        let (third, edits) = add_block_rpc(&mut nn, "/multi/f", Some(previous));
+        journal(&edits, &mut bytes, &mut txid);
+        assert_eq!(third.offset, 24);
+        nn.received("dn-a", "s1", third.b.block_id, 24, third.b.generation_stamp)
+            .unwrap();
+
+        let open = locations(&mut nn, "/multi/f");
+        assert_committed_blocks(&open, &[8, 16, 0]);
+
+        let mut last = third.b.clone();
+        last.num_bytes = Some(24);
+        let (done, edits) = dispatch(
+            "complete",
+            &CompleteRequestProto {
+                src: "/multi/f".into(),
+                client_name: "client".into(),
+                last: Some(last),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        journal(&edits, &mut bytes, &mut txid);
+        assert!(
+            CompleteResponseProto::decode(done.as_slice())
+                .unwrap()
+                .result
+        );
+
+        let closed = locations(&mut nn, "/multi/f");
+        assert_committed_blocks(&closed, &[8, 16, 24]);
+
+        bytes.extend(hdfs_journalnode::encode_marker(
+            hdfs_journalnode::SegmentMarker::End,
+            txid,
+        ));
+        let mut replay = crate::client::ClientNamesystem::new(1);
+        replay.replay_segment(&bytes).unwrap();
+        let replayed = replay.get_block_locations("/multi/f").unwrap();
+        assert_eq!(replayed.len(), 3);
+        assert_eq!(replayed[0].len, 8);
+        assert_eq!(replayed[0].offset, 0);
+        assert_eq!(replayed[1].len, 16);
+        assert_eq!(replayed[1].offset, 8);
+        assert_eq!(replayed[2].len, 24);
+        assert_eq!(replayed[2].offset, 24);
+        let info = replay.get_file_info("/multi/f").unwrap().unwrap();
+        assert_eq!(info.len, 48);
+    }
+
+    #[test]
+    fn complete_without_last_keeps_committed_length() {
+        let mut nn = active_with_dn();
+        nn.mkdirs("/keep", 0o755).unwrap();
+        nn.create("/keep/f", "client", 1, 0o644, true, 1024)
+            .unwrap();
+        let (block, _) = add_block_rpc(&mut nn, "/keep/f", None);
+        let (early, _) = dispatch(
+            "complete",
+            &CompleteRequestProto {
+                src: "/keep/f".into(),
+                client_name: "client".into(),
+                last: Some(ExtendedBlockProto {
+                    pool_id: nn.block_pool().to_string(),
+                    block_id: block.b.block_id,
+                    generation_stamp: block.b.generation_stamp,
+                    num_bytes: Some(10),
+                }),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(
+            !CompleteResponseProto::decode(early.as_slice())
+                .unwrap()
+                .result
+        );
+        let kept = locations(&mut nn, "/keep/f");
+        assert_eq!(kept.blocks[0].b.num_bytes, Some(10));
+
+        let (again, _) = dispatch(
+            "complete",
+            &CompleteRequestProto {
+                src: "/keep/f".into(),
+                client_name: "client".into(),
+                last: None,
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(
+            !CompleteResponseProto::decode(again.as_slice())
+                .unwrap()
+                .result
+        );
+        let still = locations(&mut nn, "/keep/f");
+        assert_eq!(still.blocks[0].b.num_bytes, Some(10));
+        assert_eq!(still.file_length, 10);
+
+        nn.received("dn-a", "s1", block.b.block_id, 10, block.b.generation_stamp)
+            .unwrap();
+        let (closed, _) = dispatch(
+            "complete",
+            &CompleteRequestProto {
+                src: "/keep/f".into(),
+                client_name: "client".into(),
+                last: None,
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(
+            CompleteResponseProto::decode(closed.as_slice())
+                .unwrap()
+                .result
+        );
+        let done = locations(&mut nn, "/keep/f");
+        assert_committed_blocks(&done, &[10]);
+    }
+
+    #[test]
+    fn get_file_info_path_is_empty_and_listing_keeps_local_name() {
+        let mut nn = active_with_dn();
+        nn.mkdirs("/data", 0o755).unwrap();
+        nn.create("/data/f", "client", 1, 0o644, true, 1024)
+            .unwrap();
+        nn.complete("/data/f", "client", Some(0)).unwrap();
+
+        let (bytes, _) = dispatch(
+            "getFileInfo",
+            &GetFileInfoRequestProto {
+                src: "/data/f".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let info = GetFileInfoResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .fs
+            .unwrap();
+        assert!(info.path.is_empty(), "{:?}", info.path);
+
+        let (bytes, _) = dispatch(
+            "getListing",
+            &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                src: "/data".into(),
+                start_after: Vec::new(),
+                need_location: false,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let listing =
+            hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(bytes.as_slice())
+                .unwrap()
+                .dir_list
+                .unwrap();
+        assert_eq!(listing.partial_listing.len(), 1);
+        assert_eq!(listing.partial_listing[0].path, b"f");
+    }
+
+    #[test]
+    fn get_fs_stats_reports_live_capacity() {
+        let mut nn = active_with_dn();
+        let (bytes, edits) = dispatch(
+            "getFsStats",
+            &GetFsStatusRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(edits.is_empty());
+        let stats = GetFsStatsResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(stats.capacity, 1_000_000_000);
+        assert_eq!(stats.used, 40);
+        assert_eq!(stats.remaining, 999_999_960);
+        assert_eq!(stats.under_replicated, 0);
+        assert_eq!(stats.corrupt_blocks, 0);
+        assert_eq!(stats.missing_blocks, 0);
     }
 }
