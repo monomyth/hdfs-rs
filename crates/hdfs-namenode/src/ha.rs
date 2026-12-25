@@ -1539,6 +1539,7 @@ fn dispatch<C: FailoverController + Clone>(
                 }
                 if guard.role != Role::Observer {
                     guard.role = Role::Observer;
+                    guard.namesystem().become_observer();
                 }
                 let mut out = Vec::new();
                 TransitionToObserverResponseProto {}
@@ -2751,6 +2752,7 @@ mod tests {
             rpc_ports[0], rpc_ports[1], rpc_ports[2]
         );
         crate::process::prepare_served(&name_dir, &[]).unwrap();
+        remember_served();
         set_ha_tail(HaTailSettings {
             period: Duration::from_millis(200),
             in_progress: false,
@@ -2987,6 +2989,7 @@ mod tests {
             }
         });
         crate::process::prepare_served(&name_dir, &[]).unwrap();
+        remember_served();
         set_ha_tail(HaTailSettings {
             period: Duration::from_millis(200),
             in_progress: false,
@@ -3208,7 +3211,23 @@ mod tests {
         client
     }
 
+    fn remember_served() {
+        TEST_SERVED.with(|slot| {
+            *slot.borrow_mut() = crate::process::peek_served();
+        });
+    }
+
+    /// Standby rejects `ClientProtocol` reads, so tail tests inspect the
+    /// served namesystem instead of calling `getFileInfo` on the RPC port.
     fn path_exists(port: u16, path: &str) -> bool {
+        let served = TEST_SERVED.with(|slot| slot.borrow().clone());
+        if let Some(served) = served {
+            return served
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .path_exists(path)
+                .unwrap_or(false);
+        }
         let header = client_rpc(
             port,
             40,
@@ -3229,6 +3248,9 @@ mod tests {
     thread_local! {
         static LAST_CLIENT_BODY: std::cell::RefCell<Vec<u8>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        static TEST_SERVED: std::cell::RefCell<
+            Option<std::sync::Arc<std::sync::Mutex<crate::process::NameNodeProcess>>>,
+        > = const { std::cell::RefCell::new(None) };
     }
 
     fn client_rpc(port: u16, id: i32, method: &str, body: &[u8]) -> RpcResponseHeaderProto {
@@ -3506,6 +3528,7 @@ mod tests {
             .log_edit(3, &mkdir_edit(16_386, "/still-open"))
             .unwrap();
         crate::process::prepare_served(&name_dir, &[]).unwrap();
+        remember_served();
         set_ha_tail(HaTailSettings {
             period: Duration::from_millis(200),
             in_progress: true,
@@ -4137,6 +4160,7 @@ mod tests {
         writer.finalize_open().unwrap();
         drop(writer);
         crate::process::prepare_served(&name_dir, &[]).unwrap();
+        remember_served();
         set_ha_tail(HaTailSettings {
             period: Duration::from_millis(200),
             in_progress: false,
