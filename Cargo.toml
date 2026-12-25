@@ -39,5 +39,8 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
+[profile.release]
+lto = "thin"
+
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
