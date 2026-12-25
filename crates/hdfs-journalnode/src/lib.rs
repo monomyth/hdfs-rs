@@ -23,6 +23,7 @@ mod rpc;
 mod segment;
 mod service;
 mod storage;
+mod syncer;
 mod tail;
 
 use std::collections::BTreeMap;

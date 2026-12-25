@@ -23,6 +23,7 @@ use crate::journal::{Journal, JournalId};
 use crate::rpc;
 use crate::segment::{self, layout_is_supported};
 use crate::storage::{self, JournalFormat};
+use crate::syncer::{self, SyncRuntime, SyncSettings};
 
 #[derive(Debug)]
 pub(crate) enum RpcError {
@@ -121,6 +122,7 @@ pub(crate) struct Node {
     from_url: Option<String>,
     journals: Mutex<JournalTable>,
     edits_locks: Mutex<Vec<File>>,
+    sync: SyncRuntime,
 }
 
 pub(crate) fn run(
@@ -169,12 +171,16 @@ pub(crate) fn run(
         protocol = rpc::PROTOCOL,
         "journalnode listening"
     );
-    let node = Arc::new(Node::new(edits, nameservice_edits, http_addr));
+    let sync = syncer::settings_from_extra(extra, &settings.dfs_journalnode_rpc_address)?;
+    let node = Arc::new(Node::with_sync(edits, nameservice_edits, http_addr, sync));
+    node.sync.attach(Arc::downgrade(&node));
+    node.sync.set_rpc_port(rpc_addr.port());
     *node
         .edits_locks
         .lock()
         .unwrap_or_else(|err| err.into_inner()) = edits_locks;
     node.remember(claimed);
+    node.start_syncers();
     let http_node = Arc::clone(&node);
     thread::Builder::new()
         .name("jn-http".into())
@@ -218,6 +224,8 @@ fn serve_loopback_inner(
         node.from_url = Some(format!("http://{host}:{}", http_addr.port()));
     }
     let node = Arc::new(node);
+    node.sync.attach(Arc::downgrade(&node));
+    node.sync.set_rpc_port(rpc_addr.port());
     *node
         .edits_locks
         .lock()
@@ -242,6 +250,25 @@ impl Node {
         nameservice_edits: BTreeMap<String, PathBuf>,
         http_addr: SocketAddr,
     ) -> Self {
+        Self::with_sync(
+            default_edits,
+            nameservice_edits,
+            http_addr,
+            SyncSettings {
+                enabled: false,
+                interval: syncer::DEFAULT_SYNC_INTERVAL,
+                peers: Vec::new(),
+                journal_id: None,
+            },
+        )
+    }
+
+    pub(crate) fn with_sync(
+        default_edits: PathBuf,
+        nameservice_edits: BTreeMap<String, PathBuf>,
+        http_addr: SocketAddr,
+        sync: SyncSettings,
+    ) -> Self {
         let from_url = if http_addr.ip().is_unspecified() {
             None
         } else {
@@ -254,6 +281,7 @@ impl Node {
             from_url,
             journals: Mutex::new(JournalTable::new()),
             edits_locks: Mutex::new(Vec::new()),
+            sync: SyncRuntime::new(sync),
         }
     }
 
@@ -329,7 +357,8 @@ impl Node {
             "startLogSegment" => self.start_segment(&decode(body)?),
             "finalizeLogSegment" => self.finalize_segment(&decode(body)?),
             "purgeLogs" => self.purge(&decode(body)?),
-            "getEditLogManifest" => self.manifest(&decode(body)?),
+            "getEditLogManifest" | "getEditLogManifestFromJournal" => self.manifest(&decode(body)?),
+            "getStorageInfo" => self.storage_info(&decode(body)?),
             "getJournaledEdits" => self.journaled_edits(&decode(body)?),
             "prepareRecovery" => self.prepare_recovery(&decode(body)?),
             "acceptRecovery" => self.accept_recovery(&decode(body)?),
@@ -415,6 +444,8 @@ impl Node {
             let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
             guard.journal.force_format(&spec).map_err(map_err)?;
             guard.ipc_serial = None;
+            drop(guard);
+            self.sync.start_journal(id);
             return Ok(encoded(&qj::FormatResponseProto {}));
         }
         let root = map.reserve(id, self.edits_root(name_service));
@@ -428,6 +459,8 @@ impl Node {
         let journal = Journal::open(&root, id, &spec).map_err(map_err)?;
         remember_journal(&mut map, journal);
         map.reserved.remove(id);
+        drop(map);
+        self.sync.start_journal(id);
         Ok(encoded(&qj::FormatResponseProto {}))
     }
 
@@ -586,6 +619,7 @@ impl Node {
 
     // java: Journal.getEditLogManifest
     // java: JournalNodeRpcServer.getEditLogManifest
+    // java: JournalNodeRpcServer.getEditLogManifestFromJournal
     fn manifest(&self, request: &qj::GetEditLogManifestRequestProto) -> Result<Vec<u8>, RpcError> {
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
             let in_progress_ok = request.in_progress_ok.unwrap_or(false);
@@ -609,6 +643,25 @@ impl Node {
                 http_port: self.http_port,
                 from_url: self.from_url.clone(),
             }))
+        })
+    }
+
+    // java: JournalNodeRpcServer.getStorageInfo
+    fn storage_info(&self, request: &qj::GetStorageInfoRequestProto) -> Result<Vec<u8>, RpcError> {
+        self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
+            let text = live
+                .journal
+                .with_current(|dir| dir.read_string("VERSION"))
+                .map_err(map_err)?;
+            let format = storage::version_from_text(&text).map_err(map_err)?;
+            Ok(encoded(
+                &hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: u32::from_ne_bytes(format.layout_version.to_ne_bytes()),
+                    namespce_id: u32::try_from(format.namespace_id).unwrap_or(0),
+                    cluster_id: format.cluster_id,
+                    c_time: u64::try_from(format.ctime).unwrap_or(0),
+                },
+            ))
         })
     }
 
@@ -906,6 +959,8 @@ impl Node {
         }
         let live = remember_journal(&mut map, journal);
         map.reserved.remove(id);
+        drop(map);
+        self.sync.start_journal(id);
         Ok(live)
     }
 
@@ -916,6 +971,29 @@ impl Node {
         }
     }
 
+    // java: JournalNode.startSyncer
+    fn start_syncers(&self) {
+        let ids: Vec<String> = self
+            .journals
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .by_name
+            .keys()
+            .cloned()
+            .collect();
+        self.sync.start_known(ids);
+    }
+
+    /// Open journal handle for the background syncer. Does not take the
+    /// per-journal RPC mutex, so a download cannot stall `journal`.
+    pub(crate) fn live_journal(&self, id: &str) -> Result<LiveJournal, RpcError> {
+        let live = self.get_or_open(id, None)?;
+        let guard = live.lock().unwrap_or_else(|err| err.into_inner());
+        Ok(LiveJournal {
+            journal: Arc::clone(&guard.journal),
+        })
+    }
+
     fn edits_root(&self, name_service: Option<&str>) -> PathBuf {
         if let Some(name_service) = name_service {
             if let Some(dir) = self.nameservice_edits.get(name_service) {
@@ -924,6 +1002,10 @@ impl Node {
         }
         self.default_edits.clone()
     }
+}
+
+pub(crate) struct LiveJournal {
+    pub journal: Arc<Journal>,
 }
 
 fn check_request(live: &mut Live, info: &qj::RequestInfoProto) -> Result<(), RpcError> {

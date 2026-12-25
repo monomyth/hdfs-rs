@@ -34,7 +34,15 @@ const PING_CALL_ID: i32 = -4;
 const MAX_RPC_FRAME: usize = 64 * 1024 * 1024;
 
 pub(crate) const PROTOCOL: &str = "org.apache.hadoop.hdfs.qjournal.protocol.QJournalProtocol";
+pub(crate) const INTER_PROTOCOL: &str =
+    "org.apache.hadoop.hdfs.qjournal.protocolPB.InterQJournalProtocolPB";
+pub(crate) const INTER_PROTOCOL_ALIAS: &str =
+    "org.apache.hadoop.hdfs.qjournal.protocol.InterQJournalProtocol";
 pub(crate) const PROTOCOL_VERSION: u64 = 1;
+
+fn protocol_allowed(name: &str) -> bool {
+    name == PROTOCOL || name == INTER_PROTOCOL || name == INTER_PROTOCOL_ALIAS
+}
 
 pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) -> Result<(), HdfsError> {
     loop {
@@ -102,7 +110,7 @@ fn handle_frame(stream: &mut impl Write, frame: &[u8], node: &Node) -> Result<()
     let (request_bytes, request_end) = split_delimited(rest)?;
     let request = RequestHeaderProto::decode(request_bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
-    if request.declaring_class_protocol_name != PROTOCOL
+    if !protocol_allowed(&request.declaring_class_protocol_name)
         || request.client_protocol_version != PROTOCOL_VERSION
     {
         write_failure(
