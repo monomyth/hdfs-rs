@@ -13,11 +13,13 @@
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hdfs_datanode::RpcClient;
 use hdfs_journalnode::{choose_recovery, count_edits, JournalFormat, Quorum, RecoveryOffer};
+
+use crate::editcommit::{EditBuf, GroupCommit};
 use hdfs_proto::vendor::hadoop::hdfs::qjournal::{
     AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, GetEditLogManifestRequestProto,
     GetEditLogManifestResponseProto, GetJournalStateRequestProto, GetJournalStateResponseProto,
@@ -96,6 +98,7 @@ pub struct QJournal {
     layout_version: i32,
     epoch: Option<u64>,
     committed: Option<u64>,
+    journal_calls: usize,
 }
 
 /// Epoch promised by `fence`, and the start txid `newEpoch` reported, if any.
@@ -128,7 +131,13 @@ impl QJournal {
             layout_version: format.layout_version,
             epoch: None,
             committed: None,
+            journal_calls: 0,
         })
+    }
+
+    #[cfg(test)]
+    fn journal_calls(&self) -> usize {
+        self.journal_calls
     }
 
     #[must_use]
@@ -320,6 +329,7 @@ impl QJournal {
         records: &[u8],
     ) -> Result<(), HdfsError> {
         self.require_epoch()?;
+        self.journal_calls = self.journal_calls.saturating_add(1);
         let num_txns = u32::try_from(count_edits(records)?).map_err(|_| {
             HdfsError::InvalidArgument(format!("edit batch has more than {} ops", u32::MAX))
         })?;
@@ -561,8 +571,9 @@ fn start_journal_worker(
 ) -> Sender<JournalJob> {
     let (tx, rx) = mpsc::channel::<JournalJob>();
     std::thread::spawn(move || {
+        let mut rpc: Option<RpcClient<TcpStream>> = None;
         while let Ok(job) = rx.recv() {
-            let answer = match rpc_at(&addr, index, &job.method, &job.request) {
+            let answer = match rpc_persistent(&mut rpc, &addr, index, &job.method, &job.request) {
                 Ok(bytes) => JournalAnswer::Ok(bytes),
                 Err(err) => {
                     failed.store(true, Ordering::SeqCst);
@@ -598,13 +609,78 @@ fn reserve_queue(queued: &AtomicUsize, size: usize) -> bool {
     }
 }
 
-fn rpc_at(addr: &str, index: usize, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
-    let stream = connect_timeout(addr)?;
+fn journal_client_id(index: usize) -> [u8; 16] {
     let mut id = [0x71u8; 16];
     id[..4].copy_from_slice(&std::process::id().to_le_bytes());
     id[4] = u8::try_from(index).unwrap_or(u8::MAX);
-    let mut rpc = RpcClient::handshake(stream, "hdfs", id, PROTOCOL, PROTOCOL_VERSION)?;
-    rpc.call(method, request)
+    id
+}
+
+fn open_journal_rpc(addr: &str, index: usize) -> Result<RpcClient<TcpStream>, HdfsError> {
+    let stream = connect_timeout(addr)?;
+    let _ = stream.set_nodelay(true);
+    RpcClient::handshake(
+        stream,
+        "hdfs",
+        journal_client_id(index),
+        PROTOCOL,
+        PROTOCOL_VERSION,
+    )
+}
+
+fn connection_lost(err: &HdfsError) -> bool {
+    match err {
+        HdfsError::Unanswered(_) => true,
+        HdfsError::Protocol(message) => {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("broken pipe")
+                || lower.contains("connection reset")
+                || lower.contains("connection aborted")
+                || lower.contains("not connected")
+                || lower.contains("unexpected eof")
+                || lower.contains("failed to fill whole buffer")
+                || lower.contains("os error 32")
+                || lower.contains("os error 104")
+                || lower.contains("timed out")
+        }
+        HdfsError::Remote { .. } | HdfsError::StaleEpoch { .. } => false,
+        _ => false,
+    }
+}
+
+/// Reuse one RPC connection per JournalNode. A broken pipe or other I/O
+/// failure drops that socket, reconnects, and retries the same call once.
+/// Epoch and fencing errors stay on the live connection and are not retried.
+fn rpc_persistent(
+    slot: &mut Option<RpcClient<TcpStream>>,
+    addr: &str,
+    index: usize,
+    method: &str,
+    request: &[u8],
+) -> Result<Vec<u8>, HdfsError> {
+    if slot.is_none() {
+        *slot = Some(open_journal_rpc(addr, index)?);
+    }
+    let first = slot
+        .as_mut()
+        .expect("journal rpc client")
+        .call(method, request);
+    match first {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if connection_lost(&err) => {
+            *slot = None;
+            *slot = Some(open_journal_rpc(addr, index)?);
+            slot.as_mut()
+                .expect("journal rpc client")
+                .call(method, request)
+        }
+        Err(err) => {
+            if !matches!(err, HdfsError::Remote { .. } | HdfsError::StaleEpoch { .. }) {
+                *slot = None;
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Fenced `qjournal://` writer whose next segment is not open yet.
@@ -647,13 +723,13 @@ impl<C: FailoverController + Clone> PreparedRemote<C> {
             segment = self.next_txid,
             "namenode is the edit log writer"
         );
-        Ok(RemoteActiveWriter {
-            quorum: Some(self.quorum),
-            epoch: self.epoch,
-            segment_txid: self.next_txid,
-            next_txid: following,
-            confirm: self.confirm,
-        })
+        Ok(RemoteActiveWriter::from_open(
+            self.quorum,
+            self.epoch,
+            self.next_txid,
+            following,
+            self.confirm,
+        ))
     }
 }
 
@@ -728,84 +804,215 @@ pub fn transition_to_active_qjournal<C: FailoverController + Clone>(
 
 /// Writer returned by [`transition_to_active_qjournal`].
 pub struct RemoteActiveWriter<C: FailoverController> {
-    quorum: Option<QJournal>,
+    shared: Arc<RemoteShared<C>>,
+}
+
+impl<C: FailoverController> Clone for RemoteActiveWriter<C> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+struct RemoteShared<C: FailoverController> {
+    confirm: C,
+    open: AtomicBool,
+    quorum: Mutex<Option<QJournal>>,
+    inner: Mutex<RemoteInner>,
+    commit: GroupCommit,
+}
+
+struct RemoteInner {
     epoch: u64,
     segment_txid: u64,
     next_txid: u64,
-    confirm: C,
+    current: EditBuf,
+    ready: EditBuf,
 }
 
 impl<C: FailoverController> RemoteActiveWriter<C> {
+    fn from_open(
+        quorum: QJournal,
+        epoch: u64,
+        segment_txid: u64,
+        next_txid: u64,
+        confirm: C,
+    ) -> Self {
+        Self {
+            shared: Arc::new(RemoteShared {
+                confirm,
+                open: AtomicBool::new(true),
+                quorum: Mutex::new(Some(quorum)),
+                inner: Mutex::new(RemoteInner {
+                    epoch,
+                    segment_txid,
+                    next_txid,
+                    current: EditBuf::default(),
+                    ready: EditBuf::default(),
+                }),
+                commit: GroupCommit::new(segment_txid),
+            }),
+        }
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, RemoteInner> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn quorum(&self) -> std::sync::MutexGuard<'_, Option<QJournal>> {
+        self.shared
+            .quorum
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn fence_writer(&self, err: HdfsError) -> HdfsError {
+        self.shared.open.store(false, Ordering::SeqCst);
+        self.quorum().take();
+        self.shared.commit.abort(err.to_string());
+        err
+    }
+
     #[must_use]
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.inner().epoch
     }
 
     #[must_use]
     pub fn segment_txid(&self) -> u64 {
-        self.segment_txid
+        self.inner().segment_txid
     }
 
     #[must_use]
     pub fn next_txid(&self) -> u64 {
-        self.next_txid
+        self.inner().next_txid
+    }
+
+    /// How many `journal()` RPCs this writer has issued. Test accounting.
+    #[cfg(test)]
+    pub fn journal_calls(&self) -> usize {
+        self.quorum()
+            .as_ref()
+            .map(QJournal::journal_calls)
+            .unwrap_or(0)
+    }
+
+    /// Assign the next txid and append one encoded edit. Does not sync.
+    pub fn append_encoded(&self, encoded: &[u8]) -> Result<u64, HdfsError> {
+        if let Err(err) = self.shared.confirm.confirm_lock() {
+            return Err(self.fence_writer(err));
+        }
+        if !self.shared.open.load(Ordering::SeqCst) {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        }
+        let mut inner = self.inner();
+        let txid = inner.next_txid;
+        inner.current.append(txid, encoded)?;
+        inner.next_txid = txid
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
+        Ok(txid)
+    }
+
+    /// Assign consecutive txids and append every namesystem edit from one RPC.
+    pub fn append_edits(&self, edits: &[crate::process::PendingEdit]) -> Result<u64, HdfsError> {
+        if edits.is_empty() {
+            return Ok(self.inner().next_txid.saturating_sub(1));
+        }
+        let mut last = 0;
+        for edit in edits {
+            let txid = self.inner().next_txid;
+            let encoded = hdfs_journalnode::encode_edit(edit.code, txid, &edit.body)?;
+            last = self.append_encoded(&encoded)?;
+        }
+        Ok(last)
+    }
+
+    /// Wait until `txid` is durable, flushing a batch when this thread is the
+    /// syncer. Does not need the namesystem lock.
+    pub fn log_sync(&self, txid: u64) -> Result<(), HdfsError> {
+        self.shared.commit.log_sync(txid, || self.flush_ready())
+    }
+
+    /// Sync every edit appended so far.
+    pub fn drain(&self) -> Result<(), HdfsError> {
+        let txid = self.inner().next_txid.saturating_sub(1);
+        if txid == 0 {
+            return Ok(());
+        }
+        self.log_sync(txid)
+    }
+
+    fn flush_ready(&self) -> Result<u64, HdfsError> {
+        let (segment, batch) = {
+            let mut inner = self.inner();
+            if inner.ready.is_empty() {
+                let inner = &mut *inner;
+                std::mem::swap(&mut inner.current, &mut inner.ready);
+            }
+            (inner.segment_txid, inner.ready.take())
+        };
+        if batch.is_empty() {
+            return Ok(self.shared.commit.synced_txid());
+        }
+        let mut quorum = self.quorum();
+        let Some(quorum) = quorum.as_mut() else {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        };
+        if let Err(err) = quorum.journal(segment, batch.first_txid, &batch.records) {
+            abort_quorum_write(err);
+        }
+        Ok(batch.last_txid)
     }
 
     /// Sync one segment-marker edit at the next transaction id.
     pub fn log(&mut self, marker: hdfs_journalnode::SegmentMarker) -> Result<u64, HdfsError> {
-        if let Err(err) = self.confirm.confirm_lock() {
-            self.quorum.take();
-            return Err(err);
-        }
-        let Some(quorum) = self.quorum.as_mut() else {
-            return Err(HdfsError::Protocol("failover lock is not held".into()));
-        };
-        let txid = self.next_txid;
+        self.drain()?;
+        let txid = self.next_txid();
         let records = hdfs_journalnode::encode_marker(marker, txid);
-        if let Err(err) = quorum.journal(self.segment_txid, txid, &records) {
-            abort_quorum_write(err);
-        }
-        self.next_txid = txid
-            .checked_add(1)
-            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
-        Ok(txid)
+        let assigned = self.append_encoded(&records)?;
+        self.log_sync(assigned)?;
+        Ok(assigned)
     }
 
     /// Sync one namesystem edit. `body` is the bytes after the txid.
     pub fn log_edit(&mut self, code: u8, body: &[u8]) -> Result<u64, HdfsError> {
-        if let Err(err) = self.confirm.confirm_lock() {
-            self.quorum.take();
-            return Err(err);
-        }
-        let Some(quorum) = self.quorum.as_mut() else {
-            return Err(HdfsError::Protocol("failover lock is not held".into()));
-        };
-        let txid = self.next_txid;
+        let txid = self.next_txid();
         let records = hdfs_journalnode::encode_edit(code, txid, body)?;
-        if let Err(err) = quorum.journal(self.segment_txid, txid, &records) {
-            abort_quorum_write(err);
-        }
-        self.next_txid = txid
-            .checked_add(1)
-            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
-        Ok(txid)
+        let assigned = self.append_encoded(&records)?;
+        self.log_sync(assigned)?;
+        Ok(assigned)
     }
 
     /// Finalize the open segment and open the next one. Returns the new
     /// segment's first txid.
     pub fn roll_segment(&mut self) -> Result<u64, HdfsError> {
         let end = self.log(hdfs_journalnode::SegmentMarker::End)?;
-        let Some(quorum) = self.quorum.as_mut() else {
-            return Err(HdfsError::Protocol("failover lock is not held".into()));
-        };
-        if let Err(err) = quorum.finalize_segment(self.segment_txid, end) {
-            abort_quorum_write(err);
+        let segment = self.inner().segment_txid;
+        {
+            let mut quorum = self.quorum();
+            let Some(quorum) = quorum.as_mut() else {
+                return Err(HdfsError::Protocol("failover lock is not held".into()));
+            };
+            if let Err(err) = quorum.finalize_segment(segment, end) {
+                abort_quorum_write(err);
+            }
         }
-        let start = self.next_txid;
-        if let Err(err) = quorum.start_segment(start) {
-            abort_quorum_write(err);
+        let start = self.next_txid();
+        {
+            let mut quorum = self.quorum();
+            let Some(quorum) = quorum.as_mut() else {
+                return Err(HdfsError::Protocol("failover lock is not held".into()));
+            };
+            if let Err(err) = quorum.start_segment(start) {
+                abort_quorum_write(err);
+            }
         }
-        self.segment_txid = start;
+        self.inner().segment_txid = start;
         self.log(hdfs_journalnode::SegmentMarker::Start)?;
         Ok(start)
     }
@@ -813,10 +1020,12 @@ impl<C: FailoverController> RemoteActiveWriter<C> {
     /// Finalize the open segment without opening the next one.
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
         let end = self.log(hdfs_journalnode::SegmentMarker::End)?;
-        let Some(quorum) = self.quorum.as_mut() else {
+        let segment = self.inner().segment_txid;
+        let mut quorum = self.quorum();
+        let Some(quorum) = quorum.as_mut() else {
             return Err(HdfsError::Protocol("failover lock is not held".into()));
         };
-        if let Err(err) = quorum.finalize_segment(self.segment_txid, end) {
+        if let Err(err) = quorum.finalize_segment(segment, end) {
             abort_quorum_write(err);
         }
         Ok(end)
@@ -1046,8 +1255,10 @@ fn connect_timeout(addr: &str) -> Result<TcpStream, HdfsError> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{Read, Write};
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     use hdfs_datanode::RpcClient;
     use hdfs_journalnode::{JournalFormat, Quorum};
@@ -1546,5 +1757,313 @@ mod tests {
         let edit = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, txid);
         writer.journal(1, txid, &edit).unwrap();
         TEST_QUEUE_LIMIT.store(QUEUED_EDITS_LIMIT, Ordering::SeqCst);
+    }
+
+    fn boot_journals(scratch: &Scratch, format: &JournalFormat) -> (Vec<u16>, String) {
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, format);
+            rpc_ports.push(rpc.port());
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        (rpc_ports, uri)
+    }
+
+    fn counting_proxy(target: std::net::SocketAddr) -> (u16, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&connects);
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let target = target;
+                std::thread::spawn(move || {
+                    let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
+                        return;
+                    };
+                    let mut downstream = incoming;
+                    let mut up = upstream.try_clone().unwrap();
+                    let mut down = downstream.try_clone().unwrap();
+                    std::thread::spawn(move || {
+                        let _ = std::io::copy(&mut down, &mut up);
+                    });
+                    let _ = std::io::copy(&mut upstream, &mut downstream);
+                });
+            }
+        });
+        (port, connects)
+    }
+
+    fn resettable_proxy(target: std::net::SocketAddr) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connects = Arc::new(AtomicUsize::new(0));
+        let generation = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&connects);
+        let gen = Arc::clone(&generation);
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let target = target;
+                let gen = Arc::clone(&gen);
+                let born = gen.load(Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
+                        return;
+                    };
+                    let _ = incoming.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                    let _ = upstream.set_read_timeout(Some(std::time::Duration::from_millis(50)));
+                    let mut downstream = incoming;
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        if gen.load(Ordering::SeqCst) != born {
+                            break;
+                        }
+                        match downstream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if upstream.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::WouldBlock
+                                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+                            Err(_) => break,
+                        }
+                        match upstream.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if downstream.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::WouldBlock
+                                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+        (port, connects, generation)
+    }
+
+    fn delay_each_chunk_proxy(target: std::net::SocketAddr, delay: std::time::Duration) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for incoming in listener.incoming().flatten() {
+                let target = target;
+                std::thread::spawn(move || {
+                    let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
+                        return;
+                    };
+                    let mut downstream = incoming;
+                    let mut up = upstream.try_clone().unwrap();
+                    let mut down = downstream.try_clone().unwrap();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 8192];
+                        loop {
+                            match down.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    std::thread::sleep(delay);
+                                    if up.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match upstream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if downstream.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn multi_edit_rpc_is_one_batched_journal_call() {
+        let scratch = Scratch::new("qwriter-batch");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let (_ports, uri) = boot_journals(&scratch, &format);
+        let writer = transition_to_active_qjournal(&uri, &format, 0, &Held).unwrap();
+        let before = writer.journal_calls();
+        let edits = [
+            crate::process::PendingEdit {
+                code: 32,
+                body: 1u64.to_be_bytes().to_vec(),
+            },
+            crate::process::PendingEdit {
+                code: 44,
+                body: 2u64.to_be_bytes().to_vec(),
+            },
+            crate::process::PendingEdit {
+                code: 21,
+                body: b"/file".to_vec(),
+            },
+        ];
+        let last = writer.append_edits(&edits).unwrap();
+        writer.log_sync(last).unwrap();
+        assert_eq!(
+            writer.journal_calls() - before,
+            1,
+            "three edits from one RPC must share a single journal() call"
+        );
+        assert_eq!(writer.next_txid(), last + 1);
+    }
+
+    #[test]
+    fn concurrent_writers_group_commit_into_one_journal_call() {
+        let scratch = Scratch::new("qwriter-group");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut rpc_ports = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(delay_each_chunk_proxy(
+                rpc,
+                std::time::Duration::from_millis(40),
+            ));
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            rpc_ports[0], rpc_ports[1], rpc_ports[2]
+        );
+        let writer = transition_to_active_qjournal(&uri, &format, 0, &Held).unwrap();
+        let before = writer.journal_calls();
+        let first = writer
+            .append_edits(&[crate::process::PendingEdit {
+                code: 3,
+                body: b"/a".to_vec(),
+            }])
+            .unwrap();
+        let syncing = writer.clone();
+        let started = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&started);
+        let handle = std::thread::spawn(move || {
+            flag.store(true, Ordering::SeqCst);
+            syncing.log_sync(first).unwrap();
+        });
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let second = writer
+            .append_edits(&[crate::process::PendingEdit {
+                code: 3,
+                body: b"/b".to_vec(),
+            }])
+            .unwrap();
+        let third = writer
+            .append_edits(&[crate::process::PendingEdit {
+                code: 3,
+                body: b"/c".to_vec(),
+            }])
+            .unwrap();
+        writer.log_sync(second).unwrap();
+        writer.log_sync(third).unwrap();
+        handle.join().unwrap();
+        let calls = writer.journal_calls() - before;
+        assert!(
+            calls <= 2,
+            "concurrent writers should group-commit, got {calls} journal() calls"
+        );
+        assert_eq!(writer.next_txid(), third + 1);
+        assert!(writer.shared.commit.synced_txid() >= third);
+    }
+
+    #[test]
+    fn persistent_journal_connections_are_reused_and_reconnect_after_drop() {
+        let scratch = Scratch::new("qwriter-persist");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut targets = Vec::new();
+        let mut counters = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            let (port, connects) = counting_proxy(rpc);
+            targets.push(port);
+            counters.push(connects);
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            targets[0], targets[1], targets[2]
+        );
+        let mut writer = transition_to_active_qjournal(&uri, &format, 0, &Held).unwrap();
+        let after_open: Vec<usize> = counters
+            .iter()
+            .map(|count| count.load(Ordering::SeqCst))
+            .collect();
+        writer.log_edit(3, b"/persist-a").unwrap();
+        writer.log_edit(3, b"/persist-b").unwrap();
+        for (index, count) in counters.iter().enumerate() {
+            assert_eq!(
+                count.load(Ordering::SeqCst),
+                after_open[index],
+                "journal {index} opened a new TCP connection for a later journal() call"
+            );
+        }
+
+        let scratch = Scratch::new("qwriter-reconnect");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut ports = Vec::new();
+        let mut gens = Vec::new();
+        let mut connects = Vec::new();
+        for index in 0..3 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            let (port, count, generation) = resettable_proxy(rpc);
+            ports.push(port);
+            connects.push(count);
+            gens.push(generation);
+        }
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{}/ns1",
+            ports[0], ports[1], ports[2]
+        );
+        let mut writer = transition_to_active_qjournal(&uri, &format, 0, &Held).unwrap();
+        writer.log_edit(3, b"/reconnect-a").unwrap();
+        let before: Vec<usize> = connects
+            .iter()
+            .map(|count| count.load(Ordering::SeqCst))
+            .collect();
+        for generation in &gens {
+            generation.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        writer.log_edit(3, b"/reconnect-b").unwrap();
+        for (index, count) in connects.iter().enumerate() {
+            assert!(
+                count.load(Ordering::SeqCst) > before[index],
+                "journal {index} did not reconnect after the proxy dropped the socket"
+            );
+        }
+        writer.log_edit(3, b"/reconnect-c").unwrap();
     }
 }

@@ -18,7 +18,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use crate::editcommit::{EditBuf, GroupCommit};
 
 use hdfs_journalnode::{encode_marker, Epoch, JournalFormat, Quorum, SegmentMarker};
 use hdfs_proto::HdfsError;
@@ -51,22 +53,160 @@ pub struct Recovery {
 /// next segment marker. The journal accepts those markers; other opcodes are
 /// a later phase.
 pub struct ActiveWriter<C: FailoverController> {
-    quorum: Option<Quorum>,
+    shared: Arc<LocalShared<C>>,
+}
+
+impl<C: FailoverController> Clone for ActiveWriter<C> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+struct LocalShared<C: FailoverController> {
+    confirm: C,
+    open: AtomicBool,
+    quorum: Mutex<Option<Quorum>>,
+    inner: Mutex<LocalInner>,
+    commit: GroupCommit,
+}
+
+struct LocalInner {
     epoch: Epoch,
     segment_txid: u64,
     next_txid: u64,
-    confirm: C,
+    current: EditBuf,
+    ready: EditBuf,
 }
 
 impl<C: FailoverController> ActiveWriter<C> {
+    fn from_open(
+        quorum: Quorum,
+        epoch: Epoch,
+        segment_txid: u64,
+        next_txid: u64,
+        confirm: C,
+    ) -> Self {
+        Self {
+            shared: Arc::new(LocalShared {
+                confirm,
+                open: AtomicBool::new(true),
+                quorum: Mutex::new(Some(quorum)),
+                inner: Mutex::new(LocalInner {
+                    epoch,
+                    segment_txid,
+                    next_txid,
+                    current: EditBuf::default(),
+                    ready: EditBuf::default(),
+                }),
+                commit: GroupCommit::new(segment_txid),
+            }),
+        }
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, LocalInner> {
+        self.shared
+            .inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn quorum(&self) -> std::sync::MutexGuard<'_, Option<Quorum>> {
+        self.shared
+            .quorum
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn fence_writer(&self, err: HdfsError) -> HdfsError {
+        self.shared.open.store(false, Ordering::SeqCst);
+        self.quorum().take();
+        self.shared.commit.abort(err.to_string());
+        err
+    }
+
     #[must_use]
     pub fn epoch(&self) -> u64 {
-        self.epoch.get()
+        self.inner().epoch.get()
     }
 
     #[must_use]
     pub fn segment_txid(&self) -> u64 {
-        self.segment_txid
+        self.inner().segment_txid
+    }
+
+    #[must_use]
+    pub fn next_txid(&self) -> u64 {
+        self.inner().next_txid
+    }
+
+    /// Assign the next txid and append one encoded edit. Does not sync.
+    pub fn append_encoded(&self, encoded: &[u8]) -> Result<u64, HdfsError> {
+        if let Err(err) = self.shared.confirm.confirm_lock() {
+            return Err(self.fence_writer(err));
+        }
+        if !self.shared.open.load(Ordering::SeqCst) {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        }
+        let mut inner = self.inner();
+        let txid = inner.next_txid;
+        inner.current.append(txid, encoded)?;
+        inner.next_txid = txid
+            .checked_add(1)
+            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
+        Ok(txid)
+    }
+
+    /// Assign consecutive txids and append every namesystem edit from one RPC.
+    pub fn append_edits(&self, edits: &[crate::process::PendingEdit]) -> Result<u64, HdfsError> {
+        if edits.is_empty() {
+            return Ok(self.inner().next_txid.saturating_sub(1));
+        }
+        let mut last = 0;
+        for edit in edits {
+            let txid = self.inner().next_txid;
+            let encoded = hdfs_journalnode::encode_edit(edit.code, txid, &edit.body)?;
+            last = self.append_encoded(&encoded)?;
+        }
+        Ok(last)
+    }
+
+    /// Wait until `txid` is durable, flushing a batch when this thread is the
+    /// syncer. Does not need the namesystem lock.
+    pub fn log_sync(&self, txid: u64) -> Result<(), HdfsError> {
+        self.shared.commit.log_sync(txid, || self.flush_ready())
+    }
+
+    /// Sync every edit appended so far.
+    pub fn drain(&self) -> Result<(), HdfsError> {
+        let txid = self.inner().next_txid.saturating_sub(1);
+        if txid == 0 {
+            return Ok(());
+        }
+        self.log_sync(txid)
+    }
+
+    fn flush_ready(&self) -> Result<u64, HdfsError> {
+        let (epoch, segment, batch) = {
+            let mut inner = self.inner();
+            if inner.ready.is_empty() {
+                let inner = &mut *inner;
+                std::mem::swap(&mut inner.current, &mut inner.ready);
+            }
+            (inner.epoch, inner.segment_txid, inner.ready.take())
+        };
+        if batch.is_empty() {
+            return Ok(self.shared.commit.synced_txid());
+        }
+        let quorum = self.quorum();
+        let Some(quorum) = quorum.as_ref() else {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        };
+        if let Err(err) = quorum.journal(epoch, segment, batch.first_txid, &batch.records) {
+            abort_quorum_write(err);
+        }
+        Ok(batch.last_txid)
     }
 
     /// Sync one segment-marker edit at the next transaction id.
@@ -74,59 +214,49 @@ impl<C: FailoverController> ActiveWriter<C> {
     /// A lost failover lock fences the writer and drops the journal handles
     /// before any edit is appended.
     pub fn log(&mut self, marker: SegmentMarker) -> Result<u64, HdfsError> {
-        if let Err(err) = self.confirm.confirm_lock() {
-            self.quorum.take();
-            return Err(err);
-        }
-        let Some(quorum) = self.quorum.as_ref() else {
-            return Err(HdfsError::Protocol("failover lock is not held".into()));
-        };
-        let txid = self.next_txid;
+        self.drain()?;
+        let txid = self.next_txid();
         let records = encode_marker(marker, txid);
-        if let Err(err) = quorum.journal(self.epoch, self.segment_txid, txid, &records) {
-            abort_quorum_write(err);
-        }
-        self.next_txid = txid
-            .checked_add(1)
-            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
-        Ok(txid)
+        let assigned = self.append_encoded(&records)?;
+        self.log_sync(assigned)?;
+        Ok(assigned)
     }
 
     /// Sync one namesystem edit. `body` is the bytes after the txid.
     pub fn log_edit(&mut self, code: u8, body: &[u8]) -> Result<u64, HdfsError> {
-        if let Err(err) = self.confirm.confirm_lock() {
-            self.quorum.take();
-            return Err(err);
-        }
-        let Some(quorum) = self.quorum.as_ref() else {
-            return Err(HdfsError::Protocol("failover lock is not held".into()));
-        };
-        let txid = self.next_txid;
+        let txid = self.next_txid();
         let records = hdfs_journalnode::encode_edit(code, txid, body)?;
-        if let Err(err) = quorum.journal(self.epoch, self.segment_txid, txid, &records) {
-            abort_quorum_write(err);
-        }
-        self.next_txid = txid
-            .checked_add(1)
-            .ok_or_else(|| HdfsError::InvalidArgument(format!("txid {txid} has no successor")))?;
-        Ok(txid)
+        let assigned = self.append_encoded(&records)?;
+        self.log_sync(assigned)?;
+        Ok(assigned)
     }
 
     /// Finalize the open segment and open the next one. Returns the new
     /// segment's first txid, which is what `rollEditLog` reports.
     pub fn roll_segment(&mut self) -> Result<u64, HdfsError> {
         let end = self.log(SegmentMarker::End)?;
-        let Some(quorum) = self.quorum.as_ref() else {
-            return Err(HdfsError::Protocol("failover lock is not held".into()));
-        };
-        if let Err(err) = quorum.finalize_segment(self.epoch, self.segment_txid, end) {
-            abort_quorum_write(err);
+        let epoch = self.inner().epoch;
+        let segment = self.inner().segment_txid;
+        {
+            let quorum = self.quorum();
+            let Some(quorum) = quorum.as_ref() else {
+                return Err(HdfsError::Protocol("failover lock is not held".into()));
+            };
+            if let Err(err) = quorum.finalize_segment(epoch, segment, end) {
+                abort_quorum_write(err);
+            }
         }
-        let start = self.next_txid;
-        if let Err(err) = quorum.start_segment(self.epoch, start) {
-            abort_quorum_write(err);
+        let start = self.next_txid();
+        {
+            let quorum = self.quorum();
+            let Some(quorum) = quorum.as_ref() else {
+                return Err(HdfsError::Protocol("failover lock is not held".into()));
+            };
+            if let Err(err) = quorum.start_segment(epoch, start) {
+                abort_quorum_write(err);
+            }
         }
-        self.segment_txid = start;
+        self.inner().segment_txid = start;
         self.log(SegmentMarker::Start)?;
         Ok(start)
     }
@@ -134,10 +264,13 @@ impl<C: FailoverController> ActiveWriter<C> {
     /// Finalize the open segment without opening the next one.
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
         let end = self.log(SegmentMarker::End)?;
-        let Some(quorum) = self.quorum.as_ref() else {
+        let epoch = self.inner().epoch;
+        let segment = self.inner().segment_txid;
+        let quorum = self.quorum();
+        let Some(quorum) = quorum.as_ref() else {
             return Err(HdfsError::Protocol("failover lock is not held".into()));
         };
-        if let Err(err) = quorum.finalize_segment(self.epoch, self.segment_txid, end) {
+        if let Err(err) = quorum.finalize_segment(epoch, segment, end) {
             abort_quorum_write(err);
         }
         Ok(end)
@@ -184,13 +317,13 @@ impl<C: FailoverController + Clone> PreparedLocal<C> {
             segment = self.next_txid,
             "namenode is the edit log writer"
         );
-        Ok(ActiveWriter {
-            quorum: Some(self.quorum),
-            epoch: self.epoch,
-            segment_txid: self.next_txid,
-            next_txid: following,
-            confirm: self.confirm,
-        })
+        Ok(ActiveWriter::from_open(
+            self.quorum,
+            self.epoch,
+            self.next_txid,
+            following,
+            self.confirm,
+        ))
     }
 }
 

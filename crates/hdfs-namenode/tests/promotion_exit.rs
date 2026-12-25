@@ -135,13 +135,18 @@ fn fail_after_new_epoch(target: std::net::SocketAddr) -> u16 {
                 std::thread::spawn(move || {
                     let mut buf = [0u8; 4096];
                     let mut window = Vec::new();
+                    let mut drop_next = false;
                     while let Ok(n) = client.read(&mut buf) {
                         if n == 0 {
+                            break;
+                        }
+                        if drop_next {
                             break;
                         }
                         window.extend_from_slice(&buf[..n]);
                         if window.windows(8).any(|part| part == b"newEpoch") {
                             flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            drop_next = true;
                         }
                         if server.write_all(&buf[..n]).is_err() {
                             break;
