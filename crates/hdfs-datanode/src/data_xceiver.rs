@@ -28,10 +28,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 use hdfs_proto::HdfsError;
 use prost::Message;
 
-use crate::checksum::{
-    checksum_reader, md5, stored_checksums_match, ChecksumKind, ChunkChecksum, RunningCrc,
-};
-use crate::java_layout::{self, ReplicaState};
+use crate::checksum::{checksum_reader, md5, ChecksumKind, ChunkChecksum, RunningCrc};
+use crate::java_layout::ReplicaState;
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
 use crate::replica::{self, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar};
@@ -42,6 +40,12 @@ pub const COMPARE_CHUNK: usize = 64 * 1024;
 
 /// Times adoption has read another replica's bytes. Startup must stay at zero.
 pub static PEER_CONTENT_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// Times finalize re-read a replica to rebuild `.meta`. Sequential writes skip this.
+pub static REPLICA_CHECKSUM_REFRESHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Times finalize kept the `.meta` written from verified packets.
+pub static REPLICA_CHECKSUM_REUSES: AtomicUsize = AtomicUsize::new(0);
 
 static PEER_READ_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PEER_READ_MAX_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -274,7 +278,14 @@ fn write_block(
 
     let mut read_half = upstream.try_clone()?;
     let mut reader = PacketReader::new(&mut read_half, kind, bpc)?;
-    while let Some(packet) = reader.read_packet()? {
+    // Sequential CREATE from offset 0 can reuse verified packet CRCs and skip
+    // the finalize re-read. Recovery, append, and mid-chunk packets fall back.
+    let mut reuse_meta = create && on_disk == 0 && !recovery;
+    while let Some(packet) = reader.read_unverified()? {
+        if let Some(next) = downstream.as_mut() {
+            next.write_all(&packet.wire)?;
+        }
+        reader.verify_packet(&packet)?;
         let heartbeat = packet.seqno == -1 && packet.data.is_empty();
         if !heartbeat {
             let data_len = u64::try_from(packet.data.len()).unwrap_or(u64::MAX);
@@ -296,14 +307,25 @@ fn write_block(
                     "packet offset is past the replica length",
                 ));
             }
+            if !packet.data.is_empty() && starts_mid_chunk {
+                reuse_meta = false;
+            }
             let skip = usize::try_from(on_disk - packet.offset_in_block).unwrap_or(usize::MAX);
             let new_bytes = packet.data.get(skip..).unwrap_or(&[]);
             if !new_bytes.is_empty() {
                 file.write_all_at(new_bytes, on_disk)?;
                 // The resent prefix is already in `sums`. Pushing it again
                 // would checksum those bytes twice.
-                sums.push(new_bytes);
+                let reused = skip == 0
+                    && packet.offset_in_block % chunk.max(1) == 0
+                    && sums.push_verified(new_bytes, &packet.checksums);
+                if !reused {
+                    sums.push(new_bytes);
+                    reuse_meta = false;
+                }
                 on_disk = on_disk.saturating_add(u64::try_from(new_bytes.len()).unwrap_or(0));
+            } else if skip > 0 {
+                reuse_meta = false;
             }
         }
         // hflush acks a packet with syncBlock false. The meta has to cover
@@ -321,9 +343,6 @@ fn write_block(
             file.sync_data()?;
             meta.sync()?;
         }
-        if let Some(next) = downstream.as_mut() {
-            next.write_all(&packet.wire)?;
-        }
         if packet.last_in_block {
             if let Some(pipe) = ack_pipe.as_ref() {
                 pipe.expect_last(packet.seqno)?;
@@ -331,7 +350,7 @@ fn write_block(
             }
             if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
                 drop(meta);
-                finalize_replica(replicas, block_id)?;
+                finalize_replica(replicas, block_id, reuse_meta)?;
                 replicas.publish(BlockEvent {
                     block_id,
                     generation,
@@ -350,6 +369,7 @@ fn write_block(
             } else if !transfer {
                 write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
             }
+            reader.recycle(packet);
             break;
         }
         if let Some(pipe) = ack_pipe.as_ref() {
@@ -357,6 +377,7 @@ fn write_block(
         } else if !transfer {
             write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
         }
+        reader.recycle(packet);
     }
     if let Some(pipe) = ack_pipe.take() {
         pipe.finish()?;
@@ -452,7 +473,7 @@ fn open_replica(
     Ok((file, len))
 }
 
-fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
+fn finalize_replica(replicas: &ReplicaSet, block_id: u64, reuse_meta: bool) -> io::Result<()> {
     let _guard = replicas.storage().lock_disk();
     let storage = replicas.storage();
     if storage.is_protected(block_id) {
@@ -468,9 +489,13 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64) -> io::Result<()> {
     if let Some(parent) = data_dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    // Packets in this connection may be only the tail, or only the empty
-    // last packet. The meta has to cover every byte still in the replica.
-    refresh_replica_checksums(&data_src, &meta_src)?;
+    // Sequential writes already stored verified packet checksums. Recovery,
+    // append, and partial-chunk writes still rebuild `.meta` from the bytes.
+    if reuse_meta && replica_meta_covers(&data_src, &meta_src)? {
+        REPLICA_CHECKSUM_REUSES.fetch_add(1, Ordering::Relaxed);
+    } else {
+        refresh_replica_checksums(&data_src, &meta_src)?;
+    }
     fs::rename(&data_src, &data_dst)?;
     if let Err(err) = fs::rename(&meta_src, &meta_dst) {
         let _ = fs::rename(&data_dst, &data_src);
@@ -763,7 +788,22 @@ fn remove_block_metas_in(dir: &Path, block_id: u64, keep: &Path) {
     }
 }
 
+fn replica_meta_covers(data: &Path, meta: &Path) -> io::Result<bool> {
+    let Some(sidecar) = replica::read_sidecar(meta) else {
+        return Ok(false);
+    };
+    let len = replica::open_read_nofollow(data)?.metadata()?.len();
+    if sidecar.kind == ChecksumKind::Null {
+        return Ok(sidecar.crcs.is_empty());
+    }
+    let chunk = u64::from(sidecar.bpc.max(1));
+    let chunks = if len == 0 { 0 } else { len.div_ceil(chunk) };
+    let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
+    Ok(sidecar.len == len && sidecar.crcs.len() == need)
+}
+
 fn refresh_replica_checksums(data: &Path, meta: &Path) -> io::Result<()> {
+    REPLICA_CHECKSUM_REFRESHES.fetch_add(1, Ordering::Relaxed);
     let Some(mut sidecar) = replica::read_sidecar(meta) else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -930,15 +970,6 @@ fn read_block(
         )?;
         return Ok(());
     }
-    let checksum_ok = if located.meta.extension().and_then(|ext| ext.to_str()) == Some("meta") {
-        java_layout::verify_block(&path, &located.meta).is_ok()
-    } else {
-        checksums_match(&path, &meta)
-    };
-    if !checksum_ok {
-        write_response(stream, Status::ErrorChecksum, None, None, Some("checksum"))?;
-        return Ok(());
-    }
     let send_checksums = op.send_checksums.unwrap_or(true);
     let kind = if send_checksums {
         meta.kind
@@ -947,6 +978,20 @@ fn read_block(
     };
     let chunk = u64::from(meta.bpc.max(1));
     let chunk_offset = op.offset - (op.offset % chunk);
+    let send_len = end.saturating_sub(chunk_offset);
+    if meta.kind != ChecksumKind::Null {
+        let first = usize::try_from((chunk_offset / chunk).saturating_mul(4)).unwrap_or(usize::MAX);
+        let chunks = if send_len == 0 {
+            0
+        } else {
+            send_len.div_ceil(chunk)
+        };
+        let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
+        if meta.crcs.len() < first.saturating_add(need) {
+            write_response(stream, Status::ErrorChecksum, None, None, Some("checksum"))?;
+            return Ok(());
+        }
+    }
     let info = ReadOpChecksumInfoProto {
         checksum: ChecksumProto {
             r#type: proto_type(kind),
@@ -957,10 +1002,14 @@ fn read_block(
     write_response(stream, Status::Success, Some(info), None, None)?;
     let mut file = replica::open_read_nofollow(&path)?;
     file.seek(SeekFrom::Start(chunk_offset))?;
-    let mut limited = file.take(end.saturating_sub(chunk_offset));
+    let mut limited = file.take(send_len);
     let mut writer =
         PacketWriter::with_packet_size(&mut *stream, kind, meta.bpc, DEFAULT_PACKET_DATA)?;
     writer.set_offset(chunk_offset);
+    if send_checksums && meta.kind != ChecksumKind::Null {
+        let first = usize::try_from((chunk_offset / chunk).saturating_mul(4)).unwrap_or(0);
+        writer.set_stored_checksums(meta.crcs.get(first..).unwrap_or(&[]).to_vec());
+    }
     let sent = writer.write_from(&mut limited)?;
     writer.finish(false)?;
     metrics.add_bytes_read(sent);
@@ -992,13 +1041,6 @@ fn locate_readable(
         }
     }
     indexed
-}
-
-fn checksums_match(path: &Path, meta: &Sidecar) -> bool {
-    let Ok(file) = replica::open_read_nofollow(path) else {
-        return false;
-    };
-    stored_checksums_match(file.take(meta.len), meta.kind, meta.bpc, &meta.crcs)
 }
 
 fn connect_downstream(
@@ -3282,6 +3324,194 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sequential_finalize_meta_matches_the_block_without_a_rebuild() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-seq-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let mut payload = vec![0u8; 1500];
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        let before = REPLICA_CHECKSUM_REUSES.load(Ordering::Relaxed);
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            42,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            &payload,
+        )
+        .unwrap();
+        let after = REPLICA_CHECKSUM_REUSES.load(Ordering::Relaxed);
+        let data = dir.join("blocks").join("42");
+        let meta = dir.join("blocks").join("42.chk");
+        let stored = crate::replica::read_sidecar(&meta).unwrap();
+        assert_eq!(
+            stored.crcs,
+            checksum_bytes(ChecksumKind::Crc32c, 512, &payload)
+        );
+        assert_eq!(fs::read(&data).unwrap(), payload);
+        assert!(
+            after > before,
+            "sequential finalize rebuilt checksums instead of reusing packet CRCs"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_and_partial_chunk_writes_keep_valid_meta() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-partial-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_n(&dir, 2);
+        let mut first = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut first, 7, b"hello-");
+        drop(first);
+        let mut second = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_at(&mut second, 7, STAGE_STREAMING_RECOVERY, 6, b"world");
+        let data = dir.join("blocks").join("7");
+        let meta = dir.join("blocks").join("7.chk");
+        let stored = crate::replica::read_sidecar(&meta).unwrap();
+        assert_eq!(fs::read(&data).unwrap(), b"hello-world");
+        assert_eq!(
+            stored.crcs,
+            checksum_bytes(ChecksumKind::Crc32c, 512, b"hello-world")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_block_uses_stored_checksums_from_unaligned_offsets() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-unaligned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload: Vec<u8> = (0..2000).map(|i| (i % 251) as u8).collect();
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            8,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            &payload,
+        )
+        .unwrap();
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP",
+            8,
+            1001,
+            std::slice::from_ref(&node),
+            100,
+            50,
+        )
+        .unwrap();
+        assert_eq!(got, payload[100..150]);
+        let missing = client_read_block(
+            "hdfs-rs",
+            "BP",
+            99,
+            1001,
+            std::slice::from_ref(&node),
+            0,
+            10,
+        );
+        assert!(missing.is_err());
+        let data_path = dir.join("blocks").join("8");
+        let mut bytes = fs::read(&data_path).unwrap();
+        bytes[120] ^= 0xff;
+        fs::write(&data_path, &bytes).unwrap();
+        let corrupt = client_read_block(
+            "hdfs-rs",
+            "BP",
+            8,
+            1001,
+            std::slice::from_ref(&node),
+            100,
+            50,
+        );
+        assert!(corrupt.is_err(), "corrupt replica must not return bytes");
+        let meta_path = dir.join("blocks").join("8.chk");
+        fs::write(
+            &meta_path,
+            b"gen=1001\nchecksum=CRC32C\nbpc=512\nlen=2000\npool=BP\ncrcs=\n",
+        )
+        .unwrap();
+        let truncated =
+            client_read_block("hdfs-rs", "BP", 8, 1001, std::slice::from_ref(&node), 0, 50);
+        assert!(truncated.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "manual 128 MiB throughput measurement"]
+    fn measure_128mib_write_read_throughput() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-128mib-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_concurrent(&dir);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = vec![0x5au8; 128 * 1024 * 1024];
+        let write_started = std::time::Instant::now();
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            128_001,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            &payload,
+        )
+        .unwrap();
+        let write_elapsed = write_started.elapsed();
+        let read_started = std::time::Instant::now();
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP",
+            128_001,
+            1001,
+            std::slice::from_ref(&node),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap();
+        let read_elapsed = read_started.elapsed();
+        assert_eq!(got, payload);
+        let mib = payload.len() as f64 / (1024.0 * 1024.0);
+        eprintln!(
+            "128MiB write {:.1} MiB/s ({write_elapsed:?}); read {:.1} MiB/s ({read_elapsed:?})",
+            mib / write_elapsed.as_secs_f64(),
+            mib / read_elapsed.as_secs_f64()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,7 +2,8 @@
 //!
 //! Hadoop writes each chunk's checksum as a big-endian `i32`. CRC32 is
 //! ISO-HDLC. CRC32C is Castagnoli, which is `dfs.checksum.type`'s default.
-//! Both are pure software so the armv7 build does not need a CRC instruction.
+//! CRC32C uses the `crc32c` crate (SSE4.2/PCLMULQDQ on x86_64, the CRC32
+//! instruction on aarch64, software on armv7). CRC32 uses `crc32fast`.
 
 use std::io::Read;
 
@@ -37,78 +38,48 @@ impl ChecksumKind {
 
     pub fn of_chunk(self, chunk: &[u8]) -> u32 {
         match self {
-            Self::Crc32 => crc(&CRC32_TABLE, chunk),
-            Self::Crc32c => crc(&CRC32C_TABLE, chunk),
+            Self::Crc32 => crc32fast::hash(chunk),
+            Self::Crc32c => crc32c::crc32c(chunk),
             Self::Null => 0,
         }
     }
 }
 
-const CRC32_POLY: u32 = 0xEDB8_8320;
-const CRC32C_POLY: u32 = 0x82F6_3B78;
-
-const CRC32_TABLE: [u32; 256] = crc_table(CRC32_POLY);
-const CRC32C_TABLE: [u32; 256] = crc_table(CRC32C_POLY);
-
-const fn crc_table(poly: u32) -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut index = 0;
-    while index < 256 {
-        let mut value = index as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if value & 1 == 1 {
-                value = (value >> 1) ^ poly;
-            } else {
-                value >>= 1;
-            }
-            bit += 1;
-        }
-        table[index] = value;
-        index += 1;
-    }
-    table
-}
-
-fn crc(table: &[u32; 256], data: &[u8]) -> u32 {
-    let mut sum = 0xffff_ffff;
-    for byte in data {
-        let index = ((sum ^ u32::from(*byte)) & 0xff) as usize;
-        sum = table[index] ^ (sum >> 8);
-    }
-    !sum
-}
-
 /// Incremental CRC32 or CRC32C, same bytes as [`ChecksumKind::of_chunk`].
 pub struct RunningCrc {
-    table: &'static [u32; 256],
-    sum: u32,
+    kind: ChecksumKind,
+    crc32: crc32fast::Hasher,
+    crc32c: u32,
 }
 
 impl RunningCrc {
     #[must_use]
     pub fn new(kind: ChecksumKind) -> Option<Self> {
-        let table = match kind {
-            ChecksumKind::Crc32 => &CRC32_TABLE,
-            ChecksumKind::Crc32c => &CRC32C_TABLE,
-            ChecksumKind::Null => return None,
-        };
-        Some(Self {
-            table,
-            sum: 0xffff_ffff,
-        })
+        match kind {
+            ChecksumKind::Crc32 | ChecksumKind::Crc32c => Some(Self {
+                kind,
+                crc32: crc32fast::Hasher::new(),
+                crc32c: 0,
+            }),
+            ChecksumKind::Null => None,
+        }
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        for byte in data {
-            let index = ((self.sum ^ u32::from(*byte)) & 0xff) as usize;
-            self.sum = self.table[index] ^ (self.sum >> 8);
+        match self.kind {
+            ChecksumKind::Crc32 => self.crc32.update(data),
+            ChecksumKind::Crc32c => self.crc32c = crc32c::crc32c_append(self.crc32c, data),
+            ChecksumKind::Null => {}
         }
     }
 
     #[must_use]
     pub fn finish(self) -> u32 {
-        !self.sum
+        match self.kind {
+            ChecksumKind::Crc32 => self.crc32.finalize(),
+            ChecksumKind::Crc32c => self.crc32c,
+            ChecksumKind::Null => 0,
+        }
     }
 }
 
@@ -359,6 +330,43 @@ impl ChunkChecksum {
         }
     }
 
+    /// Append `data` using packet checksums that were already verified.
+    ///
+    /// Returns `false` when this packet is not chunk-aligned, so the caller
+    /// should hash with [`Self::push`]. Full chunks copy the verified CRCs.
+    /// A short tail is kept so the next packet can finish that chunk.
+    pub fn push_verified(&mut self, data: &[u8], checksums: &[u8]) -> bool {
+        if self.kind == ChecksumKind::Null {
+            return checksums.is_empty();
+        }
+        if !self.partial.is_empty() {
+            return false;
+        }
+        let chunk = self.bytes_per_checksum as usize;
+        let expect = if data.is_empty() {
+            0
+        } else {
+            data.len().div_ceil(chunk).saturating_mul(4)
+        };
+        if checksums.len() != expect {
+            return false;
+        }
+        let mut offset = 0usize;
+        let mut crc_at = 0usize;
+        while offset < data.len() {
+            let end = (offset + chunk).min(data.len());
+            let crc = &checksums[crc_at..crc_at + 4];
+            if end - offset == chunk {
+                self.crcs.extend_from_slice(crc);
+            } else {
+                self.partial.extend_from_slice(&data[offset..end]);
+            }
+            offset = end;
+            crc_at += 4;
+        }
+        true
+    }
+
     /// Checksums of every byte pushed so far, including a short final chunk.
     #[must_use]
     pub fn snapshot(&self) -> Vec<u8> {
@@ -442,6 +450,67 @@ mod tests {
     }
 
     #[test]
+    fn hardware_crc32c_matches_the_table_including_short_chunks() {
+        for len in [
+            0usize, 1, 2, 3, 4, 7, 15, 16, 31, 63, 64, 127, 255, 256, 511, 512, 513, 4096,
+        ] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            assert_eq!(
+                ChecksumKind::Crc32c.of_chunk(&data),
+                table_crc(&CRC32C_TABLE, &data),
+                "CRC32C length {len}"
+            );
+            assert_eq!(
+                ChecksumKind::Crc32.of_chunk(&data),
+                table_crc(&CRC32_TABLE, &data),
+                "CRC32 length {len}"
+            );
+        }
+        let packet = vec![0x5au8; 64 * 1024];
+        assert_eq!(
+            checksum_bytes(ChecksumKind::Crc32c, 512, &packet),
+            packet
+                .chunks(512)
+                .flat_map(|chunk| table_crc(&CRC32C_TABLE, chunk).to_be_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    const CRC32_POLY: u32 = 0xEDB8_8320;
+    const CRC32C_POLY: u32 = 0x82F6_3B78;
+    const CRC32_TABLE: [u32; 256] = crc_table(CRC32_POLY);
+    const CRC32C_TABLE: [u32; 256] = crc_table(CRC32C_POLY);
+
+    const fn crc_table(poly: u32) -> [u32; 256] {
+        let mut table = [0u32; 256];
+        let mut index = 0;
+        while index < 256 {
+            let mut value = index as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                if value & 1 == 1 {
+                    value = (value >> 1) ^ poly;
+                } else {
+                    value >>= 1;
+                }
+                bit += 1;
+            }
+            table[index] = value;
+            index += 1;
+        }
+        table
+    }
+
+    fn table_crc(table: &[u32; 256], data: &[u8]) -> u32 {
+        let mut sum = 0xffff_ffff;
+        for byte in data {
+            let index = ((sum ^ u32::from(*byte)) & 0xff) as usize;
+            sum = table[index] ^ (sum >> 8);
+        }
+        !sum
+    }
+
+    #[test]
     fn chunk_checksum_snapshot_includes_a_short_tail() {
         let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 4);
         sums.push(b"123456");
@@ -489,6 +558,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn verified_packet_checksums_match_hashed_chunks() {
+        let data: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+        let crcs = checksum_bytes(ChecksumKind::Crc32c, 512, &data);
+        let mut verified = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        assert!(verified.push_verified(&data, &crcs));
+        let mut hashed = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        hashed.push(&data);
+        assert_eq!(verified.snapshot(), hashed.snapshot());
+        let mut unaligned = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        unaligned.push(&data[..10]);
+        assert!(!unaligned.push_verified(&data[10..], &crcs));
     }
 
     #[test]

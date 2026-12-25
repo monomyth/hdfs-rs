@@ -8,7 +8,7 @@
 //! One packet is in memory at a time. Block offsets and the total byte count
 //! are `u64`. The header's `sfixed64` / `sfixed32` fields are the wire types.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 use hdfs_proto::vendor::hadoop::hdfs::PacketHeaderProto;
 use prost::Message;
@@ -32,6 +32,11 @@ pub struct PacketWriter<W> {
     max_packet_data: usize,
     next_seqno: i64,
     offset: u64,
+    read_buf: Vec<u8>,
+    header_buf: Vec<u8>,
+    checksum_buf: Vec<u8>,
+    stored_crcs: Vec<u8>,
+    stored_at: usize,
 }
 
 impl<W: Write> PacketWriter<W> {
@@ -64,7 +69,19 @@ impl<W: Write> PacketWriter<W> {
             max_packet_data,
             next_seqno: 0,
             offset: 0,
+            read_buf: vec![0u8; max_packet_data],
+            header_buf: Vec::with_capacity(32),
+            checksum_buf: Vec::new(),
+            stored_crcs: Vec::new(),
+            stored_at: 0,
         })
+    }
+
+    /// Use checksums already stored in the replica `.meta` instead of hashing
+    /// each packet. `crcs` starts at the first chunk this writer will send.
+    pub fn set_stored_checksums(&mut self, crcs: Vec<u8>) {
+        self.stored_crcs = crcs;
+        self.stored_at = 0;
     }
 
     #[must_use]
@@ -100,14 +117,16 @@ impl<W: Write> PacketWriter<W> {
     ///
     /// The read buffer is `max_packet_data` bytes. It is not sized to the block.
     pub fn write_from<R: Read>(&mut self, src: &mut R) -> io::Result<u64> {
-        let mut buf = vec![0u8; self.max_packet_data];
         let mut total = 0u64;
         loop {
-            let n = src.read(&mut buf)?;
+            let n = src.read(&mut self.read_buf)?;
             if n == 0 {
                 break;
             }
-            self.write_data(&buf[..n], false)?;
+            let buf = std::mem::take(&mut self.read_buf);
+            let wrote = self.write_data(&buf[..n], false);
+            self.read_buf = buf;
+            wrote?;
             total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         }
         Ok(total)
@@ -132,7 +151,7 @@ impl<W: Write> PacketWriter<W> {
         let offset = i64::try_from(self.offset).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "block offset does not fit i64")
         })?;
-        let checksums = checksum_bytes(self.kind, self.bytes_per_checksum, data);
+        self.fill_checksums(data)?;
         let header = PacketHeaderProto {
             offset_in_block: offset,
             seqno: self.next_seqno,
@@ -140,25 +159,93 @@ impl<W: Write> PacketWriter<W> {
             data_len,
             sync_block: sync_block.then_some(true),
         };
-        let header_bytes = header.encode_to_vec();
-        let header_len = u16::try_from(header_bytes.len()).map_err(|_| {
+        self.header_buf.clear();
+        header
+            .encode(&mut self.header_buf)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+        let header_len = u16::try_from(self.header_buf.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "packet header is too long")
         })?;
         let payload_len = 4u32
-            .checked_add(u32::try_from(checksums.len()).unwrap_or(u32::MAX))
+            .checked_add(u32::try_from(self.checksum_buf.len()).unwrap_or(u32::MAX))
             .and_then(|n| n.checked_add(u32::try_from(data.len()).unwrap_or(u32::MAX)))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "packet length overflow"))?;
-        self.inner.write_all(&payload_len.to_be_bytes())?;
-        self.inner.write_all(&header_len.to_be_bytes())?;
-        self.inner.write_all(&header_bytes)?;
-        self.inner.write_all(&checksums)?;
-        self.inner.write_all(data)?;
+        let payload_len = payload_len.to_be_bytes();
+        let header_len = header_len.to_be_bytes();
+        let mut slices = [
+            IoSlice::new(&payload_len),
+            IoSlice::new(&header_len),
+            IoSlice::new(&self.header_buf),
+            IoSlice::new(&self.checksum_buf),
+            IoSlice::new(data),
+        ];
+        write_all_vectored(&mut self.inner, &mut slices)?;
         self.next_seqno = self.next_seqno.saturating_add(1);
         self.offset = self
             .offset
             .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
         Ok(())
     }
+
+    fn fill_checksums(&mut self, data: &[u8]) -> io::Result<()> {
+        self.checksum_buf.clear();
+        if self.kind == ChecksumKind::Null || data.is_empty() {
+            return Ok(());
+        }
+        let chunk = usize::try_from(self.bytes_per_checksum)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        if !self.stored_crcs.is_empty() {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let end = (offset + chunk).min(data.len());
+                let piece = &data[offset..end];
+                let stored = self.stored_crcs.get(self.stored_at..self.stored_at + 4);
+                // A stored CRC covers a full chunk, or the short last chunk of
+                // the replica. A read that stops mid-chunk still hashes that tail.
+                let use_stored =
+                    piece.len() == chunk || self.stored_at + 4 == self.stored_crcs.len();
+                if use_stored {
+                    let Some(crc) = stored else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "stored checksums are truncated",
+                        ));
+                    };
+                    self.checksum_buf.extend_from_slice(crc);
+                } else {
+                    self.checksum_buf
+                        .extend_from_slice(&self.kind.of_chunk(piece).to_be_bytes());
+                }
+                self.stored_at = self.stored_at.saturating_add(4);
+                offset = end;
+            }
+            return Ok(());
+        }
+        self.checksum_buf.extend_from_slice(&checksum_bytes(
+            self.kind,
+            self.bytes_per_checksum,
+            data,
+        ));
+        Ok(())
+    }
+}
+
+fn write_all_vectored(writer: &mut impl Write, mut slices: &mut [IoSlice<'_>]) -> io::Result<()> {
+    while !slices.is_empty() {
+        match writer.write_vectored(slices) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write packet",
+                ));
+            }
+            Ok(n) => IoSlice::advance_slices(&mut slices, n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
 }
 
 /// One decoded packet. `data` is this packet only.
@@ -169,6 +256,8 @@ pub struct Packet {
     pub last_in_block: bool,
     pub sync_block: bool,
     pub data: Vec<u8>,
+    /// Chunk checksums from the packet, already split off the payload.
+    pub checksums: Vec<u8>,
     /// On-wire bytes, including the length prefixes, so a pipeline can forward
     /// this packet without rebuilding it.
     pub wire: Vec<u8>,
@@ -181,6 +270,10 @@ pub struct PacketReader<R> {
     bytes_per_checksum: u32,
     prev_seqno: Option<i64>,
     finished: bool,
+    rest: Vec<u8>,
+    wire: Vec<u8>,
+    data: Vec<u8>,
+    checksums: Vec<u8>,
 }
 
 impl<R: Read> PacketReader<R> {
@@ -197,11 +290,32 @@ impl<R: Read> PacketReader<R> {
             bytes_per_checksum,
             prev_seqno: None,
             finished: false,
+            rest: Vec::new(),
+            wire: Vec::new(),
+            data: Vec::new(),
+            checksums: Vec::new(),
         })
+    }
+
+    /// Return packet buffers so the next read can reuse the allocations.
+    pub fn recycle(&mut self, packet: Packet) {
+        self.wire = packet.wire;
+        self.data = packet.data;
+        self.checksums = packet.checksums;
     }
 
     /// `Ok(None)` after the packet with `lastPacketInBlock`.
     pub fn read_packet(&mut self) -> io::Result<Option<Packet>> {
+        let Some(packet) = self.read_unverified()? else {
+            return Ok(None);
+        };
+        self.verify_packet(&packet)?;
+        Ok(Some(packet))
+    }
+
+    /// Read a packet without hashing it. The write pipeline forwards first,
+    /// then calls [`Self::verify_packet`].
+    pub fn read_unverified(&mut self) -> io::Result<Option<Packet>> {
         if self.finished {
             return Ok(None);
         }
@@ -233,6 +347,21 @@ impl<R: Read> PacketReader<R> {
         Ok(Some(packet))
     }
 
+    /// Check packet checksums against the payload. Call after forwarding.
+    pub fn verify_packet(&self, packet: &Packet) -> io::Result<()> {
+        if packet.seqno == -1 && packet.data.is_empty() && !packet.last_in_block {
+            return Ok(());
+        }
+        let expected = checksum_bytes(self.kind, self.bytes_per_checksum, &packet.data);
+        if packet.checksums != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "packet checksum mismatch",
+            ));
+        }
+        Ok(())
+    }
+
     /// Copy packet payloads to `dst` until the last packet. Returns the byte count.
     pub fn copy_to<W: Write>(&mut self, dst: &mut W) -> io::Result<u64> {
         let mut total = 0u64;
@@ -262,15 +391,16 @@ impl<R: Read> PacketReader<R> {
                 format!("packet is {total} bytes"),
             ));
         }
-        let mut rest = vec![0u8; usize::from(header_len) + data_and_checksum];
-        self.inner.read_exact(&mut rest)?;
-        let mut wire = Vec::with_capacity(prefix.len() + rest.len());
-        wire.extend_from_slice(&prefix);
-        wire.extend_from_slice(&rest);
-        let (header_bytes, after_header) = rest.split_at(usize::from(header_len));
-        let header = PacketHeaderProto::decode(header_bytes).map_err(|err| {
-            io::Error::new(io::ErrorKind::InvalidData, format!("packet header: {err}"))
-        })?;
+        let rest_len = usize::from(header_len) + data_and_checksum;
+        self.rest.resize(rest_len, 0);
+        self.inner.read_exact(&mut self.rest)?;
+        self.wire.clear();
+        self.wire.extend_from_slice(&prefix);
+        self.wire.extend_from_slice(&self.rest);
+        let header =
+            PacketHeaderProto::decode(&self.rest[..usize::from(header_len)]).map_err(|err| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("packet header: {err}"))
+            })?;
         if header.data_len < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -278,6 +408,7 @@ impl<R: Read> PacketReader<R> {
             ));
         }
         let data_len = header.data_len as usize;
+        let after_header = &self.rest[usize::from(header_len)..];
         if data_len > after_header.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -285,14 +416,11 @@ impl<R: Read> PacketReader<R> {
             ));
         }
         let checksum_len = after_header.len() - data_len;
-        let (checksums, data) = after_header.split_at(checksum_len);
-        let expected = checksum_bytes(self.kind, self.bytes_per_checksum, data);
-        if checksums != expected.as_slice() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "packet checksum mismatch",
-            ));
-        }
+        self.checksums.clear();
+        self.checksums
+            .extend_from_slice(&after_header[..checksum_len]);
+        self.data.clear();
+        self.data.extend_from_slice(&after_header[checksum_len..]);
         let offset = u64::try_from(header.offset_in_block)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative block offset"))?;
         Ok(Packet {
@@ -300,8 +428,9 @@ impl<R: Read> PacketReader<R> {
             seqno: header.seqno,
             last_in_block: header.last_packet_in_block,
             sync_block: header.sync_block.unwrap_or(false),
-            data: data.to_vec(),
-            wire,
+            data: std::mem::take(&mut self.data),
+            checksums: std::mem::take(&mut self.checksums),
+            wire: std::mem::take(&mut self.wire),
         })
     }
 }

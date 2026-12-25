@@ -9,6 +9,8 @@ rust-version.workspace = true
 
 [dependencies]
 clap = { workspace = true }
+crc32c = "0.6.9"
+crc32fast = "1.5.6"
 hdfs-config = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
