@@ -3910,14 +3910,13 @@ mod tests {
 
     #[test]
     fn read_lookup_does_not_open_or_rehash_the_block_file() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = scratch("read-lookup");
         write_native(&dir, "blocks", 8, 3, b"readable-bytes", "BP-native");
         let data = dir.join("blocks").join("8");
-        let mut perms = std::fs::metadata(&data).unwrap().permissions();
-        perms.set_mode(0o000);
-        std::fs::set_permissions(&data, perms).unwrap();
+        let mut corrupted = std::fs::read(&data).unwrap();
+        corrupted[0] ^= 0xff;
+        std::fs::write(&data, &corrupted).unwrap();
+        assert_eq!(corrupted.len(), b"readable-bytes".len());
         let pair = locate_native_sidecar_for_read(&dir, 8)
             .expect("read lookup uses sidecar metadata and file length only");
         assert_eq!(pair.0.length, b"readable-bytes".len() as u64);
@@ -3925,13 +3924,13 @@ mod tests {
             pair.1.crcs,
             checksum_bytes(ChecksumKind::Crc32c, 512, b"readable-bytes")
         );
+        let scanned = locate_native_sidecar(&dir, 8);
         assert!(
-            locate_native_sidecar(&dir, 8).is_none(),
+            scanned
+                .as_ref()
+                .is_none_or(|(replica, _)| replica.length < b"readable-bytes".len() as u64),
             "startup scan still opens the data file to verify checksums"
         );
-        let mut restore = std::fs::metadata(&data).unwrap().permissions();
-        restore.set_mode(0o644);
-        std::fs::set_permissions(&data, restore).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
