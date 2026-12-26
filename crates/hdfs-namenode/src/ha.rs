@@ -1477,6 +1477,7 @@ struct ConnRpc {
     inflight: AtomicUsize,
     idle: Condvar,
     idle_lock: Mutex<()>,
+    closing: AtomicBool,
     dead: AtomicBool,
 }
 
@@ -1486,24 +1487,27 @@ impl ConnRpc {
             inflight: AtomicUsize::new(0),
             idle: Condvar::new(),
             idle_lock: Mutex::new(()),
+            closing: AtomicBool::new(false),
             dead: AtomicBool::new(false),
         }
     }
 
     fn start_call(&self) {
-        self.inflight.fetch_add(1, Ordering::SeqCst);
+        self.inflight.fetch_add(1, Ordering::AcqRel);
     }
 
     fn finish_call(&self) {
-        if self.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+        if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 && self.closing.load(Ordering::Acquire)
+        {
             let _guard = self.idle_lock.lock().unwrap_or_else(|err| err.into_inner());
             self.idle.notify_all();
         }
     }
 
     fn wait_idle(&self) {
+        self.closing.store(true, Ordering::SeqCst);
         let mut guard = self.idle_lock.lock().unwrap_or_else(|err| err.into_inner());
-        while self.inflight.load(Ordering::SeqCst) != 0 {
+        while self.inflight.load(Ordering::Acquire) != 0 {
             guard = self.idle.wait(guard).unwrap_or_else(|err| err.into_inner());
         }
     }
@@ -1518,8 +1522,11 @@ impl ConnRpc {
 
 struct RpcJob<C: FailoverController> {
     frame: Vec<u8>,
+    call_id: i32,
+    header_end: usize,
     writer: Arc<Mutex<TcpStream>>,
     service: Arc<RwLock<Service<C>>>,
+    process: Arc<RwLock<crate::process::NameNodeProcess>>,
     promoting_now: Arc<AtomicBool>,
     caller: Arc<Mutex<Option<String>>>,
     peer_ip: Option<String>,
@@ -1574,6 +1581,7 @@ impl<C: FailoverController + Clone + 'static> RpcPool<C> {
             return;
         }
         jobs.push_back(job);
+        drop(jobs);
         self.not_empty.notify_one();
     }
 
@@ -1603,25 +1611,27 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
                 pool.not_empty.notify_all();
                 return;
             }
+            let was_full = jobs.len() >= RPC_CALL_QUEUE;
             let job = jobs.pop_front();
-            pool.not_full.notify_one();
+            drop(jobs);
+            if was_full {
+                pool.not_full.notify_one();
+            }
             job
         };
         let Some(job) = job else {
             continue;
         };
-        if !job.conn.dead.load(Ordering::SeqCst) {
+        if !job.conn.dead.load(Ordering::Acquire) {
             crate::metrics::nn_metrics().record_rpc_queue(job.enqueued_at.elapsed());
-            let caller = job
-                .caller
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone();
-            if let Err(err) = handle_frame(
+            if let Err(err) = handle_parsed_frame(
                 &job.writer,
                 &job.frame,
+                job.call_id,
+                job.header_end,
                 &job.service,
-                caller.as_deref(),
+                &job.process,
+                &job.caller,
                 job.peer_ip.as_deref(),
                 job.supergroup.as_ref(),
                 &job.promoting_now,
@@ -1660,36 +1670,40 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         ));
     }
     let caller = Arc::new(Mutex::new(None));
-    let promoting_now = {
+    let (promoting_now, process) = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard.promoting_now)
+        (Arc::clone(&guard.promoting_now), Arc::clone(&guard.process))
     };
     let conn = Arc::new(ConnRpc::new());
     // Hadoop sends the connection context (`call_id == -3`) before any RPC.
     // Handle ping and that header on this reader so `user` is set before the
     // handler pool sees a normal call. Tests that skip the context still work:
     // the first non-negative call is dispatched without waiting for `-3`.
+    let mut frame_buf = Vec::with_capacity(256);
     loop {
-        if halt.load(Ordering::SeqCst) || conn.dead.load(Ordering::SeqCst) {
+        if halt.load(Ordering::Acquire) || conn.dead.load(Ordering::Acquire) {
             break;
         }
-        let frame = match read_frame(&mut reader) {
-            Ok(frame) => frame,
-            Err(_) => break,
-        };
-        let call_id = match frame_call_id(&frame) {
-            Ok(call_id) => call_id,
+        if read_frame_into(&mut reader, &mut frame_buf).is_err() {
+            break;
+        }
+        let (call_id, header_end) = match frame_call_id(&frame_buf) {
+            Ok(parsed) => parsed,
             Err(_) => break,
         };
         if call_id == PING_CALL_ID {
+            let reply = match encode_success_frame(call_id, &[]) {
+                Ok(reply) => reply,
+                Err(_) => break,
+            };
             let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
-            if write_success(&mut *stream, call_id, &[]).is_err() {
+            if stream.write_all(&reply).is_err() {
                 break;
             }
             continue;
         }
         if call_id == CONNECTION_CONTEXT_CALL_ID {
-            if let Some(user) = connection_user(&frame) {
+            if let Some(user) = connection_user(&frame_buf) {
                 *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(user);
             }
             continue;
@@ -1697,11 +1711,71 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         if call_id < 0 {
             continue;
         }
+        // Inline fast-path for read-only namesystem RPCs when no promotion,
+        // published standby namespace, or active writer holds the lock. Running
+        // inline avoids cross-thread RpcPool futex hops, writer lock contention
+        // across workers on the same TCP connection, and frame_buf reallocation,
+        // while falling back to RpcPool whenever try_read() would block.
+        if !promoting_now.load(Ordering::Acquire) && !crate::process::published_pending() {
+            let rest = frame_buf.get(header_end..).unwrap_or_default();
+            if let Ok((request_bytes, request_end)) = split_delimited(rest) {
+                if let Ok(request) = RequestHeaderProto::decode(request_bytes) {
+                    if is_readonly_namesystem_method(&request.method_name) {
+                        if let Ok(proc_guard) = process.try_read() {
+                            let body = split_delimited(rest.get(request_end..).unwrap_or_default())
+                                .map(|(b, _)| b)
+                                .unwrap_or(&[]);
+                            // Inline calls never wait in the RpcPool, so their
+                            // queue time is zero. Still record processing time
+                            // and errors so RPC metrics cover the fast path.
+                            crate::metrics::nn_metrics().record_rpc_queue(Duration::ZERO);
+                            let proc_started = Instant::now();
+                            let reply_res = crate::nnrpc::dispatch_readonly(
+                                &request.method_name,
+                                body,
+                                &proc_guard,
+                                peer_ip.as_deref(),
+                            );
+                            drop(proc_guard);
+                            crate::metrics::nn_metrics()
+                                .record_rpc_processing(proc_started.elapsed());
+                            let encoded = match reply_res {
+                                Ok(bytes) => encode_success_frame(call_id, &bytes),
+                                Err(err) => {
+                                    let (class, message) = match err {
+                                        HdfsError::Remote { class, message } => {
+                                            (Some(class), message)
+                                        }
+                                        other => (None, other.to_string()),
+                                    };
+                                    crate::metrics::nn_metrics().record_rpc_error(
+                                        class.as_deref().unwrap_or("IOException"),
+                                    );
+                                    encode_failure_frame(call_id, class, &message)
+                                }
+                            };
+                            let Ok(reply) = encoded else {
+                                break;
+                            };
+                            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+                            if stream.write_all(&reply).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let frame = std::mem::take(&mut frame_buf);
         conn.start_call();
         pool.submit(RpcJob {
             frame,
+            call_id,
+            header_end,
             writer: Arc::clone(&writer),
             service: Arc::clone(&service),
+            process: Arc::clone(&process),
             promoting_now: Arc::clone(&promoting_now),
             caller: Arc::clone(&caller),
             peer_ip: peer_ip.clone(),
@@ -1717,41 +1791,39 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
     Ok(())
 }
 
-fn frame_call_id(frame: &[u8]) -> Result<i32, HdfsError> {
-    let (header_bytes, _) = split_delimited(frame)?;
+fn frame_call_id(frame: &[u8]) -> Result<(i32, usize), HdfsError> {
+    let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
         .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
-    Ok(header.call_id)
+    Ok((header.call_id, header_end))
 }
 
-fn handle_frame<C: FailoverController + Clone>(
+#[allow(clippy::too_many_arguments)]
+fn handle_parsed_frame<C: FailoverController + Clone>(
     writer: &Mutex<TcpStream>,
     frame: &[u8],
+    call_id: i32,
+    header_end: usize,
     service: &RwLock<Service<C>>,
-    caller: Option<&str>,
+    process: &RwLock<crate::process::NameNodeProcess>,
+    caller: &Mutex<Option<String>>,
     peer_ip: Option<&str>,
     supergroup: &str,
     promoting_now: &AtomicBool,
 ) -> Result<(), HdfsError> {
-    let (header_bytes, header_end) = split_delimited(frame)?;
-    let header = RpcRequestHeaderProto::decode(header_bytes)
-        .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
-    if header.call_id == PING_CALL_ID {
-        let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
-        return write_success(&mut *stream, header.call_id, &[]);
-    }
-    if header.call_id == CONNECTION_CONTEXT_CALL_ID || header.call_id < 0 {
-        return Ok(());
-    }
     let rest = frame.get(header_end..).unwrap_or_default();
     let (request_bytes, request_end) = split_delimited(rest)?;
     let request = RequestHeaderProto::decode(request_bytes)
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
-    let body =
-        take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
+    let body = split_delimited(rest.get(request_end..).unwrap_or_default())
+        .map(|(bytes, _)| bytes)
+        .unwrap_or(&[]);
     let proc_started = Instant::now();
     if !crate::nnrpc::is_namesystem_method(&request.method_name) {
-        if let Err(err) = require_superuser(caller, supergroup, &request.method_name) {
+        let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        if let Err(err) =
+            require_superuser(caller_name.as_deref(), supergroup, &request.method_name)
+        {
             crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
@@ -1759,17 +1831,25 @@ fn handle_frame<C: FailoverController + Clone>(
             };
             crate::metrics::nn_metrics()
                 .record_rpc_error(class.as_deref().unwrap_or("IOException"));
+            let reply = encode_failure_frame(call_id, class, &message)?;
             let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
-            return write_failure(&mut *stream, header.call_id, class, &message);
+            return stream
+                .write_all(&reply)
+                .map_err(|err| HdfsError::Protocol(err.to_string()));
         }
     }
-    let result = dispatch(&request.method_name, &body, service, peer_ip, promoting_now);
+    let result = if is_readonly_namesystem_method(&request.method_name)
+        && !promoting_now.load(Ordering::Acquire)
+        && !crate::process::published_pending()
+    {
+        let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
+        crate::nnrpc::dispatch_readonly(&request.method_name, body, &proc_guard, peer_ip)
+    } else {
+        dispatch(&request.method_name, body, service, peer_ip, promoting_now)
+    };
     crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
-    match result {
-        Ok(bytes) => {
-            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
-            write_success(&mut *stream, header.call_id, &bytes)
-        }
+    let reply = match result {
+        Ok(bytes) => encode_success_frame(call_id, &bytes)?,
         Err(err) => {
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
@@ -1777,10 +1857,13 @@ fn handle_frame<C: FailoverController + Clone>(
             };
             crate::metrics::nn_metrics()
                 .record_rpc_error(class.as_deref().unwrap_or("IOException"));
-            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
-            write_failure(&mut *stream, header.call_id, class, &message)
+            encode_failure_frame(call_id, class, &message)?
         }
-    }
+    };
+    let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+    stream
+        .write_all(&reply)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
 fn dispatch<C: FailoverController + Clone>(
@@ -2161,6 +2244,7 @@ fn service_status<C: FailoverController>(
     }
 }
 
+#[allow(dead_code)]
 fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(), HdfsError> {
     write_rpc(
         stream,
@@ -2172,6 +2256,7 @@ fn write_success(stream: &mut impl Write, call_id: i32, body: &[u8]) -> Result<(
     )
 }
 
+#[allow(dead_code)]
 fn write_failure(
     stream: &mut impl Write,
     call_id: i32,
@@ -2188,16 +2273,38 @@ fn write_failure(
     )
 }
 
-fn write_rpc(
-    stream: &mut impl Write,
+fn encode_success_frame(call_id: i32, body: &[u8]) -> Result<Vec<u8>, HdfsError> {
+    encode_rpc_frame(
+        call_id,
+        rpc_response_header_proto::RpcStatusProto::Success as i32,
+        None,
+        None,
+        body,
+    )
+}
+
+fn encode_failure_frame(
+    call_id: i32,
+    class_name: Option<String>,
+    message: &str,
+) -> Result<Vec<u8>, HdfsError> {
+    encode_rpc_frame(
+        call_id,
+        rpc_response_header_proto::RpcStatusProto::Error as i32,
+        class_name,
+        Some(message.to_string()),
+        &[],
+    )
+}
+
+fn encode_rpc_frame(
     call_id: i32,
     status: i32,
     class_name: Option<String>,
     error_msg: Option<String>,
     body: &[u8],
-) -> Result<(), HdfsError> {
-    let mut payload = Vec::new();
-    RpcResponseHeaderProto {
+) -> Result<Vec<u8>, HdfsError> {
+    let header = RpcResponseHeaderProto {
         call_id: u32::try_from(call_id).unwrap_or(0),
         status,
         server_ipc_version_num: Some(u32::from(RPC_VERSION)),
@@ -2208,15 +2315,44 @@ fn write_rpc(
         retry_count: None,
         state_id: None,
         router_federated_state: None,
-    }
-    .encode_length_delimited(&mut payload)
-    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    };
+    let is_success = status == rpc_response_header_proto::RpcStatusProto::Success as i32;
+    let header_len = header.encoded_len();
+    let body_extra = if is_success {
+        prost::encoding::encoded_len_varint(body.len() as u64) + body.len()
+    } else {
+        0
+    };
+    let cap = 4 + prost::encoding::encoded_len_varint(header_len as u64) + header_len + body_extra;
+    let mut frame = Vec::with_capacity(cap);
+    frame.extend_from_slice(&[0u8; 4]);
+    header
+        .encode_length_delimited(&mut frame)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     // A success carries a delimited response. An error is the header alone.
     // `Client.receiveRpcResponse` rejects leftover bytes (`Client.java` 1270-1272).
-    if status == rpc_response_header_proto::RpcStatusProto::Success as i32 {
-        write_delimited(&mut payload, body);
+    if is_success {
+        write_delimited(&mut frame, body);
     }
-    write_frame(stream, &payload)?;
+    let payload_len = u32::try_from(frame.len() - 4)
+        .map_err(|_| HdfsError::Protocol("rpc frame does not fit a 32-bit length".into()))?;
+    frame[0..4].copy_from_slice(&payload_len.to_be_bytes());
+    Ok(frame)
+}
+
+#[allow(dead_code)]
+fn write_rpc(
+    stream: &mut impl Write,
+    call_id: i32,
+    status: i32,
+    class_name: Option<String>,
+    error_msg: Option<String>,
+    body: &[u8],
+) -> Result<(), HdfsError> {
+    let frame = encode_rpc_frame(call_id, status, class_name, error_msg, body)?;
+    stream
+        .write_all(&frame)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     stream
         .flush()
         .map_err(|err| HdfsError::Protocol(err.to_string()))
@@ -2247,6 +2383,7 @@ fn split_delimited(data: &[u8]) -> Result<(&[u8], usize), HdfsError> {
     Ok((&data[header..end], end))
 }
 
+#[allow(dead_code)]
 fn take_delimited(data: &[u8]) -> Result<Vec<u8>, HdfsError> {
     let (bytes, _) = split_delimited(data)?;
     Ok(bytes.to_vec())
@@ -2267,6 +2404,7 @@ fn read_varint(data: &[u8]) -> Result<(usize, usize), HdfsError> {
     Err(HdfsError::Protocol("rpc varint is truncated".into()))
 }
 
+#[allow(dead_code)]
 fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<(), HdfsError> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| HdfsError::Protocol("rpc frame does not fit a 32-bit length".into()))?;
@@ -2278,6 +2416,22 @@ fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<(), HdfsError> {
         .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
+fn read_frame_into(stream: &mut impl Read, buf: &mut Vec<u8>) -> Result<(), HdfsError> {
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let len = usize::try_from(u32::from_be_bytes(len_buf)).unwrap_or(usize::MAX);
+    if len > 16 * 1024 * 1024 {
+        return Err(HdfsError::Protocol("rpc frame is too large".into()));
+    }
+    buf.resize(len, 0);
+    stream
+        .read_exact(buf)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+#[allow(dead_code)]
 fn read_frame(stream: &mut impl Read) -> Result<Vec<u8>, HdfsError> {
     let mut len_buf = [0u8; 4];
     stream
