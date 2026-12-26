@@ -9,7 +9,7 @@
 //! a block file that was already there.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -142,26 +142,47 @@ pub fn handle_connection_with_config(
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let Some(_permit) = metrics.try_enter_xceiver() else {
-        let _ = respond_busy(&mut stream);
+    let Ok(read_stream) = stream.try_clone() else {
         return;
     };
-    if let Err(err) = dispatch(&mut stream, replicas, metrics, identity, block_size, config) {
+    let mut reader = BufReader::with_capacity(PACKET_READ_BUFFER, read_stream);
+    let Some(_permit) = metrics.try_enter_xceiver() else {
+        let _ = respond_busy(&mut stream, &mut reader);
+        return;
+    };
+    if let Err(err) = dispatch(
+        &mut stream,
+        &mut reader,
+        replicas,
+        metrics,
+        identity,
+        block_size,
+        config,
+    ) {
         tracing::debug!(%err, "data connection closed");
     }
 }
 
-fn respond_busy(stream: &mut TcpStream) -> io::Result<()> {
+/// Socket read-ahead for packet headers and payloads. One buffer is shared
+/// for the life of the connection so a later op still sees bytes already
+/// pulled off the socket.
+const PACKET_READ_BUFFER: usize = 128 * 1024;
+
+/// Staged native checksums flush once the trailer grows by this many bytes.
+const CHECKSUM_FLUSH_BYTES: usize = 64 * 1024;
+
+fn respond_busy(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<()> {
     let mut version = [0u8; 2];
-    stream.read_exact(&mut version)?;
+    reader.read_exact(&mut version)?;
     let mut op = [0u8; 1];
-    stream.read_exact(&mut op)?;
-    let _ = read_delimited(stream)?;
+    reader.read_exact(&mut op)?;
+    let _ = read_delimited(reader)?;
     write_response(stream, Status::Error, None, None, Some("too many xceivers"))
 }
 
 fn dispatch(
     stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
     identity: &Registration,
@@ -169,38 +190,45 @@ fn dispatch(
     config: XceiverConfig,
 ) -> io::Result<()> {
     let mut version = [0u8; 2];
-    stream.read_exact(&mut version)?;
+    reader.read_exact(&mut version)?;
     if u16::from_be_bytes(version) != DATA_TRANSFER_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "data transfer version",
         ));
     }
-    let mut op = [0u8; 1];
-    stream.read_exact(&mut op)?;
-    let body = read_delimited(stream)?;
-    match op[0] {
-        OP_WRITE_BLOCK => write_block(
-            stream, &body, replicas, metrics, identity, block_size, config,
-        ),
-        OP_READ_BLOCK => read_block(stream, &body, replicas, metrics, config),
-        OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas),
-        OP_TRANSFER_BLOCK => transfer_block(stream, &body, replicas, identity),
-        _ => {
-            write_response(
-                stream,
-                Status::ErrorUnsupported,
-                None,
-                None,
-                Some("op is not implemented"),
-            )?;
-            Ok(())
+    loop {
+        let mut op = [0u8; 1];
+        match reader.read_exact(&mut op) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        let body = read_delimited(reader)?;
+        match op[0] {
+            OP_WRITE_BLOCK => write_block(
+                stream, reader, &body, replicas, metrics, identity, block_size, config,
+            )?,
+            OP_READ_BLOCK => read_block(stream, &body, replicas, metrics, config)?,
+            OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas)?,
+            OP_TRANSFER_BLOCK => transfer_block(stream, &body, replicas, identity)?,
+            _ => {
+                write_response(
+                    stream,
+                    Status::ErrorUnsupported,
+                    None,
+                    None,
+                    Some("op is not implemented"),
+                )?;
+            }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_block(
     upstream: &mut TcpStream,
+    read_half: &mut BufReader<TcpStream>,
     body: &[u8],
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
@@ -347,8 +375,7 @@ fn write_block(
         None
     };
 
-    let mut read_half = upstream.try_clone()?;
-    let mut reader = PacketReader::new(&mut read_half, kind, bpc)?;
+    let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?;
     // Sequential CREATE from offset 0 can reuse verified packet CRCs and skip
     // the finalize re-read. Recovery, append, and mid-chunk packets fall back.
     let mut reuse_meta = create && on_disk == 0 && !recovery;
@@ -399,20 +426,30 @@ fn write_block(
                 reuse_meta = false;
             }
         }
-        // hflush acks a packet with syncBlock false. The meta has to cover
-        // those bytes before the ack, or a restart has no checksums for them.
+        // Stage checksums in memory. Persist them on hsync, the last packet,
+        // or when the staged trailer reaches CHECKSUM_FLUSH_BYTES. Drop still
+        // flushes if the connection closes after hflush.
         if !heartbeat && (!packet.data.is_empty() || packet.sync_block || packet.last_in_block) {
             meta.append_checksums(&sums, on_disk)?;
-            // hflush acks a packet with syncBlock false. Buffered native
-            // checksums have to reach the sidecar before the ack, or a
-            // restart has no checksums for those bytes.
-            meta.flush()?;
-            replicas.storage().retarget_rbw(
-                block_id,
-                meta.path().to_path_buf(),
-                generation,
-                on_disk,
-            );
+            if !replicas.storage().is_java() {
+                replicas.note_live_rbw(crate::replica::LiveRbwUpdate {
+                    block_id,
+                    generation,
+                    len: on_disk,
+                    pool: &op.header.base_header.block.pool_id,
+                    data: io_path(replicas.storage().rbw_file(block_id))?,
+                    meta: meta.path().to_path_buf(),
+                    kind,
+                    bpc,
+                    sums: &sums,
+                });
+            }
+            if packet.sync_block
+                || packet.last_in_block
+                || meta.pending_checksum_bytes() >= CHECKSUM_FLUSH_BYTES
+            {
+                meta.flush()?;
+            }
         }
         if should_sync_replica(
             packet.sync_block,
@@ -431,6 +468,7 @@ fn write_block(
                 meta.flush()?;
                 drop(meta);
                 finalize_replica(replicas, block_id, reuse_meta)?;
+                replicas.clear_live_rbw(block_id);
                 replicas.publish(BlockEvent {
                     block_id,
                     generation,
@@ -912,7 +950,7 @@ fn transfer_block(
     let op = OpTransferBlockProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let block = &op.header.base_header.block;
-    let Some(located) = replicas.storage().locate(block.block_id) else {
+    let Some(located) = replicas.locate(block.block_id) else {
         write_response(client, Status::Error, None, None, Some("block not found"))?;
         return Ok(());
     };
@@ -930,7 +968,11 @@ fn transfer_block(
         ReplicaState::Rbw => STAGE_TRANSFER_RBW,
         ReplicaState::Finalized => STAGE_TRANSFER_FINALIZED,
     };
-    let Some(meta) = replica::read_sidecar(&located.meta) else {
+    let Some(meta) = replicas
+        .live_sidecar(block.block_id)
+        .map(|(_, side)| side)
+        .or_else(|| replica::read_sidecar(&located.meta))
+    else {
         write_response(
             client,
             Status::Error,
@@ -1114,10 +1156,16 @@ fn locate_readable(
 ) -> Option<(crate::java_layout::StoredReplica, Sidecar)> {
     let want = op.header.base_header.block.generation_stamp;
     // Native volumes decode the `.chk` once here. `read_block` reuses it.
-    if !replicas.storage().is_java() {
-        return crate::replica::locate_native_sidecar(&replicas.storage().root(), block_id);
+    if let Some(live) = replicas.live_sidecar(block_id) {
+        return Some(live);
     }
-    let indexed = replicas.storage().locate(block_id);
+    if !replicas.storage().is_java() {
+        return crate::replica::locate_native_sidecar_for_read(
+            &replicas.storage().root(),
+            block_id,
+        );
+    }
+    let indexed = replicas.locate(block_id);
     if let Some(located) = indexed.as_ref() {
         if let Some(sidecar) = replica::read_sidecar(&located.meta) {
             if sidecar.generation == want {
@@ -1126,7 +1174,7 @@ fn locate_readable(
         }
     }
     if let Some(native) =
-        crate::replica::locate_native_sidecar(&replicas.storage().root(), block_id)
+        crate::replica::locate_native_sidecar_for_read(&replicas.storage().root(), block_id)
     {
         if native.1.generation == want {
             return Some(native);
@@ -1227,7 +1275,7 @@ fn block_checksum(stream: &mut TcpStream, body: &[u8], replicas: &ReplicaSet) ->
         }
     };
     let block = &op.header.block;
-    let Some(located) = replicas.storage().locate(block.block_id) else {
+    let Some(located) = replicas.locate(block.block_id) else {
         return write_response(
             stream,
             Status::ErrorInvalid,
@@ -1236,7 +1284,11 @@ fn block_checksum(stream: &mut TcpStream, body: &[u8], replicas: &ReplicaSet) ->
             Some("block not found"),
         );
     };
-    let Some(meta) = replica::read_sidecar(&located.meta) else {
+    let Some(meta) = replicas
+        .live_sidecar(block.block_id)
+        .map(|(_, side)| side)
+        .or_else(|| replica::read_sidecar(&located.meta))
+    else {
         return write_response(
             stream,
             Status::ErrorInvalid,
@@ -2017,10 +2069,15 @@ mod tests {
         let metrics_bg = metrics.clone();
         let ident = identity();
         thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
-            let (sock, _) = listener.accept().unwrap();
-            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                let replicas_bg = replicas_bg.clone();
+                let metrics_bg = metrics_bg.clone();
+                let ident = ident.clone();
+                thread::spawn(move || {
+                    handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                });
+            }
         });
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let payload = b"hello-block";
@@ -2129,10 +2186,15 @@ mod tests {
         let metrics_bg = metrics.clone();
         let ident = identity();
         thread::spawn(move || {
-            let (sock, _) = listener.accept().unwrap();
-            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
-            let (sock, _) = listener.accept().unwrap();
-            handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+            for _ in 0..2 {
+                let (sock, _) = listener.accept().unwrap();
+                let replicas_bg = replicas_bg.clone();
+                let metrics_bg = metrics_bg.clone();
+                let ident = ident.clone();
+                thread::spawn(move || {
+                    handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                });
+            }
         });
         let new_id = 76_290u64;
         let payload = b"pipeline-block";
@@ -2175,9 +2237,18 @@ mod tests {
         let metrics_bg = metrics.clone();
         let ident = identity();
         let server = thread::spawn(move || {
+            let mut workers = Vec::new();
             for _ in 0..2 {
                 let (sock, _) = listener.accept().unwrap();
-                handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                let replicas_bg = replicas_bg.clone();
+                let metrics_bg = metrics_bg.clone();
+                let ident = ident.clone();
+                workers.push(thread::spawn(move || {
+                    handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         let block_id = 76_291u64;
@@ -2192,6 +2263,8 @@ mod tests {
             0,
             b"second-generation",
         );
+        drop(client);
+        drop(recovery);
         server.join().unwrap();
         drop(replicas);
         let reopened = crate::java_layout::JavaVolume::open(&sample.root).unwrap();
@@ -2247,9 +2320,18 @@ mod tests {
         let metrics_bg = metrics.clone();
         let ident = identity();
         let server = thread::spawn(move || {
+            let mut workers = Vec::new();
             for _ in 0..2 {
                 let (sock, _) = listener.accept().unwrap();
-                handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                let replicas_bg = replicas_bg.clone();
+                let metrics_bg = metrics_bg.clone();
+                let ident = ident.clone();
+                workers.push(thread::spawn(move || {
+                    handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         let block_id = 76_293u64;
@@ -2259,6 +2341,8 @@ mod tests {
         send_stage_write(&mut client, block_id, 1001, STAGE_CREATE, 0, payload);
         let mut recovery = TcpStream::connect(("127.0.0.1", port)).unwrap();
         send_close_recovery_without_data(&mut recovery, block_id, 1002, 11);
+        drop(client);
+        drop(recovery);
         server.join().unwrap();
         drop(replicas);
         let reopened = crate::java_layout::JavaVolume::open(&sample.root).unwrap();
@@ -2347,9 +2431,18 @@ mod tests {
         let metrics_bg = metrics.clone();
         let ident = identity();
         let server = thread::spawn(move || {
+            let mut workers = Vec::new();
             for _ in 0..2 {
                 let (sock, _) = listener.accept().unwrap();
-                handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                let replicas_bg = replicas_bg.clone();
+                let metrics_bg = metrics_bg.clone();
+                let ident = ident.clone();
+                workers.push(thread::spawn(move || {
+                    handle_connection(sock, &replicas_bg, &metrics_bg, &ident, 128 * 1024 * 1024);
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         let block_id = 76_295u64;
@@ -2365,6 +2458,8 @@ mod tests {
             original.len() as u64,
             b"-more",
         );
+        drop(client);
+        drop(append);
         server.join().unwrap();
         drop(replicas);
         let reopened = crate::java_layout::JavaVolume::open(&sample.root).unwrap();
@@ -2743,9 +2838,18 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let ident = identity();
         let server = thread::spawn(move || {
+            let mut workers = Vec::new();
             for _ in 0..conns {
                 let (sock, _) = listener.accept().unwrap();
-                handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                let replicas = replicas.clone();
+                let metrics = metrics.clone();
+                let ident = ident.clone();
+                workers.push(thread::spawn(move || {
+                    handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                }));
+            }
+            for worker in workers {
+                worker.join().unwrap();
             }
         });
         (sample, port, server)
@@ -2929,6 +3033,10 @@ mod tests {
         stream
             .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
             .unwrap();
+        send_read_again(stream, block, len)
+    }
+
+    fn send_read_again(stream: &mut TcpStream, block: u64, len: u64) -> Vec<u8> {
         stream.write_all(&[OP_READ_BLOCK]).unwrap();
         let op = OpReadBlockProto {
             header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
@@ -2997,7 +3105,12 @@ mod tests {
         thread::spawn(move || {
             for _ in 0..n {
                 let (sock, _) = listener.accept().unwrap();
-                handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                let replicas = replicas.clone();
+                let metrics = metrics.clone();
+                let ident = ident.clone();
+                thread::spawn(move || {
+                    handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                });
             }
         });
         port
@@ -3538,14 +3651,16 @@ mod tests {
         let mut bytes = fs::read(&data_path).unwrap();
         bytes[120] ^= 0xff;
         fs::write(&data_path, &bytes).unwrap();
+        // A full read sends the stored chunk CRCs. The client rejects the
+        // corrupt payload. The DataNode does not re-hash the replica first.
         let corrupt = client_read_block(
             "hdfs-rs",
             "BP",
             8,
             1001,
             std::slice::from_ref(&node),
-            100,
-            50,
+            0,
+            payload.len() as u64,
         );
         assert!(corrupt.is_err(), "corrupt replica must not return bytes");
         let meta_path = dir.join("blocks").join("8.chk");
@@ -3740,10 +3855,9 @@ mod tests {
         writer.flush().unwrap();
         expect_success(&mut acks);
         let after_first = crate::replica::read_sidecar(&dir.join("rbw").join("21.chk")).unwrap();
-        assert_eq!(after_first.len, 65_536);
         assert_eq!(
-            after_first.crcs,
-            checksum_bytes(ChecksumKind::Crc32c, 512, &payload[..65_536])
+            after_first.len, 0,
+            "hflush packets do not set syncBlock; checksums stay staged until sync, close, or the flush threshold"
         );
         writer.set_offset(65_536);
         writer
@@ -3753,6 +3867,16 @@ mod tests {
         expect_success(&mut acks);
         drop(acks);
         drop(client);
+        let chk = dir.join("rbw").join("21.chk");
+        for _ in 0..50 {
+            if crate::replica::read_sidecar(&chk)
+                .map(|side| side.len == payload.len() as u64)
+                .unwrap_or(false)
+            {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
 
         let mut synced = TcpStream::connect(("127.0.0.1", port)).unwrap();
         synced
@@ -3965,5 +4089,55 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&buffered_dir);
+    }
+
+    #[test]
+    fn native_read_does_not_rehash_block_bytes_before_streaming() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-read-norehash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = b"native-read-payload";
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            51,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload,
+        )
+        .unwrap();
+        let data_path = dir.join("blocks").join("51");
+        let mut corrupted = fs::read(&data_path).unwrap();
+        corrupted[0] ^= 0xff;
+        fs::write(&data_path, &corrupted).unwrap();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (_wire, got) = read_raw_packets(&mut client, 51, 0, payload.len() as u64, false);
+        assert_eq!(got, corrupted);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_then_read_reuses_one_connection_with_buffered_packets() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-conn-reuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let payload = b"reuse-after-write";
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut client, 61, payload);
+        let got = send_read_again(&mut client, 61, payload.len() as u64);
+        assert_eq!(got, payload);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

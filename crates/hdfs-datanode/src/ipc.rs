@@ -227,7 +227,7 @@ fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailu
         }
         .encode_to_vec());
     };
-    let Some(replica) = replicas.storage().locate(recovering.block.b.block_id) else {
+    let Some(replica) = replicas.locate(recovering.block.b.block_id) else {
         return Ok(InitReplicaRecoveryResponse {
             replica_found: Some(false),
             state: None,
@@ -278,7 +278,7 @@ fn update_recovery(
     }
     let recovery_id = request.recovery_id.unwrap_or(0);
     let new_length = request.new_length.unwrap_or(0);
-    if let Some(replica) = replicas.storage().locate(block.block_id) {
+    if let Some(replica) = replicas.locate(block.block_id) {
         if replica.block_pool_id.is_empty() || replica.block_pool_id != block.pool_id {
             return Err(IpcFailure::application(
                 REPLICA_NOT_FOUND,
@@ -303,7 +303,7 @@ fn update_recovery(
 }
 
 fn replica_length(replicas: &ReplicaSet, block: &ExtendedBlockProto) -> Result<u64, IpcFailure> {
-    let Some(replica) = replicas.storage().locate(block.block_id) else {
+    let Some(replica) = replicas.locate(block.block_id) else {
         return Err(IpcFailure::application(
             REPLICA_NOT_FOUND,
             format!("replica {} is not on this datanode", block.block_id),

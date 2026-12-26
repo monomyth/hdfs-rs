@@ -82,6 +82,8 @@ struct Queues {
     deferred_invalidates: BTreeSet<u64>,
     /// One adoption worker for this volume, shared across actor reconnects.
     adopting: bool,
+    /// In-flight native RBW replicas whose checksums are still staged in memory.
+    live_rbw: BTreeMap<u64, (StoredReplica, Sidecar)>,
 }
 
 impl ReplicaSet {
@@ -106,6 +108,7 @@ impl ReplicaSet {
                 reports_sent: 0,
                 deferred_invalidates: BTreeSet::new(),
                 adopting: false,
+                live_rbw: BTreeMap::new(),
             })),
             #[cfg(test)]
             probe: {
@@ -170,6 +173,102 @@ impl ReplicaSet {
     #[must_use]
     pub fn storage(&self) -> &BlockStorage {
         &self.storage
+    }
+
+    /// Locate a replica, preferring an in-flight native RBW overlay.
+    #[must_use]
+    pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
+        if let Some((replica, _)) = self.lock().live_rbw.get(&block_id) {
+            return Some(replica.clone());
+        }
+        self.storage.locate(block_id)
+    }
+
+    /// Sidecar for a live native RBW replica, if this process is receiving it.
+    #[must_use]
+    pub fn live_sidecar(&self, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
+        self.lock().live_rbw.get(&block_id).cloned()
+    }
+
+    /// Publish staged native RBW checksums so readers and transfers can see
+    /// acked bytes before the `.chk` file is flushed.
+    pub fn note_live_rbw(&self, update: LiveRbwUpdate<'_>) {
+        let LiveRbwUpdate {
+            block_id,
+            generation,
+            len,
+            pool,
+            data,
+            meta,
+            kind,
+            bpc,
+            sums,
+        } = update;
+        let mut queues = self.lock();
+        let entry = queues.live_rbw.entry(block_id).or_insert_with(|| {
+            (
+                StoredReplica {
+                    block_id,
+                    generation,
+                    length: 0,
+                    state: ReplicaState::Rbw,
+                    block_pool_id: pool.to_string(),
+                    data: data.clone(),
+                    meta: meta.clone(),
+                },
+                Sidecar {
+                    generation,
+                    kind,
+                    bpc,
+                    len: 0,
+                    crcs: Vec::new(),
+                    block_pool_id: pool.to_string(),
+                },
+            )
+        });
+        entry.0.generation = generation;
+        entry.0.length = len;
+        entry.0.data = data;
+        entry.0.meta = meta;
+        entry.1.generation = generation;
+        entry.1.len = len;
+        let completed = sums.completed();
+        let partial = sums.partial_checksum();
+        if entry.1.crcs.len() >= 4 && completed.len() < entry.1.crcs.len() {
+            entry.1.crcs.clear();
+        }
+        if completed.len() >= entry.1.crcs.len() && completed.starts_with(&entry.1.crcs) {
+            entry
+                .1
+                .crcs
+                .extend_from_slice(&completed[entry.1.crcs.len()..]);
+        } else if partial.is_some()
+            && entry.1.crcs.len() >= 4
+            && completed.starts_with(&entry.1.crcs[..entry.1.crcs.len() - 4])
+        {
+            entry.1.crcs.truncate(entry.1.crcs.len() - 4);
+            entry
+                .1
+                .crcs
+                .extend_from_slice(&completed[entry.1.crcs.len()..]);
+        } else {
+            entry.1.crcs.clear();
+            entry.1.crcs.extend_from_slice(completed);
+        }
+        if let Some(partial) = partial {
+            if entry.1.crcs.len() == completed.len() {
+                entry.1.crcs.extend_from_slice(&partial);
+            } else if entry.1.crcs.len() == completed.len() + 4 {
+                let at = completed.len();
+                entry.1.crcs[at..].copy_from_slice(&partial);
+            }
+        } else if entry.1.crcs.len() > completed.len() {
+            entry.1.crcs.truncate(completed.len());
+        }
+    }
+
+    pub fn clear_live_rbw(&self, block_id: u64) {
+        self.lock().live_rbw.remove(&block_id);
     }
 
     pub fn register_actor(&self, actor: &str) -> Receiver<()> {
@@ -833,6 +932,19 @@ pub struct Sidecar {
     pub block_pool_id: String,
 }
 
+/// In-flight native RBW checksums published before the `.chk` file is flushed.
+pub struct LiveRbwUpdate<'a> {
+    pub block_id: u64,
+    pub generation: u64,
+    pub len: u64,
+    pub pool: &'a str,
+    pub data: PathBuf,
+    pub meta: PathBuf,
+    pub kind: ChecksumKind,
+    pub bpc: u32,
+    pub sums: &'a ChunkChecksum,
+}
+
 pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
     if path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
         return write_meta_sidecar(path, meta);
@@ -1085,41 +1197,31 @@ impl RbwMeta {
             self.file.seek(SeekFrom::Start(self.crc_offset))?;
             let _ = end;
         }
-        let crcs = sums.snapshot();
-        if self.java {
-            self.file.write_all(&crcs)?;
-        } else {
-            self.write_native_len(len)?;
-            self.file.seek(SeekFrom::Start(self.crc_offset))?;
-            self.file.write_all(hex_encode(&crcs).as_bytes())?;
-            self.file.write_all(b"\n")?;
-        }
-        self.crc_bytes = crcs.len();
-        self.partial_on_disk = sums.partial_checksum().is_some();
+        self.write_checksums(sums, len)?;
         self.pending_len = len;
-        self.pending_crcs = crcs;
-        self.pending_partial = self.partial_on_disk;
+        self.dirty = false;
         Ok(())
     }
 
     /// Stage checksums for bytes written since the previous packet.
     ///
-    /// Native `.chk` updates stay in memory until [`Self::flush`]. Java `.meta`
-    /// files still write through, matching the previous layout, because those
-    /// checksums are raw bytes rather than a rewritten hex trailer.
+    /// Checksums stay in memory until [`Self::flush`]. Completed chunk CRCs
+    /// are copied from [`ChunkChecksum::completed`] without cloning the whole
+    /// growing checksum vector on every packet.
     pub fn append_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
-        if self.java {
-            return self.write_checksums(sums, len);
-        }
-        self.pending_len = len;
-        self.pending_crcs = sums.snapshot();
-        self.pending_partial = sums.partial_checksum().is_some();
+        self.stage_checksums(sums, len);
         self.dirty = true;
         Ok(())
     }
 
-    /// Write staged native checksums. Call before acknowledging `hflush`,
-    /// `hsync`, or the last packet.
+    /// Bytes of checksums staged since the last flush.
+    #[must_use]
+    pub fn pending_checksum_bytes(&self) -> usize {
+        self.pending_crcs.len().saturating_sub(self.crc_bytes)
+    }
+
+    /// Write staged checksums. Call before acknowledging `hsync`, the last
+    /// packet, or when the staged trailer reaches the flush threshold.
     pub fn flush(&mut self) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
@@ -1127,7 +1229,24 @@ impl RbwMeta {
         let sums_len = self.pending_len;
         let crcs = std::mem::take(&mut self.pending_crcs);
         let partial = self.pending_partial;
-        let result = self.write_staged_native(sums_len, &crcs, partial);
+        let result = if self.java {
+            let completed_len = if partial {
+                crcs.len().saturating_sub(4)
+            } else {
+                crcs.len()
+            };
+            let completed = &crcs[..completed_len.min(crcs.len())];
+            let partial_bytes = if partial {
+                crcs.get(completed_len..).and_then(|tail| {
+                    (tail.len() == 4).then_some([tail[0], tail[1], tail[2], tail[3]])
+                })
+            } else {
+                None
+            };
+            self.write_staged(sums_len, completed, partial_bytes, &crcs)
+        } else {
+            self.write_staged_native(sums_len, &crcs, partial)
+        };
         self.pending_crcs = crcs;
         result?;
         self.dirty = false;
@@ -1151,8 +1270,30 @@ impl RbwMeta {
     fn write_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
         let completed = sums.completed();
         let partial = sums.partial_checksum();
-        let snapshot = sums.snapshot();
+        self.stage_checksums(sums, len);
+        let snapshot = self.pending_crcs.clone();
         self.write_staged(len, completed, partial, &snapshot)
+    }
+
+    fn stage_checksums(&mut self, sums: &ChunkChecksum, len: u64) {
+        let completed = sums.completed();
+        let partial = sums.partial_checksum();
+        if self.pending_partial {
+            self.pending_crcs
+                .truncate(self.pending_crcs.len().saturating_sub(4));
+        }
+        if completed.len() >= self.pending_crcs.len() && completed.starts_with(&self.pending_crcs) {
+            self.pending_crcs
+                .extend_from_slice(&completed[self.pending_crcs.len()..]);
+        } else {
+            self.pending_crcs.clear();
+            self.pending_crcs.extend_from_slice(completed);
+        }
+        if let Some(partial) = partial {
+            self.pending_crcs.extend_from_slice(&partial);
+        }
+        self.pending_len = len;
+        self.pending_partial = partial.is_some();
     }
 
     fn write_staged_native(&mut self, len: u64, crcs: &[u8], partial: bool) -> io::Result<()> {
@@ -2143,11 +2284,33 @@ fn load_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
 }
 
 /// Same lookup as [`locate_native`], and the sidecar decoded for that replica.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn locate_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
     load_native_sidecar(root, block_id)
 }
 
+/// Read-path lookup: decode the `.chk` sidecar and require the data file to
+/// cover `side.len` with the checksum count that length implies.
+///
+/// Client `OP_READ_BLOCK` uses this so a 128 MiB replica is not re-hashed
+/// before byte 0 is sent. Startup scan, RBW recovery, and integrity repair
+/// still go through [`matching_prefix`].
+pub fn locate_native_sidecar_for_read(
+    root: &Path,
+    block_id: u64,
+) -> Option<(StoredReplica, Sidecar)> {
+    load_native_sidecar_with(root, block_id, false)
+}
+
 fn load_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
+    load_native_sidecar_with(root, block_id, true)
+}
+
+fn load_native_sidecar_with(
+    root: &Path,
+    block_id: u64,
+    verify_bytes: bool,
+) -> Option<(StoredReplica, Sidecar)> {
     finish_split_finalize(root, block_id);
     let mut found = Vec::new();
     consider_pair(
@@ -2156,6 +2319,7 @@ fn load_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sid
         &root.join("blocks").join(block_id.to_string()),
         &root.join("blocks").join(format!("{block_id}.chk")),
         ReplicaState::Finalized,
+        verify_bytes,
         &mut found,
     );
     consider_pair(
@@ -2164,6 +2328,7 @@ fn load_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sid
         &root.join("rbw").join(block_id.to_string()),
         &root.join("rbw").join(format!("{block_id}.chk")),
         ReplicaState::Rbw,
+        verify_bytes,
         &mut found,
     );
     // Append finalize renames the data first. The new checksum can still be
@@ -2177,6 +2342,7 @@ fn load_native_sidecar(root: &Path, block_id: u64) -> Option<(StoredReplica, Sid
             &root.join("blocks").join(block_id.to_string()),
             &rbw_meta,
             ReplicaState::Finalized,
+            verify_bytes,
             &mut found,
         );
     }
@@ -2195,6 +2361,7 @@ fn consider_pair(
     data: &Path,
     meta: &Path,
     state: ReplicaState,
+    verify_bytes: bool,
     found: &mut Vec<(StoredReplica, Sidecar)>,
 ) {
     if !is_regular(data) || !is_regular(meta) {
@@ -2206,20 +2373,34 @@ fn consider_pair(
     let Some(file_len) = regular_len(data) else {
         return;
     };
-    let claimed = file_len.min(side.len);
-    let Some(verified) = matching_prefix(data, &side, claimed) else {
-        return;
-    };
-    if verified < side.len {
-        let Some(octets) = checksum_octets(side.kind, side.bpc, verified) else {
+    let verified = if verify_bytes {
+        let claimed = file_len.min(side.len);
+        let Some(verified) = matching_prefix(data, &side, claimed) else {
             return;
         };
-        side.len = verified;
-        side.crcs.truncate(octets);
-        if write_sidecar(meta, &side).is_err() {
+        if verified < side.len {
+            let Some(octets) = checksum_octets(side.kind, side.bpc, verified) else {
+                return;
+            };
+            side.len = verified;
+            side.crcs.truncate(octets);
+            if write_sidecar(meta, &side).is_err() {
+                return;
+            }
+        }
+        verified
+    } else {
+        if file_len < side.len {
             return;
         }
-    }
+        let Some(expected) = checksum_octets(side.kind, side.bpc, side.len) else {
+            return;
+        };
+        if side.crcs.len() != expected {
+            return;
+        }
+        side.len
+    };
     found.push((
         StoredReplica {
             block_id,
@@ -2424,8 +2605,8 @@ mod tests {
     use std::thread;
 
     use super::{
-        locate_native_sidecar, read_sidecar, write_sidecar, RbwMeta, RbwMetaOpen, ReplicaSet,
-        Sidecar,
+        locate_native_sidecar, locate_native_sidecar_for_read, read_sidecar, write_sidecar,
+        RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar,
     };
     use crate::checksum::{checksum_bytes, ChecksumKind, ChunkChecksum};
     use crate::data_xceiver::remote_matches_reader;
@@ -3564,7 +3745,12 @@ mod tests {
             };
             for _ in 0..2 {
                 let (sock, _) = listener.accept().unwrap();
-                handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                let replicas = replicas.clone();
+                let metrics = metrics.clone();
+                let ident = ident.clone();
+                thread::spawn(move || {
+                    handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                });
             }
         });
         let node = TransferNode {
@@ -3678,6 +3864,7 @@ mod tests {
         })
         .unwrap();
         meta.append_checksums(&sums, 512).unwrap();
+        assert_eq!(meta.pending_checksum_bytes(), 4);
         let before = std::fs::read_to_string(&path).unwrap();
         assert!(
             before.contains("len=00000000000000000000"),
@@ -3718,6 +3905,68 @@ mod tests {
             pair.1.crcs,
             checksum_bytes(ChecksumKind::Crc32c, 512, b"final-bytes")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_lookup_does_not_open_or_rehash_the_block_file() {
+        let dir = scratch("read-lookup");
+        write_native(&dir, "blocks", 8, 3, b"readable-bytes", "BP-native");
+        let data = dir.join("blocks").join("8");
+        let mut corrupted = std::fs::read(&data).unwrap();
+        corrupted[0] ^= 0xff;
+        std::fs::write(&data, &corrupted).unwrap();
+        assert_eq!(corrupted.len(), b"readable-bytes".len());
+        let pair = locate_native_sidecar_for_read(&dir, 8)
+            .expect("read lookup uses sidecar metadata and file length only");
+        assert_eq!(pair.0.length, b"readable-bytes".len() as u64);
+        assert_eq!(
+            pair.1.crcs,
+            checksum_bytes(ChecksumKind::Crc32c, 512, b"readable-bytes")
+        );
+        let scanned = locate_native_sidecar(&dir, 8);
+        assert!(
+            scanned
+                .as_ref()
+                .is_none_or(|(replica, _)| replica.length < b"readable-bytes".len() as u64),
+            "startup scan still opens the data file to verify checksums"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_checksums_extends_only_the_new_crc_bytes() {
+        let dir = scratch("chk-incremental");
+        let path = dir.join("rbw").join("11.chk");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        let mut meta = RbwMeta::open(RbwMetaOpen {
+            path: &path,
+            generation: 3,
+            kind: ChecksumKind::Crc32c,
+            bpc: 512,
+            pool: "BP",
+            existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
+            len: 0,
+            create: true,
+        })
+        .unwrap();
+        sums.push(&[7u8; 512]);
+        meta.append_checksums(&sums, 512).unwrap();
+        assert_eq!(meta.pending_checksum_bytes(), 4);
+        sums.push(&[8u8; 512]);
+        meta.append_checksums(&sums, 1024).unwrap();
+        assert_eq!(meta.pending_checksum_bytes(), 8);
+        sums.push(&[9u8; 100]);
+        meta.append_checksums(&sums, 1124).unwrap();
+        assert_eq!(meta.pending_checksum_bytes(), 12);
+        meta.flush().unwrap();
+        let side = read_sidecar(&path).unwrap();
+        assert_eq!(side.len, 1124);
+        let mut expect = checksum_bytes(ChecksumKind::Crc32c, 512, &[7u8; 512]);
+        expect.extend_from_slice(&checksum_bytes(ChecksumKind::Crc32c, 512, &[8u8; 512]));
+        expect.extend_from_slice(&checksum_bytes(ChecksumKind::Crc32c, 512, &[9u8; 100]));
+        assert_eq!(side.crcs, expect);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
