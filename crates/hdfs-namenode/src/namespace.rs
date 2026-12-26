@@ -4,7 +4,7 @@
 //! tree only. This process does not delete block files and does not ask a
 //! DataNode to change replication.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto;
 use hdfs_proto::HdfsError;
@@ -96,7 +96,7 @@ pub struct Namespace {
     /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
-    children: BTreeMap<(u64, String), u64>,
+    children: HashMap<u64, BTreeMap<String, u64>>,
     /// `DelegationTokenSecretManager.currentId`.
     pub(crate) delegation_key_id: u32,
     /// Next delegation sequence number (`delegationTokenSequenceNumber`).
@@ -281,7 +281,7 @@ impl Namespace {
             cache_image_present: false,
             erasure_policies: Vec::new(),
             nodes,
-            children: BTreeMap::new(),
+            children: HashMap::new(),
             delegation_key_id: 0,
             delegation_sequence: 0,
             delegation_keys: Vec::new(),
@@ -663,8 +663,12 @@ impl Namespace {
             .collect())
     }
 
-    /// Directory children as `(inode, local name)`, sorted by name.
-    pub(crate) fn list_children(&self, path: &str) -> Result<Vec<(u64, String)>, HdfsError> {
+    /// Sorted `(local name -> child inode id)` map for a directory, or
+    /// `None` when the directory has no children.
+    pub(crate) fn list_dir_entries(
+        &self,
+        path: &str,
+    ) -> Result<Option<&BTreeMap<String, u64>>, HdfsError> {
         let id = self
             .find(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
@@ -672,11 +676,18 @@ impl Namespace {
         if node.kind != Kind::Directory {
             return Err(HdfsError::NotADirectory(path.to_string()));
         }
-        let mut children = Vec::with_capacity(node.child_ids.len());
-        for child in &node.child_ids {
-            children.push((*child, self.node(*child)?.name.clone()));
+        Ok(self.children.get(&id))
+    }
+
+    /// Directory children as `(inode, local name)`, sorted by name.
+    pub(crate) fn list_children(&self, path: &str) -> Result<Vec<(u64, String)>, HdfsError> {
+        let Some(entries) = self.list_dir_entries(path)? else {
+            return Ok(Vec::new());
+        };
+        let mut children = Vec::with_capacity(entries.len());
+        for (name, &child) in entries {
+            children.push((child, name.clone()));
         }
-        children.sort_by(|left, right| left.1.cmp(&right.1));
         Ok(children)
     }
 
@@ -1089,7 +1100,7 @@ impl Namespace {
     }
 
     pub(crate) fn adopt(&mut self, parent: u64, name: String, child: u64) -> Option<u64> {
-        self.children.insert((parent, name), child)
+        self.children.entry(parent).or_default().insert(name, child)
     }
 
     pub(crate) fn node(&self, id: u64) -> Result<&Node, HdfsError> {
@@ -1105,11 +1116,17 @@ impl Namespace {
     }
 
     fn find(&self, path: &str) -> Result<Option<u64>, HdfsError> {
-        let parts = components(path)?;
+        validate_path(path)?;
         let mut id = ROOT_INODE_ID;
-        for part in parts {
-            match self.children.get(&(id, part)) {
-                Some(child) => id = *child,
+        for part in path.split('/').skip(1) {
+            if part.is_empty() {
+                continue;
+            }
+            let Some(dir) = self.children.get(&id) else {
+                return Ok(None);
+            };
+            match dir.get(part) {
+                Some(&child) => id = child,
                 None => return Ok(None),
             }
         }
@@ -1145,7 +1162,8 @@ impl Namespace {
         for part in parts {
             id = *self
                 .children
-                .get(&(id, part.clone()))
+                .get(&id)
+                .and_then(|dir| dir.get(part.as_str()))
                 .ok_or_else(|| HdfsError::NotFound(format!("parent of {path}")))?;
             if self.node(id)?.kind != Kind::Directory {
                 return Err(HdfsError::NotADirectory(path.to_string()));
@@ -1169,10 +1187,14 @@ impl Namespace {
 
     fn attach(&mut self, parent: u64, id: u64) -> Result<(), HdfsError> {
         let name = self.node(id)?.name.clone();
-        if self.children.contains_key(&(parent, name.clone())) {
+        if self
+            .children
+            .get(&parent)
+            .is_some_and(|dir| dir.contains_key(&name))
+        {
             return Err(HdfsError::AlreadyExists(name));
         }
-        self.children.insert((parent, name), id);
+        self.children.entry(parent).or_default().insert(name, id);
         self.node_mut(parent)?.child_ids.push(id);
         Ok(())
     }
@@ -1183,7 +1205,12 @@ impl Namespace {
             return Err(HdfsError::Protocol("cannot detach /".into()));
         };
         let name = node.name.clone();
-        self.children.remove(&(parent, name));
+        if let Some(dir) = self.children.get_mut(&parent) {
+            dir.remove(&name);
+            if dir.is_empty() {
+                self.children.remove(&parent);
+            }
+        }
         self.node_mut(parent)?
             .child_ids
             .retain(|child| *child != id);
@@ -1206,12 +1233,8 @@ impl Namespace {
             let Some(node) = self.nodes.remove(&current) else {
                 continue;
             };
-            for child in node.child_ids {
-                if let Some(child_node) = self.nodes.get(&child) {
-                    self.children.remove(&(current, child_node.name.clone()));
-                }
-                stack.push(child);
-            }
+            self.children.remove(&current);
+            stack.extend(node.child_ids);
         }
         Ok(())
     }
@@ -1290,6 +1313,24 @@ fn root_node() -> Node {
         snapshots: Vec::new(),
         type_quotas: Vec::new(),
     }
+}
+
+fn validate_path(path: &str) -> Result<(), HdfsError> {
+    if path.len() > MAX_PATH || !path.starts_with('/') {
+        return Err(HdfsError::InvalidPath(path.to_string()));
+    }
+    if path.ends_with('/') && path != "/" {
+        return Err(HdfsError::InvalidPath(path.to_string()));
+    }
+    for part in path.split('/').skip(1) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "." || part == ".." || part.len() > MAX_COMPONENT {
+            return Err(HdfsError::InvalidPath(path.to_string()));
+        }
+    }
+    Ok(())
 }
 
 fn components(path: &str) -> Result<Vec<String>, HdfsError> {

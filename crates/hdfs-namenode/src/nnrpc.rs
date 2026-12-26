@@ -23,17 +23,17 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
     GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
-    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFileInfoResponseProto,
-    GetFsStatsResponseProto, GetFsStatusRequestProto, GetServerDefaultsRequestProto,
-    GetServerDefaultsResponseProto, HdfsFileStatusProto, ListCorruptFileBlocksRequestProto,
-    ListCorruptFileBlocksResponseProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
-    MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
-    RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
-    RefreshNodesResponseProto, RenewLeaseRequestProto, RenewLeaseResponseProto,
-    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
-    SetPermissionResponseProto, SetReplicationRequestProto, SetReplicationResponseProto,
-    TruncateRequestProto, TruncateResponseProto, UpdateBlockForPipelineRequestProto,
-    UpdateBlockForPipelineResponseProto, UpdatePipelineRequestProto, UpdatePipelineResponseProto,
+    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
+    GetFsStatusRequestProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+    HdfsFileStatusProto, ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto,
+    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
+    NnhaStatusHeartbeatProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
+    RecoveringBlockProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
+    RenewLeaseRequestProto, RenewLeaseResponseProto, SetOwnerRequestProto, SetOwnerResponseProto,
+    SetPermissionRequestProto, SetPermissionResponseProto, SetReplicationRequestProto,
+    SetReplicationResponseProto, TruncateRequestProto, TruncateResponseProto,
+    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
 
@@ -195,32 +195,12 @@ pub fn dispatch_readonly(
             process.require_readable("getListing")?;
             let request = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto::decode(body)
                 .map_err(proto)?;
-            let mut partial = Vec::new();
-            for info in process.list_statuses(&request.src, &request.start_after, 0)? {
-                partial.push(status(&info, true));
-            }
-            let mut out = Vec::new();
-            hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto {
-                dir_list: Some(hdfs_proto::vendor::hadoop::hdfs::DirectoryListingProto {
-                    partial_listing: partial,
-                    remaining_entries: 0,
-                }),
-            }
-            .encode(&mut out)
-            .map_err(proto)?;
-            Ok(out)
+            encode_get_listing_response(process.namespace(), &request.src, &request.start_after)
         }
         "getFileInfo" => {
             process.require_readable("getFileInfo")?;
             let request = GetFileInfoRequestProto::decode(body).map_err(proto)?;
-            let info = process.get_file_info(&request.src)?;
-            let mut out = Vec::new();
-            GetFileInfoResponseProto {
-                fs: info.map(|info| status(&info, false)),
-            }
-            .encode(&mut out)
-            .map_err(proto)?;
-            Ok(out)
+            encode_get_file_info_response(process.namespace(), &request.src)
         }
         "getFsStats" => {
             process.require_readable("getFsStats")?;
@@ -1046,6 +1026,170 @@ fn checksum_type_proto(name: &str) -> i32 {
     }
 }
 
+fn encoded_len_node_status(node: &crate::namespace::Node, local_name: &[u8]) -> (usize, u64) {
+    use prost::encoding::encoded_len_varint;
+    let file_type = if node.kind == crate::namespace::Kind::Directory {
+        hdfs_file_status_proto::FileType::IsDir as i32
+    } else {
+        hdfs_file_status_proto::FileType::IsFile as i32
+    };
+    let len: u64 = node.blocks.iter().map(|block| block.num_bytes).sum();
+    let perm_val = u64::from(node.mode);
+    let perm_inner_len = 1 + encoded_len_varint(perm_val);
+    let mut total = (1 + encoded_len_varint(file_type as u64))
+        + (1 + encoded_len_varint(local_name.len() as u64) + local_name.len())
+        + (1 + encoded_len_varint(len))
+        + (1 + encoded_len_varint(perm_inner_len as u64) + perm_inner_len)
+        + (1 + encoded_len_varint(node.user.len() as u64) + node.user.len())
+        + (1 + encoded_len_varint(node.group.len() as u64) + node.group.len())
+        + 2
+        + 2;
+    if node.replication != 0 {
+        total += 1 + encoded_len_varint(u64::from(node.replication));
+    }
+    if node.block_size != 0 {
+        total += 1 + encoded_len_varint(node.block_size);
+    }
+    (total, len)
+}
+
+fn encode_node_status(
+    node: &crate::namespace::Node,
+    local_name: &[u8],
+    len: u64,
+    out: &mut Vec<u8>,
+) {
+    use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+    let file_type = if node.kind == crate::namespace::Kind::Directory {
+        hdfs_file_status_proto::FileType::IsDir as i32
+    } else {
+        hdfs_file_status_proto::FileType::IsFile as i32
+    };
+    // tag 1: file_type (required)
+    encode_key(1, WireType::Varint, out);
+    encode_varint(file_type as u64, out);
+    // tag 2: path (required)
+    encode_key(2, WireType::LengthDelimited, out);
+    encode_varint(local_name.len() as u64, out);
+    out.extend_from_slice(local_name);
+    // tag 3: length (required)
+    encode_key(3, WireType::Varint, out);
+    encode_varint(len, out);
+    // tag 4: permission (required, FsPermissionProto { perm })
+    let perm_val = u64::from(node.mode);
+    let perm_inner_len = 1 + encoded_len_varint(perm_val);
+    encode_key(4, WireType::LengthDelimited, out);
+    encode_varint(perm_inner_len as u64, out);
+    encode_key(1, WireType::Varint, out);
+    encode_varint(perm_val, out);
+    // tag 5: owner (required)
+    encode_key(5, WireType::LengthDelimited, out);
+    encode_varint(node.user.len() as u64, out);
+    out.extend_from_slice(node.user.as_bytes());
+    // tag 6: group (required)
+    encode_key(6, WireType::LengthDelimited, out);
+    encode_varint(node.group.len() as u64, out);
+    out.extend_from_slice(node.group.as_bytes());
+    // tag 7: modification_time = 0 (required)
+    out.extend_from_slice(&[0x38, 0x00]);
+    // tag 8: access_time = 0 (required)
+    out.extend_from_slice(&[0x40, 0x00]);
+    // tag 10: block_replication (optional, default 0)
+    if node.replication != 0 {
+        encode_key(10, WireType::Varint, out);
+        encode_varint(u64::from(node.replication), out);
+    }
+    // tag 11: blocksize (optional, default 0)
+    if node.block_size != 0 {
+        encode_key(11, WireType::Varint, out);
+        encode_varint(node.block_size, out);
+    }
+    // tags 13 (file_id, default 0), 14 (children_num, default -1), and
+    // 16 (storage_policy, default 0) are omitted when equal to their proto2
+    // defaults, matching Hadoop's PBHelperClient wire format.
+}
+
+fn encode_get_file_info_response(
+    ns: &crate::namespace::Namespace,
+    src: &str,
+) -> Result<Vec<u8>, HdfsError> {
+    use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+    let Some(id) = ns.lookup(src)? else {
+        return Ok(Vec::new());
+    };
+    let node = ns.node(id)?;
+    let (status_len, file_len) = encoded_len_node_status(node, &[]);
+    let total = 1 + encoded_len_varint(status_len as u64) + status_len;
+    let mut out = Vec::with_capacity(total);
+    encode_key(1, WireType::LengthDelimited, &mut out);
+    encode_varint(status_len as u64, &mut out);
+    encode_node_status(node, &[], file_len, &mut out);
+    Ok(out)
+}
+
+fn encode_get_listing_response(
+    ns: &crate::namespace::Namespace,
+    src: &str,
+    start_after: &[u8],
+) -> Result<Vec<u8>, HdfsError> {
+    use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+    use std::ops::Bound;
+
+    let Some(entries) = ns.list_dir_entries(src)? else {
+        // DirectoryListingProto { partial_listing: [], remaining_entries: 0 }
+        // inner = [0x10, 0x00] (2 bytes), wrapped in tag 1 (0x0a, 0x02, 0x10, 0x00).
+        return Ok(vec![0x0a, 0x02, 0x10, 0x00]);
+    };
+
+    let mut items: Vec<(&[u8], &crate::namespace::Node, usize, u64)> =
+        Vec::with_capacity(entries.len());
+    let mut dir_list_len: usize = 2; // tag 2: remaining_entries = 0 ([0x10, 0x00])
+
+    if start_after.is_empty() {
+        for (name, &id) in entries {
+            let node = ns.node(id)?;
+            let name_bytes = name.as_bytes();
+            let (status_len, file_len) = encoded_len_node_status(node, name_bytes);
+            dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
+            items.push((name_bytes, node, status_len, file_len));
+        }
+    } else if let Ok(after_str) = std::str::from_utf8(start_after) {
+        for (name, &id) in entries.range::<str, _>((Bound::Excluded(after_str), Bound::Unbounded)) {
+            let node = ns.node(id)?;
+            let name_bytes = name.as_bytes();
+            let (status_len, file_len) = encoded_len_node_status(node, name_bytes);
+            dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
+            items.push((name_bytes, node, status_len, file_len));
+        }
+    } else {
+        for (name, &id) in entries {
+            if name.as_bytes() <= start_after {
+                continue;
+            }
+            let node = ns.node(id)?;
+            let name_bytes = name.as_bytes();
+            let (status_len, file_len) = encoded_len_node_status(node, name_bytes);
+            dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
+            items.push((name_bytes, node, status_len, file_len));
+        }
+    }
+
+    let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
+    let mut out = Vec::with_capacity(total);
+    // GetListingResponseProto tag 1: dir_list
+    encode_key(1, WireType::LengthDelimited, &mut out);
+    encode_varint(dir_list_len as u64, &mut out);
+    // DirectoryListingProto tag 1: repeated partial_listing
+    for (name_bytes, node, status_len, file_len) in items {
+        encode_key(1, WireType::LengthDelimited, &mut out);
+        encode_varint(status_len as u64, &mut out);
+        encode_node_status(node, name_bytes, file_len, &mut out);
+    }
+    // DirectoryListingProto tag 2: remaining_entries = 0
+    out.extend_from_slice(&[0x10, 0x00]);
+    Ok(out)
+}
+
 fn status(info: &crate::client::FileInfo, listing: bool) -> HdfsFileStatusProto {
     let file_type = if info.kind == "dir" {
         hdfs_file_status_proto::FileType::IsDir as i32
@@ -1303,6 +1447,7 @@ mod tests {
     use hdfs_proto::vendor::hadoop::hdfs::datanode::{
         DatanodeRegistrationProto, RegisterDatanodeRequestProto,
     };
+    use hdfs_proto::vendor::hadoop::hdfs::GetFileInfoResponseProto;
     use hdfs_proto::vendor::hadoop::hdfs::{
         AbandonBlockRequestProto, BlockKeyProto, ChecksumTypeProto, DatanodeIdProto,
         ExportedBlockKeysProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
@@ -2564,5 +2709,96 @@ mod tests {
         assert_eq!(identity.layout_version, hdfs_journalnode::LAYOUT_VERSION);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_status_encoding_matches_prost_semantics_and_benchmarks() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active(0).unwrap();
+        nn.mkdirs("/bench", 0o755).unwrap();
+        for w in 0..16 {
+            let dir = format!("/bench/w{w}");
+            nn.mkdirs(&dir, 0o755).unwrap();
+            for i in 0..250 {
+                let path = format!("{dir}/seed{i}");
+                nn.create(&path, "c", 1, 0o644, true, 1_048_576).unwrap();
+                nn.complete(&path, "c", None).unwrap();
+            }
+        }
+        // Verify getFileInfo parity
+        let fi_req = GetFileInfoRequestProto {
+            src: "/bench/w0/seed42".into(),
+        }
+        .encode_to_vec();
+        let fi_bytes = dispatch_readonly("getFileInfo", &fi_req, &nn, None).unwrap();
+        let fi_resp = GetFileInfoResponseProto::decode(fi_bytes.as_slice()).unwrap();
+        let fs = fi_resp.fs.expect("file status");
+        assert_eq!(
+            fs.file_type,
+            hdfs_file_status_proto::FileType::IsFile as i32
+        );
+        assert!(fs.path.is_empty());
+        assert!(!fs.owner.is_empty());
+        assert!(!fs.group.is_empty());
+        assert_eq!(fs.permission.perm, 0o644);
+        assert_eq!(fs.block_replication(), 1);
+        assert_eq!(fs.blocksize(), 1_048_576);
+        assert_eq!(fs.file_id(), 0);
+        assert_eq!(fs.children_num(), -1);
+        assert_eq!(fs.storage_policy(), 0);
+
+        // Verify getListing parity + start_after pagination
+        let li_req = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+            src: "/bench/w0".into(),
+            start_after: Vec::new(),
+            need_location: false,
+        }
+        .encode_to_vec();
+        let li_bytes = dispatch_readonly("getListing", &li_req, &nn, None).unwrap();
+        let li_resp =
+            hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(li_bytes.as_slice())
+                .unwrap();
+        let listing = li_resp.dir_list.expect("dir_list");
+        assert_eq!(listing.partial_listing.len(), 250);
+        assert_eq!(listing.remaining_entries, 0);
+        assert_eq!(listing.partial_listing[0].path, b"seed0");
+        assert_eq!(listing.partial_listing[1].path, b"seed1");
+
+        let li_after_req = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+            src: "/bench/w0".into(),
+            start_after: b"seed98".to_vec(),
+            need_location: false,
+        }
+        .encode_to_vec();
+        let li_after_bytes = dispatch_readonly("getListing", &li_after_req, &nn, None).unwrap();
+        let li_after_resp = hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(
+            li_after_bytes.as_slice(),
+        )
+        .unwrap();
+        let after_listing = li_after_resp.dir_list.expect("dir_list");
+        assert_eq!(after_listing.partial_listing.len(), 1);
+        assert_eq!(after_listing.partial_listing[0].path, b"seed99");
+
+        // Micro-timing (printed with --nocapture)
+        let t0 = std::time::Instant::now();
+        for _ in 0..10_000 {
+            let b = dispatch_readonly("getFileInfo", &fi_req, &nn, None).unwrap();
+            std::hint::black_box(b);
+        }
+        let fi_ns = t0.elapsed().as_nanos() / 10_000;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..2_000 {
+            let b = dispatch_readonly("getListing", &li_req, &nn, None).unwrap();
+            std::hint::black_box(b);
+        }
+        let li_ns = t1.elapsed().as_nanos() / 2_000;
+        eprintln!(
+            "MICRO: getFileInfo={} ns ({} B) | getListing(250)={} ns ({} B)",
+            fi_ns,
+            fi_bytes.len(),
+            li_ns,
+            li_bytes.len()
+        );
     }
 }

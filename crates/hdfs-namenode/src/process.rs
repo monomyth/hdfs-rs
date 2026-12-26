@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -190,11 +191,13 @@ pub fn set_served_hard_limit_ms(hard_ms: u64) {
 }
 
 static PUBLISHED: Mutex<Option<(Namespace, u64)>> = Mutex::new(None);
+static PUBLISHED_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Publish a namespace the standby just tailed. The served process absorbs it
 /// before the next client or DataNode call.
 pub fn publish_namespace(namespace: Namespace, txid: u64) {
     *PUBLISHED.lock().unwrap_or_else(|err| err.into_inner()) = Some((namespace, txid));
+    PUBLISHED_PENDING.store(true, Ordering::Release);
 }
 
 /// True when a standby tailer has published a namespace the served process
@@ -202,10 +205,7 @@ pub fn publish_namespace(namespace: Namespace, txid: u64) {
 /// in that case.
 #[must_use]
 pub fn published_pending() -> bool {
-    PUBLISHED
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .is_some()
+    PUBLISHED_PENDING.load(Ordering::Acquire)
 }
 
 impl NameNodeProcess {
@@ -328,6 +328,9 @@ impl NameNodeProcess {
 
     /// Apply a namespace the standby tailer published.
     pub fn absorb_published(&mut self) {
+        if !PUBLISHED_PENDING.load(Ordering::Acquire) {
+            return;
+        }
         let published = PUBLISHED
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -1557,6 +1560,11 @@ impl NameNodeProcess {
 
     pub fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {
         self.ns.list_names(path)
+    }
+
+    #[must_use]
+    pub(crate) fn namespace(&self) -> &Namespace {
+        self.ns.namespace()
     }
 
     pub fn list_statuses(
