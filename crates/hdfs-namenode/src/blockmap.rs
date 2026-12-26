@@ -37,6 +37,8 @@ const INVALIDATE_LIMIT: usize = 1000;
 const DEFAULT_THRESHOLD: f32 = 0.999;
 /// Default `dfs.namenode.replication.min`.
 const DEFAULT_MIN_REPLICAS: u32 = 1;
+/// Default `dfs.namenode.safemode.min.datanodes`.
+const DEFAULT_MIN_DATANODES: u32 = 0;
 /// Default `dfs.namenode.safemode.extension`, in milliseconds.
 const DEFAULT_EXTENSION_MS: u64 = 30_000;
 /// Default `dfs.namenode.reconstruction.pending.timeout-sec`, in milliseconds.
@@ -170,6 +172,7 @@ pub struct BlockManager {
     default_replication: u32,
     threshold: f32,
     min_replicas: u32,
+    min_datanodes: u32,
     extension_ms: u64,
     pending_ms: u64,
     recheck_ms: u64,
@@ -192,6 +195,7 @@ impl BlockManager {
             default_replication,
             threshold: DEFAULT_THRESHOLD,
             min_replicas: DEFAULT_MIN_REPLICAS,
+            min_datanodes: DEFAULT_MIN_DATANODES,
             extension_ms: DEFAULT_EXTENSION_MS,
             pending_ms: DEFAULT_PENDING_MS,
             recheck_ms: DEFAULT_RECHECK_MS,
@@ -218,6 +222,27 @@ impl BlockManager {
     pub fn with_extension_ms(mut self, extension_ms: u64) -> Self {
         self.extension_ms = extension_ms;
         self
+    }
+
+    /// `dfs.namenode.safemode.min.datanodes`. Zero disables the minimum live
+    /// DataNode check (`BlockManagerSafeMode.java` 138-140, 594-601).
+    #[must_use]
+    pub fn with_min_datanodes(mut self, min_datanodes: u32) -> Self {
+        self.min_datanodes = min_datanodes;
+        self
+    }
+
+    /// Update `dfs.namenode.safemode.min.datanodes` in place and re-evaluate safe mode.
+    pub fn set_min_datanodes(&mut self, min_datanodes: u32) {
+        self.min_datanodes = min_datanodes;
+        if self.mode == Mode::Unset || self.mode == Mode::Pending {
+            self.tick();
+        }
+    }
+
+    #[must_use]
+    pub fn min_datanodes(&self) -> u32 {
+        self.min_datanodes
     }
 
     /// Pending-transfer timeout. The default is 300 seconds.
@@ -420,6 +445,9 @@ impl BlockManager {
             node.alive = true;
             node.last = self.now_ms;
             node.open_reports.clone_from(&node.reported);
+            if self.min_datanodes > 0 {
+                self.tick();
+            }
             return;
         }
         self.nodes.insert(
@@ -437,6 +465,9 @@ impl BlockManager {
                 heartbeated: BTreeSet::new(),
             },
         );
+        if self.min_datanodes > 0 {
+            self.tick();
+        }
     }
 
     /// Storage id reported by this DataNode, if a heartbeat has named one.
@@ -1011,7 +1042,19 @@ impl BlockManager {
             .values()
             .filter(|block| block.live_count() >= self.min_replicas as usize)
             .count() as u64;
-        safe >= needed
+        if safe < needed {
+            return false;
+        }
+        // `BlockManagerSafeMode.areThresholdsMet` (594-601): only evaluate
+        // live DataNode count when `datanodeThreshold > 0` and block threshold
+        // is already met.
+        if self.min_datanodes > 0 {
+            let live = self.nodes.values().filter(|node| node.alive).count();
+            if live < self.min_datanodes as usize {
+                return false;
+            }
+        }
+        true
     }
 
     fn tick(&mut self) {
@@ -2320,5 +2363,42 @@ mod tests {
         assert_eq!(blocks.node_alive("dn-b"), Some(true));
         blocks.block_report("dn-b", "stor-b", &[(9, 4, 3)]).unwrap();
         assert_eq!(blocks.live_replicas(9), 2);
+    }
+
+    #[test]
+    fn safemode_min_datanodes_blocks_leave_until_enough_live_nodes_register() {
+        let mut blocks = BlockManager::new(1)
+            .with_safemode(0.0, 1)
+            .with_min_datanodes(2)
+            .with_extension_ms(0);
+        // Zero blocks (block threshold met), 0 live datanodes -> still in safe mode
+        assert!(blocks.in_safemode());
+        blocks.register_datanode("dn-1");
+        assert!(blocks.in_safemode());
+        blocks.register_datanode("dn-2");
+        assert!(!blocks.in_safemode());
+    }
+
+    #[test]
+    fn safemode_min_datanodes_checked_alongside_block_threshold_and_extension() {
+        let mut blocks = BlockManager::new(1)
+            .with_safemode(1.0, 1)
+            .with_min_datanodes(2)
+            .with_extension_ms(500);
+        blocks.expect_meta(100, 1, 16, 1000);
+        blocks.register_datanode("dn-1");
+        blocks
+            .block_report("dn-1", "stor-1", &[(100, 16, 1000)])
+            .unwrap();
+        // Block threshold is met (1/1), but only 1 live datanode < 2
+        assert!(blocks.in_safemode());
+        blocks.advance_ms(10_000);
+        assert!(blocks.in_safemode());
+
+        // Second datanode registers -> enters extension period
+        blocks.register_datanode("dn-2");
+        assert!(blocks.in_safemode());
+        blocks.advance_ms(500);
+        assert!(!blocks.in_safemode());
     }
 }

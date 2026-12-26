@@ -181,7 +181,16 @@ fn new_service<C: FailoverController>(
         leases: LeaseManager::new(),
         supergroup: supergroup.to_string(),
         tail_only: false,
-        process: crate::process::take_served(),
+        process: {
+            let proc = crate::process::take_served();
+            let min_dn = ha_tail_settings().safemode_min_datanodes;
+            if min_dn > 0 {
+                proc.write()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .set_safemode_min_datanodes(min_dn);
+            }
+            proc
+        },
         http_addr: HTTP_ADDR
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -272,6 +281,16 @@ pub struct HaTailSettings {
     pub upload_targets: Vec<String>,
     /// `dfs.image.transfer.timeout` (default 60s).
     pub transfer_timeout: Duration,
+    /// `dfs.namenode.safemode.min.datanodes` (default 0).
+    pub safemode_min_datanodes: u32,
+    /// `dfs.namenode.retention.purge` (default false).
+    pub retention_purge: bool,
+    /// `dfs.namenode.num.checkpoints.retained` (default 2).
+    pub retention_checkpoints: u32,
+    /// `dfs.namenode.num.extra.edits.retained` (default 1_000_000).
+    pub extra_edits_retained: u64,
+    /// `dfs.namenode.max.extra.edits.segments.retained` (default 10_000).
+    pub max_extra_edits_segments: usize,
 }
 
 impl Default for HaTailSettings {
@@ -292,6 +311,11 @@ impl Default for HaTailSettings {
             checkpoint_txns: 1_000_000,
             upload_targets: Vec::new(),
             transfer_timeout: Duration::from_secs(60),
+            safemode_min_datanodes: 0,
+            retention_purge: false,
+            retention_checkpoints: 2,
+            extra_edits_retained: 1_000_000,
+            max_extra_edits_segments: 10_000,
         }
     }
 }
@@ -312,6 +336,11 @@ static HA_TAIL: Mutex<HaTailSettings> = Mutex::new(HaTailSettings {
     checkpoint_txns: 1_000_000,
     upload_targets: Vec::new(),
     transfer_timeout: Duration::from_secs(60),
+    safemode_min_datanodes: 0,
+    retention_purge: false,
+    retention_checkpoints: 2,
+    extra_edits_retained: 1_000_000,
+    max_extra_edits_segments: 10_000,
 });
 
 /// Use these tail settings on the next `qjournal://` HA serve.
@@ -781,6 +810,48 @@ fn clone_writer<C: FailoverController>(guard: &Service<C>) -> Result<SyncHandle<
     } else {
         Err(HdfsError::Protocol("active writer is not open".into()))
     }
+}
+
+/// Execute a namesystem write mutation (used by WebHDFS write operations),
+/// enforcing active state, safe mode, and durable edit-log commit.
+pub(crate) fn run_write_op<C, T, F>(service: &RwLock<Service<C>>, op: F) -> Result<T, HdfsError>
+where
+    C: FailoverController,
+    F: FnOnce(
+        &mut crate::process::NameNodeProcess,
+    ) -> Result<(T, Vec<crate::process::PendingEdit>), HdfsError>,
+{
+    let (result, sync) = {
+        let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+        if guard.role != Role::Active {
+            return Err(HdfsError::Protocol(
+                "Operation category WRITE is not supported in state standby".into(),
+            ));
+        }
+        if guard.safemode {
+            return Err(HdfsError::Protocol(
+                "Cannot perform write operation. Name node is in safe mode.".into(),
+            ));
+        }
+        guard.namesystem().absorb_published();
+        let (value, edits) = op(&mut guard.namesystem())?;
+        let last = if edits.is_empty() {
+            None
+        } else if guard.writer.is_some() || guard.remote.is_some() {
+            append_service_edits(&mut guard, &edits)?
+        } else {
+            None
+        };
+        let sync = match last {
+            Some(txid) => Some((clone_writer(&guard)?, txid)),
+            None => None,
+        };
+        (value, sync)
+    };
+    if let Some((writer, txid)) = sync {
+        writer.log_sync(txid)?;
+    }
+    Ok(result)
 }
 
 fn append_service_edits<C: FailoverController>(
@@ -2511,7 +2582,7 @@ fn persist_image<C: FailoverController>(
     head: &str,
     body: &[u8],
 ) -> Result<(), HdfsError> {
-    let guard = service.write().unwrap_or_else(|err| err.into_inner());
+    let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
     let namesystem = guard.namesystem();
     let Some(dir) = namesystem.name_dir() else {
         return Err(HdfsError::Protocol("name directory is not set".into()));
@@ -2539,6 +2610,29 @@ fn persist_image<C: FailoverController>(
         format!("{hex} *{name}\n"),
     )
     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    drop(namesystem);
+    let retention = ha_tail_settings();
+    if retention.retention_purge {
+        if let Err(err) = crate::standby::purge_images(&current, retention.retention_checkpoints) {
+            tracing::warn!(%err, "active image retention failed");
+        } else if let Some(min_image_txid) = crate::follow::oldest_retained_image_txid(&current) {
+            let local_segs = crate::follow::list_finalized_local_edits(&current);
+            let purge_from = crate::follow::compute_purge_logs_from(
+                min_image_txid,
+                &local_segs,
+                retention.extra_edits_retained,
+                retention.max_extra_edits_segments,
+            );
+            let _ = crate::follow::purge_local_edits(&current, purge_from);
+            // Match Hadoop 3.5.0 `FSEditLog.purgeLogsOlderThan` (`FSEditLog.java` 1519-1542):
+            // only purge shared QJM logs when this NameNode holds the active writer.
+            if let Some(remote) = guard.remote.as_mut() {
+                if let Err(err) = remote.purge_logs_older_than(purge_from) {
+                    tracing::warn!(%err, purge_from, "active QJM edit-log purge failed");
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2722,6 +2816,26 @@ pub(crate) fn tail_only_active_is_refused() {
         &promoting_flag(&service),
     )
     .unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn test_active_service(
+    dir: &std::path::Path,
+) -> std::sync::RwLock<Service<FailoverLease>> {
+    let format = JournalFormat::hadoop_3_5(1, "CID-webhdfs");
+    let mut svc = new_service(
+        vec![dir.to_path_buf()],
+        "webhdfs-test".into(),
+        format,
+        0,
+        FailoverLease::held(),
+        None,
+        0,
+        SUPERGROUP,
+    );
+    svc.role = Role::Active;
+    svc.namesystem().become_active(1).unwrap();
+    std::sync::RwLock::new(svc)
 }
 
 #[cfg(test)]
@@ -3869,6 +3983,7 @@ mod tests {
             checkpoint_txns: 1,
             upload_targets: vec![format!("http://127.0.0.1:{active_http_port}")],
             transfer_timeout: Duration::from_secs(5),
+            ..HaTailSettings::default()
         });
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let stop = Arc::new(AtomicBool::new(false));

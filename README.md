@@ -16,7 +16,7 @@ These Hadoop HDFS pieces have a Rust implementation in this repository.
 | --- | --- | --- |
 | NameNode | `hdfs-namenode` | High-availability NameNode, standby checkpoint, client and DataNode RPC, web UI, metrics |
 | DataNode | `hdfs-datanode` | Register, heartbeat, block reports, reads, pipeline writes, Java data directory, web UI, metrics |
-| JournalNode | `hdfs-journalnode` | Quorum journal protocol and edit-log storage in the Hadoop 3.5.0 layout |
+| JournalNode | `hdfs-journalnode` | Quorum journal protocol, edit-log storage in the Hadoop 3.5.0 layout, web UI, `/jmx`, and `/prom` |
 | Failover controller | `hdfs-zkfc` | ZooKeeper election, health checks, fencing, and `ZKFCProtocol` |
 | Client library | (library) | Hadoop 3.5.0 NameNode and HA calls used by the `hdfs` command |
 | Command line | `hdfs` | A subset of Hadoop's `hdfs` command, plus the server entry points |
@@ -41,7 +41,7 @@ The HA HTTP address (`dfs.namenode.http-address`, default port 9870) serves:
 - `/prom` and `/metrics` — Prometheus text
 - `/conf`, `/startupProgress`, `/isActive`, `/topology`, `/fsck`, `/stacks`, `/logs`
 - `/logLevel` — read-only
-- `/webhdfs/v1` — read operations `GETFILESTATUS`, `LISTSTATUS`, `GETCONTENTSUMMARY`, `GETBLOCKLOCATIONS`, `OPEN`, and `GETFILECHECKSUM`
+- `/webhdfs/v1` — read operations (`GETFILESTATUS`, `LISTSTATUS`, `GETCONTENTSUMMARY`, `GETBLOCKLOCATIONS`, `OPEN`, `GETFILECHECKSUM`) and write operations (`MKDIRS`, `RENAME`, `DELETE`, `SETREPLICATION`, `SETPERMISSION`, `SETOWNER`, and `CREATE` redirect)
 
 Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setReplication`, `setPermission`, `setOwner`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `append`, `truncate` (block-boundary), `concat`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `renewLease`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `refreshNodes`, `setSafeMode`, `saveNamespace`, `rollEdits`, and `rollEditLog`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
 
@@ -53,13 +53,13 @@ The DataNode registers with each configured NameNode, sends heartbeats and block
 
 Heartbeat commands that this process carries out: transfer a block to another DataNode, delete an invalidated block, recover a replica, re-register, and shut down. The inter-DataNode port answers `getReplicaVisibleLength`, `initReplicaRecovery`, and `updateReplicaUnderRecovery`.
 
-The HTTP address (`dfs.datanode.http.address`) serves `/` and `/datanode.html`, `/jmx`, `/prom`, `/metrics`, `/conf`, `/stacks`, `/logs`, and a read-only `/logLevel` page.
+The HTTP address (`dfs.datanode.http.address`) serves `/` and `/datanode.html`, `/jmx` (including `DirectoryScanner` and volume health), `/prom`, `/metrics`, `/conf`, `/stacks`, `/logs`, and a read-only `/logLevel` page. A periodic directory scanner (`dfs.datanode.directoryscan.interval`, default 21600 s) reconciles on-disk blocks against the in-memory block map and checks volume health without automatically deleting block files.
 
 Set `HDFS_RS_DATANODE_UUID` to the Java `datanodeUuid` when the transfer address is already known to the NameNode. A new identifier at that address makes the NameNode drop the old replicas. `HDFS_RS_NEW_DATANODE=1` is only for an address that is not already a DataNode.
 
 ### JournalNode
 
-`hdfs-journalnode` binds `dfs.journalnode.rpc-address` and serves Hadoop 3.5.0 `QJournalProtocol`: format, epoch, journal writes, heartbeats, segment start and finalize, purge, manifests, journaled edits, and recovery. HTTP `GET /getJournal` streams a segment for NameNode recovery. Edit files use the Hadoop 3.5.0 layout.
+`hdfs-journalnode` binds `dfs.journalnode.rpc-address` and serves Hadoop 3.5.0 `QJournalProtocol`: format, epoch, journal writes, heartbeats, segment start and finalize, purge, manifests, journaled edits, and recovery. Its HTTP port serves `GET /getJournal` for NameNode recovery alongside `/` and `/journalnode.html` (status UI), `/jmx` (`JournalNodeInfo`, `Journal-<jid>`, `JvmMetrics`), `/prom`, and `/metrics`. Edit files use the Hadoop 3.5.0 layout.
 
 ### Failover controller
 
@@ -92,7 +92,7 @@ These pieces stay outside this repository. A cluster that uses hdfs-rs still nee
 | YARN | Not in this repository. |
 | MapReduce | Not in this repository. |
 | HDFS Router-Based Federation | Not in this repository. |
-| HttpFS | Not in this repository. The NameNode web UI has a read-only WebHDFS subset. That is not the HttpFS gateway. |
+| HttpFS | Not in this repository. The NameNode HTTP server exposes a WebHDFS subset. That is not the HttpFS gateway. |
 | NFS Gateway | Not in this repository. |
 | KMS | Not in this repository. |
 | Balancer and Mover | Not in this repository. |
@@ -116,9 +116,9 @@ Each item below was checked against the current source on `main`.
 - The RPC port does not implement snapshot methods, ACL methods, xattr methods, or delegation-token methods. A call to one of those names returns `no such method`.
 - Located blocks carry empty block tokens. File status carries no encryption info.
 - Authentication is Hadoop `SIMPLE`. Kerberos is not implemented.
-- Safe-mode tip strings, striped safe-block counts, and `dfs.namenode.safemode.min.datanodes` are not implemented (`crates/hdfs-namenode/src/blockmap.rs`).
-- The read-only standby does not purge edit logs (`crates/hdfs-namenode/src/follow.rs`).
-- WebHDFS writes are refused. Log-level changes from the UI are refused.
+- Safe-mode tip strings and striped safe-block counts are not implemented (`crates/hdfs-namenode/src/blockmap.rs`). `dfs.namenode.safemode.min.datanodes` is enforced alongside the block threshold.
+- Edit-log retention (`dfs.namenode.retention.purge`, `dfs.namenode.num.extra.edits.retained`, `dfs.namenode.max.extra.edits.segments.retained`) purges local finalized edits on the standby after checkpointing and purges QJM segments from the active NameNode on checkpoint upload; the read-only standby never calls QJM `newEpoch`.
+- Log-level changes from the UI are refused. WebHDFS `CREATE` redirects (`307 Temporary Redirect` / `noredirect=true`) to a live DataNode HTTP address.
 
 ### DataNode
 
@@ -127,7 +127,7 @@ Each item below was checked against the current source on `main`.
 - Short-circuit reads are off (`short_circuit_access_version` is unset).
 - Data-transfer operations other than write, read, transfer, and block checksum return "op is not implemented".
 - Heartbeat commands for balancer bandwidth, finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
-- There is no directory scanner, disk balancer, or volume failure UI beyond the overview page.
+- There is no disk balancer or interactive volume-failure admin UI beyond `/jmx` (`DirectoryScanner` / `VolumeFailures`) and `/prom`.
 - `previous/` is left untouched. This is not Hadoop's DataNode upgrade rollback (`crates/hdfs-datanode/src/java_layout.rs`).
 - `JvmMetrics.MemHeapUsedM` is resident memory in megabytes. `GcCount` and `GcTimeMillis` are 0.
 
@@ -135,7 +135,6 @@ Each item below was checked against the current source on `main`.
 
 - Layout upgrade, finalize, and pre-upgrade are refused. `canRollBack` returns false.
 - `doRollback` succeeds only when `previous/` is absent. If `previous/` exists, the call returns an error and leaves the disk unchanged (`crates/hdfs-journalnode/src/service.rs`).
-- There is no JournalNode web UI, `/jmx` page, or Prometheus page. HTTP serves `GET /getJournal` only.
 - The JournalNode syncer thread, journaled-edits cache, and lag metrics are not served (`crates/hdfs-journalnode/verify/NOT_PORTED`).
 - Authentication is Hadoop `SIMPLE`.
 

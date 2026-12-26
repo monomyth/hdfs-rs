@@ -2,7 +2,13 @@
 //!
 //! A Java NameNode streams a segment with `GET /getJournal`. Recovery copies
 //! that same URL. The response body is the edit file, header included.
+//!
+//! Operator endpoints:
+//! - `/` and `/journalnode.html`: lightweight dark-editorial status UI
+//! - `/jmx` (with optional `?qry=` Hadoop ObjectName filter)
+//! - `/prom` and `/metrics`: Prometheus text format
 
+use std::fmt::Write as FmtWrite;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -13,7 +19,7 @@ use std::time::Duration;
 use hdfs_proto::HdfsError;
 use tracing::debug;
 
-use crate::service::Node;
+use crate::service::{JournalSnapshot, Node, NodeSnapshot};
 use crate::storage::io_err;
 
 // java: Journal.syncLog
@@ -59,21 +65,68 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
-    if method != "GET" {
+    if method != "GET" && method != "HEAD" {
         return write_status(&mut stream, 405, b"method not allowed");
     }
+    let head_only = method == "HEAD";
     let Some((path, query)) = split_target(target) else {
         return write_status(&mut stream, 400, b"bad request target");
     };
-    if path != "/getJournal" {
-        return write_status(&mut stream, 404, b"not found");
+    match path {
+        "/getJournal" => {
+            if head_only {
+                return write_status(&mut stream, 405, b"method not allowed");
+            }
+            serve_get_journal(&mut stream, node, query)
+        }
+        "/" | "/journalnode.html" => {
+            let snap = node.snapshot();
+            let proc_sample = read_process_sample();
+            let html = render_html(&snap, proc_sample);
+            write_response(
+                &mut stream,
+                200,
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                head_only,
+            )
+        }
+        "/jmx" => {
+            let snap = node.snapshot();
+            let proc_sample = read_process_sample();
+            let qry = query_param(query, "qry");
+            let body = render_jmx(&snap, proc_sample, qry.as_deref());
+            write_response(
+                &mut stream,
+                200,
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+            )
+        }
+        "/prom" | "/metrics" => {
+            let snap = node.snapshot();
+            let proc_sample = read_process_sample();
+            let body = render_prometheus(&snap, proc_sample);
+            write_response(
+                &mut stream,
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                body.as_bytes(),
+                head_only,
+            )
+        }
+        _ => write_status(&mut stream, 404, b"not found"),
     }
+}
+
+fn serve_get_journal(stream: &mut TcpStream, node: &Node, query: &str) -> Result<(), HdfsError> {
     let Some(jid) = query_param(query, "jid") else {
-        return write_status(&mut stream, 400, b"missing jid");
+        return write_status(stream, 400, b"missing jid");
     };
     let Some(txid) = query_param(query, "segmentTxId").and_then(|value| value.parse::<u64>().ok())
     else {
-        return write_status(&mut stream, 400, b"missing segmentTxId");
+        return write_status(stream, 400, b"missing segmentTxId");
     };
     let in_progress_ok = query_param(query, "inProgressOk").as_deref() != Some("false");
     let storage_info = query_param(query, "storageInfo");
@@ -81,17 +134,13 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
     {
         Ok(file) => file,
         Err(crate::service::SegmentLookup::NotFound) => {
-            return write_status(&mut stream, 404, b"no such segment");
+            return write_status(stream, 404, b"no such segment");
         }
         Err(crate::service::SegmentLookup::Forbidden) => {
-            return write_status(
-                &mut stream,
-                403,
-                b"storage info does not match this journal",
-            );
+            return write_status(stream, 403, b"storage info does not match this journal");
         }
         Err(crate::service::SegmentLookup::Failed(err)) => {
-            return write_status(&mut stream, 400, err.to_string().as_bytes());
+            return write_status(stream, 400, err.to_string().as_bytes());
         }
     };
     let label = Path::new("current");
@@ -115,7 +164,749 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
         stream
             .write_all(&buf[..got])
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        left -= u64::try_from(got).unwrap_or(0);
+        left -= got as u64;
+    }
+    stream
+        .flush()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ProcessSample {
+    rss_bytes: u64,
+    threads: u64,
+}
+
+fn read_process_sample() -> ProcessSample {
+    let mut sample = ProcessSample::default();
+    if let Ok(text) = std::fs::read_to_string("/proc/self/status") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                sample.rss_bytes = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .saturating_mul(1024);
+            } else if let Some(rest) = line.strip_prefix("Threads:") {
+                sample.threads = rest.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    sample
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let v = bytes as f64;
+    if v >= GIB {
+        format!("{:.2} GiB", v / GIB)
+    } else if v >= MIB {
+        format!("{:.2} MiB", v / MIB)
+    } else if v >= KIB {
+        format!("{:.2} KiB", v / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m} m {s} s")
+    } else {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        format!("{h} h {m} m {s} s")
+    }
+}
+
+fn render_jmx(snap: &NodeSnapshot, proc_sample: ProcessSample, qry: Option<&str>) -> String {
+    let mut beans = Vec::new();
+
+    // Hadoop:service=JournalNode,name=JournalNodeInfo (JournalNodeMXBean.java)
+    let mut status_entries = String::from("{");
+    let mut cluster_ids = String::from("[");
+    let mut storage_infos = String::from("[");
+    for (idx, j) in snap.journals.iter().enumerate() {
+        if idx > 0 {
+            status_entries.push(',');
+            cluster_ids.push(',');
+            storage_infos.push(',');
+        }
+        let _ = write!(
+            status_entries,
+            "\"{}\":{{\"Formatted\":\"{}\"}}",
+            json_escape(&j.journal_id),
+            j.formatted
+        );
+        let _ = write!(cluster_ids, "\"{}\"", json_escape(&j.cluster_id));
+        let _ = write!(
+            storage_infos,
+            "\"{}:{}:{}:{}\"",
+            j.layout_version,
+            j.namespace_id,
+            j.ctime,
+            json_escape(&j.cluster_id)
+        );
+    }
+    status_entries.push('}');
+    cluster_ids.push(']');
+    storage_infos.push(']');
+
+    let host_and_port = format!("{}:{}", snap.hostname, snap.http_port);
+    beans.push(format!(
+        concat!(
+            "{{\"name\":\"Hadoop:service=JournalNode,name=JournalNodeInfo\",",
+            "\"modelerType\":\"org.apache.hadoop.hdfs.qjournal.server.JournalNode\",",
+            "\"JournalsStatus\":\"{status}\",",
+            "\"HostAndPort\":\"{host_port}\",",
+            "\"ClusterIds\":{clusters},",
+            "\"Version\":\"3.5.0, rhdfs-rs\",",
+            "\"JNStartedTimeInMillis\":{started},",
+            "\"UptimeSecs\":{uptime},",
+            "\"StorageDir\":\"{dir}\",",
+            "\"StorageCapacityBytes\":{cap},",
+            "\"StorageUsedBytes\":{used},",
+            "\"StorageAvailableBytes\":{avail},",
+            "\"StorageInfos\":{infos}}}"
+        ),
+        status = json_escape(&status_entries),
+        host_port = json_escape(&host_and_port),
+        clusters = cluster_ids,
+        started = snap.started_ms,
+        uptime = snap.uptime_secs,
+        dir = json_escape(&snap.storage_dir),
+        cap = snap.disk_total_bytes,
+        used = snap.disk_used_bytes,
+        avail = snap.disk_avail_bytes,
+        infos = storage_infos,
+    ));
+
+    // Hadoop:service=JournalNode,name=JvmMetrics
+    let rss_mib = proc_sample.rss_bytes as f64 / (1024.0 * 1024.0);
+    beans.push(format!(
+        concat!(
+            "{{\"name\":\"Hadoop:service=JournalNode,name=JvmMetrics\",",
+            "\"modelerType\":\"JvmMetrics\",",
+            "\"tag.Context\":\"jvm\",",
+            "\"tag.ProcessName\":\"JournalNode\",",
+            "\"tag.Hostname\":\"{host}\",",
+            "\"MemHeapUsedM\":{rss_mib:.2},",
+            "\"MemNonHeapUsedM\":0.00,",
+            "\"RssMiB\":{rss_mib:.2},",
+            "\"RssBytes\":{rss_bytes},",
+            "\"ThreadsRunnable\":{threads}}}"
+        ),
+        host = json_escape(&snap.hostname),
+        rss_mib = rss_mib,
+        rss_bytes = proc_sample.rss_bytes,
+        threads = proc_sample.threads,
+    ));
+
+    // One Hadoop:service=JournalNode,name=Journal-<jid> bean per journal (JournalMetrics.java)
+    for j in &snap.journals {
+        let finalized = j.segments.iter().filter(|s| !s.in_progress).count();
+        let in_progress = j.segments.iter().filter(|s| s.in_progress).count();
+        let total_seg_bytes: u64 = j.segments.iter().map(|s| s.size_bytes).sum();
+        beans.push(format!(
+            concat!(
+                "{{\"name\":\"Hadoop:service=JournalNode,name=Journal-{jid}\",",
+                "\"modelerType\":\"JournalNode\",",
+                "\"tag.Context\":\"dfs\",",
+                "\"tag.JournalId\":\"{jid}\",",
+                "\"tag.Hostname\":\"{host}\",",
+                "\"Formatted\":{formatted},",
+                "\"ClusterId\":\"{cluster}\",",
+                "\"NamespaceId\":{ns},",
+                "\"LayoutVersion\":{layout},",
+                "\"LastPromisedEpoch\":{promised},",
+                "\"LastWriterEpoch\":{writer},",
+                "\"CommittedTxId\":{committed},",
+                "\"LastWrittenTxId\":{highest},",
+                "\"CurrentLagTxns\":{lag},",
+                "\"BatchesWritten\":{batches},",
+                "\"TxnsWritten\":{txns},",
+                "\"BytesWritten\":{bytes},",
+                "\"LastJournalTimestamp\":{ts},",
+                "\"FinalizedSegmentCount\":{finalized},",
+                "\"InProgressSegmentCount\":{in_progress},",
+                "\"TotalSegmentBytes\":{seg_bytes},",
+                "\"StorageDir\":\"{dir}\"}}"
+            ),
+            jid = json_escape(&j.journal_id),
+            host = json_escape(&snap.hostname),
+            formatted = j.formatted,
+            cluster = json_escape(&j.cluster_id),
+            ns = j.namespace_id,
+            layout = j.layout_version,
+            promised = j.last_promised_epoch,
+            writer = j.last_writer_epoch,
+            committed = j.committed_txid,
+            highest = j.highest_txid,
+            lag = j.current_lag_txns,
+            batches = j.batches_written,
+            txns = j.txns_written,
+            bytes = j.bytes_written,
+            ts = j.last_journal_timestamp_ms,
+            finalized = finalized,
+            in_progress = in_progress,
+            seg_bytes = total_seg_bytes,
+            dir = json_escape(&j.storage_dir),
+        ));
+    }
+
+    let filtered: Vec<&String> = match qry {
+        Some(pattern) if !pattern.is_empty() => beans
+            .iter()
+            .filter(|bean| bean_matches(bean, pattern))
+            .collect(),
+        _ => beans.iter().collect(),
+    };
+
+    let mut out = String::from("{\"beans\":[");
+    for (idx, bean) in filtered.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(bean);
+    }
+    out.push_str("]}");
+    out
+}
+
+fn render_prometheus(snap: &NodeSnapshot, proc_sample: ProcessSample) -> String {
+    let mut out = String::with_capacity(2048);
+    let host = prom_escape(&snap.hostname);
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_uptime_seconds JournalNode uptime in seconds"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_uptime_seconds gauge");
+    let _ = writeln!(
+        out,
+        "hdfs_journalnode_uptime_seconds{{hostname=\"{host}\"}} {}",
+        snap.uptime_secs
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_process_resident_memory_bytes Resident memory in bytes"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_process_resident_memory_bytes gauge"
+    );
+    let _ = writeln!(
+        out,
+        "hdfs_journalnode_process_resident_memory_bytes{{hostname=\"{host}\"}} {}",
+        proc_sample.rss_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_storage_capacity_bytes Storage filesystem capacity in bytes"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_storage_capacity_bytes gauge");
+    let _ = writeln!(
+        out,
+        "hdfs_journalnode_storage_capacity_bytes{{hostname=\"{host}\"}} {}",
+        snap.disk_total_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_storage_used_bytes Storage filesystem used bytes"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_storage_used_bytes gauge");
+    let _ = writeln!(
+        out,
+        "hdfs_journalnode_storage_used_bytes{{hostname=\"{host}\"}} {}",
+        snap.disk_used_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_storage_available_bytes Storage filesystem available bytes"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_storage_available_bytes gauge");
+    let _ = writeln!(
+        out,
+        "hdfs_journalnode_storage_available_bytes{{hostname=\"{host}\"}} {}",
+        snap.disk_avail_bytes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_formatted Whether the journal is formatted (1=yes, 0=no)"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_journal_formatted gauge");
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_formatted{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            u8::from(j.formatted)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_last_promised_epoch Last promised writer epoch"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_last_promised_epoch gauge"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_last_promised_epoch{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.last_promised_epoch
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_last_writer_epoch Last active writer epoch"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_last_writer_epoch gauge"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_last_writer_epoch{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.last_writer_epoch
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_committed_txid Highest committed transaction id"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_journal_committed_txid gauge");
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_committed_txid{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.committed_txid
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_last_written_txid Highest written transaction id"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_last_written_txid gauge"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_last_written_txid{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.highest_txid
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_current_lag_txns Transactions behind committed txid"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_current_lag_txns gauge"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_current_lag_txns{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.current_lag_txns
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_batches_written_total Total edit batches written"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_batches_written_total counter"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_batches_written_total{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.batches_written
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_txns_written_total Total transactions written"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_txns_written_total counter"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_txns_written_total{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.txns_written
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_bytes_written_total Total edit bytes written"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_bytes_written_total counter"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_bytes_written_total{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
+            j.bytes_written
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_segments_finalized Number of finalized edit segments"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_segments_finalized gauge"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let count = j.segments.iter().filter(|s| !s.in_progress).count();
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_segments_finalized{{journal_id=\"{jid}\",hostname=\"{host}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_segments_in_progress Number of in-progress edit segments"
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE hdfs_journalnode_journal_segments_in_progress gauge"
+    );
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let count = j.segments.iter().filter(|s| s.in_progress).count();
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_segments_in_progress{{journal_id=\"{jid}\",hostname=\"{host}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP hdfs_journalnode_journal_segments_bytes Total bytes across all edit segments"
+    );
+    let _ = writeln!(out, "# TYPE hdfs_journalnode_journal_segments_bytes gauge");
+    for j in &snap.journals {
+        let jid = prom_escape(&j.journal_id);
+        let total: u64 = j.segments.iter().map(|s| s.size_bytes).sum();
+        let _ = writeln!(
+            out,
+            "hdfs_journalnode_journal_segments_bytes{{journal_id=\"{jid}\",hostname=\"{host}\"}} {total}"
+        );
+    }
+
+    out
+}
+
+fn render_html(snap: &NodeSnapshot, proc_sample: ProcessSample) -> String {
+    let rss_mib = proc_sample.rss_bytes as f64 / (1024.0 * 1024.0);
+    let disk_pct = if snap.disk_total_bytes > 0 {
+        (snap.disk_used_bytes as f64 / snap.disk_total_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let uptime = format_uptime(snap.uptime_secs);
+    let mut journal_rows = String::new();
+    let mut segment_sections = String::new();
+
+    if snap.journals.is_empty() {
+        journal_rows.push_str(
+            "<tr><td colspan=\"9\" class=\"muted\">No formatted journals opened yet.</td></tr>",
+        );
+    } else {
+        for j in &snap.journals {
+            render_journal_row(&mut journal_rows, j);
+            render_segment_section(&mut segment_sections, j);
+        }
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>JournalNode — {host}:{port}</title>
+<style>
+:root {{
+  --bg: #0e1116;
+  --panel: #161b22;
+  --border: #262d38;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --accent: #f0a830;
+  --ok: #3fb950;
+  --warn: #d29922;
+}}
+* {{ box-sizing: border-box; }}
+body {{
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}}
+.wrap {{ max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }}
+header {{
+  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 20px;
+}}
+h1 {{ margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.01em; }}
+.sub {{ color: var(--muted); font-size: 13px; }}
+nav a {{
+  color: var(--accent); text-decoration: none; margin-left: 16px; font-size: 13px;
+}}
+nav a:hover {{ text-decoration: underline; }}
+.cards {{
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px; margin-bottom: 24px;
+}}
+.card {{
+  background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
+  padding: 14px 16px;
+}}
+.card .k {{ color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }}
+.card .v {{ font-size: 18px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }}
+.card .s {{ color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-all; }}
+h2 {{ font-size: 15px; font-weight: 600; margin: 24px 0 10px; }}
+table {{
+  width: 100%; border-collapse: collapse; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
+}}
+th, td {{
+  text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}}
+th {{ color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }}
+tr:last-child td {{ border-bottom: none; }}
+.num {{ text-align: right; }}
+.mono {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+.pill {{
+  display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;
+}}
+.pill.ok {{ background: rgba(63,185,80,0.16); color: var(--ok); }}
+.pill.warn {{ background: rgba(210,153,34,0.18); color: var(--warn); }}
+.muted {{ color: var(--muted); }}
+footer {{ margin-top: 28px; color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>HDFS JournalNode</h1>
+      <div class="sub mono">{host}:{port} &middot; Hadoop 3.5.0 compatible (hdfs-rs)</div>
+    </div>
+    <nav>
+      <a href="/journalnode.html">Overview</a>
+      <a href="/jmx">JMX</a>
+      <a href="/prom">Prometheus</a>
+      <a href="/metrics">Metrics</a>
+    </nav>
+  </header>
+
+  <section class="cards">
+    <div class="card">
+      <div class="k">Uptime</div>
+      <div class="v">{uptime}</div>
+      <div class="s">Started {started_ms} ms (epoch)</div>
+    </div>
+    <div class="card">
+      <div class="k">Resident Memory</div>
+      <div class="v">{rss_mib:.2} MiB</div>
+      <div class="s">{threads} threads</div>
+    </div>
+    <div class="card">
+      <div class="k">Disk Usage</div>
+      <div class="v">{disk_pct:.1}%</div>
+      <div class="s">{disk_used} used / {disk_total} total ({disk_avail} free)</div>
+    </div>
+    <div class="card">
+      <div class="k">Storage Directory</div>
+      <div class="v">{journal_count} journals</div>
+      <div class="s mono">{storage_dir}</div>
+    </div>
+  </section>
+
+  <h2>Journals</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Journal ID</th>
+        <th>State</th>
+        <th class="num">Promised Epoch</th>
+        <th class="num">Writer Epoch</th>
+        <th class="num">Committed TxID</th>
+        <th class="num">Highest TxID</th>
+        <th class="num">Lag</th>
+        <th class="num">Written</th>
+        <th>Storage</th>
+      </tr>
+    </thead>
+    <tbody>
+      {journal_rows}
+    </tbody>
+  </table>
+
+  {segment_sections}
+
+  <footer>
+    <span>Endpoints: /getJournal &middot; /jmx &middot; /prom &middot; /metrics</span>
+    <span><a href="/journalnode.html" style="color:var(--accent);text-decoration:none;">Refresh</a></span>
+  </footer>
+</div>
+</body>
+</html>
+"#,
+        host = html_escape(&snap.hostname),
+        port = snap.http_port,
+        uptime = html_escape(&uptime),
+        started_ms = snap.started_ms,
+        rss_mib = rss_mib,
+        threads = proc_sample.threads,
+        disk_pct = disk_pct,
+        disk_used = format_bytes(snap.disk_used_bytes),
+        disk_total = format_bytes(snap.disk_total_bytes),
+        disk_avail = format_bytes(snap.disk_avail_bytes),
+        journal_count = snap.journals.len(),
+        storage_dir = html_escape(&snap.storage_dir),
+        journal_rows = journal_rows,
+        segment_sections = segment_sections,
+    )
+}
+
+fn render_journal_row(out: &mut String, j: &JournalSnapshot) {
+    let state_pill = if j.formatted {
+        "<span class=\"pill ok\">Formatted</span>"
+    } else {
+        "<span class=\"pill warn\">Unformatted</span>"
+    };
+    let _ = write!(
+        out,
+        "<tr><td class=\"mono\">{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{} txns</td><td class=\"num\">{} ({} txns)</td><td class=\"mono\">{}</td></tr>",
+        html_escape(&j.journal_id),
+        state_pill,
+        j.last_promised_epoch,
+        j.last_writer_epoch,
+        j.committed_txid,
+        j.highest_txid,
+        j.current_lag_txns,
+        format_bytes(j.bytes_written),
+        j.txns_written,
+        html_escape(&j.storage_dir),
+    );
+}
+
+fn render_segment_section(out: &mut String, j: &JournalSnapshot) {
+    let total_bytes: u64 = j.segments.iter().map(|s| s.size_bytes).sum();
+    let _ = write!(
+        out,
+        "<h2>Segments &mdash; <span class=\"mono\">{}</span> <span class=\"sub\">({} segments, {})</span></h2>",
+        html_escape(&j.journal_id),
+        j.segments.len(),
+        format_bytes(total_bytes),
+    );
+    out.push_str(
+        "<table><thead><tr><th>Segment File</th><th>State</th><th class=\"num\">Start TxID</th><th class=\"num\">End TxID</th><th class=\"num\">Size</th></tr></thead><tbody>",
+    );
+    if j.segments.is_empty() {
+        out.push_str("<tr><td colspan=\"5\" class=\"muted\">No edit segments stored.</td></tr>");
+    } else {
+        for seg in &j.segments {
+            let state = if seg.in_progress {
+                "<span class=\"pill warn\">In-Progress</span>"
+            } else {
+                "<span class=\"pill ok\">Finalized</span>"
+            };
+            let end_label = match seg.end_txid {
+                Some(end) => end.to_string(),
+                None => String::from("open"),
+            };
+            let _ = write!(
+                out,
+                "<tr><td class=\"mono\">{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                html_escape(&seg.name),
+                state,
+                seg.start_txid,
+                end_label,
+                format_bytes(seg.size_bytes),
+            );
+        }
+    }
+    out.push_str("</tbody></table>");
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    code: u16,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+) -> Result<(), HdfsError> {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if !head_only {
+        stream
+            .write_all(body)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     }
     stream
         .flush()
@@ -124,23 +915,68 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
 }
 
 fn write_status(stream: &mut TcpStream, code: u16, body: &[u8]) -> Result<(), HdfsError> {
-    let reason = match code {
-        400 => "Bad Request",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Error",
-    };
-    let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    stream
-        .write_all(body)
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    Ok(())
+    write_response(stream, code, "text/plain", body, false)
+}
+
+fn bean_matches(bean: &str, qry: &str) -> bool {
+    let name = bean
+        .split("\"name\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("");
+    object_name_matches(name, qry)
+}
+
+fn object_name_matches(name: &str, qry: &str) -> bool {
+    let parts: Vec<&str> = qry.split('*').collect();
+    let mut rest = name;
+    if !rest.starts_with(parts[0]) {
+        return false;
+    }
+    rest = &rest[parts[0].len()..];
+    for (index, part) in parts.iter().enumerate().skip(1) {
+        if part.is_empty() {
+            if index + 1 == parts.len() {
+                return true;
+            }
+            continue;
+        }
+        let Some(found) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[found + part.len()..];
+    }
+    rest.is_empty() || qry.ends_with('*')
+}
+
+fn json_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn prom_escape(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn split_target(target: &str) -> Option<(&str, &str)> {
@@ -324,7 +1160,20 @@ fn write_limited(
 
 #[cfg(test)]
 mod tests {
-    use super::write_limited;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use super::{format_bytes, write_limited};
+
+    fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, String) {
+        let mut stream = TcpStream::connect(addr).expect("connect jn http");
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+        (head.to_string(), body.to_string())
+    }
 
     #[test]
     fn recovery_accepts_a_segment_larger_than_one_gib() {
@@ -334,5 +1183,106 @@ mod tests {
         assert_eq!(next, 1024 * 1024 * 1024 + 1);
         drop(file);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn byte_formatter_includes_explicit_units() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.00 KiB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MiB");
+        assert_eq!(format_bytes(3 * 1024 * 1024 * 1024), "3.00 GiB");
+    }
+
+    #[test]
+    fn journalnode_http_serves_ui_jmx_prom_and_get_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-jn-http-ui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (rpc_addr, http_addr) = crate::serve_loopback(&dir).unwrap();
+
+        // Format a journal via QJournalProtocol RPC so /jmx and /prom show live journal metrics.
+        let rpc_stream = TcpStream::connect(rpc_addr).unwrap();
+        let mut client = hdfs_datanode::RpcClient::handshake(
+            rpc_stream,
+            "hdfs",
+            [7u8; 16],
+            "org.apache.hadoop.hdfs.qjournal.protocol.QJournalProtocol",
+            1,
+        )
+        .unwrap();
+        use prost::Message;
+        let fmt_req = hdfs_proto::vendor::hadoop::hdfs::qjournal::FormatRequestProto {
+            jid: hdfs_proto::vendor::hadoop::hdfs::qjournal::JournalIdProto {
+                identifier: "cluster-a".into(),
+            },
+            ns_info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
+                build_version: "3.5.0".into(),
+                unused: 0,
+                block_pool_id: "BP-1".into(),
+                storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: (-66i32) as u32,
+                    namespce_id: 42,
+                    cluster_id: "CID-test".into(),
+                    c_time: 100,
+                },
+                software_version: "3.5.0".into(),
+                capabilities: None,
+                state: None,
+            },
+            name_service_id: None,
+            force: Some(false),
+        };
+        let mut buf = Vec::new();
+        fmt_req.encode(&mut buf).unwrap();
+        let _ = client.call("format", &buf).unwrap();
+
+        // 1. UI root and /journalnode.html
+        let (head, body) = http_get(http_addr, "/");
+        assert!(head.contains("200 OK"), "head={head}");
+        assert!(body.contains("HDFS JournalNode"));
+        assert!(body.contains("cluster-a"));
+        assert!(body.contains("MiB"));
+        assert!(body.contains("Formatted"));
+
+        let (head_jn, body_jn) = http_get(http_addr, "/journalnode.html");
+        assert!(head_jn.contains("200 OK"));
+        assert!(body_jn.contains("cluster-a"));
+
+        // 2. /jmx and /jmx?qry=
+        let (head_jmx, body_jmx) = http_get(http_addr, "/jmx");
+        assert!(head_jmx.contains("200 OK"));
+        assert!(body_jmx.contains("Hadoop:service=JournalNode,name=JournalNodeInfo"));
+        assert!(body_jmx.contains("Hadoop:service=JournalNode,name=JvmMetrics"));
+        assert!(body_jmx.contains("Hadoop:service=JournalNode,name=Journal-cluster-a"));
+
+        let (head_qry, body_qry) = http_get(
+            http_addr,
+            "/jmx?qry=Hadoop:service=JournalNode,name=Journal-*",
+        );
+        assert!(head_qry.contains("200 OK"));
+        assert!(body_qry.contains("Journal-cluster-a"));
+        assert!(!body_qry.contains("JvmMetrics"));
+
+        // 3. /prom and /metrics
+        let (head_prom, body_prom) = http_get(http_addr, "/prom");
+        assert!(head_prom.contains("200 OK"));
+        assert!(body_prom.contains("hdfs_journalnode_uptime_seconds"));
+        assert!(body_prom.contains("hdfs_journalnode_journal_formatted{journal_id=\"cluster-a\""));
+
+        let (head_metrics, body_metrics) = http_get(http_addr, "/metrics");
+        assert!(head_metrics.contains("200 OK"));
+        assert!(body_metrics.contains("hdfs_journalnode_process_resident_memory_bytes"));
+
+        // 4. GET /getJournal still returns 404 for missing segment (unchanged behavior)
+        let (head_seg, _) = http_get(http_addr, "/getJournal?jid=cluster-a&segmentTxId=1");
+        assert!(head_seg.contains("404 Not Found"), "head_seg={head_seg}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

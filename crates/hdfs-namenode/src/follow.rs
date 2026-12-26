@@ -42,6 +42,8 @@ const CHECKPOINT_PERIOD_DEFAULT: u64 = 3600;
 const CHECKPOINT_CHECK_DEFAULT: u64 = 60;
 const CHECKPOINT_TXNS_DEFAULT: u64 = 1_000_000;
 const RETAIN_DEFAULT: u32 = 2;
+const EXTRA_EDITS_RETAINED_DEFAULT: u64 = 1_000_000;
+const MAX_EXTRA_EDITS_SEGMENTS_DEFAULT: usize = 10_000;
 
 #[derive(Clone, Debug)]
 pub struct FollowConfig {
@@ -74,6 +76,12 @@ pub struct FollowConfig {
     /// `dfs.namenode.retention.purge`. False deletes nothing.
     pub purge: bool,
     pub retain: u32,
+    /// `dfs.namenode.num.extra.edits.retained` (default 1_000_000).
+    pub extra_edits_retained: u64,
+    /// `dfs.namenode.max.extra.edits.segments.retained` (default 10_000).
+    pub max_extra_edits_segments: usize,
+    /// `dfs.namenode.safemode.min.datanodes` (default 0).
+    pub safemode_min_datanodes: u32,
     pub http: String,
 }
 
@@ -98,6 +106,9 @@ impl Default for FollowConfig {
             roll_targets: Vec::new(),
             purge: false,
             retain: RETAIN_DEFAULT,
+            extra_edits_retained: EXTRA_EDITS_RETAINED_DEFAULT,
+            max_extra_edits_segments: MAX_EXTRA_EDITS_SEGMENTS_DEFAULT,
+            safemode_min_datanodes: 0,
             http: "0.0.0.0:0".into(),
         }
     }
@@ -241,6 +252,18 @@ pub fn config_from_extra(
             "dfs.namenode.num.checkpoints.retained",
             RETAIN_DEFAULT,
         ),
+        extra_edits_retained: extra_u64(
+            extra,
+            "dfs.namenode.num.extra.edits.retained",
+            EXTRA_EDITS_RETAINED_DEFAULT,
+        ),
+        max_extra_edits_segments: usize::try_from(extra_u64(
+            extra,
+            "dfs.namenode.max.extra.edits.segments.retained",
+            MAX_EXTRA_EDITS_SEGMENTS_DEFAULT as u64,
+        ))
+        .unwrap_or(MAX_EXTRA_EDITS_SEGMENTS_DEFAULT),
+        safemode_min_datanodes: extra_u32(extra, "dfs.namenode.safemode.min.datanodes", 0),
         http: extra
             .get("dfs.namenode.http-address")
             .filter(|value| !value.is_empty())
@@ -494,6 +517,23 @@ pub fn follow_with<R: JournalRead>(
                             let current = name_dir.join("current");
                             if let Err(err) = purge_images(&current, config.retain) {
                                 tracing::warn!(%err, "standby image retention failed");
+                            } else if let Some(min_image_txid) =
+                                oldest_retained_image_txid(&current)
+                            {
+                                // Match Hadoop 3.5.0 `NNStorageRetentionManager.purgeOldStorage`
+                                // (`NNStorageRetentionManager.java` 125-171) & `FSEditLog.purgeLogsOlderThan`
+                                // (`FSEditLog.java` 1522): read-only standby purges local edit segments
+                                // without calling QJM `newEpoch` (which would fence the active NameNode).
+                                let local_segs = list_finalized_local_edits(&current);
+                                let purge_from = compute_purge_logs_from(
+                                    min_image_txid,
+                                    &local_segs,
+                                    config.extra_edits_retained,
+                                    config.max_extra_edits_segments,
+                                );
+                                if let Err(err) = purge_local_edits(&current, purge_from) {
+                                    tracing::warn!(%err, purge_from, "standby local edit-log purge failed");
+                                }
                             }
                         }
                     }
@@ -604,6 +644,130 @@ fn rss_kb() -> u64 {
         }
     }
     0
+}
+
+/// Compute `minTxIdToKeep` for edit-log purge, matching Hadoop 3.5.0
+/// `NNStorageRetentionManager.purgeOldStorage` (`NNStorageRetentionManager.java` 132-170).
+///
+/// Guarantees `result <= min_image_txid + 1`, so edit segments required to
+/// replay past the oldest retained checkpoint are never purged.
+#[must_use]
+pub fn compute_purge_logs_from(
+    min_image_txid: u64,
+    finalized_segments: &[(u64, u64)],
+    extra_edits_retained: u64,
+    max_extra_edits_segments: usize,
+) -> u64 {
+    let minimum_required_txid = min_image_txid.saturating_add(1);
+    let mut purge_logs_from = minimum_required_txid.saturating_sub(extra_edits_retained);
+
+    let mut extra: Vec<(u64, u64)> = finalized_segments
+        .iter()
+        .copied()
+        .filter(|&(start, end)| end >= purge_logs_from && start < minimum_required_txid)
+        .collect();
+    extra.sort_unstable();
+
+    while extra.len() > max_extra_edits_segments {
+        let (_, end) = extra.remove(0);
+        purge_logs_from = end.saturating_add(1);
+    }
+
+    // Invariant from `NNStorageRetentionManager.java` 164-168.
+    purge_logs_from.min(minimum_required_txid)
+}
+
+/// Oldest retained `fsimage_<txid>` in `current`, if any.
+#[must_use]
+pub fn oldest_retained_image_txid(current: &std::path::Path) -> Option<u64> {
+    let mut oldest: Option<u64> = None;
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("fsimage_") else {
+            continue;
+        };
+        if rest.contains('.') {
+            continue;
+        }
+        if let Ok(txid) = rest.parse::<u64>() {
+            oldest = Some(match oldest {
+                Some(prev) => prev.min(txid),
+                None => txid,
+            });
+        }
+    }
+    oldest
+}
+
+/// Parse finalized `edits_<start>-<end>` filenames in `current`.
+#[must_use]
+pub fn list_finalized_local_edits(current: &std::path::Path) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(pair) = parse_finalized_edit_name(name) {
+            out.push(pair);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn parse_finalized_edit_name(name: &str) -> Option<(u64, u64)> {
+    let rest = name.strip_prefix("edits_")?;
+    if rest.starts_with("inprogress_") {
+        return None;
+    }
+    let (a, b) = rest.split_once('-')?;
+    let start = a.parse::<u64>().ok()?;
+    let end = b.parse::<u64>().ok()?;
+    if start == 0 || end < start {
+        return None;
+    }
+    Some((start, end))
+}
+
+/// Remove finalized `edits_<start>-<end>` files in `current` with
+/// `end < min_txid_to_keep`. Never deletes `edits_inprogress_*` or segments
+/// covering `min_txid_to_keep` or later.
+pub fn purge_local_edits(
+    current: &std::path::Path,
+    min_txid_to_keep: u64,
+) -> Result<u32, HdfsError> {
+    if min_txid_to_keep == 0 {
+        return Ok(0);
+    }
+    let mut removed = 0u32;
+    let entries = std::fs::read_dir(current)
+        .map_err(|err| HdfsError::Protocol(format!("read {}: {err}", current.display())))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((_, end)) = parse_finalized_edit_name(name_str) else {
+            continue;
+        };
+        if end < min_txid_to_keep {
+            std::fs::remove_file(entry.path())
+                .map_err(|err| HdfsError::Protocol(format!("remove {name_str}: {err}")))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 #[cfg(test)]
@@ -771,5 +935,58 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn compute_purge_logs_from_respects_extra_edits_and_max_segments() {
+        // min_image_txid = 100 -> minimum_required_txid = 101
+        let segs = vec![(1, 20), (21, 40), (41, 60), (61, 80), (81, 100), (101, 120)];
+        // Extra edits = 50 -> purge_from = 51, segments in [51..101) are (41,60), (61,80), (81,100) (3 segs)
+        assert_eq!(compute_purge_logs_from(100, &segs, 50, 10), 51);
+        // Cap max_extra_edits_segments = 1 -> drops (41,60) and (61,80), purge_from = 81
+        assert_eq!(compute_purge_logs_from(100, &segs, 50, 1), 81);
+        // Cap max_extra_edits_segments = 0 -> drops all extra segments, never exceeds 101
+        assert_eq!(compute_purge_logs_from(100, &segs, 50, 0), 101);
+        // Huge extra_edits_retained saturates at 0
+        assert_eq!(compute_purge_logs_from(100, &segs, 1_000_000, 10_000), 0);
+    }
+
+    #[test]
+    fn purge_local_edits_keeps_required_and_inprogress_segments() {
+        let dir = std::env::temp_dir().join(format!("hdfs-follow-purge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("edits_0000000000000000001-0000000000000000020"),
+            b"a",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("edits_0000000000000000021-0000000000000000040"),
+            b"b",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("edits_0000000000000000041-0000000000000000060"),
+            b"c",
+        )
+        .unwrap();
+        std::fs::write(dir.join("edits_inprogress_0000000000000000061"), b"d").unwrap();
+        std::fs::write(dir.join("fsimage_0000000000000000040"), b"img").unwrap();
+
+        assert_eq!(oldest_retained_image_txid(&dir), Some(40));
+        let removed = purge_local_edits(&dir, 41).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!dir
+            .join("edits_0000000000000000001-0000000000000000020")
+            .exists());
+        assert!(!dir
+            .join("edits_0000000000000000021-0000000000000000040")
+            .exists());
+        assert!(dir
+            .join("edits_0000000000000000041-0000000000000000060")
+            .exists());
+        assert!(dir.join("edits_inprogress_0000000000000000061").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

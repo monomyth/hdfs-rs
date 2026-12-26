@@ -240,6 +240,16 @@ impl ClientNamesystem {
         self.recovery_timeout_ms = timeout_ms;
     }
 
+    /// `dfs.namenode.safemode.min.datanodes`.
+    pub fn set_safemode_min_datanodes(&mut self, min_datanodes: u32) {
+        self.blocks.set_min_datanodes(min_datanodes);
+    }
+
+    #[must_use]
+    pub fn in_service_nodes(&self) -> Vec<String> {
+        self.blocks.in_service_nodes()
+    }
+
     /// `sendHeartbeat` updates `lastUpdateMonotonic` used to pick a primary.
     pub fn datanode_heartbeat(&mut self, uuid: &str) {
         self.blocks.set_now_ms(self.now);

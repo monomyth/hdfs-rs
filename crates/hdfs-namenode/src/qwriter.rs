@@ -24,8 +24,8 @@ use hdfs_proto::vendor::hadoop::hdfs::qjournal::{
     AcceptRecoveryRequestProto, FinalizeLogSegmentRequestProto, GetEditLogManifestRequestProto,
     GetEditLogManifestResponseProto, GetJournalStateRequestProto, GetJournalStateResponseProto,
     JournalIdProto, JournalRequestProto, NewEpochRequestProto, NewEpochResponseProto,
-    PrepareRecoveryRequestProto, PrepareRecoveryResponseProto, RequestInfoProto,
-    StartLogSegmentRequestProto,
+    PrepareRecoveryRequestProto, PrepareRecoveryResponseProto, PurgeLogsRequestProto,
+    RequestInfoProto, StartLogSegmentRequestProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{NamespaceInfoProto, StorageInfoProto};
 use hdfs_proto::HdfsError;
@@ -382,6 +382,33 @@ impl QJournal {
             .encode_to_vec())
         })?;
         require_majority("finalizeLogSegment", self.loggers.len(), &results)?;
+        Ok(())
+    }
+
+    /// `QuorumJournalManager.purgeLogsOlderThan` (`QuorumJournalManager.java` 466-471).
+    /// Best-effort purge of finalized segments strictly older than `min_tx_id_to_keep`.
+    pub fn purge_logs_older_than(&mut self, min_tx_id_to_keep: u64) -> Result<(), HdfsError> {
+        if min_tx_id_to_keep == 0 {
+            return Ok(());
+        }
+        self.require_epoch()?;
+        let results = self.fanout("purgeLogs", false, move |journal, index| {
+            Ok(PurgeLogsRequestProto {
+                req_info: journal.request_info(index)?,
+                min_tx_id_to_keep,
+            }
+            .encode_to_vec())
+        })?;
+        let ok_count = results
+            .iter()
+            .filter(|ans| matches!(ans, JournalAnswer::Ok(_)))
+            .count();
+        if ok_count == 0 && !results.is_empty() {
+            tracing::warn!(
+                min_tx_id_to_keep,
+                "purgeLogsOlderThan failed on all JournalNodes"
+            );
+        }
         Ok(())
     }
 
@@ -1023,6 +1050,20 @@ impl<C: FailoverController> RemoteActiveWriter<C> {
     }
 
     /// Finalize the open segment without opening the next one.
+    /// `FSEditLog.purgeLogsOlderThan` (`FSEditLog.java` 1519-1542): never purges
+    /// past the active segment's start txid.
+    pub fn purge_logs_older_than(&mut self, min_tx_id_to_keep: u64) -> Result<(), HdfsError> {
+        if min_tx_id_to_keep == 0 || min_tx_id_to_keep > self.segment_txid() {
+            return Ok(());
+        }
+        self.drain()?;
+        let mut quorum = self.quorum();
+        let Some(quorum) = quorum.as_mut() else {
+            return Err(HdfsError::Protocol("failover lock is not held".into()));
+        };
+        quorum.purge_logs_older_than(min_tx_id_to_keep)
+    }
+
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
         let end = self.log(hdfs_journalnode::SegmentMarker::End)?;
         let segment = self.inner().segment_txid;
