@@ -16,7 +16,7 @@ use std::os::unix::fs::FileExt;
 use hdfs_proto::vendor::hadoop::hdfs::PacketHeaderProto;
 use prost::Message;
 
-use crate::checksum::{checksum_bytes, ChecksumKind};
+use crate::checksum::{checksum_bytes, checksums_match, ChecksumKind};
 
 /// One packet plus its header. The Java client default is 64 KiB. A peer
 /// cannot ask this process to buffer a 16 MiB packet on a 483 MB board.
@@ -563,19 +563,34 @@ fn write_all_vectored(writer: &mut impl Write, mut slices: &mut [IoSlice<'_>]) -
     Ok(())
 }
 
-/// One decoded packet. `data` is this packet only.
+/// One decoded packet. Payload and checksums are slices of [`Self::wire`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub offset_in_block: u64,
     pub seqno: i64,
     pub last_in_block: bool,
     pub sync_block: bool,
-    pub data: Vec<u8>,
-    /// Chunk checksums from the packet, already split off the payload.
-    pub checksums: Vec<u8>,
     /// On-wire bytes, including the length prefixes, so a pipeline can forward
     /// this packet without rebuilding it.
     pub wire: Vec<u8>,
+    /// Byte range of the chunk checksums inside [`Self::wire`].
+    pub checksum_range: std::ops::Range<usize>,
+    /// Byte range of the payload inside [`Self::wire`].
+    pub data_range: std::ops::Range<usize>,
+}
+
+impl Packet {
+    /// Payload bytes for this packet only.
+    #[must_use]
+    pub fn data(&self) -> &[u8] {
+        self.wire.get(self.data_range.clone()).unwrap_or(&[])
+    }
+
+    /// Chunk checksums from the packet, already split off the payload.
+    #[must_use]
+    pub fn checksums(&self) -> &[u8] {
+        self.wire.get(self.checksum_range.clone()).unwrap_or(&[])
+    }
 }
 
 #[derive(Debug)]
@@ -585,10 +600,7 @@ pub struct PacketReader<R> {
     bytes_per_checksum: u32,
     prev_seqno: Option<i64>,
     finished: bool,
-    rest: Vec<u8>,
     wire: Vec<u8>,
-    data: Vec<u8>,
-    checksums: Vec<u8>,
 }
 
 impl<R: Read> PacketReader<R> {
@@ -605,18 +617,19 @@ impl<R: Read> PacketReader<R> {
             bytes_per_checksum,
             prev_seqno: None,
             finished: false,
-            rest: Vec::new(),
             wire: Vec::new(),
-            data: Vec::new(),
-            checksums: Vec::new(),
         })
     }
 
-    /// Return packet buffers so the next read can reuse the allocations.
+    /// Return the packet buffer so the next read can reuse the allocation.
     pub fn recycle(&mut self, packet: Packet) {
         self.wire = packet.wire;
-        self.data = packet.data;
-        self.checksums = packet.checksums;
+    }
+
+    /// Prepare this reader for the next block on a reused connection.
+    pub fn reset_block(&mut self) {
+        self.prev_seqno = None;
+        self.finished = false;
     }
 
     /// `Ok(None)` after the packet with `lastPacketInBlock`.
@@ -636,7 +649,7 @@ impl<R: Read> PacketReader<R> {
         }
         let packet = self.read_one()?;
         // DFSOutputStream heartbeat: seqno -1, no data, not the end of the block.
-        if packet.seqno == -1 && packet.data.is_empty() && !packet.last_in_block {
+        if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
             return Ok(Some(packet));
         }
         if let Some(prev) = self.prev_seqno {
@@ -651,7 +664,7 @@ impl<R: Read> PacketReader<R> {
             self.prev_seqno = Some(packet.seqno);
         }
         if packet.last_in_block {
-            if !packet.data.is_empty() {
+            if !packet.data().is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "last packet must be empty",
@@ -664,11 +677,15 @@ impl<R: Read> PacketReader<R> {
 
     /// Check packet checksums against the payload. Call after forwarding.
     pub fn verify_packet(&self, packet: &Packet) -> io::Result<()> {
-        if packet.seqno == -1 && packet.data.is_empty() && !packet.last_in_block {
+        if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
             return Ok(());
         }
-        let expected = checksum_bytes(self.kind, self.bytes_per_checksum, &packet.data);
-        if packet.checksums != expected {
+        if !checksums_match(
+            self.kind,
+            self.bytes_per_checksum,
+            packet.data(),
+            packet.checksums(),
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "packet checksum mismatch",
@@ -681,17 +698,18 @@ impl<R: Read> PacketReader<R> {
     pub fn copy_to<W: Write>(&mut self, dst: &mut W) -> io::Result<u64> {
         let mut total = 0u64;
         while let Some(packet) = self.read_packet()? {
-            dst.write_all(&packet.data)?;
-            total = total.saturating_add(u64::try_from(packet.data.len()).unwrap_or(u64::MAX));
+            dst.write_all(packet.data())?;
+            total = total.saturating_add(u64::try_from(packet.data().len()).unwrap_or(u64::MAX));
         }
         Ok(total)
     }
 
     fn read_one(&mut self) -> io::Result<Packet> {
-        let mut prefix = [0u8; 6];
-        self.inner.read_exact(&mut prefix)?;
-        let payload_len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
-        let header_len = u16::from_be_bytes(prefix[4..6].try_into().unwrap());
+        self.wire.clear();
+        self.wire.resize(6, 0);
+        self.inner.read_exact(&mut self.wire)?;
+        let payload_len = u32::from_be_bytes(self.wire[0..4].try_into().unwrap());
+        let header_len = u16::from_be_bytes(self.wire[4..6].try_into().unwrap());
         if payload_len < 4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -707,15 +725,13 @@ impl<R: Read> PacketReader<R> {
             ));
         }
         let rest_len = usize::from(header_len) + data_and_checksum;
-        self.rest.resize(rest_len, 0);
-        self.inner.read_exact(&mut self.rest)?;
-        self.wire.clear();
-        self.wire.extend_from_slice(&prefix);
-        self.wire.extend_from_slice(&self.rest);
-        let header =
-            PacketHeaderProto::decode(&self.rest[..usize::from(header_len)]).map_err(|err| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("packet header: {err}"))
-            })?;
+        let wire_len = 6usize.saturating_add(rest_len);
+        self.wire.resize(wire_len, 0);
+        self.inner.read_exact(&mut self.wire[6..])?;
+        let header_end = 6usize.saturating_add(usize::from(header_len));
+        let header = PacketHeaderProto::decode(&self.wire[6..header_end]).map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("packet header: {err}"))
+        })?;
         if header.data_len < 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -723,19 +739,15 @@ impl<R: Read> PacketReader<R> {
             ));
         }
         let data_len = header.data_len as usize;
-        let after_header = &self.rest[usize::from(header_len)..];
-        if data_len > after_header.len() {
+        let after_header = wire_len.saturating_sub(header_end);
+        if data_len > after_header {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "packet data length exceeds the payload",
             ));
         }
-        let checksum_len = after_header.len() - data_len;
-        self.checksums.clear();
-        self.checksums
-            .extend_from_slice(&after_header[..checksum_len]);
-        self.data.clear();
-        self.data.extend_from_slice(&after_header[checksum_len..]);
+        let checksum_len = after_header - data_len;
+        let data_start = header_end.saturating_add(checksum_len);
         let offset = u64::try_from(header.offset_in_block)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative block offset"))?;
         Ok(Packet {
@@ -743,8 +755,8 @@ impl<R: Read> PacketReader<R> {
             seqno: header.seqno,
             last_in_block: header.last_packet_in_block,
             sync_block: header.sync_block.unwrap_or(false),
-            data: std::mem::take(&mut self.data),
-            checksums: std::mem::take(&mut self.checksums),
+            checksum_range: header_end..data_start,
+            data_range: data_start..wire_len,
             wire: std::mem::take(&mut self.wire),
         })
     }
@@ -810,20 +822,20 @@ mod tests {
         let data: Vec<u8> = (0..20).collect();
         let packets = roundtrip(&data, 8, 4);
         assert_eq!(packets.len(), 4);
-        assert_eq!(packets[0].data, (0..8).collect::<Vec<u8>>());
+        assert_eq!(packets[0].data(), (0..8).collect::<Vec<u8>>());
         assert_eq!(packets[0].offset_in_block, 0);
         assert_eq!(packets[0].seqno, 0);
         assert!(!packets[0].last_in_block);
         assert_eq!(packets[1].offset_in_block, 8);
-        assert_eq!(packets[2].data, (16..20).collect::<Vec<u8>>());
-        assert!(packets[3].data.is_empty());
+        assert_eq!(packets[2].data(), (16..20).collect::<Vec<u8>>());
+        assert!(packets[3].data().is_empty());
         assert!(packets[3].last_in_block);
         assert!(packets[3].sync_block);
         assert_eq!(packets[3].offset_in_block, 20);
         assert_eq!(packets[3].seqno, 3);
         let mut joined = Vec::new();
         for packet in &packets {
-            joined.extend_from_slice(&packet.data);
+            joined.extend_from_slice(packet.data());
         }
         assert_eq!(joined, data);
     }
@@ -922,7 +934,7 @@ mod tests {
         let mut payload = Vec::new();
         while let Some(packet) = reader.read_packet().unwrap() {
             wire.extend_from_slice(&packet.wire);
-            payload.extend_from_slice(&packet.data);
+            payload.extend_from_slice(packet.data());
             if packet.last_in_block {
                 break;
             }
@@ -1004,7 +1016,7 @@ mod tests {
         let mut reader = PacketReader::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
         let mut first = Vec::new();
         while let Some(packet) = reader.read_packet().unwrap() {
-            first.extend_from_slice(&packet.data);
+            first.extend_from_slice(packet.data());
             if packet.last_in_block {
                 break;
             }
@@ -1013,7 +1025,7 @@ mod tests {
         let mut reader = PacketReader::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
         let mut second = Vec::new();
         while let Some(packet) = reader.read_packet().unwrap() {
-            second.extend_from_slice(&packet.data);
+            second.extend_from_slice(packet.data());
             if packet.last_in_block {
                 break;
             }
@@ -1061,5 +1073,77 @@ mod tests {
         drop(client);
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn encode_block(data: &[u8]) -> Vec<u8> {
+        let mut writer = PacketWriter::new(Vec::new(), ChecksumKind::Crc32c, 512).unwrap();
+        writer
+            .write_from(&mut std::io::Cursor::new(data.to_vec()))
+            .unwrap();
+        writer.finish(false).unwrap();
+        writer.inner
+    }
+
+    #[test]
+    fn packet_reader_reuses_one_wire_buffer_across_blocks() {
+        let first = encode_block(b"block-one-bytes");
+        let second = encode_block(&(0..70_000).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+        let mut joined = first.clone();
+        joined.extend_from_slice(&second);
+        let mut reader =
+            PacketReader::new(std::io::Cursor::new(joined), ChecksumKind::Crc32c, 512).unwrap();
+        let mut got_first = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            assert_eq!(
+                packet.data(),
+                &packet.wire[packet.data_range.clone()],
+                "payload is a slice of the wire buffer"
+            );
+            assert_eq!(
+                packet.checksums(),
+                &packet.wire[packet.checksum_range.clone()]
+            );
+            got_first.extend_from_slice(packet.data());
+            let last = packet.last_in_block;
+            reader.recycle(packet);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(got_first, b"block-one-bytes");
+        reader.reset_block();
+        let mut got_second = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            reader.verify_packet(&packet).unwrap();
+            got_second.extend_from_slice(packet.data());
+            let last = packet.last_in_block;
+            reader.recycle(packet);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(got_second.len(), 70_000);
+        assert!(reader.read_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn verify_packet_rejects_a_flipped_payload_byte_in_place() {
+        let mut writer = PacketWriter::new(Vec::new(), ChecksumKind::Crc32c, 512).unwrap();
+        writer
+            .write_from(&mut std::io::Cursor::new(vec![9u8; 1024]))
+            .unwrap();
+        writer.finish(false).unwrap();
+        let mut reader = PacketReader::new(
+            std::io::Cursor::new(writer.inner),
+            ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap();
+        let mut packet = reader.read_unverified().unwrap().unwrap();
+        reader.verify_packet(&packet).unwrap();
+        let at = packet.data_range.start;
+        packet.wire[at] ^= 0xff;
+        let err = reader.verify_packet(&packet).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }
