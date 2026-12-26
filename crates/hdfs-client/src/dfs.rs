@@ -12,7 +12,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
     GetFileInfoResponseProto, GetListingRequestProto, GetListingResponseProto,
     GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, HdfsFileStatusProto,
-    LocatedBlockProto, MkdirsRequestProto, MkdirsResponseProto,
+    LocatedBlockProto, MkdirsRequestProto, MkdirsResponseProto, SetReplicationRequestProto,
+    SetReplicationResponseProto,
 };
 #[cfg(test)]
 use hdfs_proto::vendor::hadoop::hdfs::{DatanodeIdProto, DatanodeInfoProto};
@@ -115,6 +116,46 @@ pub fn mkdir<R: Rpc>(
     } else {
         Err(HdfsError::AlreadyExists(path))
     }
+}
+
+pub fn set_replication<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    replication: u16,
+    wait: bool,
+) -> Result<bool, HdfsError> {
+    if replication == 0 {
+        return Err(HdfsError::InvalidArgument(
+            "replication factor must be at least 1".into(),
+        ));
+    }
+    let path = prepare(names, raw)?;
+    let response: SetReplicationResponseProto = request(
+        names,
+        "setReplication",
+        &SetReplicationRequestProto {
+            src: path.clone(),
+            replication: u32::from(replication),
+        },
+    )?;
+    if response.result && wait {
+        let started = Instant::now();
+        let target = usize::from(replication);
+        loop {
+            let status = file_info(names, &path)?;
+            let locs = locations_at(names, &path, status.length)?;
+            if locs.iter().all(|loc| loc.locations.len() >= target) {
+                break;
+            }
+            if started.elapsed() >= Duration::from_secs(60) {
+                return Err(HdfsError::Protocol(format!(
+                    "timed out waiting for {path} to reach replication {replication}"
+                )));
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Ok(response.result)
 }
 
 pub fn remove<R: Rpc>(

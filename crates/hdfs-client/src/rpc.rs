@@ -28,6 +28,8 @@ pub const CLIENT_PROTOCOL: &str = "org.apache.hadoop.hdfs.protocol.ClientProtoco
 pub const CLIENT_PROTOCOL_VERSION: u64 = 1;
 pub const HA_PROTOCOL: &str = "org.apache.hadoop.ha.HAServiceProtocol";
 pub const HA_PROTOCOL_VERSION: u64 = 1;
+pub const ZKFC_PROTOCOL: &str = "org.apache.hadoop.ha.ZKFCProtocol";
+pub const ZKFC_PROTOCOL_VERSION: u64 = 1;
 
 pub fn call_active<R: Rpc>(
     peers: &mut [Peer<R>],

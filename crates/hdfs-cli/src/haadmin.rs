@@ -1,11 +1,14 @@
 use hdfs_client::HaAction;
 
 pub fn parse_haadmin(args: &[String]) -> Result<HaAction, String> {
-    let mut force = false;
+    let mut force_active = false;
+    let mut force_fence = false;
     let mut rest = Vec::new();
     for arg in args {
         if arg == "-forceactive" || arg == "--forceactive" {
-            force = true;
+            force_active = true;
+        } else if arg == "-forcefence" || arg == "--forcefence" {
+            force_fence = true;
         } else {
             rest.push(arg.as_str());
         }
@@ -21,15 +24,21 @@ pub fn parse_haadmin(args: &[String]) -> Result<HaAction, String> {
         [cmd, id] if *cmd == "-transitionToActive" => Ok(HaAction::Transition {
             id: (*id).to_string(),
             active: true,
-            force,
+            force: force_active,
         }),
         [cmd, id] if *cmd == "-transitionToStandby" => Ok(HaAction::Transition {
             id: (*id).to_string(),
             active: false,
-            force,
+            force: force_active,
+        }),
+        [cmd, from, to] if *cmd == "-failover" => Ok(HaAction::Failover {
+            from: (*from).to_string(),
+            to: (*to).to_string(),
+            force_fence,
+            force_active,
         }),
         [cmd, ..] if *cmd == "-failover" => {
-            Err("hdfs haadmin -failover is refused; this client does not fence a namenode".into())
+            Err("usage: hdfs haadmin -failover [--forcefence] [--forceactive] <from> <to>".into())
         }
         [cmd] if *cmd == "-help" || *cmd == "help" => Err(usage()),
         [] => Err(usage()),
@@ -38,7 +47,7 @@ pub fn parse_haadmin(args: &[String]) -> Result<HaAction, String> {
 }
 
 fn usage() -> String {
-    "usage: hdfs haadmin -getServiceState <id> | -getAllServiceState | -checkHealth <id> | -transitionToActive [-forceactive] <id> | -transitionToStandby <id>"
+    "usage: hdfs haadmin -getServiceState <id> | -getAllServiceState | -checkHealth <id> | -transitionToActive [-forceactive] <id> | -transitionToStandby <id> | -failover [--forcefence] [--forceactive] <from> <to>"
         .into()
 }
 
@@ -62,8 +71,31 @@ mod tests {
                 id: Some("nn1".into())
             }
         );
-        let refused = parse_haadmin(&args(&["-failover", "nn1", "nn2"])).unwrap_err();
-        assert!(refused.contains("refused"), "{refused}");
+        assert_eq!(
+            parse_haadmin(&args(&["-failover", "nn1", "nn2"])).unwrap(),
+            HaAction::Failover {
+                from: "nn1".into(),
+                to: "nn2".into(),
+                force_fence: false,
+                force_active: false,
+            }
+        );
+        assert_eq!(
+            parse_haadmin(&args(&[
+                "-failover",
+                "--forcefence",
+                "--forceactive",
+                "nn1",
+                "nn2"
+            ]))
+            .unwrap(),
+            HaAction::Failover {
+                from: "nn1".into(),
+                to: "nn2".into(),
+                force_fence: true,
+                force_active: true,
+            }
+        );
         assert!(
             parse_haadmin(&args(&["-transitionToActive", "nn2"])).unwrap()
                 == HaAction::Transition {

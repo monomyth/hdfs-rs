@@ -66,21 +66,18 @@ fn dfs_without_a_namenode_does_not_run() {
 
 #[test]
 fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
-    for args in [
-        vec!["dfs", "-setrep", "3", "/a"],
-        vec!["fsck", "/", "-delete"],
-        vec!["fsck", "-move", "/"],
-        vec!["haadmin", "-failover", "nn1", "nn2"],
-    ] {
+    for args in [vec!["fsck", "/", "-delete"], vec!["fsck", "-move", "/"]] {
         let output = hdfs().args(&args).output().unwrap();
         assert!(!output.status.success(), "{args:?}");
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(err.contains("refused"), "{args:?} {err}");
     }
     for args in [
+        vec!["dfs", "-setrep", "3", "/a"],
         vec!["dfsadmin", "-report"],
         vec!["fsck", "/"],
         vec!["haadmin", "-getAllServiceState"],
+        vec!["haadmin", "-failover", "nn1", "nn2"],
     ] {
         let output = hdfs().args(&args).output().unwrap();
         assert!(!output.status.success(), "{args:?}");
@@ -445,4 +442,386 @@ fn read_frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body)?;
     Ok(body)
+}
+
+#[test]
+fn namenode_format_creates_hadoop_35_storage_and_respects_force() {
+    let base = std::env::temp_dir().join(format!(
+        "hdfs-rs-cli-fmt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let name_dir = base.join("name");
+    let conf = base.join("hdfs.json");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(
+        &conf,
+        format!(r#"{{"dfs.namenode.name.dir":"{}"}}"#, name_dir.display()),
+    )
+    .unwrap();
+
+    let output = hdfs()
+        .args([
+            "namenode",
+            "-format",
+            "-clusterid",
+            "CID-cli-format",
+            "-nonInteractive",
+            "--config",
+            conf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("CID-cli-format"), "{stdout}");
+    assert!(stdout.contains("layoutVersion=-67"), "{stdout}");
+
+    let version = std::fs::read_to_string(name_dir.join("current/VERSION")).unwrap();
+    assert!(version.contains("clusterID=CID-cli-format"), "{version}");
+    assert!(version.contains("storageType=NAME_NODE"), "{version}");
+    assert!(version.contains("layoutVersion=-67"), "{version}");
+    assert!(version.contains("cTime=0"), "{version}");
+    assert!(name_dir.join("current/seen_txid").is_file());
+    assert!(name_dir
+        .join("current/fsimage_0000000000000000000")
+        .is_file());
+    assert!(name_dir
+        .join("current/fsimage_0000000000000000000.md5")
+        .is_file());
+
+    // Without -force, re-format fails
+    let second = hdfs()
+        .args([
+            "namenode",
+            "-format",
+            "-nonInteractive",
+            "--config",
+            conf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!second.status.success());
+
+    // With -force, re-format succeeds
+    let forced = hdfs()
+        .args([
+            "namenode",
+            "-format",
+            "-force",
+            "-clusterid",
+            "CID-cli-reformat",
+            "--config",
+            conf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    let version2 = std::fs::read_to_string(name_dir.join("current/VERSION")).unwrap();
+    assert!(
+        version2.contains("clusterID=CID-cli-reformat"),
+        "{version2}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn haadmin_failover_calls_zkfc_graceful_failover_when_auto_failover_enabled() {
+    let zkfc = TcpListener::bind("127.0.0.1:0").unwrap();
+    let zkfc_port = zkfc.local_addr().unwrap().port();
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let zkfc_calls = Arc::clone(&calls);
+    thread::spawn(move || {
+        accept_for(zkfc, Duration::from_secs(6), move |mut stream| {
+            let mut prefix = [0u8; 7];
+            if stream.read_exact(&mut prefix).is_err() {
+                return;
+            }
+            let _ = read_frame(&mut stream);
+            while let Ok(frame) = read_frame(&mut stream) {
+                if frame
+                    .windows(b"gracefulFailover".len())
+                    .any(|w| w == b"gracefulFailover")
+                {
+                    zkfc_calls.lock().unwrap().push("gracefulFailover".into());
+                }
+                let call_id = request_call_id(&frame);
+                let resp = success_frame(call_id, &[]);
+                if stream.write_all(&resp).is_err() {
+                    break;
+                }
+            }
+        });
+    });
+
+    let base = std::env::temp_dir().join(format!(
+        "hdfs-rs-haadmin-zkfc-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(
+        base.join("core-site.xml"),
+        "<configuration><property><name>fs.defaultFS</name><value>hdfs://ns1</value></property></configuration>",
+    )
+    .unwrap();
+    std::fs::write(
+        base.join("hdfs-site.xml"),
+        format!(
+            "<configuration>            <property><name>dfs.nameservices</name><value>ns1</value></property>            <property><name>dfs.ha.namenodes.ns1</name><value>nn1,nn2</value></property>            <property><name>dfs.namenode.rpc-address.ns1.nn1</name><value>127.0.0.1:18020</value></property>            <property><name>dfs.namenode.rpc-address.ns1.nn2</name><value>127.0.0.1:18021</value></property>            <property><name>dfs.ha.automatic-failover.enabled.ns1</name><value>true</value></property>            <property><name>dfs.ha.zkfc.port.ns1.nn2</name><value>{zkfc_port}</value></property>            </configuration>"
+        ),
+    )
+    .unwrap();
+
+    let output = hdfs()
+        .env("HADOOP_CONF_DIR", &base)
+        .args(["haadmin", "-failover", "nn1", "nn2"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("Failover to nn2 successful"), "{stdout}");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        &["gracefulFailover".to_string()]
+    );
+
+    // --forceactive is rejected when auto-failover is enabled
+    let bad = hdfs()
+        .env("HADOOP_CONF_DIR", &base)
+        .args(["haadmin", "-failover", "--forceactive", "nn1", "nn2"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
+    use hdfs_journalnode::{JournalFormat, Quorum};
+    use hdfs_namenode::{
+        format_name_dirs, prepare_served, serve_ha, set_served_settings, FailoverLease,
+        FormatOptions,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let base = std::env::temp_dir().join(format!(
+        "hdfs-rs-e2e-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let name_dir = base.join("name");
+    let journal_dir = base.join("jn1");
+    let dn_dir = base.join("dn1");
+    let conf_dir_path = base.join("conf");
+    std::fs::create_dir_all(&conf_dir_path).unwrap();
+    std::fs::create_dir_all(&dn_dir).unwrap();
+
+    let report = format_name_dirs(
+        std::slice::from_ref(&name_dir),
+        &FormatOptions {
+            cluster_id: Some("CID-e2e-cli".into()),
+            force: true,
+            non_interactive: true,
+        },
+    )
+    .unwrap();
+    let settings = hdfs_config::HdfsSettings {
+        dfs_replication: 1,
+        dfs_blocksize: 1024 * 1024,
+        dfs_bytes_per_checksum: 512,
+        dfs_checksum_type: "CRC32C".into(),
+        ..Default::default()
+    };
+
+    prepare_served(&name_dir, &[]).unwrap();
+    set_served_settings(&settings);
+
+    let format = JournalFormat {
+        layout_version: report.layout_version,
+        namespace_id: report.namespace_id,
+        cluster_id: report.cluster_id.clone(),
+        ctime: 0,
+    };
+    let quorum = Quorum::open(std::slice::from_ref(&journal_dir), "e2e", &format).unwrap();
+    drop(quorum);
+
+    let nn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nn_addr = nn_listener.local_addr().unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_nn = Arc::clone(&stop);
+    let lease = FailoverLease::held();
+    let jn_path = journal_dir.clone();
+    let nn_thread = thread::spawn(move || {
+        let _ = serve_ha(
+            nn_listener,
+            vec![jn_path],
+            "e2e".into(),
+            format,
+            0,
+            lease,
+            &stop_nn,
+        );
+    });
+
+    // Pick ephemeral free ports for DataNode
+    let dn_xfer = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dn_ipc = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dn_http = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+
+    std::fs::write(
+        conf_dir_path.join("core-site.xml"),
+        format!(
+            "<configuration><property><name>fs.defaultFS</name><value>hdfs://{nn_addr}</value></property></configuration>"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        conf_dir_path.join("hdfs-site.xml"),
+        format!(
+            "<configuration>            <property><name>dfs.namenode.rpc-address</name><value>{nn_addr}</value></property>            <property><name>dfs.replication</name><value>1</value></property>            <property><name>dfs.blocksize</name><value>1048576</value></property>            <property><name>dfs.bytes-per-checksum</name><value>512</value></property>            <property><name>dfs.checksum.type</name><value>CRC32C</value></property>            <property><name>dfs.datanode.data.dir</name><value>{}</value></property>            <property><name>dfs.datanode.address</name><value>127.0.0.1:{dn_xfer}</value></property>            <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{dn_ipc}</value></property>            <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{dn_http}</value></property>            <property><name>dfs.heartbeat.interval</name><value>1</value></property>            </configuration>",
+            dn_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Transition NameNode to active via hdfs haadmin -transitionToActive
+    let act = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["haadmin", "-transitionToActive", &nn_addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        act.status.success(),
+        "transitionToActive failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&act.stdout),
+        String::from_utf8_lossy(&act.stderr)
+    );
+
+    let mut dn_child = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .env("HDFS_RS_NEW_DATANODE", "1")
+        .args(["datanode"])
+        .spawn()
+        .unwrap();
+
+    // Wait for DataNode to register with NameNode
+    let mut registered = false;
+    for _ in 0..50 {
+        let rep = hdfs()
+            .env("HADOOP_CONF_DIR", &conf_dir_path)
+            .args(["dfsadmin", "-report"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&rep.stdout);
+        if rep.status.success() && out.contains("Live datanodes (1):") {
+            registered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        registered,
+        "DataNode did not register with NameNode in time"
+    );
+
+    // 1. hdfs dfs -put
+    let local_src = base.join("hello.txt");
+    std::fs::write(&local_src, b"hello from rust cli put!\n").unwrap();
+    let put_out = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfs", "-put", local_src.to_str().unwrap(), "/hello.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        put_out.status.success(),
+        "put failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&put_out.stdout),
+        String::from_utf8_lossy(&put_out.stderr)
+    );
+
+    // 2. hdfs dfs -cat
+    let cat_out = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfs", "-cat", "/hello.txt"])
+        .output()
+        .unwrap();
+    assert!(cat_out.status.success());
+    assert_eq!(cat_out.stdout, b"hello from rust cli put!\n");
+
+    // 3. hdfs dfs -setrep 1 /hello.txt
+    let setrep_out = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfs", "-setrep", "-w", "1", "/hello.txt"])
+        .output()
+        .unwrap();
+    assert!(
+        setrep_out.status.success(),
+        "setrep failed: {}",
+        String::from_utf8_lossy(&setrep_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&setrep_out.stdout).contains("Replication 1 set: /hello.txt"));
+
+    // 4. hdfs dfsadmin -report
+    let report_out = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-report"])
+        .output()
+        .unwrap();
+    assert!(report_out.status.success());
+    let report_text = String::from_utf8_lossy(&report_out.stdout);
+    assert!(report_text.contains("Live datanodes (1):"), "{report_text}");
+    assert!(report_text.contains("Dead datanodes (0):"), "{report_text}");
+
+    // 5. hdfs fsck /
+    let fsck_out = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["fsck", "/"])
+        .output()
+        .unwrap();
+    assert!(
+        fsck_out.status.success(),
+        "fsck failed: {}",
+        String::from_utf8_lossy(&fsck_out.stderr)
+    );
+    let fsck_text = String::from_utf8_lossy(&fsck_out.stdout);
+    assert!(fsck_text.contains("Total files:	1"), "{fsck_text}");
+    assert!(fsck_text.contains("Status: HEALTHY"), "{fsck_text}");
+
+    let _ = dn_child.kill();
+    let _ = dn_child.wait();
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(nn_addr);
+    let _ = nn_thread.join();
+    let _ = std::fs::remove_dir_all(&base);
 }

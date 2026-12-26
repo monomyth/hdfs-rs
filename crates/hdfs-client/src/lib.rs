@@ -21,13 +21,14 @@ pub use admin::{
 };
 pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
-    cat, format_entry, get, list_status, mkdir, put, read_locations, remove, Entry, Listing,
+    cat, format_entry, get, list_status, mkdir, put, read_locations, remove, set_replication,
+    Entry, Listing,
 };
 pub use fsck::{fsck_text, FsckOptions};
-pub use ha::{ha_text, HaAction};
+pub use ha::{ha_text, zkfc_graceful_failover, HaAction};
 pub use rpc::{
     call_active, AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
-    HA_PROTOCOL, HA_PROTOCOL_VERSION,
+    HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL, ZKFC_PROTOCOL_VERSION,
 };
 
 #[must_use]

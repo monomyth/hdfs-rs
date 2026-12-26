@@ -69,9 +69,9 @@ pub use process::{
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
 pub use standby::{
-    checkpoint, checkpoint_qjournal, checkpoint_with, image_transfer_timeout,
-    load_namespace_for_serve, local_name_dir, write_fresh_name_dir, Checkpoint, CheckpointOptions,
-    ServedIdentity,
+    checkpoint, checkpoint_qjournal, checkpoint_with, format_name_dirs, image_transfer_timeout,
+    load_namespace_for_serve, local_name_dir, local_name_dirs, write_fresh_name_dir, Checkpoint,
+    CheckpointOptions, FormatOptions, FormatReport, ServedIdentity,
 };
 
 /// Load-time check only. Does not open a socket.
