@@ -11,7 +11,7 @@
 //! before that stays standby.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -114,6 +114,8 @@ pub(crate) struct Service<C: FailoverController> {
     /// Other HA role changes wait until this clears, matching Hadoop 3.5.0's
     /// `synchronized` `transitionTo*` methods (`NameNode.java` 2010-2051).
     promoting: bool,
+    /// Same flag as `promoting`, readable without the service lock.
+    promoting_now: Arc<AtomicBool>,
     /// Set when the HA accept loop stops. The tailer exits on the next pass.
     halt: Arc<AtomicBool>,
     /// Set when promotion fails after the journals are fenced. The HA loop
@@ -185,6 +187,7 @@ fn new_service<C: FailoverController>(
             .unwrap_or_else(|err| err.into_inner())
             .clone(),
         promoting: false,
+        promoting_now: Arc::new(AtomicBool::new(false)),
         halt: Arc::new(AtomicBool::new(false)),
         fatal: Arc::new(AtomicBool::new(false)),
     }
@@ -831,6 +834,7 @@ fn promote_to_active<C: FailoverController + Clone>(
     let (journals, journal_id, format, mut last_applied, controller, qjournal, safemode, process) = {
         let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
         guard.promoting = true;
+        guard.promoting_now.store(true, Ordering::SeqCst);
         (
             readable_journals(&guard.journals, &guard.journal_id),
             guard.journal_id.clone(),
@@ -849,6 +853,7 @@ fn promote_to_active<C: FailoverController + Clone>(
         PROMOTE_START_TXID.store(txid, Ordering::SeqCst);
     }
     let fenced = AtomicBool::new(false);
+    let catchup_started = Instant::now();
     let outcome = (|| {
         if let Some(uri) = qjournal.as_deref() {
             let caught = process
@@ -862,6 +867,8 @@ fn promote_to_active<C: FailoverController + Clone>(
                 )?;
             last_applied = caught;
         }
+        let catchup_ms = catchup_started.elapsed().as_millis();
+        let fence_started = Instant::now();
         // `fenced` is set only after `newEpoch` reaches a majority. A failure
         // before that leaves the previous writer able to write, so this node
         // stays standby. Hadoop fences in ZKFC before `transitionToActive`;
@@ -891,6 +898,8 @@ fn promote_to_active<C: FailoverController + Clone>(
         };
         wait_after_fence_test();
         fail_after_fence_test()?;
+        let fence_ms = fence_started.elapsed().as_millis();
+        let segment_started = Instant::now();
         let start = prepared.next_txid();
         let tip = start.saturating_sub(1);
         // Journal reads and the writer open stay off the service lock so
@@ -938,6 +947,13 @@ fn promote_to_active<C: FailoverController + Clone>(
         }
         guard.last_applied = start;
         guard.role = Role::Active;
+        let segment_open_ms = segment_started.elapsed().as_millis();
+        tracing::info!(
+            catchup_ms,
+            fence_ms,
+            segment_open_ms,
+            "promote_to_active phases"
+        );
         Ok(())
     })();
     let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
@@ -949,6 +965,7 @@ fn promote_to_active<C: FailoverController + Clone>(
         }
     }
     guard.promoting = false;
+    guard.promoting_now.store(false, Ordering::SeqCst);
     outcome
 }
 
@@ -966,15 +983,11 @@ fn abandon_open_writer<C: FailoverController>(guard: &mut Service<C>) {
 
 /// Hadoop serializes `transitionToStandby` behind an in-flight
 /// `transitionToActive`. Wait until that promotion finishes.
-fn wait_while_promoting<C: FailoverController>(service: &RwLock<Service<C>>) {
-    loop {
-        let promoting = service
-            .read()
-            .unwrap_or_else(|err| err.into_inner())
-            .promoting;
-        if !promoting {
-            return;
-        }
+fn wait_while_promoting(promoting_now: &AtomicBool) {
+    if !promoting_now.load(Ordering::SeqCst) {
+        return;
+    }
+    while promoting_now.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -1436,6 +1449,7 @@ struct RpcJob<C: FailoverController> {
     frame: Vec<u8>,
     writer: Arc<Mutex<TcpStream>>,
     service: Arc<RwLock<Service<C>>>,
+    promoting_now: Arc<AtomicBool>,
     caller: Arc<Mutex<Option<String>>>,
     peer_ip: Option<String>,
     supergroup: Arc<str>,
@@ -1444,7 +1458,8 @@ struct RpcJob<C: FailoverController> {
 
 struct RpcPool<C: FailoverController> {
     jobs: Mutex<VecDeque<RpcJob<C>>>,
-    ready: Condvar,
+    not_empty: Condvar,
+    not_full: Condvar,
     stop: AtomicBool,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
 }
@@ -1453,7 +1468,8 @@ impl<C: FailoverController + Clone + 'static> RpcPool<C> {
     fn start() -> Arc<Self> {
         let pool = Arc::new(Self {
             jobs: Mutex::new(VecDeque::new()),
-            ready: Condvar::new(),
+            not_empty: Condvar::new(),
+            not_full: Condvar::new(),
             stop: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
         });
@@ -1476,19 +1492,23 @@ impl<C: FailoverController + Clone + 'static> RpcPool<C> {
     fn submit(&self, job: RpcJob<C>) {
         let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
         while jobs.len() >= RPC_CALL_QUEUE && !self.stop.load(Ordering::SeqCst) {
-            jobs = self.ready.wait(jobs).unwrap_or_else(|err| err.into_inner());
+            jobs = self
+                .not_full
+                .wait(jobs)
+                .unwrap_or_else(|err| err.into_inner());
         }
         if self.stop.load(Ordering::SeqCst) {
             job.conn.finish_call();
             return;
         }
         jobs.push_back(job);
-        self.ready.notify_one();
+        self.not_empty.notify_one();
     }
 
     fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.ready.notify_all();
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
         let workers =
             std::mem::take(&mut *self.workers.lock().unwrap_or_else(|err| err.into_inner()));
         for worker in workers {
@@ -1502,14 +1522,17 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
         let job = {
             let mut jobs = pool.jobs.lock().unwrap_or_else(|err| err.into_inner());
             while jobs.is_empty() && !pool.stop.load(Ordering::SeqCst) {
-                jobs = pool.ready.wait(jobs).unwrap_or_else(|err| err.into_inner());
+                jobs = pool
+                    .not_empty
+                    .wait(jobs)
+                    .unwrap_or_else(|err| err.into_inner());
             }
             if jobs.is_empty() {
-                pool.ready.notify_all();
+                pool.not_empty.notify_all();
                 return;
             }
             let job = jobs.pop_front();
-            pool.ready.notify_all();
+            pool.not_full.notify_one();
             job
         };
         let Some(job) = job else {
@@ -1528,6 +1551,7 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
                 caller.as_deref(),
                 job.peer_ip.as_deref(),
                 job.supergroup.as_ref(),
+                &job.promoting_now,
             ) {
                 tracing::debug!(%err, "namenode rpc handler closed a connection");
                 job.conn.mark_dead(&job.writer);
@@ -1547,9 +1571,11 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
-    let mut reader = stream
+    let cloned = stream
         .try_clone()
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let peer_ip = cloned.peer_addr().ok().map(|addr| addr.ip().to_string());
+    let mut reader = BufReader::new(cloned);
     let writer = Arc::new(Mutex::new(stream));
     let mut preamble = [0u8; 7];
     reader
@@ -1561,7 +1587,10 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         ));
     }
     let caller = Arc::new(Mutex::new(None));
-    let peer_ip = reader.peer_addr().ok().map(|addr| addr.ip().to_string());
+    let promoting_now = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard.promoting_now)
+    };
     let conn = Arc::new(ConnRpc::new());
     // Hadoop sends the connection context (`call_id == -3`) before any RPC.
     // Handle ping and that header on this reader so `user` is set before the
@@ -1600,6 +1629,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             frame,
             writer: Arc::clone(&writer),
             service: Arc::clone(&service),
+            promoting_now: Arc::clone(&promoting_now),
             caller: Arc::clone(&caller),
             peer_ip: peer_ip.clone(),
             supergroup: Arc::clone(&supergroup),
@@ -1627,6 +1657,7 @@ fn handle_frame<C: FailoverController + Clone>(
     caller: Option<&str>,
     peer_ip: Option<&str>,
     supergroup: &str,
+    promoting_now: &AtomicBool,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
@@ -1654,7 +1685,7 @@ fn handle_frame<C: FailoverController + Clone>(
             return write_failure(&mut *stream, header.call_id, class, &message);
         }
     }
-    match dispatch(&request.method_name, &body, service, peer_ip) {
+    match dispatch(&request.method_name, &body, service, peer_ip, promoting_now) {
         Ok(bytes) => {
             let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
             write_success(&mut *stream, header.call_id, &bytes)
@@ -1675,6 +1706,7 @@ fn dispatch<C: FailoverController + Clone>(
     body: &[u8],
     service: &RwLock<Service<C>>,
     peer_ip: Option<&str>,
+    promoting_now: &AtomicBool,
 ) -> Result<Vec<u8>, HdfsError> {
     match method {
         "getServiceStatus" => {
@@ -1750,7 +1782,7 @@ fn dispatch<C: FailoverController + Clone>(
                 }
                 if guard.promoting {
                     drop(guard);
-                    wait_while_promoting(service);
+                    wait_while_promoting(promoting_now);
                     continue;
                 }
                 if guard.writer.is_some() || guard.remote.is_some() {
@@ -1774,13 +1806,14 @@ fn dispatch<C: FailoverController + Clone>(
                     let mut starting = service.write().unwrap_or_else(|err| err.into_inner());
                     if starting.promoting {
                         drop(starting);
-                        wait_while_promoting(service);
+                        wait_while_promoting(promoting_now);
                         continue;
                     }
                     if starting.role == Role::Active {
                         continue;
                     }
                     starting.promoting = true;
+                    starting.promoting_now.store(true, Ordering::SeqCst);
                 }
                 promote_to_active(service)?;
                 let mut out = Vec::new();
@@ -1796,7 +1829,7 @@ fn dispatch<C: FailoverController + Clone>(
             // journals, it finishes to active first, and this call then
             // demotes that active node and finalizes its segment.
             loop {
-                wait_while_promoting(service);
+                wait_while_promoting(promoting_now);
                 let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
                 if guard.promoting {
                     drop(guard);
@@ -1839,7 +1872,7 @@ fn dispatch<C: FailoverController + Clone>(
             // active, observer is refused: Hadoop forbids active to observer
             // (`NameNode.java` 2045-2049).
             loop {
-                wait_while_promoting(service);
+                wait_while_promoting(promoting_now);
                 let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
                 if guard.promoting {
                     drop(guard);
@@ -1877,7 +1910,7 @@ fn dispatch<C: FailoverController + Clone>(
         other if crate::nnrpc::is_namesystem_method(other) => {
             if is_readonly_namesystem_method(other) {
                 loop {
-                    wait_while_promoting(service);
+                    wait_while_promoting(promoting_now);
                     let guard = service.read().unwrap_or_else(|err| err.into_inner());
                     if guard.promoting {
                         drop(guard);
@@ -1896,7 +1929,7 @@ fn dispatch<C: FailoverController + Clone>(
                 }
             }
             let (bytes, sync) = loop {
-                wait_while_promoting(service);
+                wait_while_promoting(promoting_now);
                 let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
                 if guard.promoting {
                     drop(guard);
@@ -2155,11 +2188,11 @@ fn read_varint(data: &[u8]) -> Result<(usize, usize), HdfsError> {
 fn write_frame(stream: &mut impl Write, bytes: &[u8]) -> Result<(), HdfsError> {
     let len = u32::try_from(bytes.len())
         .map_err(|_| HdfsError::Protocol("rpc frame does not fit a 32-bit length".into()))?;
+    let mut frame = Vec::with_capacity(4 + bytes.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(bytes);
     stream
-        .write_all(&len.to_be_bytes())
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    stream
-        .write_all(bytes)
+        .write_all(&frame)
         .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
@@ -2615,6 +2648,16 @@ impl FailoverController for Boom {
     }
 }
 
+#[cfg(test)]
+fn promoting_flag<C: FailoverController>(service: &RwLock<Service<C>>) -> Arc<AtomicBool> {
+    Arc::clone(
+        &service
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .promoting_now,
+    )
+}
+
 /// Used by the tail test. `transitionToActive` must not touch a writer.
 #[cfg(test)]
 pub(crate) fn tail_only_active_is_refused() {
@@ -2633,9 +2676,15 @@ pub(crate) fn tail_only_active_is_refused() {
         service
     });
     let status = GetServiceStatusResponseProto::decode(
-        dispatch("getServiceStatus", &[], &service, None)
-            .unwrap()
-            .as_slice(),
+        dispatch(
+            "getServiceStatus",
+            &[],
+            &service,
+            None,
+            &promoting_flag(&service),
+        )
+        .unwrap()
+        .as_slice(),
     )
     .unwrap();
     assert_eq!(status.state, HaServiceStateProto::Standby as i32);
@@ -2644,14 +2693,35 @@ pub(crate) fn tail_only_active_is_refused() {
         status.not_ready_reason.as_deref(),
         Some(CANNOT_BECOME_ACTIVE)
     );
-    let err = dispatch("transitionToActive", &[], &service, None).unwrap_err();
+    let err = dispatch(
+        "transitionToActive",
+        &[],
+        &service,
+        None,
+        &promoting_flag(&service),
+    )
+    .unwrap_err();
     let HdfsError::Remote { class, message } = err else {
         panic!("expected a remote failure, got {err}");
     };
     assert!(class.ends_with("ServiceFailedException"), "{class}");
     assert_eq!(message, CANNOT_BECOME_ACTIVE);
-    dispatch("transitionToStandby", &[], &service, None).unwrap();
-    dispatch("monitorHealth", &[], &service, None).unwrap();
+    dispatch(
+        "transitionToStandby",
+        &[],
+        &service,
+        None,
+        &promoting_flag(&service),
+    )
+    .unwrap();
+    dispatch(
+        "monitorHealth",
+        &[],
+        &service,
+        None,
+        &promoting_flag(&service),
+    )
+    .unwrap();
 }
 
 #[cfg(test)]
@@ -2868,9 +2938,15 @@ mod tests {
             guard.safemode = true;
         }
         let status = GetServiceStatusResponseProto::decode(
-            dispatch("getServiceStatus", &[], &service, None)
-                .unwrap()
-                .as_slice(),
+            dispatch(
+                "getServiceStatus",
+                &[],
+                &service,
+                None,
+                &promoting_flag(&service),
+            )
+            .unwrap()
+            .as_slice(),
         )
         .unwrap();
         assert_eq!(status.ready_to_become_active, Some(false));
@@ -2889,12 +2965,26 @@ mod tests {
             guard.manual_safemode = true;
             guard.safemode = true;
         }
-        let refused = dispatch("transitionToActive", &[], &service, None).unwrap_err();
+        let refused = dispatch(
+            "transitionToActive",
+            &[],
+            &service,
+            None,
+            &promoting_flag(&service),
+        )
+        .unwrap_err();
         assert!(
             refused.to_string().contains("still not leave safemode"),
             "{refused}"
         );
-        let observer = dispatch("transitionToObserver", &[], &service, None).unwrap_err();
+        let observer = dispatch(
+            "transitionToObserver",
+            &[],
+            &service,
+            None,
+            &promoting_flag(&service),
+        )
+        .unwrap_err();
         assert!(
             observer.to_string().contains("still not leave safemode"),
             "{observer}"
@@ -2906,7 +2996,14 @@ mod tests {
             guard.refuse_active_in_safemode = false;
             guard.volumes[0].reserved = u64::MAX;
         }
-        let health = dispatch("monitorHealth", &[], &service, None).unwrap_err();
+        let health = dispatch(
+            "monitorHealth",
+            &[],
+            &service,
+            None,
+            &promoting_flag(&service),
+        )
+        .unwrap_err();
         assert!(
             health.to_string().contains("HealthCheckFailedException"),
             "{health}"

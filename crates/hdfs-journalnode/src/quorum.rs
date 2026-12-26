@@ -296,7 +296,7 @@ impl Quorum {
     ) -> Result<(), HdfsError> {
         let owned = records.to_vec();
         let authority = self.authority_journal();
-        let results = self.drive(move |journal| {
+        let results = self.drive_journal_write(move |journal| {
             if journal.extends_segment(segment_txid, first_txid) {
                 gate(journal, authority.as_deref())?;
             }
@@ -719,6 +719,52 @@ impl Quorum {
         F: Fn(&Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
     {
         self.drive_wait(op, false)
+    }
+
+    /// Journal appends acknowledge a majority, then give a healthy lagging
+    /// journal a short grace to store the same bytes. A stalled journal still
+    /// does not hold the caller.
+    fn drive_journal_write<T, F>(&self, op: F) -> Vec<(usize, Result<T, HdfsError>)>
+    where
+        T: Send + 'static,
+        F: Fn(&Journal) -> Result<T, HdfsError> + Send + Sync + 'static,
+    {
+        let op = Arc::new(op);
+        let (tx, rx) = mpsc::channel();
+        for (index, member) in self.journals.iter().enumerate() {
+            let tx = tx.clone();
+            let journal = Arc::clone(&member.journal);
+            let op = Arc::clone(&op);
+            thread::spawn(move || {
+                let result = op(&journal);
+                let _ = tx.send((index, result));
+            });
+        }
+        drop(tx);
+        let need = self.majority();
+        let mut out = Vec::new();
+        let mut successes = 0usize;
+        while let Ok(item) = rx.recv() {
+            if item.1.is_ok() {
+                successes += 1;
+            }
+            out.push(item);
+            if successes >= need {
+                let deadline = Instant::now() + Duration::from_millis(50);
+                while out.len() < self.journals.len() {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break;
+                    }
+                    match rx.recv_timeout(left) {
+                        Ok(item) => out.push(item),
+                        Err(_) => break,
+                    }
+                }
+                break;
+            }
+        }
+        out
     }
 
     fn drive_wait<T, F>(&self, op: F, wait_all: bool) -> Vec<(usize, Result<T, HdfsError>)>

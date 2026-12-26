@@ -182,15 +182,8 @@ pub fn dispatch_readonly(
             let request = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto::decode(body)
                 .map_err(proto)?;
             let mut partial = Vec::new();
-            for name in process.list_names(&request.src)? {
-                let child = if request.src == "/" {
-                    format!("/{name}")
-                } else {
-                    format!("{}/{}", request.src.trim_end_matches('/'), name)
-                };
-                if let Some(info) = process.get_file_info(&child)? {
-                    partial.push(status(&info, true));
-                }
+            for info in process.list_statuses(&request.src, &request.start_after, 0)? {
+                partial.push(status(&info, true));
             }
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto {

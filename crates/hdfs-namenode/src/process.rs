@@ -1411,6 +1411,15 @@ impl NameNodeProcess {
         self.ns.list_names(path)
     }
 
+    pub fn list_statuses(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<crate::client::FileInfo>, HdfsError> {
+        self.ns.list_statuses(path, start_after, limit)
+    }
+
     pub fn get_file_info(&self, path: &str) -> Result<Option<crate::client::FileInfo>, HdfsError> {
         self.ns.get_file_info(path)
     }

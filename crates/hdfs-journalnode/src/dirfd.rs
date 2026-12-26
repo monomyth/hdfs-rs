@@ -86,6 +86,15 @@ impl<'a> JournalDir<'a> {
         )
     }
 
+    /// Open `name` for in-place writes, creating it when it is missing.
+    pub(crate) fn open_rw_create(&self, name: &str) -> Result<File, HdfsError> {
+        self.open(
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(FILE_MODE),
+        )
+    }
+
     /// Write `name` by creating a temp file, fsyncing it, renaming it into
     /// place, then fsyncing this directory fd.
     pub(crate) fn write_atomic(&self, name: &str, body: &[u8]) -> Result<(), HdfsError> {

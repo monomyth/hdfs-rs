@@ -357,12 +357,17 @@ impl BlockManager {
             .copied()
             .filter(|id| !keep.contains(id))
             .collect();
-        for id in gone {
-            let holders = self.holders(id);
+        self.forget_blocks(&gone);
+    }
+
+    /// Drop the named blocks and queue replica invalidations.
+    pub fn forget_blocks(&mut self, ids: &[u64]) {
+        for id in ids {
+            let holders = self.holders(*id);
             for uuid in holders {
-                self.queue_invalidate(&uuid, id);
+                self.queue_invalidate(&uuid, *id);
             }
-            self.blocks.remove(&id);
+            self.blocks.remove(id);
         }
     }
 
@@ -612,7 +617,9 @@ impl BlockManager {
                 self.add_replica(uuid, storage, id, bytes, stamp, true);
             }
         }
-        self.drop_satisfied_corrupt();
+        for &(id, _, _) in blocks {
+            self.drop_satisfied_corrupt_for(id);
+        }
         self.tick();
         Ok(())
     }
@@ -634,7 +641,7 @@ impl BlockManager {
             BlockChange::Received => {
                 self.clear_pending(uuid, block, stamp);
                 self.add_replica(uuid, storage, block, bytes, stamp, true);
-                self.drop_satisfied_corrupt();
+                self.drop_satisfied_corrupt_for(block);
                 self.tick();
                 Ok(())
             }
@@ -1059,13 +1066,14 @@ impl BlockManager {
         );
     }
 
-    fn drop_satisfied_corrupt(&mut self) {
-        for block in self.blocks.values_mut() {
-            if block.live_count() < block.replication as usize {
-                continue;
-            }
-            block.replicas.retain(|_, replica| !replica.corrupt);
+    fn drop_satisfied_corrupt_for(&mut self, id: u64) {
+        let Some(block) = self.blocks.get_mut(&id) else {
+            return;
+        };
+        if block.live_count() < block.replication as usize {
+            return;
         }
+        block.replicas.retain(|_, replica| !replica.corrupt);
     }
 
     fn kill_node(&mut self, uuid: &str) {

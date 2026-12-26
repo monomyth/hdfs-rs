@@ -12,7 +12,7 @@
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,7 +78,8 @@ struct JournalJob {
     method: String,
     request: Vec<u8>,
     queued: usize,
-    done: Sender<JournalAnswer>,
+    index: usize,
+    done: Sender<(usize, JournalAnswer)>,
 }
 
 #[derive(Debug)]
@@ -234,6 +235,7 @@ impl QJournal {
             ));
         }
         let txid = segment_txid;
+        self.wait_for_queued_edits();
         let prepared = self.quorum("prepareRecovery", move |journal, index| {
             Ok(PrepareRecoveryRequestProto {
                 req_info: journal.request_info(index)?,
@@ -301,6 +303,7 @@ impl QJournal {
     /// `QuorumJournalManager.startLogSegment`.
     pub fn start_segment(&mut self, txid: u64) -> Result<(), HdfsError> {
         self.require_epoch()?;
+        self.wait_for_queued_edits();
         let layout = self.layout_version;
         let results = self.fanout("startLogSegment", true, move |journal, index| {
             Ok(StartLogSegmentRequestProto {
@@ -369,6 +372,7 @@ impl QJournal {
     /// `QuorumJournalManager.finalizeLogSegment`.
     pub fn finalize_segment(&mut self, start_txid: u64, end_txid: u64) -> Result<(), HdfsError> {
         self.require_epoch()?;
+        self.wait_for_queued_edits();
         let results = self.fanout("finalizeLogSegment", false, move |journal, index| {
             Ok(FinalizeLogSegmentRequestProto {
                 req_info: journal.request_info(index)?,
@@ -469,8 +473,8 @@ impl QJournal {
     ) -> Result<Vec<JournalAnswer>, HdfsError> {
         let mut results: Vec<Option<JournalAnswer>> =
             (0..self.loggers.len()).map(|_| None).collect();
-        let mut waiting: Vec<Option<Receiver<JournalAnswer>>> =
-            (0..self.loggers.len()).map(|_| None).collect();
+        let (done, reply) = mpsc::channel();
+        let mut pending = 0usize;
         for index in 0..self.loggers.len() {
             if !every_logger && self.loggers[index].out_of_sync {
                 results[index] = Some(JournalAnswer::Failed(HdfsError::Protocol(
@@ -488,32 +492,33 @@ impl QJournal {
                         ))));
                         continue;
                     }
-                    let (done, reply) = mpsc::channel();
                     self.loggers[index]
                         .jobs
                         .send(JournalJob {
                             method: method.to_string(),
                             request: bytes,
                             queued,
-                            done,
+                            index,
+                            done: done.clone(),
                         })
                         .map_err(|_| {
                             HdfsError::Protocol(format!("journal {index} worker stopped"))
                         })?;
-                    waiting[index] = Some(reply);
+                    pending += 1;
                 }
                 Err(err) => results[index] = Some(JournalAnswer::Failed(err)),
             }
         }
+        drop(done);
         let need = hdfs_journalnode::Quorum::write_majority(self.loggers.len());
         let mut ok = results
             .iter()
             .filter(|item| matches!(item, Some(JournalAnswer::Ok(_))))
             .count();
+        let early_majority = method == "journal";
         let mut grace_deadline = None;
-        loop {
-            let pending = waiting.iter().any(Option::is_some);
-            if !pending {
+        while pending > 0 {
+            if early_majority && ok >= need {
                 break;
             }
             if ok >= need && grace_deadline.is_none() {
@@ -526,40 +531,40 @@ impl QJournal {
             if wait.is_zero() {
                 break;
             }
-            let mut progressed = false;
-            for index in 0..waiting.len() {
-                let Some(reply) = waiting[index].as_ref() else {
-                    continue;
-                };
-                match reply.recv_timeout(Duration::from_millis(5).min(wait)) {
-                    Ok(answer) => {
-                        if matches!(answer, JournalAnswer::Ok(_)) {
-                            ok += 1;
-                        }
-                        results[index] = Some(answer);
-                        waiting[index] = None;
-                        progressed = true;
+            match reply.recv_timeout(wait) {
+                Ok((index, answer)) => {
+                    if matches!(answer, JournalAnswer::Ok(_)) {
+                        ok += 1;
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        results[index] = Some(JournalAnswer::Failed(HdfsError::Protocol(format!(
-                            "journal {index} worker stopped"
-                        ))));
-                        waiting[index] = None;
-                        progressed = true;
+                    if let Some(slot) = results.get_mut(index) {
+                        *slot = Some(answer);
                     }
+                    pending = pending.saturating_sub(1);
                 }
-            }
-            if !progressed
-                && grace_deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
-            {
-                break;
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         Ok(results
             .into_iter()
             .map(|item| item.unwrap_or(JournalAnswer::Pending))
             .collect())
+    }
+
+    /// A `journal` call can return at majority while one logger is still
+    /// writing. Segment rolls wait until those queued edits finish.
+    fn wait_for_queued_edits(&self) {
+        let deadline = std::time::Instant::now() + RPC_TIMEOUT;
+        while std::time::Instant::now() < deadline {
+            if self
+                .loggers
+                .iter()
+                .all(|logger| logger.queued_bytes.load(Ordering::SeqCst) == 0)
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -583,7 +588,7 @@ fn start_journal_worker(
             if job.queued > 0 {
                 queued_bytes.fetch_sub(job.queued, Ordering::SeqCst);
             }
-            let _ = job.done.send(answer);
+            let _ = job.done.send((job.index, answer));
         }
     });
     tx
