@@ -17,6 +17,7 @@ mod dirfd;
 mod epoch;
 mod http;
 mod journal;
+pub mod metrics;
 mod quorum;
 mod recover;
 mod rpc;

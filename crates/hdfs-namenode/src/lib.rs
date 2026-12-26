@@ -25,6 +25,7 @@ mod lease;
 mod liveness;
 mod longnn;
 mod md5;
+pub mod metrics;
 mod namespace;
 mod nnrpc;
 #[cfg(test)]

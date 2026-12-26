@@ -379,6 +379,11 @@ struct Snap {
     live_json: String,
     dead_json: String,
     host_port: String,
+    rpc_port: u16,
+    block_health: crate::blockmap::BlockHealth,
+    vol_failures_total: u64,
+    est_cap_lost_total: u64,
+    metrics: crate::metrics::NameNodeMetricsSnapshot,
 }
 
 fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
@@ -394,6 +399,14 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         meta.rpc.clone()
     };
     drop(meta);
+    let rpc_port = host_port
+        .rsplit(':')
+        .next()
+        .and_then(|port| port.parse::<u16>().ok())
+        .unwrap_or(8020);
+    let block_health = nn.block_health();
+    let (vol_failures_total, est_cap_lost_total) = nn.volume_failures_total();
+    let metrics = crate::metrics::nn_metrics().snapshot();
     let (live_json, dead_json) = node_maps(&nn);
     Snap {
         state: nn.jmx_state(),
@@ -420,6 +433,11 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         live_json,
         dead_json,
         host_port,
+        rpc_port,
+        block_health,
+        vol_failures_total,
+        est_cap_lost_total,
+        metrics,
     }
 }
 
@@ -436,10 +454,17 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
         let last = nn.node_last(&uuid);
         let contact = now.saturating_sub(last) / 1000;
         let blocks = nn.node_blocks(&uuid);
+        let vol = nn.node_volume_failures(&uuid);
+        let failed_ids: Vec<String> = vol
+            .failed_storage_locations
+            .iter()
+            .map(|loc| format!("\"{}\"", json_escape(loc)))
+            .collect();
+        let failed_ids_json = format!("[{}]", failed_ids.join(","));
         let key = format!("{host}:{xfer}");
         let info_addr = format!("{host}:{info}");
         let row = format!(
-            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":{},\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":0,\"lastVolumeFailureDate\":0,\"estimatedCapacityLostTotal\":0,\"failedStorageIDs\":[]}}",
+            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":{},\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":{},\"lastVolumeFailureDate\":{},\"estimatedCapacityLostTotal\":{},\"failedStorageIDs\":{}}}",
             json_escape(&key),
             json_escape(&info_addr),
             json_escape(&ip),
@@ -451,7 +476,11 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
             used,
             used.saturating_mul(100).checked_div(cap).unwrap_or(0),
             blocks,
-            used
+            used,
+            vol.failed_volumes,
+            vol.last_volume_failure_date,
+            vol.estimated_capacity_lost_total,
+            failed_ids_json
         );
         if nn.node_alive(&uuid) {
             if !live_first {
@@ -531,6 +560,8 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         snap.name_dir,
         name_dir_size(&snap.name_dir)
     ));
+    let missing_blocks = snap.block_health.missing_blocks;
+    let missing_repl_one = snap.block_health.missing_repl_one_blocks;
     let storage_types = if snap.live == 0 {
         "[]".to_string()
     } else {
@@ -552,7 +583,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=FSNamesystemState",
             &format!(
-                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n    \"FilesTotal\" : {},\n    \"BlocksTotal\" : {},\n    \"CapacityTotal\" : {},\n    \"CapacityUsed\" : {},\n    \"CapacityRemaining\" : {},\n    \"NumLiveDataNodes\" : {},\n    \"NumStaleStorages\" : {},\n    \"NumDeadDataNodes\" : {},\n    \"NumDecomLiveDataNodes\" : 0,\n    \"NumDecomDeadDataNodes\" : 0,\n    \"NumDecommissioningDataNodes\" : 0,\n    \"NumEnteringMaintenanceDataNodes\" : 0,\n    \"NumInMaintenanceLiveDataNodes\" : 0,\n    \"NumInMaintenanceDeadDataNodes\" : 0,\n    \"NumInServiceLiveDataNodes\" : {},\n    \"NumStaleDataNodes\" : 0,\n    \"UnderReplicatedBlocks\" : 0,\n    \"PendingDeletionBlocks\" : 0,\n    \"PendingReplicationBlocks\" : 0,\n    \"PendingReconstructionBlocks\" : 0,\n    \"ScheduledReplicationBlocks\" : 0,\n    \"LowRedundancyBlocks\" : 0,\n    \"VolumeFailuresTotal\" : 0,\n    \"EstimatedCapacityLostTotal\" : 0,\n    \"BlockDeletionStartTime\" : {},\n    \"FSState\" : \"{}\",\n    \"NumEncryptionZones\" : 0,\n    \"PendingSPSPaths\" : 0,\n    \"ProvidedCapacityTotal\" : 0,\n    \"ReconstructionQueuesInitProgress\" : 1.0,\n    \"MaxObjects\" : 0,\n    \"TotalLoad\" : {},\n    \"CurrentTokensCount\" : 0,\n    \"FsLockQueueLength\" : 0,\n    \"SnapshotStats\" : \"{{\\\"SnapshottableDirectories\\\":0,\\\"Snapshots\\\":0}}\",\n    \"TopUserOpCounts\" : \"{{\\\"windows\\\":[]}}\",\n    \"TotalSyncCount\" : 0",
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n    \"FilesTotal\" : {},\n    \"BlocksTotal\" : {},\n    \"CapacityTotal\" : {},\n    \"CapacityUsed\" : {},\n    \"CapacityRemaining\" : {},\n    \"NumLiveDataNodes\" : {},\n    \"NumStaleStorages\" : {},\n    \"NumDeadDataNodes\" : {},\n    \"NumDecomLiveDataNodes\" : 0,\n    \"NumDecomDeadDataNodes\" : 0,\n    \"NumDecommissioningDataNodes\" : 0,\n    \"NumEnteringMaintenanceDataNodes\" : 0,\n    \"NumInMaintenanceLiveDataNodes\" : 0,\n    \"NumInMaintenanceDeadDataNodes\" : 0,\n    \"NumInServiceLiveDataNodes\" : {},\n    \"NumStaleDataNodes\" : 0,\n    \"UnderReplicatedBlocks\" : {},\n    \"PendingDeletionBlocks\" : {},\n    \"PendingReplicationBlocks\" : {},\n    \"PendingReconstructionBlocks\" : {},\n    \"ScheduledReplicationBlocks\" : 0,\n    \"LowRedundancyBlocks\" : {},\n    \"VolumeFailuresTotal\" : {},\n    \"EstimatedCapacityLostTotal\" : {},\n    \"BlockDeletionStartTime\" : {},\n    \"FSState\" : \"{}\",\n    \"NumEncryptionZones\" : 0,\n    \"PendingSPSPaths\" : 0,\n    \"ProvidedCapacityTotal\" : 0,\n    \"ReconstructionQueuesInitProgress\" : 1.0,\n    \"MaxObjects\" : 0,\n    \"TotalLoad\" : {},\n    \"CurrentTokensCount\" : 0,\n    \"FsLockQueueLength\" : 0,\n    \"SnapshotStats\" : \"{{\\\"SnapshottableDirectories\\\":0,\\\"Snapshots\\\":0}}\",\n    \"TopUserOpCounts\" : \"{{\\\"windows\\\":[]}}\",\n    \"TotalSyncCount\" : {}",
                 snap.files,
                 snap.blocks,
                 snap.cap,
@@ -562,15 +593,23 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
                 snap.stale,
                 snap.dead,
                 snap.live,
+                snap.block_health.under_replicated_blocks,
+                snap.block_health.pending_deletion_blocks,
+                snap.block_health.pending_replication_blocks,
+                snap.block_health.pending_replication_blocks,
+                snap.block_health.under_replicated_blocks,
+                snap.vol_failures_total,
+                snap.est_cap_lost_total,
                 snap.started_ms,
                 if snap.safemode { "safeMode" } else { "Operational" },
-                snap.live
+                snap.live,
+                snap.metrics.journal_sync.ops
             ),
         ),
         bean(
             "Hadoop:service=NameNode,name=NameNodeInfo",
             &format!(
-                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : 0,\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : 0,\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"[]\",\n    \"CorruptFilesCount\" : 0,\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
+                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"[]\",\n    \"CorruptFilesCount\" : 0,\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
                 json_escape(&snap.cluster_id),
                 json_escape(&snap.block_pool),
                 snap.used,
@@ -586,7 +625,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=FSNamesystem",
             &format!(
-                "    \"modelerType\" : \"FSNamesystem\",\n    \"tag.HAState\" : \"{}\",\n    \"FilesTotal\" : {},\n    \"BlocksTotal\" : {},\n    \"CapacityTotal\" : {},\n    \"CapacityUsed\" : {},\n    \"CapacityRemaining\" : {},\n    \"NumLiveDataNodes\" : {},\n    \"NumDeadDataNodes\" : {},\n    \"LastCheckpointTime\" : {},\n    \"LastWrittenTransactionId\" : {},\n    \"TransactionsSinceLastCheckpoint\" : {},\n    \"MissingBlocks\" : 0,\n    \"UnderReplicatedBlocks\" : 0",
+                "    \"modelerType\" : \"FSNamesystem\",\n    \"tag.HAState\" : \"{}\",\n    \"FilesTotal\" : {},\n    \"BlocksTotal\" : {},\n    \"CapacityTotal\" : {},\n    \"CapacityUsed\" : {},\n    \"CapacityRemaining\" : {},\n    \"NumLiveDataNodes\" : {},\n    \"NumDeadDataNodes\" : {},\n    \"LastCheckpointTime\" : {},\n    \"LastWrittenTransactionId\" : {},\n    \"TransactionsSinceLastCheckpoint\" : {},\n    \"MissingBlocks\" : {},\n    \"MissingReplOneBlocks\" : {},\n    \"CorruptBlocks\" : {},\n    \"UnderReplicatedBlocks\" : {},\n    \"PendingReplicationBlocks\" : {},\n    \"PendingDeletionBlocks\" : {},\n    \"VolumeFailuresTotal\" : {},\n    \"EstimatedCapacityLostTotal\" : {}",
                 snap.state,
                 snap.files,
                 snap.blocks,
@@ -597,14 +636,27 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
                 snap.dead,
                 snap.checkpoint_ms,
                 snap.txid,
-                snap.txid.saturating_sub(snap.checkpoint_txid)
+                snap.txid.saturating_sub(snap.checkpoint_txid),
+                snap.block_health.missing_blocks,
+                snap.block_health.missing_repl_one_blocks,
+                snap.block_health.corrupt_blocks,
+                snap.block_health.under_replicated_blocks,
+                snap.block_health.pending_replication_blocks,
+                snap.block_health.pending_deletion_blocks,
+                snap.vol_failures_total,
+                snap.est_cap_lost_total
             ),
         ),
         bean(
             "Hadoop:service=NameNode,name=ReplicatedBlocksState",
             &format!(
-                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n    \"TotalReplicatedBlocks\" : {},\n    \"LowRedundancyReplicatedBlocks\" : 0,\n    \"CorruptReplicatedBlocks\" : 0,\n    \"MissingReplicatedBlocks\" : 0,\n    \"MissingReplicationOneBlocks\" : 0,\n    \"BytesInFutureReplicatedBlocks\" : 0,\n    \"PendingDeletionReplicatedBlocks\" : 0,\n    \"BadlyDistributedBlocks\" : 0",
-                snap.blocks
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n    \"TotalReplicatedBlocks\" : {},\n    \"LowRedundancyReplicatedBlocks\" : {},\n    \"CorruptReplicatedBlocks\" : {},\n    \"MissingReplicatedBlocks\" : {},\n    \"MissingReplicationOneBlocks\" : {},\n    \"BytesInFutureReplicatedBlocks\" : 0,\n    \"PendingDeletionReplicatedBlocks\" : {},\n    \"BadlyDistributedBlocks\" : 0",
+                snap.blocks,
+                snap.block_health.under_replicated_blocks,
+                snap.block_health.corrupt_blocks,
+                snap.block_health.missing_blocks,
+                snap.block_health.missing_repl_one_blocks,
+                snap.block_health.pending_deletion_blocks
             ),
         ),
         bean(
@@ -639,6 +691,41 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
             "java.lang:type=Memory",
             &format!(
                 "    \"modelerType\" : \"sun.management.MemoryImpl\",\n    \"HeapMemoryUsage\" : {{ \"init\" : {rss}, \"used\" : {rss}, \"committed\" : {rss}, \"max\" : {rss} }},\n    \"NonHeapMemoryUsage\" : {{ \"init\" : 0, \"used\" : 0, \"committed\" : 0, \"max\" : -1 }},\n    \"Verbose\" : false,\n    \"ObjectPendingFinalizationCount\" : 0"
+            ),
+        ),
+        bean(
+            "Hadoop:service=NameNode,name=NameNodeActivity",
+            &format!(
+                "    \"modelerType\" : \"NameNodeActivity\",\n    \"tag.Context\" : \"dfs\",\n    \"BlockReportNumOps\" : {},\n    \"BlockReportAvgTime\" : {:.3},\n    \"BlockReportMaxTime\" : {:.3},\n    \"StorageBlockReportNumOps\" : {},\n    \"StorageBlockReportAvgTime\" : {:.3},\n    \"JournalSyncNumOps\" : {},\n    \"JournalSyncAvgTime\" : {:.3},\n    \"JournalSyncP99Time\" : {:.3},\n    \"JournalQuorumErrors\" : {},\n    \"JournalNodeFailures\" : {}",
+                snap.metrics.block_report.ops,
+                snap.metrics.block_report.avg_ms,
+                snap.metrics.block_report.max_ms,
+                snap.metrics.storage_block_report.ops,
+                snap.metrics.storage_block_report.avg_ms,
+                snap.metrics.journal_sync.ops,
+                snap.metrics.journal_sync.avg_ms,
+                snap.metrics.journal_sync.p99_ms,
+                snap.metrics.journal_quorum_errors,
+                u64_map_json(&snap.metrics.journal_node_failures)
+            ),
+        ),
+        bean(
+            &format!("Hadoop:service=NameNode,name=RpcActivityForPort{}", snap.rpc_port),
+            &format!(
+                "    \"modelerType\" : \"RpcActivityForPort{}\",\n    \"tag.Context\" : \"rpc\",\n    \"tag.port\" : \"{}\",\n    \"RpcQueueTimeNumOps\" : {},\n    \"RpcQueueTimeAvgTime\" : {:.3},\n    \"RpcQueueTime50thPercentileLatencyMs\" : {:.3},\n    \"RpcQueueTime99thPercentileLatencyMs\" : {:.3},\n    \"RpcProcessingTimeNumOps\" : {},\n    \"RpcProcessingTimeAvgTime\" : {:.3},\n    \"RpcProcessingTime50thPercentileLatencyMs\" : {:.3},\n    \"RpcProcessingTime99thPercentileLatencyMs\" : {:.3},\n    \"RpcSlowCalls\" : {},\n    \"RpcErrors\" : {},\n    \"RpcErrorsByException\" : {}",
+                snap.rpc_port,
+                snap.rpc_port,
+                snap.metrics.rpc_queue.ops,
+                snap.metrics.rpc_queue.avg_ms,
+                snap.metrics.rpc_queue.p50_ms,
+                snap.metrics.rpc_queue.p99_ms,
+                snap.metrics.rpc_processing.ops,
+                snap.metrics.rpc_processing.avg_ms,
+                snap.metrics.rpc_processing.p50_ms,
+                snap.metrics.rpc_processing.p99_ms,
+                snap.metrics.rpc_slow_calls,
+                snap.metrics.rpc_errors,
+                u64_map_json(&snap.metrics.rpc_errors_by_exception)
             ),
         ),
         bean(
@@ -697,6 +784,215 @@ fn prometheus<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
         out.push_str(&format!("# TYPE {metric} gauge\n"));
         out.push_str(&format!("{metric}{{context=\"dfs\"}} {value}\n"));
     }
+    let health_rows = [
+        (
+            "fs_namesystem_missing_blocks",
+            "MissingBlocks (blocks)",
+            snap.block_health.missing_blocks,
+        ),
+        (
+            "fs_namesystem_missing_repl_one_blocks",
+            "MissingReplOneBlocks (blocks)",
+            snap.block_health.missing_repl_one_blocks,
+        ),
+        (
+            "fs_namesystem_corrupt_blocks",
+            "CorruptBlocks (blocks)",
+            snap.block_health.corrupt_blocks,
+        ),
+        (
+            "fs_namesystem_under_replicated_blocks",
+            "UnderReplicatedBlocks (blocks)",
+            snap.block_health.under_replicated_blocks,
+        ),
+        (
+            "fs_namesystem_pending_replication_blocks",
+            "PendingReplicationBlocks (blocks)",
+            snap.block_health.pending_replication_blocks,
+        ),
+        (
+            "fs_namesystem_pending_deletion_blocks",
+            "PendingDeletionBlocks (blocks)",
+            snap.block_health.pending_deletion_blocks,
+        ),
+        (
+            "fs_namesystem_volume_failures_total",
+            "VolumeFailuresTotal (count)",
+            snap.vol_failures_total,
+        ),
+        (
+            "fs_namesystem_estimated_capacity_lost_total",
+            "EstimatedCapacityLostTotal (bytes)",
+            snap.est_cap_lost_total,
+        ),
+    ];
+    for (metric, help, value) in health_rows {
+        out.push_str(&format!("# HELP {metric} {help}\n"));
+        out.push_str(&format!("# TYPE {metric} gauge\n"));
+        out.push_str(&format!("{metric}{{context=\"dfs\"}} {value}\n"));
+    }
+    let counter_rows = [
+        (
+            "rpc_activity_rpc_queue_time_num_ops",
+            "RpcQueueTimeNumOps (count)",
+            "rpc",
+            snap.metrics.rpc_queue.ops,
+        ),
+        (
+            "rpc_activity_rpc_processing_time_num_ops",
+            "RpcProcessingTimeNumOps (count)",
+            "rpc",
+            snap.metrics.rpc_processing.ops,
+        ),
+        (
+            "rpc_activity_rpc_slow_calls",
+            "RpcSlowCalls (count)",
+            "rpc",
+            snap.metrics.rpc_slow_calls,
+        ),
+        (
+            "rpc_activity_rpc_errors",
+            "RpcErrors (count)",
+            "rpc",
+            snap.metrics.rpc_errors,
+        ),
+        (
+            "namenode_activity_block_report_num_ops",
+            "BlockReportNumOps (count)",
+            "dfs",
+            snap.metrics.block_report.ops,
+        ),
+        (
+            "namenode_activity_storage_block_report_num_ops",
+            "StorageBlockReportNumOps (count)",
+            "dfs",
+            snap.metrics.storage_block_report.ops,
+        ),
+        (
+            "namenode_activity_journal_sync_num_ops",
+            "JournalSyncNumOps (count)",
+            "dfs",
+            snap.metrics.journal_sync.ops,
+        ),
+        (
+            "namenode_activity_journal_quorum_errors",
+            "JournalQuorumErrors (count)",
+            "dfs",
+            snap.metrics.journal_quorum_errors,
+        ),
+    ];
+    for (metric, help, ctx, value) in counter_rows {
+        out.push_str(&format!("# HELP {metric} {help}\n"));
+        out.push_str(&format!("# TYPE {metric} counter\n"));
+        out.push_str(&format!("{metric}{{context=\"{ctx}\"}} {value}\n"));
+    }
+    let latency_rows = [
+        (
+            "rpc_activity_rpc_queue_time_avg_time_ms",
+            "RpcQueueTimeAvgTime (ms)",
+            "rpc",
+            snap.metrics.rpc_queue.avg_ms,
+        ),
+        (
+            "rpc_activity_rpc_queue_time_p50_ms",
+            "RpcQueueTime50thPercentileLatencyMs (ms)",
+            "rpc",
+            snap.metrics.rpc_queue.p50_ms,
+        ),
+        (
+            "rpc_activity_rpc_queue_time_p99_ms",
+            "RpcQueueTime99thPercentileLatencyMs (ms)",
+            "rpc",
+            snap.metrics.rpc_queue.p99_ms,
+        ),
+        (
+            "rpc_activity_rpc_processing_time_avg_time_ms",
+            "RpcProcessingTimeAvgTime (ms)",
+            "rpc",
+            snap.metrics.rpc_processing.avg_ms,
+        ),
+        (
+            "rpc_activity_rpc_processing_time_p50_ms",
+            "RpcProcessingTime50thPercentileLatencyMs (ms)",
+            "rpc",
+            snap.metrics.rpc_processing.p50_ms,
+        ),
+        (
+            "rpc_activity_rpc_processing_time_p99_ms",
+            "RpcProcessingTime99thPercentileLatencyMs (ms)",
+            "rpc",
+            snap.metrics.rpc_processing.p99_ms,
+        ),
+        (
+            "namenode_activity_block_report_avg_time_ms",
+            "BlockReportAvgTime (ms)",
+            "dfs",
+            snap.metrics.block_report.avg_ms,
+        ),
+        (
+            "namenode_activity_block_report_max_time_ms",
+            "BlockReportMaxTime (ms)",
+            "dfs",
+            snap.metrics.block_report.max_ms,
+        ),
+        (
+            "namenode_activity_storage_block_report_avg_time_ms",
+            "StorageBlockReportAvgTime (ms)",
+            "dfs",
+            snap.metrics.storage_block_report.avg_ms,
+        ),
+        (
+            "namenode_activity_journal_sync_avg_time_ms",
+            "JournalSyncAvgTime (ms)",
+            "dfs",
+            snap.metrics.journal_sync.avg_ms,
+        ),
+        (
+            "namenode_activity_journal_sync_p99_time_ms",
+            "JournalSyncP99Time (ms)",
+            "dfs",
+            snap.metrics.journal_sync.p99_ms,
+        ),
+    ];
+    for (metric, help, ctx, value) in latency_rows {
+        out.push_str(&format!("# HELP {metric} {help}\n"));
+        out.push_str(&format!("# TYPE {metric} gauge\n"));
+        out.push_str(&format!("{metric}{{context=\"{ctx}\"}} {value:.3}\n"));
+    }
+    if !snap.metrics.rpc_errors_by_exception.is_empty() {
+        out.push_str("# HELP rpc_activity_rpc_errors_by_exception RpcErrorsByException (count)\n");
+        out.push_str("# TYPE rpc_activity_rpc_errors_by_exception counter\n");
+        for (exc, count) in &snap.metrics.rpc_errors_by_exception {
+            out.push_str(&format!(
+                "rpc_activity_rpc_errors_by_exception{{context=\"rpc\",exception=\"{}\"}} {count}\n",
+                json_escape(exc)
+            ));
+        }
+    }
+    if !snap.metrics.journal_node_failures.is_empty() {
+        out.push_str(
+            "# HELP namenode_activity_journal_node_failures JournalNodeFailures (count)\n",
+        );
+        out.push_str("# TYPE namenode_activity_journal_node_failures counter\n");
+        for (node, count) in &snap.metrics.journal_node_failures {
+            out.push_str(&format!(
+                "namenode_activity_journal_node_failures{{context=\"dfs\",node=\"{}\"}} {count}\n",
+                json_escape(node)
+            ));
+        }
+    }
+    out
+}
+
+fn u64_map_json(map: &std::collections::BTreeMap<String, u64>) -> String {
+    let mut out = String::from("{");
+    for (idx, (key, val)) in map.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!("\"{}\":{val}", json_escape(key)));
+    }
+    out.push('}');
     out
 }
 
@@ -1371,6 +1667,11 @@ mod tests {
                 live_json: "{}".into(),
                 dead_json: "{}".into(),
                 host_port: "127.0.0.1:8020".into(),
+                rpc_port: 8020,
+                block_health: crate::blockmap::BlockHealth::default(),
+                vol_failures_total: 0,
+                est_cap_lost_total: 0,
+                metrics: crate::metrics::NameNodeMetricsSnapshot::default(),
             };
             let beans = all_beans(&snap);
             let mut out = String::from("{\n  \"beans\" : [ ");
@@ -1577,5 +1878,78 @@ mod tests {
         assert!(h.contains("404 "), "h={h}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jmx_and_prom_expose_live_block_disk_rpc_and_qjm_metrics() {
+        let m = crate::metrics::NameNodeMetrics::new();
+        m.record_rpc_queue(std::time::Duration::from_micros(250));
+        m.record_rpc_processing(std::time::Duration::from_millis(12));
+        m.record_rpc_error("org.apache.hadoop.ipc.StandbyException");
+        m.record_block_report(std::time::Duration::from_millis(18));
+        m.record_storage_block_report(std::time::Duration::from_millis(9));
+        m.record_journal_sync(std::time::Duration::from_millis(4));
+        m.record_journal_quorum_error();
+        m.record_journal_node_failure("10.0.0.2:8485");
+
+        let snap = Snap {
+            state: "active",
+            files: 10,
+            blocks: 6,
+            cap: 100_000,
+            used: 20_000,
+            rem: 80_000,
+            live: 3,
+            dead: 0,
+            stale: 0,
+            safemode: false,
+            txid: 42,
+            checkpoint_txid: 40,
+            checkpoint_ms: 1000,
+            started_ms: 500,
+            last_ha_ms: 600,
+            cluster_id: "CID-MET".into(),
+            block_pool: "BP-MET".into(),
+            name_dir: "/tmp/nn-met".into(),
+            live_json: "{}".into(),
+            dead_json: "{}".into(),
+            host_port: "127.0.0.1:8020".into(),
+            rpc_port: 8020,
+            block_health: crate::blockmap::BlockHealth {
+                missing_blocks: 2,
+                missing_repl_one_blocks: 1,
+                corrupt_blocks: 1,
+                under_replicated_blocks: 3,
+                pending_replication_blocks: 2,
+                pending_deletion_blocks: 4,
+            },
+            vol_failures_total: 2,
+            est_cap_lost_total: 4_000_000_000,
+            metrics: m.snapshot(),
+        };
+        let beans = all_beans(&snap);
+        let jmx: String = beans
+            .iter()
+            .map(|(_, b)| b.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(jmx.contains("\"MissingBlocks\" : 2"));
+        assert!(jmx.contains("\"MissingReplOneBlocks\" : 1"));
+        assert!(jmx.contains("\"CorruptBlocks\" : 1"));
+        assert!(jmx.contains("\"UnderReplicatedBlocks\" : 3"));
+        assert!(jmx.contains("\"PendingReplicationBlocks\" : 2"));
+        assert!(jmx.contains("\"PendingDeletionBlocks\" : 4"));
+        assert!(jmx.contains("\"VolumeFailuresTotal\" : 2"));
+        assert!(jmx.contains("\"EstimatedCapacityLostTotal\" : 4000000000"));
+        assert!(jmx.contains("Hadoop:service=NameNode,name=NameNodeActivity"));
+        assert!(jmx.contains("\"BlockReportNumOps\" : 1"));
+        assert!(jmx.contains("\"JournalSyncNumOps\" : 1"));
+        assert!(jmx.contains("\"JournalQuorumErrors\" : 1"));
+        assert!(jmx.contains("\"10.0.0.2:8485\":1"));
+        assert!(jmx.contains("Hadoop:service=NameNode,name=RpcActivityForPort8020"));
+        assert!(jmx.contains("\"RpcQueueTimeNumOps\" : 1"));
+        assert!(jmx.contains("\"RpcProcessingTimeNumOps\" : 1"));
+        assert!(jmx.contains("\"RpcErrors\" : 1"));
+        assert!(jmx.contains("\"StandbyException\":1"));
     }
 }

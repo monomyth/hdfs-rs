@@ -342,6 +342,7 @@ impl QJournal {
                 logger.out_of_sync = true;
             }
         }
+        let sync_started = std::time::Instant::now();
         let results = self.fanout("journal", false, move |journal, index| {
             Ok(JournalRequestProto {
                 req_info: journal.request_info(index)?,
@@ -353,13 +354,22 @@ impl QJournal {
             }
             .encode_to_vec())
         })?;
+        crate::metrics::nn_metrics().record_journal_sync(sync_started.elapsed());
         for (index, result) in results.iter().enumerate() {
             if matches!(result, JournalAnswer::Failed(_)) {
                 self.loggers[index].out_of_sync = true;
                 self.loggers[index].failed.store(true, Ordering::SeqCst);
+                let node = format!(
+                    "{}:{}",
+                    self.loggers[index].host, self.loggers[index].rpc_port
+                );
+                crate::metrics::nn_metrics().record_journal_node_failure(&node);
             }
         }
-        require_majority("journal", self.loggers.len(), &results)?;
+        if let Err(err) = require_majority("journal", self.loggers.len(), &results) {
+            crate::metrics::nn_metrics().record_journal_quorum_error();
+            return Err(err);
+        }
         if num_txns > 0 {
             let last = first_txid
                 .checked_add(u64::from(num_txns) - 1)
