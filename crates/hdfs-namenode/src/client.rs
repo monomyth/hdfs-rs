@@ -561,6 +561,11 @@ impl ClientNamesystem {
         } else {
             replication
         };
+        let overwritten = if overwrite {
+            self.namespace.collect_block_ids(path)?
+        } else {
+            Vec::new()
+        };
         if let Some(info) = self.get_file_info(path)? {
             if info.kind == "dir" {
                 return Err(HdfsError::AlreadyExists(path.to_string()));
@@ -608,6 +613,7 @@ impl ClientNamesystem {
             storage_policy: 0,
             under_construction: true,
         })?;
+        self.blocks.forget_blocks(&overwritten);
         self.leases.grant(client, path, self.now)
     }
 
@@ -625,10 +631,26 @@ impl ClientNamesystem {
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
         let penultimate = self.commit_previous(path, previous)?;
         let block = self.namespace.alloc_block();
-        self.namespace.add_block(path, penultimate, block.clone())?;
+        self.namespace
+            .add_block(path, penultimate.clone(), block.clone())?;
+        if let Some(previous) = penultimate {
+            self.blocks.remember_block(
+                previous.id,
+                replication,
+                previous.num_bytes,
+                previous.gen_stamp,
+                true,
+            );
+        }
         self.blocks.expect_under_construction(block.id, replication);
+        self.blocks.remember_block(
+            block.id,
+            replication,
+            block.num_bytes,
+            block.gen_stamp,
+            false,
+        );
         self.pipeline.insert(block.id, targets.clone());
-        self.seed_blocks_from_namespace();
         Ok((block, targets))
     }
 
@@ -703,12 +725,21 @@ impl ClientNamesystem {
             if let Some(block) = node.blocks.last_mut() {
                 block.num_bytes = len;
             }
+            if let Some(block) = self.namespace.node(id)?.blocks.last() {
+                let replication = self.namespace.node(id)?.replication;
+                self.blocks.remember_block(
+                    block.id,
+                    replication,
+                    block.num_bytes,
+                    block.gen_stamp,
+                    false,
+                );
+            }
         }
         if !replicated {
             return Ok(false);
         }
         self.close_uc(path)?;
-        self.seed_blocks_from_namespace();
         Ok(true)
     }
 
@@ -978,21 +1009,29 @@ impl ClientNamesystem {
         };
         node.blocks.remove(pos);
         self.pipeline.remove(&block);
+        self.blocks.forget_blocks(&[block]);
         Ok(())
     }
 
     pub fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
+        let gone = self.namespace.collect_block_ids(path)?;
         self.leases.release(path);
         self.namespace.delete(path, self.now)?;
-        self.seed_blocks_from_namespace();
+        self.blocks.forget_blocks(&gone);
         Ok(())
     }
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
         self.write_allowed(src)?;
+        let overwritten = if overwrite {
+            self.namespace.collect_block_ids(dst)?
+        } else {
+            Vec::new()
+        };
         let holder = self.leases.holder(src).map(str::to_string);
         self.namespace.rename(src, dst, self.now, overwrite)?;
+        self.blocks.forget_blocks(&overwritten);
         if let Some(holder) = holder {
             self.leases.release(src);
             self.leases.grant(&holder, dst, self.now)?;
@@ -1052,6 +1091,28 @@ impl ClientNamesystem {
 
     pub fn get_listing(&self, path: &str) -> Result<Vec<String>, HdfsError> {
         self.namespace.list_names(path)
+    }
+
+    /// Directory listing that resolves `path` once and reads each child inode
+    /// directly. `limit == 0` returns every remaining name after `start_after`.
+    pub fn list_statuses(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<FileInfo>, HdfsError> {
+        let children = self.namespace.list_children(path)?;
+        let mut out = Vec::new();
+        for (id, name) in children {
+            if !start_after.is_empty() && name.as_bytes() <= start_after {
+                continue;
+            }
+            out.push(self.describe_listed(id, name)?);
+            if limit > 0 && out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     pub fn get_block_locations(&self, path: &str) -> Result<Vec<Located>, HdfsError> {
@@ -1147,19 +1208,25 @@ impl ClientNamesystem {
         }
         if delete_block {
             self.remove_block(&path, block_id)?;
-        } else if let Some(block) = self
-            .namespace
-            .node_mut_of(id)?
-            .blocks
-            .iter_mut()
-            .find(|block| block.id == block_id)
-        {
-            block.gen_stamp = new_stamp;
-            block.num_bytes = new_length;
         } else {
-            return Err(HdfsError::Protocol(format!(
-                "{path} has no block {block_id} to synchronize"
-            )));
+            let found = {
+                let node = self.namespace.node_mut_of(id)?;
+                if let Some(block) = node.blocks.iter_mut().find(|block| block.id == block_id) {
+                    block.gen_stamp = new_stamp;
+                    block.num_bytes = new_length;
+                    true
+                } else {
+                    false
+                }
+            };
+            if !found {
+                return Err(HdfsError::Protocol(format!(
+                    "{path} has no block {block_id} to synchronize"
+                )));
+            }
+            let replication = self.namespace.node(id)?.replication;
+            self.blocks
+                .remember_block(block_id, replication, new_length, new_stamp, false);
         }
         for (index, uuid) in new_targets.iter().enumerate() {
             if let Some(storage) = new_storages.get(index) {
@@ -1211,6 +1278,8 @@ impl ClientNamesystem {
         tip: u64,
     ) -> Result<u64, HdfsError> {
         let txid = crate::standby::catch_up_local(&mut self.namespace, journals, tip)?;
+        // Local catch-up applies edits onto the namespace only. One rebuild
+        // after that bulk pass keeps the block map aligned.
         self.seed_blocks_from_namespace();
         Ok(txid)
     }
@@ -1248,10 +1317,9 @@ impl ClientNamesystem {
             if frame.txid <= self.namespace.txid {
                 continue;
             }
-            crate::edits::apply(&mut self.namespace, frame.code, &frame.body)?;
+            self.apply_replayed_edit(frame.code, &frame.body)?;
             self.namespace.txid = frame.txid;
         }
-        self.seed_blocks_from_namespace();
         Ok(self.namespace.txid)
     }
 
@@ -1501,6 +1569,7 @@ impl ClientNamesystem {
         self.pipeline.remove(&block_id);
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
+        self.blocks.forget_blocks(&[block_id]);
         Ok(())
     }
 
@@ -1527,7 +1596,6 @@ impl ClientNamesystem {
         let node = self.namespace.node_mut_of(id)?;
         node.client_name = None;
         node.client_machine = None;
-        self.seed_blocks_from_namespace();
         Ok(())
     }
 
@@ -1552,7 +1620,6 @@ impl ClientNamesystem {
         for block in &blocks {
             self.blocks.set_block_replication(block.id, replication);
         }
-        self.seed_blocks_from_namespace();
         if !self.in_safemode() {
             self.blocks.schedule();
         }
@@ -1701,8 +1768,12 @@ impl ClientNamesystem {
     }
 
     fn describe(&self, id: u64) -> Result<FileInfo, HdfsError> {
-        let node = self.namespace.node(id)?;
         let path = self.namespace.full_path(id)?;
+        self.describe_listed(id, path)
+    }
+
+    fn describe_listed(&self, id: u64, path: String) -> Result<FileInfo, HdfsError> {
+        let node = self.namespace.node(id)?;
         let kind = match node.kind {
             Kind::Directory => "dir",
             Kind::File => "file",
@@ -1722,6 +1793,53 @@ impl ClientNamesystem {
             lease: node.client_name.clone().unwrap_or_default(),
             blocks: node.blocks.iter().map(|block| block.id).collect(),
         })
+    }
+
+    fn remember_file_blocks(&mut self, path: &str) -> Result<(), HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Ok(());
+        };
+        let node = self.namespace.node(id)?;
+        if node.kind != Kind::File {
+            return Ok(());
+        }
+        let open = node
+            .client_name
+            .as_ref()
+            .is_some_and(|client| !client.is_empty());
+        let last = node.blocks.len().saturating_sub(1);
+        let replication = node.replication;
+        let blocks = node.blocks.clone();
+        for (index, block) in blocks.iter().enumerate() {
+            let complete = !(open && index == last);
+            self.blocks.remember_block(
+                block.id,
+                replication,
+                block.num_bytes,
+                block.gen_stamp,
+                complete,
+            );
+        }
+        Ok(())
+    }
+
+    fn apply_replayed_edit(&mut self, code: u8, body: &[u8]) -> Result<(), HdfsError> {
+        let touched = crate::edits::affected_paths(code, body)?;
+        let mut before = Vec::new();
+        for path in &touched {
+            before.extend(self.namespace.collect_block_ids(path)?);
+        }
+        crate::edits::apply(&mut self.namespace, code, body)?;
+        let mut keep = BTreeSet::new();
+        for path in &touched {
+            if self.namespace.lookup(path)?.is_some() {
+                self.remember_file_blocks(path)?;
+                keep.extend(self.namespace.collect_block_ids(path)?);
+            }
+        }
+        let gone: Vec<u64> = before.into_iter().filter(|id| !keep.contains(id)).collect();
+        self.blocks.forget_blocks(&gone);
+        Ok(())
     }
 
     fn write_allowed(&self, path: &str) -> Result<(), HdfsError> {

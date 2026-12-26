@@ -259,19 +259,27 @@ pub(crate) fn format_directory(
     dir.sync()
 }
 
-/// `BestEffortLongFile.set`. `0` is a stored watermark, not a missing file.
-pub(crate) fn store_committed_in(
+/// Open `committed-txid` for Hadoop `BestEffortLongFile` in-place writes.
+pub(crate) fn open_committed_in(
     dir: &crate::dirfd::JournalDir<'_>,
     name: &str,
-    value: u64,
-) -> Result<(), HdfsError> {
+) -> Result<File, HdfsError> {
+    if dir.is_file(name) {
+        dir.open_rw(name)
+    } else {
+        dir.open_rw_create(name)
+    }
+}
+
+pub(crate) fn write_committed_at(file: &File, name: &str, value: u64) -> Result<(), HdfsError> {
     if value > i64::MAX as u64 {
         return Err(HdfsError::InvalidArgument(format!(
             "committed txid {value} does not fit a Java long"
         )));
     }
     let bytes = (value as i64).to_be_bytes();
-    dir.write_atomic(name, &bytes)
+    file.write_all_at(&bytes, 0)
+        .map_err(|err| HdfsError::Protocol(format!("{name}: cannot write committed-txid: {err}")))
 }
 
 /// Lock `in_use.lock` once and `flock` the already-open `current` directory.
