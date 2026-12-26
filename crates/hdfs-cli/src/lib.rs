@@ -479,6 +479,27 @@ fn run_namenode_command(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Hadoop SIMPLE identity for HA admin calls, matching the NameNode's own
+/// process user: HADOOP_USER_NAME wins, otherwise the OS account. The gate
+/// container leaves USER unset, so falling back to USER alone sent
+/// "unknown" and transitionToActive was rejected as non-superuser.
+fn ha_login_user() -> String {
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    if let Ok(output) = std::process::Command::new("id").arg("-un").output() {
+        if output.status.success() {
+            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    current_user_name()
+}
+
 fn run_haadmin(args: &[String]) -> Result<(), CliError> {
     let action = haadmin::parse_haadmin(args).map_err(CliError::Usage)?;
     let loaded = load_from_flags(&ConfigFlags {
@@ -494,7 +515,7 @@ fn run_haadmin(args: &[String]) -> Result<(), CliError> {
     if endpoints.is_empty() {
         return Err(CliError::Usage("no namenode address".into()));
     }
-    let user = current_user_name();
+    let user = ha_login_user();
     if let HaAction::Failover {
         ref from,
         ref to,
