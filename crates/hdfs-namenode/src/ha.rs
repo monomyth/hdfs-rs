@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
@@ -107,7 +107,7 @@ pub(crate) struct Service<C: FailoverController> {
     /// Read-only tail. `transitionToActive` is refused and never opens a writer.
     tail_only: bool,
     /// Client and DataNode protocol state.
-    process: Arc<Mutex<crate::process::NameNodeProcess>>,
+    process: Arc<RwLock<crate::process::NameNodeProcess>>,
     /// HTTP address for `/jmx` and `/imagetransfer`. Empty means do not bind.
     http_addr: String,
     /// `transitionToActive` is in progress. The tailer does not apply edits.
@@ -191,8 +191,16 @@ fn new_service<C: FailoverController>(
 }
 
 impl<C: FailoverController> Service<C> {
-    pub(crate) fn namesystem(&self) -> std::sync::MutexGuard<'_, crate::process::NameNodeProcess> {
-        self.process.lock().unwrap_or_else(|err| err.into_inner())
+    pub(crate) fn namesystem(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, crate::process::NameNodeProcess> {
+        self.process.write().unwrap_or_else(|err| err.into_inner())
+    }
+
+    pub(crate) fn namesystem_read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, crate::process::NameNodeProcess> {
+        self.process.read().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -745,16 +753,7 @@ pub fn serve_ha_qjournal_with_supergroup<C: FailoverController + Clone + 'static
 }
 
 fn is_readonly_namesystem_method(method: &str) -> bool {
-    matches!(
-        method,
-        "getServerDefaults"
-            | "getFileInfo"
-            | "getListing"
-            | "getBlockLocations"
-            | "getFsStats"
-            | "versionRequest"
-            | "getDatanodeReport"
-    )
+    crate::nnrpc::is_readonly_method(method)
 }
 
 enum SyncHandle<C: FailoverController> {
@@ -846,14 +845,14 @@ fn promote_to_active<C: FailoverController + Clone>(
     wait_for_promotion_test();
     #[cfg(test)]
     {
-        let txid = process.lock().unwrap_or_else(|err| err.into_inner()).txid();
+        let txid = process.read().unwrap_or_else(|err| err.into_inner()).txid();
         PROMOTE_START_TXID.store(txid, Ordering::SeqCst);
     }
     let fenced = AtomicBool::new(false);
     let outcome = (|| {
         if let Some(uri) = qjournal.as_deref() {
             let caught = process
-                .lock()
+                .write()
                 .unwrap_or_else(|err| err.into_inner())
                 .catch_up_finalized(
                     uri,
@@ -898,7 +897,7 @@ fn promote_to_active<C: FailoverController + Clone>(
         // `monitorHealth` and `getServiceStatus` can answer. Role changes
         // still wait on `promoting`.
         let caught = process
-            .lock()
+            .write()
             .unwrap_or_else(|err| err.into_inner())
             .catch_up_until_with_limits(
                 &journals,
@@ -913,14 +912,14 @@ fn promote_to_active<C: FailoverController + Clone>(
                 "catch-up txid {caught} is not the recovered tip {tip}"
             )));
         }
-        let have = process.lock().unwrap_or_else(|err| err.into_inner()).txid();
+        let have = process.read().unwrap_or_else(|err| err.into_inner()).txid();
         if have.saturating_add(1) != start {
             return Err(HdfsError::Protocol(format!(
                 "namespace txid {have} is not one behind segment {start}"
             )));
         }
         process
-            .lock()
+            .write()
             .unwrap_or_else(|err| err.into_inner())
             .prepare_active_services(safemode)?;
         let (local_writer, remote_writer) = match prepared {
@@ -1252,10 +1251,17 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         let http_service = Arc::clone(&service);
         thread::spawn(move || serve_http(&http_addr, http_service));
     }
-    let fatal = {
+    let (fatal, halt, supergroup) = {
         let guard = service.write().unwrap_or_else(|err| err.into_inner());
-        Arc::clone(&guard.fatal)
+        (
+            Arc::clone(&guard.fatal),
+            Arc::clone(&guard.halt),
+            Arc::<str>::from(guard.supergroup.as_str()),
+        )
     };
+    let rpc_pool = RpcPool::<C>::start();
+    let live = Arc::new(LiveRpcConnections::new());
+    let mut connections = Vec::new();
     let lease_service = Arc::clone(&service);
     let lease_fatal = Arc::clone(&fatal);
     thread::spawn(move || loop {
@@ -1306,19 +1312,32 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     while !stop.load(Ordering::SeqCst) && !fatal.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                live.track(&stream);
                 let service = Arc::clone(&service);
-                thread::spawn(move || {
-                    let _ = serve_connection(stream, &service);
-                });
+                let pool = Arc::clone(&rpc_pool);
+                let halt = Arc::clone(&halt);
+                let supergroup = Arc::clone(&supergroup);
+                connections.push(thread::spawn(move || {
+                    let _ = serve_connection(stream, service, pool, halt, supergroup);
+                }));
+                connections.retain(|handle| !handle.is_finished());
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(err) => return Err(HdfsError::Protocol(err.to_string())),
+            Err(err) => {
+                halt.store(true, Ordering::SeqCst);
+                live.shutdown_all();
+                join_rpc_connections(connections);
+                rpc_pool.shutdown();
+                return Err(HdfsError::Protocol(err.to_string()));
+            }
         }
     }
-    let guard = service.write().unwrap_or_else(|err| err.into_inner());
-    guard.halt.store(true, Ordering::SeqCst);
+    halt.store(true, Ordering::SeqCst);
+    live.shutdown_all();
+    join_rpc_connections(connections);
+    rpc_pool.shutdown();
     if fatal.load(Ordering::SeqCst) {
         return Err(HdfsError::Protocol(
             "promotion failed after the journals were fenced".into(),
@@ -1327,14 +1346,213 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     Ok(())
 }
 
-fn serve_connection<C: FailoverController + Clone>(
-    mut stream: std::net::TcpStream,
-    service: &RwLock<Service<C>>,
+/// Default `dfs.namenode.handler.count`. Hadoop 3.5.0 ships 10; this process
+/// uses 32 so a multiplexed client connection can keep that many calls in
+/// flight, matching the MetadataBench worker count with room to spare.
+const RPC_HANDLERS: usize = 32;
+/// Bounded call queue. Hadoop blocks the reader when the queue is full.
+const RPC_CALL_QUEUE: usize = 128;
+const RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct LiveRpcConnections {
+    streams: Mutex<Vec<TcpStream>>,
+}
+
+impl LiveRpcConnections {
+    fn new() -> Self {
+        Self {
+            streams: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn track(&self, stream: &TcpStream) {
+        if let Ok(clone) = stream.try_clone() {
+            self.streams
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(clone);
+        }
+    }
+
+    fn shutdown_all(&self) {
+        let streams =
+            std::mem::take(&mut *self.streams.lock().unwrap_or_else(|err| err.into_inner()));
+        for stream in streams {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn join_rpc_connections(connections: Vec<thread::JoinHandle<()>>) {
+    for handle in connections {
+        let _ = handle.join();
+    }
+}
+
+struct ConnRpc {
+    inflight: AtomicUsize,
+    idle: Condvar,
+    idle_lock: Mutex<()>,
+    dead: AtomicBool,
+}
+
+impl ConnRpc {
+    fn new() -> Self {
+        Self {
+            inflight: AtomicUsize::new(0),
+            idle: Condvar::new(),
+            idle_lock: Mutex::new(()),
+            dead: AtomicBool::new(false),
+        }
+    }
+
+    fn start_call(&self) {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn finish_call(&self) {
+        if self.inflight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            let _guard = self.idle_lock.lock().unwrap_or_else(|err| err.into_inner());
+            self.idle.notify_all();
+        }
+    }
+
+    fn wait_idle(&self) {
+        let mut guard = self.idle_lock.lock().unwrap_or_else(|err| err.into_inner());
+        while self.inflight.load(Ordering::SeqCst) != 0 {
+            guard = self.idle.wait(guard).unwrap_or_else(|err| err.into_inner());
+        }
+    }
+
+    fn mark_dead(&self, writer: &Mutex<TcpStream>) {
+        self.dead.store(true, Ordering::SeqCst);
+        if let Ok(stream) = writer.lock() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct RpcJob<C: FailoverController> {
+    frame: Vec<u8>,
+    writer: Arc<Mutex<TcpStream>>,
+    service: Arc<RwLock<Service<C>>>,
+    caller: Arc<Mutex<Option<String>>>,
+    peer_ip: Option<String>,
+    supergroup: Arc<str>,
+    conn: Arc<ConnRpc>,
+}
+
+struct RpcPool<C: FailoverController> {
+    jobs: Mutex<VecDeque<RpcJob<C>>>,
+    ready: Condvar,
+    stop: AtomicBool,
+    workers: Mutex<Vec<thread::JoinHandle<()>>>,
+}
+
+impl<C: FailoverController + Clone + 'static> RpcPool<C> {
+    fn start() -> Arc<Self> {
+        let pool = Arc::new(Self {
+            jobs: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            stop: AtomicBool::new(false),
+            workers: Mutex::new(Vec::new()),
+        });
+        let mut workers = Vec::new();
+        for index in 0..RPC_HANDLERS {
+            let pool_worker = Arc::clone(&pool);
+            let spawned = thread::Builder::new()
+                .name(format!("nn-rpc-{index}"))
+                .spawn(move || rpc_worker(pool_worker));
+            if let Ok(handle) = spawned {
+                workers.push(handle);
+            } else {
+                tracing::error!("namenode rpc handler did not start");
+            }
+        }
+        *pool.workers.lock().unwrap_or_else(|err| err.into_inner()) = workers;
+        pool
+    }
+
+    fn submit(&self, job: RpcJob<C>) {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|err| err.into_inner());
+        while jobs.len() >= RPC_CALL_QUEUE && !self.stop.load(Ordering::SeqCst) {
+            jobs = self.ready.wait(jobs).unwrap_or_else(|err| err.into_inner());
+        }
+        if self.stop.load(Ordering::SeqCst) {
+            job.conn.finish_call();
+            return;
+        }
+        jobs.push_back(job);
+        self.ready.notify_one();
+    }
+
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.ready.notify_all();
+        let workers =
+            std::mem::take(&mut *self.workers.lock().unwrap_or_else(|err| err.into_inner()));
+        for worker in workers {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
+    loop {
+        let job = {
+            let mut jobs = pool.jobs.lock().unwrap_or_else(|err| err.into_inner());
+            while jobs.is_empty() && !pool.stop.load(Ordering::SeqCst) {
+                jobs = pool.ready.wait(jobs).unwrap_or_else(|err| err.into_inner());
+            }
+            if jobs.is_empty() {
+                pool.ready.notify_all();
+                return;
+            }
+            let job = jobs.pop_front();
+            pool.ready.notify_all();
+            job
+        };
+        let Some(job) = job else {
+            continue;
+        };
+        if !job.conn.dead.load(Ordering::SeqCst) {
+            let caller = job
+                .caller
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            if let Err(err) = handle_frame(
+                &job.writer,
+                &job.frame,
+                &job.service,
+                caller.as_deref(),
+                job.peer_ip.as_deref(),
+                job.supergroup.as_ref(),
+            ) {
+                tracing::debug!(%err, "namenode rpc handler closed a connection");
+                job.conn.mark_dead(&job.writer);
+            }
+        }
+        job.conn.finish_call();
+    }
+}
+
+fn serve_connection<C: FailoverController + Clone + 'static>(
+    stream: TcpStream,
+    service: Arc<RwLock<Service<C>>>,
+    pool: Arc<RpcPool<C>>,
+    halt: Arc<AtomicBool>,
+    supergroup: Arc<str>,
 ) -> Result<(), HdfsError> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
+    let mut reader = stream
+        .try_clone()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let writer = Arc::new(Mutex::new(stream));
     let mut preamble = [0u8; 7];
-    stream
+    reader
         .read_exact(&mut preamble)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     if &preamble[0..4] != b"hrpc" || preamble[4] != RPC_VERSION {
@@ -1342,43 +1560,82 @@ fn serve_connection<C: FailoverController + Clone>(
             "namenode ha preamble is not hrpc version 9".into(),
         ));
     }
-    let mut caller = None;
-    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
+    let caller = Arc::new(Mutex::new(None));
+    let peer_ip = reader.peer_addr().ok().map(|addr| addr.ip().to_string());
+    let conn = Arc::new(ConnRpc::new());
+    // Hadoop sends the connection context (`call_id == -3`) before any RPC.
+    // Handle ping and that header on this reader so `user` is set before the
+    // handler pool sees a normal call. Tests that skip the context still work:
+    // the first non-negative call is dispatched without waiting for `-3`.
     loop {
-        let frame = match read_frame(&mut stream) {
+        if halt.load(Ordering::SeqCst) || conn.dead.load(Ordering::SeqCst) {
+            break;
+        }
+        let frame = match read_frame(&mut reader) {
             Ok(frame) => frame,
-            Err(_) => return Ok(()),
+            Err(_) => break,
         };
-        handle_frame(
-            &mut stream,
-            &frame,
-            service,
-            &mut caller,
-            peer_ip.as_deref(),
-        )?;
+        let call_id = match frame_call_id(&frame) {
+            Ok(call_id) => call_id,
+            Err(_) => break,
+        };
+        if call_id == PING_CALL_ID {
+            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+            if write_success(&mut *stream, call_id, &[]).is_err() {
+                break;
+            }
+            continue;
+        }
+        if call_id == CONNECTION_CONTEXT_CALL_ID {
+            if let Some(user) = connection_user(&frame) {
+                *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(user);
+            }
+            continue;
+        }
+        if call_id < 0 {
+            continue;
+        }
+        conn.start_call();
+        pool.submit(RpcJob {
+            frame,
+            writer: Arc::clone(&writer),
+            service: Arc::clone(&service),
+            caller: Arc::clone(&caller),
+            peer_ip: peer_ip.clone(),
+            supergroup: Arc::clone(&supergroup),
+            conn: Arc::clone(&conn),
+        });
     }
+    conn.wait_idle();
+    if let Ok(stream) = writer.lock() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    Ok(())
+}
+
+fn frame_call_id(frame: &[u8]) -> Result<i32, HdfsError> {
+    let (header_bytes, _) = split_delimited(frame)?;
+    let header = RpcRequestHeaderProto::decode(header_bytes)
+        .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
+    Ok(header.call_id)
 }
 
 fn handle_frame<C: FailoverController + Clone>(
-    stream: &mut impl Write,
+    writer: &Mutex<TcpStream>,
     frame: &[u8],
     service: &RwLock<Service<C>>,
-    caller: &mut Option<String>,
+    caller: Option<&str>,
     peer_ip: Option<&str>,
+    supergroup: &str,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
         .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
     if header.call_id == PING_CALL_ID {
-        return write_success(stream, header.call_id, &[]);
+        let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+        return write_success(&mut *stream, header.call_id, &[]);
     }
-    if header.call_id == CONNECTION_CONTEXT_CALL_ID {
-        if let Some(user) = connection_user(frame) {
-            *caller = Some(user);
-        }
-        return Ok(());
-    }
-    if header.call_id < 0 {
+    if header.call_id == CONNECTION_CONTEXT_CALL_ID || header.call_id < 0 {
         return Ok(());
     }
     let rest = frame.get(header_end..).unwrap_or_default();
@@ -1387,27 +1644,28 @@ fn handle_frame<C: FailoverController + Clone>(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body =
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
-    let supergroup = {
-        let guard = service.write().unwrap_or_else(|err| err.into_inner());
-        guard.supergroup.clone()
-    };
     if !crate::nnrpc::is_namesystem_method(&request.method_name) {
-        if let Err(err) = require_superuser(caller.as_deref(), &supergroup, &request.method_name) {
+        if let Err(err) = require_superuser(caller, supergroup, &request.method_name) {
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
                 other => (None, other.to_string()),
             };
-            return write_failure(stream, header.call_id, class, &message);
+            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+            return write_failure(&mut *stream, header.call_id, class, &message);
         }
     }
     match dispatch(&request.method_name, &body, service, peer_ip) {
-        Ok(bytes) => write_success(stream, header.call_id, &bytes),
+        Ok(bytes) => {
+            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+            write_success(&mut *stream, header.call_id, &bytes)
+        }
         Err(err) => {
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
                 other => (None, other.to_string()),
             };
-            write_failure(stream, header.call_id, class, &message)
+            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+            write_failure(&mut *stream, header.call_id, class, &message)
         }
     }
 }
@@ -1625,9 +1883,15 @@ fn dispatch<C: FailoverController + Clone>(
                         drop(guard);
                         continue;
                     }
-                    guard.namesystem().absorb_published();
-                    let (bytes, _) =
-                        crate::nnrpc::dispatch(other, body, &mut guard.namesystem(), peer_ip)?;
+                    if crate::process::published_pending() {
+                        guard.namesystem().absorb_published();
+                    }
+                    let bytes = crate::nnrpc::dispatch_readonly(
+                        other,
+                        body,
+                        &guard.namesystem_read(),
+                        peer_ip,
+                    )?;
                     return Ok(bytes);
                 }
             }
@@ -3312,7 +3576,7 @@ mod tests {
         let served = TEST_SERVED.with(|slot| slot.borrow().clone());
         if let Some(served) = served {
             return served
-                .lock()
+                .read()
                 .unwrap_or_else(|err| err.into_inner())
                 .path_exists(path)
                 .unwrap_or(false);
@@ -3338,7 +3602,7 @@ mod tests {
         static LAST_CLIENT_BODY: std::cell::RefCell<Vec<u8>> =
             const { std::cell::RefCell::new(Vec::new()) };
         static TEST_SERVED: std::cell::RefCell<
-            Option<std::sync::Arc<std::sync::Mutex<crate::process::NameNodeProcess>>>,
+            Option<std::sync::Arc<std::sync::RwLock<crate::process::NameNodeProcess>>>,
         > = const { std::cell::RefCell::new(None) };
     }
 
@@ -4657,6 +4921,158 @@ mod tests {
         assert_rpc_ok(&standby);
         let status = call(&mut ha_client(port), 31, "getServiceStatus", &[]);
         assert_eq!(status.state, HaServiceStateProto::Standby as i32);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn write_client_frame(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) {
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: id,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        RequestHeaderProto {
+            method_name: method.into(),
+            declaring_class_protocol_name: "org.apache.hadoop.hdfs.protocol.ClientProtocol".into(),
+            client_protocol_version: 1,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        write_delimited(&mut frame, body);
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+    }
+
+    fn write_connection_context(stream: &mut TcpStream, user: &str) {
+        let mut frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: -3,
+            client_id: vec![0; 16],
+            retry_count: Some(0),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        hdfs_proto::vendor::hadoop::common::IpcConnectionContextProto {
+            user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+                effective_user: Some(user.into()),
+                real_user: None,
+            }),
+            protocol: Some("org.apache.hadoop.hdfs.protocol.ClientProtocol".into()),
+        }
+        .encode_length_delimited(&mut frame)
+        .unwrap();
+        let len = u32::try_from(frame.len()).unwrap();
+        stream.write_all(&len.to_be_bytes()).unwrap();
+        stream.write_all(&frame).unwrap();
+    }
+
+    fn read_rpc_reply(stream: &mut TcpStream) -> (RpcResponseHeaderProto, Vec<u8>) {
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).unwrap();
+        let n = u32::from_be_bytes(len_buf) as usize;
+        let mut reply = vec![0u8; n];
+        stream.read_exact(&mut reply).unwrap();
+        let header = RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap();
+        (header, split_body(&reply))
+    }
+
+    fn create_body(path: &str) -> Vec<u8> {
+        hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+            src: path.into(),
+            masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+            client_name: "mux".into(),
+            create_flag: 1,
+            create_parent: true,
+            replication: 1,
+            block_size: 1024,
+            crypto_protocol_version: Vec::new(),
+            unmasked: None,
+            ec_policy_name: None,
+            storage_policy: None,
+        }
+        .encode_to_vec()
+    }
+
+    /// Sixteen creates and a `getFileInfo` share one TCP connection. The
+    /// reader must dispatch them concurrently so `getFileInfo` is not stuck
+    /// behind serialized `log_sync` calls, and group commit can batch.
+    #[test]
+    fn multiplexed_rpcs_on_one_connection_run_concurrently_and_group_commit() {
+        let delay = Duration::from_millis(80);
+        let (scratch, port) = boot_delayed_qjournal_ha("mux-rpc", delay);
+        let mut ha = ha_client(port);
+        assert_rpc_ok(&rpc(&mut ha, 1, "transitionToActive", &active_request()));
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        stream.write_all(b"hrpc").unwrap();
+        stream.write_all(&[9, 0, 0]).unwrap();
+        write_connection_context(&mut stream, "hdfs");
+
+        let started = Instant::now();
+        for index in 0..16 {
+            write_client_frame(
+                &mut stream,
+                10 + index,
+                "create",
+                &create_body(&format!("/mux{index}")),
+            );
+        }
+        write_client_frame(
+            &mut stream,
+            40,
+            "getFileInfo",
+            &hdfs_proto::vendor::hadoop::hdfs::GetFileInfoRequestProto { src: "/".into() }
+                .encode_to_vec(),
+        );
+        stream.flush().unwrap();
+
+        let mut seen = std::collections::BTreeMap::new();
+        let mut info_at = None;
+        for _ in 0..17 {
+            let (header, _) = read_rpc_reply(&mut stream);
+            assert_rpc_ok(&header);
+            let call_id = i32::try_from(header.call_id).unwrap();
+            seen.insert(call_id, started.elapsed());
+            if call_id == 40 {
+                info_at = Some(started.elapsed());
+            }
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(seen.len(), 17, "{seen:?}");
+        for index in 0..16 {
+            assert!(seen.contains_key(&(10 + index)), "{seen:?}");
+            assert!(path_exists(port, &format!("/mux{index}")));
+        }
+        let info_at = info_at.expect("getFileInfo reply");
+        assert!(
+            info_at < delay * 8,
+            "getFileInfo waited {info_at:?} behind serialized creates on one connection"
+        );
+        assert!(
+            elapsed < delay * 10,
+            "16 multiplexed creates took {elapsed:?}; sequential log_sync would be about {:?}",
+            delay * 16
+        );
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

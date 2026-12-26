@@ -257,7 +257,10 @@ impl OpenSegment {
             self.rollback(start)?;
             return Err(io_err(&self.path, &err));
         }
-        if let Err(err) = self.file.sync_all() {
+        // Hadoop `EditLogFileOutputStream.flush` calls `fc.force(false)`
+        // (`fdatasync`). Segment create and finalize still `sync_all` because
+        // those paths change the inode size and directory entry.
+        if let Err(err) = self.file.sync_data() {
             self.rollback(start)?;
             return Err(io_err(&self.path, &err));
         }

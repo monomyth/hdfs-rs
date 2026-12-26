@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use hdfs_proto::HdfsError;
@@ -100,15 +100,15 @@ pub struct NodeAddr {
     pub info: u32,
 }
 
-static SERVED: Mutex<Option<Arc<Mutex<NameNodeProcess>>>> = Mutex::new(None);
+static SERVED: Mutex<Option<Arc<RwLock<NameNodeProcess>>>> = Mutex::new(None);
 
 /// Install the process the HA server will serve.
 pub fn install_served(process: NameNodeProcess) {
-    *SERVED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::new(Mutex::new(process)));
+    *SERVED.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::new(RwLock::new(process)));
 }
 
 /// Clone of the installed process, so a test can read it after the server starts.
-pub fn peek_served() -> Option<Arc<Mutex<NameNodeProcess>>> {
+pub fn peek_served() -> Option<Arc<RwLock<NameNodeProcess>>> {
     SERVED
         .lock()
         .unwrap_or_else(|err| err.into_inner())
@@ -117,12 +117,12 @@ pub fn peek_served() -> Option<Arc<Mutex<NameNodeProcess>>> {
 }
 
 /// Take the installed process, if `main` loaded one. Otherwise a fresh one.
-pub fn take_served() -> Arc<Mutex<NameNodeProcess>> {
+pub fn take_served() -> Arc<RwLock<NameNodeProcess>> {
     SERVED
         .lock()
         .unwrap_or_else(|err| err.into_inner())
         .take()
-        .unwrap_or_else(|| Arc::new(Mutex::new(NameNodeProcess::new())))
+        .unwrap_or_else(|| Arc::new(RwLock::new(NameNodeProcess::new())))
 }
 
 /// Load the name directory and install it. A missing or corrupt image is an
@@ -144,7 +144,7 @@ pub fn set_served_settings(settings: &hdfs_config::HdfsSettings) {
         return;
     };
     process
-        .lock()
+        .write()
         .unwrap_or_else(|err| err.into_inner())
         .apply_settings(settings);
 }
@@ -156,7 +156,7 @@ pub fn set_served_exclude_file(path: PathBuf) {
         return;
     };
     process
-        .lock()
+        .write()
         .unwrap_or_else(|err| err.into_inner())
         .set_exclude_file(path);
 }
@@ -166,7 +166,7 @@ pub fn set_served_replication_timing(recheck_ms: u64, heartbeat_sec: u64, pendin
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
     };
-    let mut guard = process.lock().unwrap_or_else(|err| err.into_inner());
+    let mut guard = process.write().unwrap_or_else(|err| err.into_inner());
     guard.set_heartbeat_timing(recheck_ms, heartbeat_sec);
     if pending_ms > 0 {
         guard.set_pending_timeout_ms(pending_ms);
@@ -179,7 +179,7 @@ pub fn set_served_hard_limit_ms(hard_ms: u64) {
         return;
     };
     process
-        .lock()
+        .write()
         .unwrap_or_else(|err| err.into_inner())
         .set_hard_limit_ms(hard_ms);
 }
@@ -190,6 +190,17 @@ static PUBLISHED: Mutex<Option<(Namespace, u64)>> = Mutex::new(None);
 /// before the next client or DataNode call.
 pub fn publish_namespace(namespace: Namespace, txid: u64) {
     *PUBLISHED.lock().unwrap_or_else(|err| err.into_inner()) = Some((namespace, txid));
+}
+
+/// True when a standby tailer has published a namespace the served process
+/// has not absorbed yet. Read-only RPCs take the namesystem write lock only
+/// in that case.
+#[must_use]
+pub fn published_pending() -> bool {
+    PUBLISHED
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .is_some()
 }
 
 impl NameNodeProcess {
@@ -2722,7 +2733,7 @@ mod tests {
             .encode_to_vec(),
         );
         {
-            let guard = served.lock().unwrap_or_else(|err| err.into_inner());
+            let guard = served.read().unwrap_or_else(|err| err.into_inner());
             assert!(
                 guard.holders(50).contains(&"dn-a".to_string()),
                 "standby dropped a non-future block"
