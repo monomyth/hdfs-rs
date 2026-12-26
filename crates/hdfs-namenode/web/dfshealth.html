@@ -5,18 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Namenode information</title>
   <link rel="stylesheet" href="/static/app.css" />
+  <script>(function(){try{var t=localStorage.getItem("hdfs-rs-theme");if(t){document.documentElement.setAttribute("data-theme",t);}}catch(e){}})();</script>
 </head>
 <body data-page="overview">
   <div class="shell">
     <nav>
-      <h1>hdfs-rs NameNode</h1>
+      <div class="brand"><span class="logo" aria-hidden="true"></span><h1>hdfs-rs NameNode</h1></div>
       <div class="sub">Read-only cluster view</div>
+      <div class="group">Cluster</div>
       <a class="item" href="#overview">Overview</a>
       <a class="item" href="#datanodes">Datanodes</a>
       <a class="item" href="#volumefailures">Datanode Volume Failures</a>
       <a class="item" href="#snapshots">Snapshot</a>
       <a class="item" href="#startup">Startup Progress</a>
       <a class="item" href="/explorer.html">Browse the file system</a>
+      <div class="group">Diagnostics</div>
       <a class="item" href="/logs">Logs</a>
       <a class="item" href="/logLevel">Log Level</a>
       <a class="item" href="/jmx">JMX</a>
@@ -27,85 +30,224 @@
       <a class="item" href="/fsck?path=/">FSCK</a>
     </nav>
     <main>
-      <div id="alert" class="alert" hidden></div>
+      <div id="alert" class="alert" role="alert" hidden></div>
       <section id="overview" class="tab">
         <div class="top">
           <div>
-            <h2>Overview <span id="title-state"></span></h2>
+            <h2>Overview <span id="title-state"></span> <span id="safemode-badge"></span></h2>
             <div class="muted" id="host"></div>
             <div class="muted" id="ha-line"></div>
           </div>
+          <div class="tools">
+            <label><input type="checkbox" id="live-refresh" checked /> Live refresh (every 5 s)</label>
+            <button type="button" id="refresh-now">Refresh now</button>
+            <button type="button" id="theme-toggle" aria-label="Toggle light or dark theme">Theme</button>
+          </div>
         </div>
+        <nav class="quick" aria-label="Quick links">
+          <a href="/explorer.html">Explorer</a>
+          <a href="/jmx">JMX</a>
+          <a href="/prom">Prometheus metrics</a>
+          <a href="/conf">Config</a>
+          <a href="/topology">Topology</a>
+          <a href="/fsck?path=/">Fsck</a>
+          <a href="/logs">Logs</a>
+        </nav>
+
+        <div class="panel" id="capacity-panel">
+          <div class="cap-head">
+            <h3>Capacity</h3>
+            <div><span class="big-num" id="cap-used-pct"></span> <span class="muted">used</span></div>
+          </div>
+          <div class="bar big" id="cap-bar" role="img" aria-label="Capacity usage"><span id="cap-dfs"></span><span id="cap-nondfs" class="nondfs"></span></div>
+          <div class="legend">
+            <span><i></i>DFS used <b id="cap-dfs-text"></b></span>
+            <span><i class="nondfs"></i>Non DFS used (incl. reserved) <b id="cap-nondfs-text"></b></span>
+            <span><i class="free"></i>Remaining <b id="cap-free-text"></b></span>
+            <span>Configured capacity <b id="cap-total-text"></b></span>
+          </div>
+        </div>
+
         <div class="cards" id="cards"></div>
+
+        <div class="grid-2">
+          <div class="panel">
+            <h3>Namespace</h3>
+            <table class="kv"><tbody id="namespace-table"></tbody></table>
+          </div>
+          <div class="panel">
+            <h3>Cluster metadata</h3>
+            <table class="kv"><tbody id="cluster-table"></tbody></table>
+          </div>
+        </div>
+
+        <div class="section">Live DataNodes (<span id="ov-live-count">0</span>)</div>
+          <div class="tablewrap">
+          <table class="sortable-table" id="ov-live-table">
+            <thead><tr>
+              <th class="sortable" data-sort="state">State</th>
+              <th class="sortable" data-sort="name">Node</th>
+              <th class="sortable" data-sort="http">Http Address</th>
+              <th class="sortable num" data-sort="contact" data-type="num">Last contact</th>
+              <th class="sortable num" data-sort="report" data-type="num">Last Block Report</th>
+              <th class="sortable num" data-sort="used" data-type="num">Used</th>
+              <th class="sortable num" data-sort="nondfs" data-type="num">Non DFS Used</th>
+              <th class="sortable num" data-sort="remaining" data-type="num">Remaining</th>
+              <th class="sortable num" data-sort="capacity" data-type="num">Capacity</th>
+              <th class="sortable num" data-sort="blocks" data-type="num">Blocks</th>
+              <th class="sortable num" data-sort="bpused" data-type="num">Block pool used</th>
+              <th class="sortable" data-sort="version">Version</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          </div>
+        <div class="section">Dead DataNodes (<span id="ov-dead-count">0</span>)</div>
+          <div class="tablewrap">
+          <table class="sortable-table" id="ov-dead-table">
+            <thead><tr>
+              <th class="sortable" data-sort="state">State</th>
+              <th class="sortable" data-sort="name">Node</th>
+              <th class="sortable" data-sort="http">Http Address</th>
+              <th class="sortable num" data-sort="contact" data-type="num">Last contact</th>
+              <th class="sortable num" data-sort="report" data-type="num">Last Block Report</th>
+              <th class="sortable num" data-sort="used" data-type="num">Used</th>
+              <th class="sortable num" data-sort="nondfs" data-type="num">Non DFS Used</th>
+              <th class="sortable num" data-sort="remaining" data-type="num">Remaining</th>
+              <th class="sortable num" data-sort="capacity" data-type="num">Capacity</th>
+              <th class="sortable num" data-sort="blocks" data-type="num">Blocks</th>
+              <th class="sortable num" data-sort="bpused" data-type="num">Block pool used</th>
+              <th class="sortable" data-sort="version">Version</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          </div>
+
         <div class="section">Summary</div>
-        <table><tbody id="overview-table"></tbody></table>
+        <div class="tablewrap"><table class="kv"><tbody id="overview-table"></tbody></table></div>
         <div class="section">NameNode Journal Status</div>
         <p class="muted" id="journal-txid"></p>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Journal Manager</th><th>State</th></tr></thead>
           <tbody id="journal-table"></tbody>
         </table>
+        </div>
         <div class="section">NameNode Storage</div>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Storage Directory</th><th>Type</th><th>State</th></tr></thead>
           <tbody id="storage-table"></tbody>
         </table>
+        </div>
         <div class="section">DFS Storage Types</div>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Storage Type</th><th>Configured Capacity</th><th>Capacity Used</th><th>Capacity Remaining</th><th>Block Pool Used</th><th>Nodes In Service</th></tr></thead>
           <tbody id="storage-types"></tbody>
         </table>
+        </div>
       </section>
       <section id="datanodes" class="tab" hidden>
-        <h2>Datanode Information</h2>
-        <p class="muted">Live, dead, decommissioning, and maintenance nodes from NameNodeInfo.</p>
-        <div class="section">In operation</div>
-        <table>
-          <thead><tr><th>State</th><th>Node</th><th>Http Address</th><th>Last contact</th><th>Last Block Report</th><th>Used</th><th>Non DFS Used</th><th>Capacity</th><th>Blocks</th><th>Block pool used</th><th>Version</th></tr></thead>
-          <tbody id="live-table"></tbody>
-        </table>
-        <div class="section">Dead nodes</div>
-        <table>
-          <thead><tr><th>State</th><th>Node</th><th>Http Address</th><th>Last contact</th><th>Last Block Report</th><th>Used</th><th>Non DFS Used</th><th>Capacity</th><th>Blocks</th><th>Block pool used</th><th>Version</th></tr></thead>
-          <tbody id="dead-table"></tbody>
-        </table>
+        <div class="top">
+          <div>
+            <h2>Datanode Information</h2>
+            <p class="muted">Live, dead, decommissioning, and maintenance nodes from NameNodeInfo. Click a column header to sort.</p>
+          </div>
+          <div class="tools">
+            <label><input type="checkbox" id="live-refresh-dn" checked /> Live refresh (every 5 s)</label>
+            <button type="button" id="refresh-now-dn">Refresh now</button>
+            <button type="button" id="theme-toggle-dn" aria-label="Toggle light or dark theme">Theme</button>
+          </div>
+        </div>
+        <div class="toolbar"><input type="search" id="dn-filter" placeholder="Filter nodes by name or address" aria-label="Filter DataNodes" /></div>
+        <div class="section">In operation (<span id="live-count">0</span>)</div>
+          <div class="tablewrap">
+          <table class="sortable-table" id="live-table">
+            <thead><tr>
+              <th class="sortable" data-sort="state">State</th>
+              <th class="sortable" data-sort="name">Node</th>
+              <th class="sortable" data-sort="http">Http Address</th>
+              <th class="sortable num" data-sort="contact" data-type="num">Last contact</th>
+              <th class="sortable num" data-sort="report" data-type="num">Last Block Report</th>
+              <th class="sortable num" data-sort="used" data-type="num">Used</th>
+              <th class="sortable num" data-sort="nondfs" data-type="num">Non DFS Used</th>
+              <th class="sortable num" data-sort="remaining" data-type="num">Remaining</th>
+              <th class="sortable num" data-sort="capacity" data-type="num">Capacity</th>
+              <th class="sortable num" data-sort="blocks" data-type="num">Blocks</th>
+              <th class="sortable num" data-sort="bpused" data-type="num">Block pool used</th>
+              <th class="sortable" data-sort="version">Version</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          </div>
+        <div class="section">Dead nodes (<span id="dead-count">0</span>)</div>
+          <div class="tablewrap">
+          <table class="sortable-table" id="dead-table">
+            <thead><tr>
+              <th class="sortable" data-sort="state">State</th>
+              <th class="sortable" data-sort="name">Node</th>
+              <th class="sortable" data-sort="http">Http Address</th>
+              <th class="sortable num" data-sort="contact" data-type="num">Last contact</th>
+              <th class="sortable num" data-sort="report" data-type="num">Last Block Report</th>
+              <th class="sortable num" data-sort="used" data-type="num">Used</th>
+              <th class="sortable num" data-sort="nondfs" data-type="num">Non DFS Used</th>
+              <th class="sortable num" data-sort="remaining" data-type="num">Remaining</th>
+              <th class="sortable num" data-sort="capacity" data-type="num">Capacity</th>
+              <th class="sortable num" data-sort="blocks" data-type="num">Blocks</th>
+              <th class="sortable num" data-sort="bpused" data-type="num">Block pool used</th>
+              <th class="sortable" data-sort="version">Version</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+          </div>
         <div class="section">Decommissioning</div>
         <p class="muted" id="decom-note"></p>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Node</th><th>Under replicated blocks</th><th>Blocks with no live replicas</th><th>Under replicated blocks in files under construction</th><th>Decommission duration</th></tr></thead>
           <tbody id="decom-table"></tbody>
         </table>
+        </div>
         <div class="section">Entering Maintenance</div>
         <p class="muted" id="maint-note"></p>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Node</th><th>Under replicated blocks</th><th>Blocks with no live replicas</th><th>Under replicated blocks in files under construction</th></tr></thead>
           <tbody id="maint-table"></tbody>
         </table>
+        </div>
       </section>
       <section id="volumefailures" class="tab" hidden>
         <h2>Datanode Volume Failures</h2>
         <p class="muted" id="volume-note"></p>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Node</th><th>Last Failure Date</th><th>Failed Volumes</th><th>Estimated Capacity Lost</th><th>Failed Storage Locations</th></tr></thead>
           <tbody id="volume-table"></tbody>
         </table>
+        </div>
       </section>
       <section id="snapshots" class="tab" hidden>
         <h2>Snapshot</h2>
         <p id="snap-summary" class="muted"></p>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Path</th><th>Snapshots Count</th><th>Snapshot Quota</th><th>Modification Time</th><th>Permission</th><th>Owner</th><th>Group</th></tr></thead>
           <tbody id="snap-table"></tbody>
         </table>
+        </div>
       </section>
       <section id="startup" class="tab" hidden>
         <h2>Startup Progress</h2>
         <p id="startup-summary" class="muted"></p>
+        <div class="tablewrap">
         <table>
           <thead><tr><th>Phase</th><th>Completion</th><th>Elapsed</th></tr></thead>
           <tbody id="startup-table"></tbody>
         </table>
+        </div>
       </section>
+      <div class="footer">Updated <span id="updated-at">never</span>. All sizes use binary units (1 KiB = 1024 B).</div>
     </main>
   </div>
   <script src="/static/app.js"></script>
