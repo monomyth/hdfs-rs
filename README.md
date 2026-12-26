@@ -216,7 +216,36 @@ Continuous integration is `.github/workflows/ci.yml`. On a normal push or pull r
 
 ## Performance
 
-DataNode throughput has not been measured yet. `bench/datanode-perf.sh` can record read and write rates and resident memory, and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says how to run it. No result file from that script is in this tree. Journal sync latency has not been measured yet.
+### AWS comparison with Apache Hadoop 3.5.0
+
+On December 25, 2026, Java HDFS 3.5.0 and Rust `hdfs-rs` at commit `2f32eeb6` were run back-to-back on the same 10-node AWS cluster in `us-west-2`: 1 `c7i.xlarge` client, 5 `c7i.large` instances for the NameNodes, JournalNodes, and ZooKeeper, and 4 `m7i.xlarge` DataNodes, with 600 GB of gp3 storage in total. Both stacks were driven by the official Hadoop 3.5.0 Java client. Throughput and metadata figures are the mean of 2 trials.
+
+| Metric | Java 3.5.0 | Rust `hdfs-rs` `2f32eeb6` | Rust vs Java |
+|---|---:|---:|---|
+| Startup (mean of 3 resets) | 59.73 s | 41.90 s | -30% |
+| 1-stream write | 219.76 MiB/s | 369.59 MiB/s | +68% |
+| 1-stream read, cold / warm | 202.06 / 329.15 MiB/s | 200.99 / 180.57 MiB/s | tied / -45% |
+| 8-stream write | 845.44 MiB/s | 932.67 MiB/s | +10% |
+| 8-stream read, cold / warm | 418.71 / 483.40 MiB/s | 417.73 / 795.28 MiB/s | tied / +65% |
+| Metadata wall, 4,000 ops incl. seeding | 110.03 s | 43.58 s | 2.5× faster |
+| Metadata 16-worker concurrent phase | 4.46 s | 1.89 s | 2.35× faster |
+| Create p50 / p99 | 21.1 / 427.4 ms | 15.7 / 38.4 ms | -26% / 11× lower p99 |
+| Stat / List p50 | 0.35 / 1.70 ms | 0.57 / 2.63 ms | slower |
+| Rename / Delete p50 | 4.25 / 5.41 ms | 3.12 / 3.56 ms | -27% / -34% |
+| Fault 1: graceful failover | 7.66 s | 7.32 s | faster (`promote_to_active` 29 ms) |
+| Fault 2: JournalNode stop and catch-up | 127.6 s (6/5/5 segments) | 126.9 s (6/6/6 segments) | faster |
+| Fault 3: DataNode killed mid-write, put / restore | 9.85 / 4.11 s | 9.62 / 4.02 s | faster, SHA-256 match |
+| Fault 4: hard active NameNode crash | 2.01 s | 1.85 s | faster (`promote_to_active` 34 ms) |
+| Max CPU, DataNode / NameNode / JournalNode | 103% / 87% / 18% | 40% / 18% / 4.6% | lower |
+| Avg RAM, DataNode / NameNode / JournalNode | 268 / 276 / 183 MiB | 13 / 10 / 4.5 MiB | 95–98% lower |
+
+Cold read is the first read after the write; warm read is the second read. Rust was faster on startup, writes, 8-stream warm read, metadata wall time, the 16-worker concurrent phase, create, rename, delete, and all four fault tests, and used much less CPU and memory. Rust still trails Java in two places: 1-stream warm read (180.57 vs 329.15 MiB/s) and `stat`/`list` p50 (0.57 / 2.63 ms vs 0.35 / 1.70 ms).
+
+The external SHA-256 verifier passed for Java. It reported failures for Rust because it only looks for replicas in the Java DataNode layout (`*/finalized/blk_*`), while the Rust DataNodes on these instances store blocks in the native layout (`/data/dfs/dn/blocks/<id>`). Checks on the live nodes before teardown found that all 67 post-fault files read back with a matching SHA-256, and all 71 blocks had 3 matching native replicas spread evenly across the 4 DataNodes.
+
+### Earlier gate measurements
+
+`bench/datanode-perf.sh` can record read and write rates and resident memory, and [docs/PERFORMANCE.md](docs/PERFORMANCE.md) says how to run it. No result file from that script is in this tree. Journal sync latency has not been measured separately.
 
 The numbers below are from one full gate, `verify/run-gates.sh --all`, journal-gate `cr_01ma05308se8f9c78x9hjb27g5`, on commit `fc0f3c32fbefeb82e32320d588b223ff0b96a5bf`. Main contains that commit. They are not a measurement of later NameNode, web UI, or failover-controller commits. The published summary says exit code 0, 11 gates passed, 0 failed, after 18 minutes. It does not name the processor. Memory is the Rust process high-water mark (`VmHWM`, kilobytes) inside the journal-gate container, image `eclipse-temurin:17-jdk-jammy` in `verify/run-gates.sh`.
 
