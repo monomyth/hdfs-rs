@@ -289,6 +289,9 @@ fn write_block_packets_sendfile(
         ));
     }
     let chunk = u64::from(request.bytes_per_checksum.max(1));
+    // Hadoop 3.5.0 BlockSender uses TRANSFERTO_BUFFER_SIZE =
+    // max(io.file.buffer.size, 64 KiB). Keep 64 KiB packets so Java
+    // BlockReaderRemote sees the same sizes it already accepts.
     let packet = u64::try_from(DEFAULT_PACKET_DATA).unwrap_or(u64::MAX);
     let mut offset = request.start;
     let end = request.start.saturating_add(request.len);
@@ -297,6 +300,10 @@ fn write_block_packets_sendfile(
     let mut header_buf = Vec::with_capacity(32);
     let mut checksum_buf = Vec::new();
     let mut hash_buf = vec![0u8; DEFAULT_PACKET_DATA];
+    // Cork so the packet prefix and sendfile payload leave as one segment.
+    // Drop clears TCP_CORK on every return path, including errors, so a
+    // reused connection with TCP_NODELAY stays usable.
+    let cork = TcpCorkGuard::arm(stream);
     while offset < end {
         let data_len = (end - offset).min(packet);
         fill_packet_checksums(
@@ -328,8 +335,41 @@ fn write_block_packets_sendfile(
     }
     checksum_buf.clear();
     write_last_packet(stream, &mut header_buf, end, seqno)?;
+    drop(cork);
     stream.flush()?;
     Ok(request.len)
+}
+
+/// Holds `TCP_CORK` for the sendfile packet loop and always clears it.
+///
+/// The guard owns a cloned handle so the packet loop can still write the
+/// original stream while cork is armed.
+#[cfg(target_os = "linux")]
+struct TcpCorkGuard {
+    stream: TcpStream,
+    armed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl TcpCorkGuard {
+    fn arm(stream: &TcpStream) -> Option<Self> {
+        let cloned = stream.try_clone().ok()?;
+        let armed = rustix::net::sockopt::set_tcp_cork(&cloned, true).is_ok();
+        Some(Self {
+            stream: cloned,
+            armed,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TcpCorkGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = rustix::net::sockopt::set_tcp_cork(&self.stream, false);
+            self.armed = false;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -907,5 +947,119 @@ mod tests {
         let empty = packet_bytes_from_file(&data, 0, 0, true, true);
         let empty_buffered = packet_bytes_from_file(&data, 0, 0, true, false);
         assert_eq!(empty, empty_buffered);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendfile_clears_tcp_cork_after_success_and_keeps_nodelay() {
+        let data: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-cork-ok-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("blk");
+        std::fs::write(&path, &data).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path_bg = path.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut file = File::open(&path_bg).unwrap();
+            write_block_packets(
+                &mut stream,
+                &mut file,
+                BlockPacketRead {
+                    kind: ChecksumKind::Crc32c,
+                    bytes_per_checksum: 512,
+                    start: 0,
+                    len: data.len() as u64,
+                    stored_crcs: None,
+                    transfer_to: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                !rustix::net::sockopt::tcp_cork(&stream).unwrap(),
+                "TCP_CORK must be cleared after the last packet"
+            );
+            assert!(stream.nodelay().unwrap());
+            // Connection reuse: a second sendfile on the same socket.
+            let mut file = File::open(&path_bg).unwrap();
+            write_block_packets(
+                &mut stream,
+                &mut file,
+                BlockPacketRead {
+                    kind: ChecksumKind::Crc32c,
+                    bytes_per_checksum: 512,
+                    start: 0,
+                    len: 1024,
+                    stored_crcs: None,
+                    transfer_to: true,
+                },
+            )
+            .unwrap();
+            assert!(!rustix::net::sockopt::tcp_cork(&stream).unwrap());
+            assert!(stream.nodelay().unwrap());
+        });
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reader = PacketReader::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
+        let mut first = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            first.extend_from_slice(&packet.data);
+            if packet.last_in_block {
+                break;
+            }
+        }
+        assert_eq!(first.len(), 70_000);
+        let mut reader = PacketReader::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
+        let mut second = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            second.extend_from_slice(&packet.data);
+            if packet.last_in_block {
+                break;
+            }
+        }
+        assert_eq!(second.len(), 1024);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sendfile_clears_tcp_cork_after_error() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-cork-err-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("blk");
+        std::fs::write(&path, vec![3u8; 100]).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path_bg = path.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut file = File::open(&path_bg).unwrap();
+            let err = write_block_packets(
+                &mut stream,
+                &mut file,
+                BlockPacketRead {
+                    kind: ChecksumKind::Crc32c,
+                    bytes_per_checksum: 512,
+                    start: 0,
+                    len: 4096,
+                    stored_crcs: None,
+                    transfer_to: true,
+                },
+            )
+            .unwrap_err();
+            assert_ne!(err.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                !rustix::net::sockopt::tcp_cork(&stream).unwrap(),
+                "TCP_CORK must be cleared after a sendfile error"
+            );
+            assert!(stream.nodelay().unwrap());
+        });
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        drop(client);
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

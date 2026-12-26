@@ -398,7 +398,7 @@ fn apply_recovery<C: NamenodeRpc>(
             continue;
         };
         for block in blocks {
-            let Some(current) = replicas.storage().locate(block.block_id) else {
+            let Some(current) = replicas.locate(block.block_id) else {
                 warn!(
                     block_id = block.block_id,
                     "lease recovery: replica is not on this datanode"
