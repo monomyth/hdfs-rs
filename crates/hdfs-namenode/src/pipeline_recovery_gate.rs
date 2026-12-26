@@ -130,10 +130,12 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
 
     let mut nodes = Vec::new();
     let mut children: Vec<Option<Child>> = Vec::new();
+    let mut held_ports: Vec<Option<HeldTriple>> = Vec::new();
     for index in 0..4 {
-        let (node, child) = start_datanode(&bin_dn, &root, nn_rpc, index, None);
+        let (node, child) = start_datanode(&bin_dn, &root, nn_rpc, index, None, None);
         nodes.push(node);
         children.push(Some(child));
+        held_ports.push(None);
     }
     let mut boot_id = 10i32;
     wait_live_datanodes(&mut rpc, &mut boot_id, 4);
@@ -149,7 +151,14 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
     ];
     let mut call_id = 40i32;
     for (name, victim_at, early_bytes) in trials {
-        restart_dead(&bin_dn, &root, nn_rpc, &mut nodes, &mut children);
+        restart_dead(
+            &bin_dn,
+            &root,
+            nn_rpc,
+            &mut nodes,
+            &mut children,
+            &mut held_ports,
+        );
         wait_live_datanodes(&mut rpc, &mut call_id, 4);
         let path = format!("/pipe/{name}");
         let payload = patterned(70_000, name.as_bytes()[0]);
@@ -163,6 +172,7 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
             early_bytes,
             &nodes,
             &mut children,
+            &mut held_ports,
         );
     }
 
@@ -210,6 +220,7 @@ fn recover_one_write(
     early_bytes: usize,
     nodes: &[LiveNode],
     children: &mut [Option<Child>],
+    held_ports: &mut [Option<HeldTriple>],
 ) {
     let (block_id, start_stamp, targets) = open_file(rpc, call_id, path, "writer", 3);
     assert_eq!(targets.len(), 3, "{path} needs a 3-node pipeline");
@@ -238,6 +249,9 @@ fn recover_one_write(
         let _ = child.wait();
     }
     children[victim_index] = None;
+    // Re-bind the stopped node's ports immediately. A parallel nextest job
+    // can otherwise take the HTTP/IPC/data port before restart.
+    held_ports[victim_index] = hold_ports(node_ports(&nodes[victim_index]));
     writer.drop_sockets();
 
     let survivors: Vec<String> = targets
@@ -456,7 +470,8 @@ fn start_datanode(
     root: &Path,
     nn_rpc: u16,
     index: usize,
-    ports: Option<(u16, u16, u16)>,
+    mut ports: Option<(u16, u16, u16)>,
+    mut held_restart: Option<HeldTriple>,
 ) -> (LiveNode, Child) {
     let uuid = format!("dn-pipe-{index}");
     let dir = root.join(format!("dn{index}"));
@@ -469,7 +484,7 @@ fn start_datanode(
         let mut held = if ports.is_none() {
             Some((HeldPort::bind(), HeldPort::bind(), HeldPort::bind()))
         } else {
-            None
+            held_restart.take()
         };
         let (xfer, ipc, http) = if let Some(ports) = ports {
             ports
@@ -525,7 +540,10 @@ fn start_datanode(
             )
             .spawn()
             .unwrap();
-        if wait_port_ok(xfer, Duration::from_secs(15), Some(&mut child)) {
+        if wait_port_ok(xfer, Duration::from_secs(15), Some(&mut child))
+            && wait_port_ok(http, Duration::from_secs(2), Some(&mut child))
+            && wait_port_ok(ipc, Duration::from_secs(2), Some(&mut child))
+        {
             return (
                 LiveNode {
                     uuid: uuid.clone(),
@@ -540,8 +558,12 @@ fn start_datanode(
         let _ = child.wait();
         last_logs = read_logs(&[log.clone(), err.clone()]);
         if ports.is_some() {
+            // The reserved restart ports were stolen or still busy. Later
+            // attempts allocate a fresh triple and rewrite dn-site.xml.
+            ports = None;
             wait_port_closed(xfer, Duration::from_secs(5));
-            thread::sleep(Duration::from_millis(200));
+            wait_port_closed(http, Duration::from_secs(5));
+            wait_port_closed(ipc, Duration::from_secs(5));
         }
     }
     panic!("datanode {index} data port did not open after bind retries\n{last_logs}");
@@ -553,23 +575,29 @@ fn restart_dead(
     nn_rpc: u16,
     nodes: &mut [LiveNode],
     children: &mut [Option<Child>],
+    held_ports: &mut [Option<HeldTriple>],
 ) {
     for index in 0..nodes.len() {
         if children[index].is_some() {
             continue;
         }
-        let ports = (
-            nodes[index].transfer.xfer_port as u16,
-            nodes[index].transfer.ipc_port as u16,
-            nodes[index].transfer.info_port as u16,
-        );
-        wait_port_closed(ports.0, Duration::from_secs(5));
+        let held = held_ports[index].take();
+        let ports = held
+            .as_ref()
+            .map(|held| (held.0.port, held.1.port, held.2.port));
+        if held.is_none() {
+            let current = node_ports(&nodes[index]);
+            wait_port_closed(current.0, Duration::from_secs(5));
+            wait_port_closed(current.1, Duration::from_secs(5));
+            wait_port_closed(current.2, Duration::from_secs(5));
+        }
         thread::sleep(Duration::from_secs(3));
-        let (node, child) = start_datanode(bin_dn, root, nn_rpc, index, Some(ports));
+        let (node, child) = start_datanode(bin_dn, root, nn_rpc, index, ports, held);
+        let xfer = node.transfer.xfer_port as u16;
         nodes[index] = node;
         children[index] = Some(child);
         wait_port(
-            ports.0,
+            xfer,
             Duration::from_secs(15),
             &[
                 root.join(format!("dn{index}.log")),
@@ -578,6 +606,22 @@ fn restart_dead(
             children[index].as_mut(),
         );
     }
+}
+
+fn node_ports(node: &LiveNode) -> (u16, u16, u16) {
+    (
+        node.transfer.xfer_port as u16,
+        node.transfer.ipc_port as u16,
+        node.transfer.info_port as u16,
+    )
+}
+
+fn hold_ports(ports: (u16, u16, u16)) -> Option<HeldTriple> {
+    Some((
+        HeldPort::bind_addr(ports.0)?,
+        HeldPort::bind_addr(ports.1)?,
+        HeldPort::bind_addr(ports.2)?,
+    ))
 }
 
 fn wait_live_datanodes(rpc: &mut TcpStream, call_id: &mut i32, want: usize) {
@@ -1090,6 +1134,8 @@ fn workspace_bin(name: &str) -> PathBuf {
         .join(name)
 }
 
+type HeldTriple = (HeldPort, HeldPort, HeldPort);
+
 struct HeldPort {
     listener: Option<TcpListener>,
     port: u16,
@@ -1097,12 +1143,16 @@ struct HeldPort {
 
 impl HeldPort {
     fn bind() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        Self {
+        Self::bind_addr(0).expect("ephemeral port")
+    }
+
+    fn bind_addr(port: u16) -> Option<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        Some(Self {
             listener: Some(listener),
             port,
-        }
+        })
     }
 
     fn release(&mut self) {
