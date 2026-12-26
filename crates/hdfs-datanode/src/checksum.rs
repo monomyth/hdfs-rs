@@ -226,6 +226,41 @@ pub fn checksum_bytes(kind: ChecksumKind, bytes_per_checksum: u32, data: &[u8]) 
     out
 }
 
+/// True when `crcs` is exactly the chunk checksums of `data`.
+///
+/// Hashes each chunk in place. Unlike [`checksum_bytes`], this does not
+/// allocate a checksum vector.
+#[must_use]
+pub fn checksums_match(
+    kind: ChecksumKind,
+    bytes_per_checksum: u32,
+    data: &[u8],
+    crcs: &[u8],
+) -> bool {
+    if kind == ChecksumKind::Null || data.is_empty() {
+        return crcs.is_empty();
+    }
+    let chunk = usize::try_from(bytes_per_checksum)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let expect = data.len().div_ceil(chunk).saturating_mul(4);
+    if crcs.len() != expect {
+        return false;
+    }
+    let mut offset = 0usize;
+    let mut crc_at = 0usize;
+    while offset < data.len() {
+        let end = (offset + chunk).min(data.len());
+        let got = kind.of_chunk(&data[offset..end]).to_be_bytes();
+        if crcs.get(crc_at..crc_at + 4) != Some(got.as_slice()) {
+            return false;
+        }
+        offset = end;
+        crc_at += 4;
+    }
+    true
+}
+
 /// Compare `crcs` with the chunk checksums of `data`.
 ///
 /// A short read is filled before the chunk is hashed, so a checksum covers
@@ -299,6 +334,10 @@ pub struct ChunkChecksum {
     bytes_per_checksum: u32,
     partial: Vec<u8>,
     crcs: Vec<u8>,
+    /// Bumped on truncation, rewrite, or [`Self::reset`]. Callers that
+    /// append from [`Self::completed`] can treat an unchanged epoch as
+    /// proof that `completed` only grew.
+    reset_epoch: u64,
 }
 
 impl ChunkChecksum {
@@ -309,6 +348,32 @@ impl ChunkChecksum {
             bytes_per_checksum: bytes_per_checksum.max(1),
             partial: Vec::new(),
             crcs: Vec::new(),
+            reset_epoch: 0,
+        }
+    }
+
+    /// Epoch of the last truncation, rewrite, or reset.
+    #[must_use]
+    pub fn reset_epoch(&self) -> u64 {
+        self.reset_epoch
+    }
+
+    /// Drop every checksum and bump [`Self::reset_epoch`].
+    pub fn reset(&mut self) {
+        self.partial.clear();
+        self.crcs.clear();
+        self.reset_epoch = self.reset_epoch.saturating_add(1);
+    }
+
+    /// Keep only the first `completed_len` checksum bytes and drop the open
+    /// tail. A shrink or a dropped tail bumps [`Self::reset_epoch`].
+    pub fn truncate_completed(&mut self, completed_len: usize) {
+        let keep = completed_len.min(self.crcs.len());
+        let keep = keep - (keep % 4);
+        if keep < self.crcs.len() || !self.partial.is_empty() {
+            self.crcs.truncate(keep);
+            self.partial.clear();
+            self.reset_epoch = self.reset_epoch.saturating_add(1);
         }
     }
 
@@ -584,5 +649,41 @@ mod tests {
             running.snapshot(),
             checksum_bytes(ChecksumKind::Crc32c, 4, b"123456789")
         );
+    }
+
+    #[test]
+    fn reset_epoch_bumps_only_on_reset_or_truncate() {
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 4);
+        assert_eq!(sums.reset_epoch(), 0);
+        sums.push(b"12345678");
+        assert_eq!(sums.reset_epoch(), 0);
+        assert_eq!(sums.completed().len(), 8);
+        sums.truncate_completed(4);
+        assert_eq!(sums.reset_epoch(), 1);
+        assert_eq!(sums.completed().len(), 4);
+        assert!(sums.partial_checksum().is_none());
+        sums.push(b"abcd");
+        assert_eq!(sums.reset_epoch(), 1);
+        sums.reset();
+        assert_eq!(sums.reset_epoch(), 2);
+        assert!(sums.completed().is_empty());
+    }
+
+    #[test]
+    fn checksums_match_in_place_without_building_a_vector() {
+        let data: Vec<u8> = (0..1000).map(|i| (i % 251) as u8).collect();
+        let crcs = checksum_bytes(ChecksumKind::Crc32c, 512, &data);
+        assert!(checksums_match(ChecksumKind::Crc32c, 512, &data, &crcs));
+        let mut bad = crcs.clone();
+        bad[0] ^= 0xff;
+        assert!(!checksums_match(ChecksumKind::Crc32c, 512, &data, &bad));
+        assert!(checksums_match(ChecksumKind::Null, 512, &data, &[]));
+        assert!(checksums_match(ChecksumKind::Crc32c, 512, b"", &[]));
+        assert!(!checksums_match(
+            ChecksumKind::Crc32c,
+            512,
+            &data,
+            &crcs[..4]
+        ));
     }
 }

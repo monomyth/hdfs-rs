@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use std::os::unix::fs::MetadataExt;
 
@@ -83,7 +83,17 @@ struct Queues {
     /// One adoption worker for this volume, shared across actor reconnects.
     adopting: bool,
     /// In-flight native RBW replicas whose checksums are still staged in memory.
-    live_rbw: BTreeMap<u64, (StoredReplica, Sidecar)>,
+    /// Each block has its own lock so a packet update does not take the map mutex.
+    live_rbw: BTreeMap<u64, Arc<RwLock<LiveRbw>>>,
+}
+
+/// Native RBW replica published while packets are still arriving.
+#[derive(Clone, Debug)]
+pub struct LiveRbw {
+    pub replica: StoredReplica,
+    pub sidecar: Sidecar,
+    reset_epoch: u64,
+    synced_completed_len: usize,
 }
 
 impl ReplicaSet {
@@ -178,8 +188,8 @@ impl ReplicaSet {
     /// Locate a replica, preferring an in-flight native RBW overlay.
     #[must_use]
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
-        if let Some((replica, _)) = self.lock().live_rbw.get(&block_id) {
-            return Some(replica.clone());
+        if let Some(live) = self.live_handle(block_id) {
+            return Some(read_live(&live).replica.clone());
         }
         self.storage.locate(block_id)
     }
@@ -187,12 +197,18 @@ impl ReplicaSet {
     /// Sidecar for a live native RBW replica, if this process is receiving it.
     #[must_use]
     pub fn live_sidecar(&self, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
+        let live = self.live_handle(block_id)?;
+        let guard = read_live(&live);
+        Some((guard.replica.clone(), guard.sidecar.clone()))
+    }
+
+    fn live_handle(&self, block_id: u64) -> Option<Arc<RwLock<LiveRbw>>> {
         self.lock().live_rbw.get(&block_id).cloned()
     }
 
-    /// Publish staged native RBW checksums so readers and transfers can see
-    /// acked bytes before the `.chk` file is flushed.
-    pub fn note_live_rbw(&self, update: LiveRbwUpdate<'_>) {
+    /// Register an in-flight native RBW replica. Paths are stored once here
+    /// so per-packet updates do not allocate them again.
+    pub fn register_live_rbw(&self, update: LiveRbwUpdate<'_>) -> Arc<RwLock<LiveRbw>> {
         let LiveRbwUpdate {
             block_id,
             generation,
@@ -204,67 +220,40 @@ impl ReplicaSet {
             bpc,
             sums,
         } = update;
-        let mut queues = self.lock();
-        let entry = queues.live_rbw.entry(block_id).or_insert_with(|| {
-            (
-                StoredReplica {
-                    block_id,
-                    generation,
-                    length: 0,
-                    state: ReplicaState::Rbw,
-                    block_pool_id: pool.to_string(),
-                    data: data.clone(),
-                    meta: meta.clone(),
-                },
-                Sidecar {
-                    generation,
-                    kind,
-                    bpc,
-                    len: 0,
-                    crcs: Vec::new(),
-                    block_pool_id: pool.to_string(),
-                },
-            )
-        });
-        entry.0.generation = generation;
-        entry.0.length = len;
-        entry.0.data = data;
-        entry.0.meta = meta;
-        entry.1.generation = generation;
-        entry.1.len = len;
-        let completed = sums.completed();
-        let partial = sums.partial_checksum();
-        if entry.1.crcs.len() >= 4 && completed.len() < entry.1.crcs.len() {
-            entry.1.crcs.clear();
+        let live = Arc::new(RwLock::new(LiveRbw {
+            replica: StoredReplica {
+                block_id,
+                generation,
+                length: len,
+                state: ReplicaState::Rbw,
+                block_pool_id: pool.to_string(),
+                data,
+                meta,
+            },
+            sidecar: Sidecar {
+                generation,
+                kind,
+                bpc,
+                len,
+                crcs: Vec::new(),
+                block_pool_id: pool.to_string(),
+            },
+            reset_epoch: u64::MAX,
+            synced_completed_len: 0,
+        }));
+        publish_live_rbw(&live, generation, len, sums);
+        self.lock().live_rbw.insert(block_id, Arc::clone(&live));
+        live
+    }
+
+    /// Publish staged native RBW checksums so readers and transfers can see
+    /// acked bytes before the `.chk` file is flushed.
+    pub fn note_live_rbw(&self, update: LiveRbwUpdate<'_>) {
+        if let Some(live) = self.live_handle(update.block_id) {
+            publish_live_rbw(&live, update.generation, update.len, update.sums);
+            return;
         }
-        if completed.len() >= entry.1.crcs.len() && completed.starts_with(&entry.1.crcs) {
-            entry
-                .1
-                .crcs
-                .extend_from_slice(&completed[entry.1.crcs.len()..]);
-        } else if partial.is_some()
-            && entry.1.crcs.len() >= 4
-            && completed.starts_with(&entry.1.crcs[..entry.1.crcs.len() - 4])
-        {
-            entry.1.crcs.truncate(entry.1.crcs.len() - 4);
-            entry
-                .1
-                .crcs
-                .extend_from_slice(&completed[entry.1.crcs.len()..]);
-        } else {
-            entry.1.crcs.clear();
-            entry.1.crcs.extend_from_slice(completed);
-        }
-        if let Some(partial) = partial {
-            if entry.1.crcs.len() == completed.len() {
-                entry.1.crcs.extend_from_slice(&partial);
-            } else if entry.1.crcs.len() == completed.len() + 4 {
-                let at = completed.len();
-                entry.1.crcs[at..].copy_from_slice(&partial);
-            }
-        } else if entry.1.crcs.len() > completed.len() {
-            entry.1.crcs.truncate(completed.len());
-        }
+        let _ = self.register_live_rbw(update);
     }
 
     pub fn clear_live_rbw(&self, block_id: u64) {
@@ -945,6 +934,50 @@ pub struct LiveRbwUpdate<'a> {
     pub sums: &'a ChunkChecksum,
 }
 
+fn read_live(live: &RwLock<LiveRbw>) -> std::sync::RwLockReadGuard<'_, LiveRbw> {
+    live.read().unwrap_or_else(|err| err.into_inner())
+}
+
+fn write_live(live: &RwLock<LiveRbw>) -> std::sync::RwLockWriteGuard<'_, LiveRbw> {
+    live.write().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Append checksums that arrived since the last publish. A changed
+/// [`ChunkChecksum::reset_epoch`] replaces the sidecar instead of slicing.
+pub fn publish_live_rbw(live: &RwLock<LiveRbw>, generation: u64, len: u64, sums: &ChunkChecksum) {
+    let mut guard = write_live(live);
+    guard.replica.generation = generation;
+    guard.replica.length = len;
+    guard.sidecar.generation = generation;
+    guard.sidecar.len = len;
+    sync_sidecar_checksums(&mut guard, sums);
+}
+
+fn sync_sidecar_checksums(live: &mut LiveRbw, sums: &ChunkChecksum) {
+    let completed = sums.completed();
+    let partial = sums.partial_checksum();
+    let epoch = sums.reset_epoch();
+    if live.sidecar.crcs.len() > live.synced_completed_len {
+        live.sidecar.crcs.truncate(live.synced_completed_len);
+    }
+    let append = epoch == live.reset_epoch
+        && completed.len() >= live.synced_completed_len
+        && live.sidecar.crcs.len() == live.synced_completed_len;
+    if append {
+        live.sidecar
+            .crcs
+            .extend_from_slice(&completed[live.synced_completed_len..]);
+    } else {
+        live.sidecar.crcs.clear();
+        live.sidecar.crcs.extend_from_slice(completed);
+    }
+    if let Some(partial) = partial {
+        live.sidecar.crcs.extend_from_slice(&partial);
+    }
+    live.synced_completed_len = completed.len();
+    live.reset_epoch = epoch;
+}
+
 pub fn write_sidecar(path: &Path, meta: &Sidecar) -> std::io::Result<()> {
     if path.extension().and_then(|ext| ext.to_str()) == Some("meta") {
         return write_meta_sidecar(path, meta);
@@ -997,6 +1030,8 @@ pub struct RbwMeta {
     pending_partial: bool,
     dirty: bool,
     hex_buf: Vec<u8>,
+    staged_epoch: u64,
+    staged_completed_len: usize,
 }
 
 impl RbwMeta {
@@ -1086,6 +1121,8 @@ impl RbwMeta {
             pending_partial: false,
             dirty: false,
             hex_buf: Vec::new(),
+            staged_epoch: u64::MAX,
+            staged_completed_len: 0,
         })
     }
 
@@ -1124,6 +1161,8 @@ impl RbwMeta {
                 pending_partial: false,
                 dirty: false,
                 hex_buf: Vec::new(),
+                staged_epoch: u64::MAX,
+                staged_completed_len: 0,
             });
         }
         // Rebuild a padded sidecar once so later packets only append hex.
@@ -1154,6 +1193,8 @@ impl RbwMeta {
                 pending_partial: false,
                 dirty: false,
                 hex_buf: Vec::new(),
+                staged_epoch: u64::MAX,
+                staged_completed_len: 0,
             });
         }
         file.set_len(0)?;
@@ -1178,6 +1219,8 @@ impl RbwMeta {
             pending_partial: false,
             dirty: false,
             hex_buf: Vec::new(),
+            staged_epoch: u64::MAX,
+            staged_completed_len: 0,
         })
     }
 
@@ -1186,6 +1229,10 @@ impl RbwMeta {
         self.crc_bytes = 0;
         self.partial_on_disk = false;
         self.dirty = false;
+        self.pending_crcs.clear();
+        self.pending_partial = false;
+        self.staged_epoch = u64::MAX;
+        self.staged_completed_len = 0;
         if self.java {
             self.file.set_len(META_HEADER_LEN as u64)?;
             self.file.seek(SeekFrom::Start(META_HEADER_LEN as u64))?;
@@ -1278,13 +1325,18 @@ impl RbwMeta {
     fn stage_checksums(&mut self, sums: &ChunkChecksum, len: u64) {
         let completed = sums.completed();
         let partial = sums.partial_checksum();
+        let epoch = sums.reset_epoch();
         if self.pending_partial {
             self.pending_crcs
                 .truncate(self.pending_crcs.len().saturating_sub(4));
+            self.pending_partial = false;
         }
-        if completed.len() >= self.pending_crcs.len() && completed.starts_with(&self.pending_crcs) {
+        let append = epoch == self.staged_epoch
+            && completed.len() >= self.staged_completed_len
+            && self.pending_crcs.len() == self.staged_completed_len;
+        if append {
             self.pending_crcs
-                .extend_from_slice(&completed[self.pending_crcs.len()..]);
+                .extend_from_slice(&completed[self.staged_completed_len..]);
         } else {
             self.pending_crcs.clear();
             self.pending_crcs.extend_from_slice(completed);
@@ -1294,6 +1346,13 @@ impl RbwMeta {
         }
         self.pending_len = len;
         self.pending_partial = partial.is_some();
+        self.staged_epoch = epoch;
+        self.staged_completed_len = completed.len();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_crcs(&self) -> &[u8] {
+        &self.pending_crcs
     }
 
     fn write_staged_native(&mut self, len: u64, crcs: &[u8], partial: bool) -> io::Result<()> {
@@ -2605,8 +2664,8 @@ mod tests {
     use std::thread;
 
     use super::{
-        locate_native_sidecar, locate_native_sidecar_for_read, read_sidecar, write_sidecar,
-        RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar,
+        locate_native_sidecar, locate_native_sidecar_for_read, publish_live_rbw, read_sidecar,
+        write_sidecar, LiveRbwUpdate, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar,
     };
     use crate::checksum::{checksum_bytes, ChecksumKind, ChunkChecksum};
     use crate::data_xceiver::remote_matches_reader;
@@ -3967,6 +4026,130 @@ mod tests {
         expect.extend_from_slice(&checksum_bytes(ChecksumKind::Crc32c, 512, &[8u8; 512]));
         expect.extend_from_slice(&checksum_bytes(ChecksumKind::Crc32c, 512, &[9u8; 100]));
         assert_eq!(side.crcs, expect);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_checksums_appends_from_the_staged_offset() {
+        let dir = scratch("chk-stage-offset");
+        let path = dir.join("rbw").join("12.chk");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        let mut meta = RbwMeta::open(RbwMetaOpen {
+            path: &path,
+            generation: 3,
+            kind: ChecksumKind::Crc32c,
+            bpc: 512,
+            pool: "BP",
+            existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
+            len: 0,
+            create: true,
+        })
+        .unwrap();
+        sums.push(&[1u8; 512]);
+        meta.append_checksums(&sums, 512).unwrap();
+        let first = meta.pending_crcs().to_vec();
+        sums.push(&[2u8; 100]);
+        meta.append_checksums(&sums, 612).unwrap();
+        assert!(meta.pending_crcs().starts_with(&first));
+        assert_eq!(meta.pending_crcs().len(), 8);
+        sums.push(&[3u8; 412]);
+        meta.append_checksums(&sums, 1024).unwrap();
+        assert_eq!(meta.pending_crcs().len(), 8);
+        assert_eq!(
+            meta.pending_crcs(),
+            checksum_bytes(ChecksumKind::Crc32c, 512, &[1u8; 512])
+                .into_iter()
+                .chain(checksum_bytes(ChecksumKind::Crc32c, 512, &{
+                    let mut tail = vec![2u8; 100];
+                    tail.extend_from_slice(&[3u8; 412]);
+                    tail
+                }))
+                .collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_checksums_replaces_after_reset_epoch() {
+        let dir = scratch("chk-stage-reset");
+        let path = dir.join("rbw").join("13.chk");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        let mut meta = RbwMeta::open(RbwMetaOpen {
+            path: &path,
+            generation: 3,
+            kind: ChecksumKind::Crc32c,
+            bpc: 512,
+            pool: "BP",
+            existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
+            len: 0,
+            create: true,
+        })
+        .unwrap();
+        sums.push(&[1u8; 1024]);
+        meta.append_checksums(&sums, 1024).unwrap();
+        assert_eq!(meta.pending_crcs().len(), 8);
+        sums.truncate_completed(4);
+        sums.push(&[9u8; 512]);
+        meta.append_checksums(&sums, 1024).unwrap();
+        let mut expect = checksum_bytes(ChecksumKind::Crc32c, 512, &[1u8; 512]);
+        expect.extend_from_slice(&checksum_bytes(ChecksumKind::Crc32c, 512, &[9u8; 512]));
+        assert_eq!(meta.pending_crcs(), expect);
+        sums.reset();
+        sums.push(&[4u8; 512]);
+        meta.append_checksums(&sums, 512).unwrap();
+        assert_eq!(
+            meta.pending_crcs(),
+            checksum_bytes(ChecksumKind::Crc32c, 512, &[4u8; 512])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_rbw_updates_append_without_rescanning_prior_crcs() {
+        let dir = scratch("live-rbw-append");
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        let mut sums = ChunkChecksum::new(ChecksumKind::Crc32c, 512);
+        let live = replicas.register_live_rbw(LiveRbwUpdate {
+            block_id: 21,
+            generation: 7,
+            len: 0,
+            pool: "BP",
+            data: dir.join("rbw").join("21"),
+            meta: dir.join("rbw").join("21.chk"),
+            kind: ChecksumKind::Crc32c,
+            bpc: 512,
+            sums: &sums,
+        });
+        sums.push(&[1u8; 512]);
+        publish_live_rbw(&live, 7, 512, &sums);
+        sums.push(&[2u8; 100]);
+        publish_live_rbw(&live, 7, 612, &sums);
+        {
+            let guard = live.read().unwrap();
+            assert_eq!(guard.replica.length, 612);
+            assert_eq!(guard.sidecar.crcs.len(), 8);
+            assert_eq!(
+                &guard.sidecar.crcs[..4],
+                checksum_bytes(ChecksumKind::Crc32c, 512, &[1u8; 512])
+            );
+        }
+        sums.truncate_completed(4);
+        sums.push(&[8u8; 512]);
+        publish_live_rbw(&live, 7, 1024, &sums);
+        {
+            let guard = live.read().unwrap();
+            let mut expect = checksum_bytes(ChecksumKind::Crc32c, 512, &[1u8; 512]);
+            expect.extend_from_slice(&checksum_bytes(ChecksumKind::Crc32c, 512, &[8u8; 512]));
+            assert_eq!(guard.sidecar.crcs, expect);
+        }
+        let located = replicas.live_sidecar(21).unwrap();
+        assert_eq!(located.0.length, 1024);
+        replicas.clear_live_rbw(21);
+        assert!(replicas.live_sidecar(21).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

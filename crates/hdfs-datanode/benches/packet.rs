@@ -60,7 +60,7 @@ fn packets(c: &mut Criterion) {
                 PacketReader::new(io::Cursor::new(buf), ChecksumKind::Crc32c, 512).unwrap();
             let mut out = Vec::new();
             while let Some(packet) = reader.read_packet().unwrap() {
-                out.extend_from_slice(&packet.data);
+                out.extend_from_slice(packet.data());
             }
             black_box(out.len());
         });

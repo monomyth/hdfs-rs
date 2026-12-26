@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::thread;
@@ -50,8 +50,6 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
     ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    let nn_rpc = free_port();
-    let nn_http = free_port();
     let journal = root.join("jn").join("pipejn");
     fs::create_dir_all(journal.parent().unwrap()).unwrap();
     let format = JournalFormat::hadoop_3_5(671_032_140, "CID-pipe");
@@ -62,37 +60,59 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
     }
     let name = write_name(&root.join("name"), 671_032_140);
     let nn_site = root.join("nn-site.xml");
-    fs::write(
-        &nn_site,
-        format!(
-            "<?xml version='1.0'?><configuration>\
-            <property><name>dfs.namenode.name.dir</name><value>{}</value></property>\
-            <property><name>dfs.namenode.rpc-address</name><value>127.0.0.1:{nn_rpc}</value></property>\
-            <property><name>dfs.namenode.http-address</name><value>127.0.0.1:{nn_http}</value></property>\
-            <property><name>dfs.heartbeat.interval</name><value>1</value></property>\
-            <property><name>dfs.namenode.heartbeat.recheck-interval</name><value>1000</value></property>\
-            </configuration>",
-            name.display()
-        ),
-    )
-    .unwrap();
-    let mut namenode = Command::new(&bin_nn)
-        .args([
-            "--allow-xml",
-            "--no-drop-in",
-            "--hdfs-site",
-            nn_site.to_str().unwrap(),
-            "--journal",
-            journal.to_str().unwrap(),
-        ])
-        .env("HADOOP_USER_NAME", "hdfs")
-        .env("RUST_LOG", "info")
-        .stdout(fs::File::create(root.join("nn.log")).unwrap())
-        .stderr(fs::File::create(root.join("nn.err")).unwrap())
-        .spawn()
+    let mut namenode = None;
+    let mut nn_rpc = 0u16;
+    let mut last_nn_logs = String::new();
+    for _ in 0..8 {
+        // Hold the sockets until the NameNode is about to bind. Dropping them
+        // at allocation time lets a parallel nextest job steal the port.
+        let mut nn_rpc_hold = HeldPort::bind();
+        let mut nn_http_hold = HeldPort::bind();
+        nn_rpc = nn_rpc_hold.port;
+        let nn_http = nn_http_hold.port;
+        fs::write(
+            &nn_site,
+            format!(
+                "<?xml version='1.0'?><configuration>\
+                <property><name>dfs.namenode.name.dir</name><value>{}</value></property>\
+                <property><name>dfs.namenode.rpc-address</name><value>127.0.0.1:{nn_rpc}</value></property>\
+                <property><name>dfs.namenode.http-address</name><value>127.0.0.1:{nn_http}</value></property>\
+                <property><name>dfs.heartbeat.interval</name><value>1</value></property>\
+                <property><name>dfs.namenode.heartbeat.recheck-interval</name><value>1000</value></property>\
+                </configuration>",
+                name.display()
+            ),
+        )
         .unwrap();
+        nn_rpc_hold.release();
+        nn_http_hold.release();
+        let mut child = Command::new(&bin_nn)
+            .args([
+                "--allow-xml",
+                "--no-drop-in",
+                "--hdfs-site",
+                nn_site.to_str().unwrap(),
+                "--journal",
+                journal.to_str().unwrap(),
+            ])
+            .env("HADOOP_USER_NAME", "hdfs")
+            .env("RUST_LOG", "info")
+            .stdout(fs::File::create(root.join("nn.log")).unwrap())
+            .stderr(fs::File::create(root.join("nn.err")).unwrap())
+            .spawn()
+            .unwrap();
+        if wait_port_ok(nn_rpc, Duration::from_secs(15), Some(&mut child)) {
+            namenode = Some(child);
+            break;
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        last_nn_logs = read_logs(&[root.join("nn.log"), root.join("nn.err")]);
+    }
+    let mut namenode = namenode.unwrap_or_else(|| {
+        panic!("namenode rpc port did not open after bind retries\n{last_nn_logs}");
+    });
     let _kill_nn = KillOnDrop(&mut namenode);
-    wait_port(nn_rpc, Duration::from_secs(15));
 
     let mut rpc = connect(nn_rpc);
     let active = call(
@@ -110,10 +130,12 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
 
     let mut nodes = Vec::new();
     let mut children: Vec<Option<Child>> = Vec::new();
+    let mut held_ports: Vec<Option<HeldTriple>> = Vec::new();
     for index in 0..4 {
-        let (node, child) = start_datanode(&bin_dn, &root, nn_rpc, index, None);
+        let (node, child) = start_datanode(&bin_dn, &root, nn_rpc, index, None, None);
         nodes.push(node);
         children.push(Some(child));
+        held_ports.push(None);
     }
     let mut boot_id = 10i32;
     wait_live_datanodes(&mut rpc, &mut boot_id, 4);
@@ -129,7 +151,14 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
     ];
     let mut call_id = 40i32;
     for (name, victim_at, early_bytes) in trials {
-        restart_dead(&bin_dn, &root, nn_rpc, &mut nodes, &mut children);
+        restart_dead(
+            &bin_dn,
+            &root,
+            nn_rpc,
+            &mut nodes,
+            &mut children,
+            &mut held_ports,
+        );
         wait_live_datanodes(&mut rpc, &mut call_id, 4);
         let path = format!("/pipe/{name}");
         let payload = patterned(70_000, name.as_bytes()[0]);
@@ -143,6 +172,7 @@ fn pipeline_recovery_survives_first_middle_and_last_datanode_loss() {
             early_bytes,
             &nodes,
             &mut children,
+            &mut held_ports,
         );
     }
 
@@ -190,6 +220,7 @@ fn recover_one_write(
     early_bytes: usize,
     nodes: &[LiveNode],
     children: &mut [Option<Child>],
+    held_ports: &mut [Option<HeldTriple>],
 ) {
     let (block_id, start_stamp, targets) = open_file(rpc, call_id, path, "writer", 3);
     assert_eq!(targets.len(), 3, "{path} needs a 3-node pipeline");
@@ -218,6 +249,9 @@ fn recover_one_write(
         let _ = child.wait();
     }
     children[victim_index] = None;
+    // Re-bind the stopped node's ports immediately. A parallel nextest job
+    // can otherwise take the HTTP/IPC/data port before restart.
+    held_ports[victim_index] = hold_ports(node_ports(&nodes[victim_index]));
     writer.drop_sockets();
 
     let survivors: Vec<String> = targets
@@ -436,60 +470,103 @@ fn start_datanode(
     root: &Path,
     nn_rpc: u16,
     index: usize,
-    ports: Option<(u16, u16, u16)>,
+    mut ports: Option<(u16, u16, u16)>,
+    mut held_restart: Option<HeldTriple>,
 ) -> (LiveNode, Child) {
-    let (xfer, ipc, http) = ports.unwrap_or_else(|| (free_port(), free_port(), free_port()));
     let uuid = format!("dn-pipe-{index}");
     let dir = root.join(format!("dn{index}"));
     fs::create_dir_all(&dir).unwrap();
     let site = root.join(format!("dn{index}-site.xml"));
-    fs::write(
-        &site,
-        format!(
-            "<?xml version='1.0'?><configuration>\
-            <property><name>dfs.namenode.rpc-address</name><value>127.0.0.1:{nn_rpc}</value></property>\
-            <property><name>dfs.datanode.data.dir</name><value>{}</value></property>\
-            <property><name>dfs.datanode.address</name><value>127.0.0.1:{xfer}</value></property>\
-            <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{ipc}</value></property>\
-            <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{http}</value></property>\
-            <property><name>dfs.datanode.hostname</name><value>{uuid}</value></property>\
-            <property><name>dfs.heartbeat.interval</name><value>1</value></property>\
-            <property><name>dfs.blockreport.intervalMsec</name><value>2000</value></property>\
-            </configuration>",
-            dir.display()
-        ),
-    )
-    .unwrap();
-    let child = Command::new(bin_dn)
-        .args([
-            "--allow-xml",
-            "--no-drop-in",
-            "--hdfs-site",
-            site.to_str().unwrap(),
-        ])
-        .env("HADOOP_USER_NAME", "hdfs")
-        .env("USER", "hdfs")
-        .env("HDFS_RS_DATANODE_UUID", &uuid)
-        .stdout(
-            fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(root.join(format!("dn{index}.log")))
-                .unwrap(),
+    let log = root.join(format!("dn{index}.log"));
+    let err = root.join(format!("dn{index}.err"));
+    let mut last_logs = String::new();
+    for _ in 0..8 {
+        let mut held = if ports.is_none() {
+            Some((HeldPort::bind(), HeldPort::bind(), HeldPort::bind()))
+        } else {
+            held_restart.take()
+        };
+        let (xfer, ipc, http) = if let Some(ports) = ports {
+            ports
+        } else {
+            let held = held.as_ref().unwrap();
+            (held.0.port, held.1.port, held.2.port)
+        };
+        fs::write(
+            &site,
+            format!(
+                "<?xml version='1.0'?><configuration>\
+                <property><name>dfs.namenode.rpc-address</name><value>127.0.0.1:{nn_rpc}</value></property>\
+                <property><name>dfs.datanode.data.dir</name><value>{}</value></property>\
+                <property><name>dfs.datanode.address</name><value>127.0.0.1:{xfer}</value></property>\
+                <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{ipc}</value></property>\
+                <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{http}</value></property>\
+                <property><name>dfs.datanode.hostname</name><value>{uuid}</value></property>\
+                <property><name>dfs.heartbeat.interval</name><value>1</value></property>\
+                <property><name>dfs.blockreport.intervalMsec</name><value>2000</value></property>\
+                </configuration>",
+                dir.display()
+            ),
         )
-        .stderr(std::process::Stdio::null())
-        .spawn()
         .unwrap();
-    wait_port(xfer, Duration::from_secs(15));
-    (
-        LiveNode {
-            uuid: uuid.clone(),
-            dir,
-            transfer: transfer(&uuid, xfer, ipc, http),
-            index,
-        },
-        child,
-    )
+        if let Some(held) = held.as_mut() {
+            held.0.release();
+            held.1.release();
+            held.2.release();
+        }
+        let mut child = Command::new(bin_dn)
+            .args([
+                "--allow-xml",
+                "--no-drop-in",
+                "--hdfs-site",
+                site.to_str().unwrap(),
+            ])
+            .env("HADOOP_USER_NAME", "hdfs")
+            .env("USER", "hdfs")
+            .env("HDFS_RS_DATANODE_UUID", &uuid)
+            .stdout(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap(),
+            )
+            .stderr(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&err)
+                    .unwrap(),
+            )
+            .spawn()
+            .unwrap();
+        if wait_port_ok(xfer, Duration::from_secs(15), Some(&mut child))
+            && wait_port_ok(http, Duration::from_secs(2), Some(&mut child))
+            && wait_port_ok(ipc, Duration::from_secs(2), Some(&mut child))
+        {
+            return (
+                LiveNode {
+                    uuid: uuid.clone(),
+                    dir,
+                    transfer: transfer(&uuid, xfer, ipc, http),
+                    index,
+                },
+                child,
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        last_logs = read_logs(&[log.clone(), err.clone()]);
+        if ports.is_some() {
+            // The reserved restart ports were stolen or still busy. Later
+            // attempts allocate a fresh triple and rewrite dn-site.xml.
+            ports = None;
+            wait_port_closed(xfer, Duration::from_secs(5));
+            wait_port_closed(http, Duration::from_secs(5));
+            wait_port_closed(ipc, Duration::from_secs(5));
+        }
+    }
+    panic!("datanode {index} data port did not open after bind retries\n{last_logs}");
 }
 
 fn restart_dead(
@@ -498,23 +575,53 @@ fn restart_dead(
     nn_rpc: u16,
     nodes: &mut [LiveNode],
     children: &mut [Option<Child>],
+    held_ports: &mut [Option<HeldTriple>],
 ) {
     for index in 0..nodes.len() {
         if children[index].is_some() {
             continue;
         }
-        let ports = (
-            nodes[index].transfer.xfer_port as u16,
-            nodes[index].transfer.ipc_port as u16,
-            nodes[index].transfer.info_port as u16,
-        );
-        wait_port_closed(ports.0, Duration::from_secs(5));
+        let held = held_ports[index].take();
+        let ports = held
+            .as_ref()
+            .map(|held| (held.0.port, held.1.port, held.2.port));
+        if held.is_none() {
+            let current = node_ports(&nodes[index]);
+            wait_port_closed(current.0, Duration::from_secs(5));
+            wait_port_closed(current.1, Duration::from_secs(5));
+            wait_port_closed(current.2, Duration::from_secs(5));
+        }
         thread::sleep(Duration::from_secs(3));
-        let (node, child) = start_datanode(bin_dn, root, nn_rpc, index, Some(ports));
+        let (node, child) = start_datanode(bin_dn, root, nn_rpc, index, ports, held);
+        let xfer = node.transfer.xfer_port as u16;
         nodes[index] = node;
         children[index] = Some(child);
-        wait_port(ports.0, Duration::from_secs(15));
+        wait_port(
+            xfer,
+            Duration::from_secs(15),
+            &[
+                root.join(format!("dn{index}.log")),
+                root.join(format!("dn{index}.err")),
+            ],
+            children[index].as_mut(),
+        );
     }
+}
+
+fn node_ports(node: &LiveNode) -> (u16, u16, u16) {
+    (
+        node.transfer.xfer_port as u16,
+        node.transfer.ipc_port as u16,
+        node.transfer.info_port as u16,
+    )
+}
+
+fn hold_ports(ports: (u16, u16, u16)) -> Option<HeldTriple> {
+    Some((
+        HeldPort::bind_addr(ports.0)?,
+        HeldPort::bind_addr(ports.1)?,
+        HeldPort::bind_addr(ports.2)?,
+    ))
 }
 
 fn wait_live_datanodes(rpc: &mut TcpStream, call_id: &mut i32, want: usize) {
@@ -1027,20 +1134,63 @@ fn workspace_bin(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+type HeldTriple = (HeldPort, HeldPort, HeldPort);
+
+struct HeldPort {
+    listener: Option<TcpListener>,
+    port: u16,
 }
 
-fn wait_port(port: u16, budget: Duration) {
+impl HeldPort {
+    fn bind() -> Self {
+        Self::bind_addr(0).expect("ephemeral port")
+    }
+
+    fn bind_addr(port: u16) -> Option<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
+        let port = listener.local_addr().ok()?.port();
+        Some(Self {
+            listener: Some(listener),
+            port,
+        })
+    }
+
+    fn release(&mut self) {
+        self.listener.take();
+    }
+}
+
+fn wait_port(port: u16, budget: Duration, logs: &[PathBuf], child: Option<&mut Child>) {
+    if wait_port_ok(port, budget, child) {
+        return;
+    }
+    panic!("port {port} did not open\n{}", read_logs(logs));
+}
+
+fn wait_port_ok(port: u16, budget: Duration, mut child: Option<&mut Child>) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
+            return true;
+        }
+        if let Some(child) = child.as_mut() {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return false;
+            }
         }
         thread::sleep(Duration::from_millis(50));
     }
-    panic!("port {port} did not open");
+    false
+}
+
+fn read_logs(logs: &[PathBuf]) -> String {
+    let mut out = String::new();
+    for path in logs {
+        out.push_str(&format!("--- {} ---\n", path.display()));
+        out.push_str(&fs::read_to_string(path).unwrap_or_default());
+        out.push('\n');
+    }
+    out
 }
 
 fn transfer(uuid: &str, xfer: u16, ipc: u16, http: u16) -> TransferNode {

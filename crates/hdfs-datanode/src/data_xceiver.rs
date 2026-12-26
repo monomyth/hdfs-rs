@@ -13,7 +13,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ use crate::checksum::{checksum_reader, md5, ChecksumKind, ChunkChecksum, Running
 use crate::java_layout::ReplicaState;
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
-use crate::replica::{self, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar};
+use crate::replica::{self, publish_live_rbw, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar};
 use crate::transfer::{
     write_block_packets, BlockPacketRead, PacketReader, PacketWriter, DEFAULT_PACKET_DATA,
 };
@@ -367,6 +367,22 @@ fn write_block(
         block_pool_id: op.header.base_header.block.pool_id.clone(),
     });
 
+    let live_rbw = if replicas.storage().is_java() {
+        None
+    } else {
+        Some(replicas.register_live_rbw(crate::replica::LiveRbwUpdate {
+            block_id,
+            generation,
+            len: on_disk,
+            pool: &op.header.base_header.block.pool_id,
+            data: io_path(replicas.storage().rbw_file(block_id))?,
+            meta: meta.path().to_path_buf(),
+            kind,
+            bpc,
+            sums: &sums,
+        }))
+    };
+
     let mut ack_pipe = if transfer {
         None
     } else if let Some(next) = downstream.as_ref() {
@@ -384,9 +400,9 @@ fn write_block(
             next.write_all(&packet.wire)?;
         }
         reader.verify_packet(&packet)?;
-        let heartbeat = packet.seqno == -1 && packet.data.is_empty();
+        let heartbeat = packet.seqno == -1 && packet.data().is_empty();
         if !heartbeat {
-            let data_len = u64::try_from(packet.data.len()).unwrap_or(u64::MAX);
+            let data_len = u64::try_from(packet.data().len()).unwrap_or(u64::MAX);
             let end = packet.offset_in_block.saturating_add(data_len);
             // Hadoop rejects only an offset past the bytes already on disk.
             // hflush keeps a short chunk, and the next packet (or a retry, or
@@ -405,18 +421,18 @@ fn write_block(
                     "packet offset is past the replica length",
                 ));
             }
-            if !packet.data.is_empty() && starts_mid_chunk {
+            if !packet.data().is_empty() && starts_mid_chunk {
                 reuse_meta = false;
             }
             let skip = usize::try_from(on_disk - packet.offset_in_block).unwrap_or(usize::MAX);
-            let new_bytes = packet.data.get(skip..).unwrap_or(&[]);
+            let new_bytes = packet.data().get(skip..).unwrap_or(&[]);
             if !new_bytes.is_empty() {
                 file.write_all_at(new_bytes, on_disk)?;
                 // The resent prefix is already in `sums`. Pushing it again
                 // would checksum those bytes twice.
                 let reused = skip == 0
                     && packet.offset_in_block % chunk.max(1) == 0
-                    && sums.push_verified(new_bytes, &packet.checksums);
+                    && sums.push_verified(new_bytes, packet.checksums());
                 if !reused {
                     sums.push(new_bytes);
                     reuse_meta = false;
@@ -429,20 +445,10 @@ fn write_block(
         // Stage checksums in memory. Persist them on hsync, the last packet,
         // or when the staged trailer reaches CHECKSUM_FLUSH_BYTES. Drop still
         // flushes if the connection closes after hflush.
-        if !heartbeat && (!packet.data.is_empty() || packet.sync_block || packet.last_in_block) {
+        if !heartbeat && (!packet.data().is_empty() || packet.sync_block || packet.last_in_block) {
             meta.append_checksums(&sums, on_disk)?;
-            if !replicas.storage().is_java() {
-                replicas.note_live_rbw(crate::replica::LiveRbwUpdate {
-                    block_id,
-                    generation,
-                    len: on_disk,
-                    pool: &op.header.base_header.block.pool_id,
-                    data: io_path(replicas.storage().rbw_file(block_id))?,
-                    meta: meta.path().to_path_buf(),
-                    kind,
-                    bpc,
-                    sums: &sums,
-                });
+            if let Some(live) = live_rbw.as_ref() {
+                publish_live_rbw(live, generation, on_disk, &sums);
             }
             if packet.sync_block
                 || packet.last_in_block
@@ -467,7 +473,7 @@ fn write_block(
             if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
                 meta.flush()?;
                 drop(meta);
-                finalize_replica(replicas, block_id, reuse_meta)?;
+                finalize_replica(replicas, block_id, reuse_meta, on_disk, kind, bpc, &sums)?;
                 replicas.clear_live_rbw(block_id);
                 replicas.publish(BlockEvent {
                     block_id,
@@ -591,7 +597,15 @@ fn open_replica(
     Ok((file, len))
 }
 
-fn finalize_replica(replicas: &ReplicaSet, block_id: u64, reuse_meta: bool) -> io::Result<()> {
+fn finalize_replica(
+    replicas: &ReplicaSet,
+    block_id: u64,
+    reuse_meta: bool,
+    on_disk: u64,
+    kind: ChecksumKind,
+    bpc: u32,
+    sums: &ChunkChecksum,
+) -> io::Result<()> {
     let _guard = replicas.storage().lock_disk();
     let storage = replicas.storage();
     if storage.is_protected(block_id) {
@@ -609,7 +623,9 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64, reuse_meta: bool) -> i
     }
     // Sequential writes already stored verified packet checksums. Recovery,
     // append, and partial-chunk writes still rebuild `.meta` from the bytes.
-    if reuse_meta && replica_meta_covers(&data_src, &meta_src)? {
+    // Coverage is checked from the in-memory checksum state so finalize does
+    // not re-read and hex-decode the `.chk` file.
+    if reuse_meta && checksums_cover_memory(on_disk, kind, bpc, sums) {
         REPLICA_CHECKSUM_REUSES.fetch_add(1, Ordering::Relaxed);
     } else {
         refresh_replica_checksums(&data_src, &meta_src)?;
@@ -619,11 +635,13 @@ fn finalize_replica(replicas: &ReplicaSet, block_id: u64, reuse_meta: bool) -> i
         let _ = fs::rename(&data_dst, &data_src);
         return Err(err);
     }
-    if let Some(rbw_dir) = data_src.parent() {
-        remove_block_metas_in(rbw_dir, block_id, &meta_dst);
-    }
-    if let Some(finalized_dir) = meta_dst.parent() {
-        remove_block_metas_in(finalized_dir, block_id, &meta_dst);
+    if storage.is_java() {
+        if let Some(rbw_dir) = data_src.parent() {
+            remove_block_metas_in(rbw_dir, block_id, &meta_dst);
+        }
+        if let Some(finalized_dir) = meta_dst.parent() {
+            remove_block_metas_in(finalized_dir, block_id, &meta_dst);
+        }
     }
     storage
         .note_finalized(block_id)
@@ -754,7 +772,7 @@ enum AckCmd {
 impl AckPipeline {
     fn start(upstream: &TcpStream, downstream: &TcpStream) -> io::Result<Self> {
         let mut up = upstream.try_clone()?;
-        let mut down = downstream.try_clone()?;
+        let down = downstream.try_clone()?;
         let (expect_tx, expect_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -766,7 +784,7 @@ impl AckPipeline {
             .spawn(move || {
                 let result = ack_loop(
                     &mut up,
-                    &mut down,
+                    down,
                     &expect_rx,
                     &ready_tx,
                     &release_rx,
@@ -814,23 +832,18 @@ impl AckPipeline {
     }
 
     fn finish(mut self) -> io::Result<()> {
-        let started = std::time::Instant::now();
-        while self.pending.load(Ordering::SeqCst) > 0 {
-            if started.elapsed() > Duration::from_secs(60) {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "downstream ack timed out",
-                ));
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
         let _ = self.expect.send(AckCmd::Stop);
-        let result = self.done.recv().unwrap_or_else(|_| {
-            Err(io::Error::new(
+        let result = match self.done.recv_timeout(Duration::from_secs(60)) {
+            Ok(result) => result,
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "downstream ack timed out",
+            )),
+            Err(RecvTimeoutError::Disconnected) => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "ack pipeline stopped",
-            ))
-        });
+            )),
+        };
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -850,23 +863,25 @@ impl Drop for AckPipeline {
 
 fn ack_loop(
     up: &mut TcpStream,
-    down: &mut TcpStream,
+    down: TcpStream,
     expect: &Receiver<AckCmd>,
     last_ready: &Sender<io::Result<()>>,
     release: &Receiver<()>,
     pending: &AtomicUsize,
 ) -> io::Result<()> {
+    let mut down = BufReader::new(down);
+    let mut ack_buf = Vec::new();
     loop {
         match expect.recv() {
             Ok(AckCmd::Packet(seqno)) => {
-                let ack = read_ack(down)?;
+                let ack = read_ack(&mut down)?;
                 let mut replies = vec![Status::Success as i32];
                 replies.extend(ack.reply);
-                write_ack(up, seqno, &replies)?;
+                write_ack_into(up, seqno, &replies, &mut ack_buf)?;
                 pending.fetch_sub(1, Ordering::SeqCst);
             }
             Ok(AckCmd::Last(seqno)) => {
-                let ack = match read_ack(down) {
+                let ack = match read_ack(&mut down) {
                     Ok(ack) => ack,
                     Err(err) => {
                         let _ = last_ready.send(Err(io::Error::new(err.kind(), err.to_string())));
@@ -877,7 +892,7 @@ fn ack_loop(
                 replies.extend(ack.reply);
                 let _ = last_ready.send(Ok(()));
                 let _ = release.recv();
-                write_ack(up, seqno, &replies)?;
+                write_ack_into(up, seqno, &replies, &mut ack_buf)?;
                 pending.fetch_sub(1, Ordering::SeqCst);
             }
             Ok(AckCmd::Stop) | Err(_) => return Ok(()),
@@ -906,18 +921,18 @@ fn remove_block_metas_in(dir: &Path, block_id: u64, keep: &Path) {
     }
 }
 
-fn replica_meta_covers(data: &Path, meta: &Path) -> io::Result<bool> {
-    let Some(sidecar) = replica::read_sidecar(meta) else {
-        return Ok(false);
-    };
-    let len = replica::open_read_nofollow(data)?.metadata()?.len();
-    if sidecar.kind == ChecksumKind::Null {
-        return Ok(sidecar.crcs.is_empty());
+fn checksums_cover_memory(len: u64, kind: ChecksumKind, bpc: u32, sums: &ChunkChecksum) -> bool {
+    if kind == ChecksumKind::Null {
+        return sums.completed().is_empty() && sums.partial_checksum().is_none();
     }
-    let chunk = u64::from(sidecar.bpc.max(1));
+    let chunk = u64::from(bpc.max(1));
     let chunks = if len == 0 { 0 } else { len.div_ceil(chunk) };
     let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
-    Ok(sidecar.len == len && sidecar.crcs.len() == need)
+    let have = sums
+        .completed()
+        .len()
+        .saturating_add(usize::from(sums.partial_checksum().is_some()) * 4);
+    have == need
 }
 
 fn refresh_replica_checksums(data: &Path, meta: &Path) -> io::Result<()> {
@@ -1430,13 +1445,43 @@ fn write_response(
 }
 
 fn write_ack(stream: &mut impl Write, seqno: i64, replies: &[i32]) -> io::Result<()> {
+    let mut buf = Vec::new();
+    write_ack_into(stream, seqno, replies, &mut buf)
+}
+
+fn write_ack_into(
+    stream: &mut impl Write,
+    seqno: i64,
+    replies: &[i32],
+    buf: &mut Vec<u8>,
+) -> io::Result<()> {
     let ack = PipelineAckProto {
         seqno,
         reply: replies.to_vec(),
         downstream_ack_time_nanos: Some(0),
         flag: Vec::new(),
     };
-    write_delimited(stream, &ack.encode_to_vec())
+    let bytes = ack.encode_to_vec();
+    buf.clear();
+    append_varint(buf, bytes.len());
+    buf.extend_from_slice(&bytes);
+    stream.write_all(buf)?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn append_varint(buf: &mut Vec<u8>, mut len: usize) {
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        buf.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
 }
 
 fn read_response_status(stream: &mut impl Read) -> io::Result<i32> {
@@ -1733,7 +1778,7 @@ impl<R: Read> Read for PacketStream<R> {
                 return Ok(0);
             }
             match self.packets.read_packet()? {
-                Some(packet) if packet.data.is_empty() => {
+                Some(packet) if packet.data().is_empty() => {
                     if packet.last_in_block {
                         self.done = true;
                         self.current = Vec::new();
@@ -1743,7 +1788,7 @@ impl<R: Read> Read for PacketStream<R> {
                     continue;
                 }
                 Some(packet) => {
-                    self.current = packet.data;
+                    self.current = packet.data().to_vec();
                     self.at = 0;
                 }
                 None => {
@@ -1836,7 +1881,7 @@ pub fn client_read_block(
     let mut raw = Vec::new();
     while let Some(packet) = reader.read_packet().map_err(transfer_io)? {
         if packet.seqno != -1 {
-            raw.extend_from_slice(&packet.data);
+            raw.extend_from_slice(packet.data());
         }
         if packet.last_in_block {
             break;
@@ -3064,7 +3109,7 @@ mod tests {
         let mut reader = PacketReader::new(&mut *stream, ChecksumKind::Crc32c, 512).unwrap();
         let mut out = Vec::new();
         while let Some(packet) = reader.read_packet().unwrap() {
-            out.extend_from_slice(&packet.data);
+            out.extend_from_slice(packet.data());
             if packet.last_in_block {
                 break;
             }
@@ -3819,9 +3864,9 @@ mod tests {
                 reader.verify_packet(&packet).unwrap();
             }
             wire.extend_from_slice(&packet.wire);
-            payload.extend_from_slice(&packet.data);
+            payload.extend_from_slice(packet.data());
             if packet.last_in_block {
-                assert!(packet.data.is_empty());
+                assert!(packet.data().is_empty());
                 break;
             }
         }
@@ -4139,5 +4184,99 @@ mod tests {
         let got = send_read_again(&mut client, 61, payload.len() as u64);
         assert_eq!(got, payload);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn send_write_again(stream: &mut TcpStream, block: u64, data: &[u8]) {
+        stream.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let op = OpWriteBlockProto {
+            header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
+                base_header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+                    block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                        pool_id: "BP".into(),
+                        block_id: block,
+                        generation_stamp: 1001,
+                        num_bytes: Some(data.len() as u64),
+                    },
+                    token: None,
+                    trace_info: None,
+                },
+                client_name: "test".into(),
+            },
+            targets: Vec::new(),
+            source: None,
+            stage: STAGE_CREATE,
+            pipeline_size: 1,
+            min_bytes_rcvd: 0,
+            max_bytes_rcvd: data.len() as u64,
+            latest_generation_stamp: 1001,
+            requested_checksum: ChecksumProto {
+                r#type: ChecksumTypeProto::ChecksumCrc32c as i32,
+                bytes_per_checksum: 512,
+            },
+            caching_strategy: None,
+            storage_type: None,
+            target_storage_types: Vec::new(),
+            allow_lazy_persist: None,
+            pinning: None,
+            target_pinnings: Vec::new(),
+            storage_id: None,
+            target_storage_ids: Vec::new(),
+        };
+        write_delimited(stream, &op.encode_to_vec()).unwrap();
+        assert_eq!(
+            read_response_status(stream).unwrap(),
+            Status::Success as i32
+        );
+        let mut writer = PacketWriter::new(&mut *stream, ChecksumKind::Crc32c, 512).unwrap();
+        writer
+            .write_from(&mut std::io::Cursor::new(data.to_vec()))
+            .unwrap();
+        writer.finish(false).unwrap();
+        let _ = read_ack(stream).unwrap();
+        let _ = read_ack(stream).unwrap();
+    }
+
+    #[test]
+    fn two_block_writes_reuse_one_connection() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-two-writes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let first = b"first-block-on-same-socket";
+        let second = b"second-block-on-same-socket";
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut client, 71, first);
+        send_write_again(&mut client, 72, second);
+        assert_eq!(fs::read(dir.join("blocks").join("71")).unwrap(), first);
+        assert_eq!(fs::read(dir.join("blocks").join("72")).unwrap(), second);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ack_pipeline_finish_waits_for_stop_without_polling() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let down_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let down_addr = down_listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(up_addr).unwrap();
+            let ack = read_ack(&mut stream).unwrap();
+            assert_eq!(ack.seqno, 4);
+            assert_eq!(
+                ack.reply,
+                vec![Status::Success as i32, Status::Success as i32]
+            );
+        });
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = down_listener.accept().unwrap();
+            write_ack(&mut stream, 4, &[Status::Success as i32]).unwrap();
+        });
+        let (upstream, _) = up_listener.accept().unwrap();
+        let downstream = TcpStream::connect(down_addr).unwrap();
+        let pipe = AckPipeline::start(&upstream, &downstream).unwrap();
+        pipe.expect_ack(4).unwrap();
+        pipe.finish().unwrap();
+        client.join().unwrap();
+        peer.join().unwrap();
     }
 }
