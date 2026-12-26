@@ -31,7 +31,6 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     UpdateBlockForPipelineResponseProto, UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -135,10 +134,11 @@ pub fn dispatch_readonly(
                 .map(|(index, (block, holders))| {
                     let offset = blocks[..index].iter().map(|(item, _)| item.num_bytes).sum();
                     // Every registered DataNode is on `/default-rack`, so the
-                    // live holders are equal-distance. Rotate them so
-                    // `locs[0]` is not pinned to the BTreeMap UUID order.
+                    // live holders are equal-distance. Rotate them by block id
+                    // so `locs[0]` is not pinned to the BTreeMap UUID order,
+                    // while the same block keeps the same first replica.
                     let mut holders = holders.clone();
-                    rotate_equal_holders(&mut holders);
+                    rotate_equal_holders(&mut holders, block.id);
                     LocatedBlockProto {
                         b: ExtendedBlockProto {
                             pool_id: process.block_pool().to_string(),
@@ -959,14 +959,19 @@ fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoPro
     }
 }
 
-/// Rotate equal-distance replica holders so successive `getBlockLocations`
-/// calls do not pin `locs[0]` to the first UUID in `BTreeMap` order.
-fn rotate_equal_holders(holders: &mut [String]) {
+/// Rotate equal-distance replica holders by block id so distinct blocks
+/// spread `locs[0]` across DataNodes, while repeated `getBlockLocations`
+/// calls for the same block return the same first replica (warm reads keep
+/// hitting the replica the earlier read cached).
+///
+/// `holders` comes from `readable_holders`, which walks a
+/// `BTreeMap<String, Replica>`, so the input is already in UUID order and
+/// the result depends only on the block id and the holder set.
+fn rotate_equal_holders(holders: &mut [String], block_id: u64) {
     if holders.len() < 2 {
         return;
     }
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let start = NEXT.fetch_add(1, Ordering::Relaxed) % holders.len();
+    let start = (block_id % holders.len() as u64) as usize;
     holders.rotate_left(start);
 }
 
@@ -1249,7 +1254,9 @@ mod tests {
     }
 
     /// `readable_holders` walks a `BTreeMap`, so UUID order used to pin
-    /// `locs[0]` to one or two DataNodes. Equal-distance holders rotate.
+    /// `locs[0]` to one or two DataNodes. Equal-distance holders rotate by
+    /// block id: distinct blocks spread `locs[0]`, and repeated calls for
+    /// the same block keep the same first replica.
     #[test]
     fn get_block_locations_spreads_first_replica_across_datanodes() {
         let mut nn = NameNodeProcess::new();
@@ -1259,31 +1266,49 @@ mod tests {
             nn.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
         }
         nn.mkdirs("/spread", 0o755).unwrap();
-        nn.create("/spread/f", "client", 4, 0o644, true, 1024)
-            .unwrap();
-        let (block, targets, _) = nn.add_block("/spread/f", "client", None).unwrap();
-        assert_eq!(targets.len(), 4, "{targets:?}");
-        for uuid in &targets {
-            nn.received(uuid, "s1", block.id, 10, block.gen_stamp)
-                .unwrap();
-        }
-        nn.complete("/spread/f", "client", Some(10)).unwrap();
 
+        let mut ids = Vec::new();
         let mut firsts = std::collections::BTreeSet::new();
-        for _ in 0..16 {
-            let located = locations(&mut nn, "/spread/f");
-            let located_block = &located.blocks[0];
-            assert_eq!(located_block.locs.len(), 4);
-            assert_eq!(located_block.storage_i_ds.len(), located_block.locs.len());
-            let uuids: Vec<_> = located_block
-                .locs
-                .iter()
-                .map(|loc| loc.id.datanode_uuid.clone())
-                .collect();
-            let mut sorted = uuids.clone();
-            sorted.sort();
-            assert_eq!(sorted, vec!["dn1", "dn2", "dn3", "dn4"]);
-            firsts.insert(located_block.locs[0].id.datanode_uuid.clone());
+        for index in 0..8 {
+            let path = format!("/spread/f{index}");
+            nn.create(&path, "client", 4, 0o644, true, 1024).unwrap();
+            let (block, targets, _) = nn.add_block(&path, "client", None).unwrap();
+            assert_eq!(targets.len(), 4, "{targets:?}");
+            for uuid in &targets {
+                nn.received(uuid, "s1", block.id, 10, block.gen_stamp)
+                    .unwrap();
+            }
+            nn.complete(&path, "client", Some(10)).unwrap();
+            ids.push(block.id);
+
+            let mut first_seen: Option<String> = None;
+            for _ in 0..8 {
+                let located = locations(&mut nn, &path);
+                let located_block = &located.blocks[0];
+                assert_eq!(located_block.locs.len(), 4);
+                assert_eq!(located_block.storage_i_ds.len(), located_block.locs.len());
+                let uuids: Vec<_> = located_block
+                    .locs
+                    .iter()
+                    .map(|loc| loc.id.datanode_uuid.clone())
+                    .collect();
+                let mut sorted = uuids.clone();
+                sorted.sort();
+                assert_eq!(sorted, vec!["dn1", "dn2", "dn3", "dn4"]);
+                let first = located_block.locs[0].id.datanode_uuid.clone();
+                match &first_seen {
+                    Some(expected) => assert_eq!(
+                        &first, expected,
+                        "block {} changed locs[0] between calls",
+                        block.id
+                    ),
+                    None => first_seen = Some(first.clone()),
+                }
+                firsts.insert(first);
+            }
+        }
+        for pair in ids.windows(2) {
+            assert_eq!(pair[1], pair[0] + 1, "block ids {ids:?}");
         }
         assert_eq!(
             firsts,
