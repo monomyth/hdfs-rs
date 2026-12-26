@@ -41,9 +41,15 @@ struct Snapshot {
     blocks_read: u64,
     blocks_removed: u64,
     volume_failures: u64,
+    failed_storage_locations: Vec<String>,
+    last_volume_failure_date: u64,
+    estimated_capacity_lost_total: u64,
+    last_known_capacity: u64,
     ram_disk_blocks_evicted_without_read: u64,
     block_reports: u64,
+    block_report_total_us: u64,
     incremental_block_reports: u64,
+    incremental_block_report_total_us: u64,
     per_nn: Vec<NnReport>,
     capacity: u64,
     dfs_used: u64,
@@ -72,7 +78,9 @@ struct Snapshot {
 struct NnReport {
     suffix: String,
     block_reports: u64,
+    block_report_total_us: u64,
     incremental: u64,
+    incremental_total_us: u64,
 }
 
 impl Default for DnMetrics {
@@ -162,6 +170,10 @@ impl DnMetrics {
             blocks: snap.num_blocks,
             xmits_in_progress: snap.xmits_in_progress,
             xceiver_count: 0,
+            failed_volumes: u32::try_from(snap.volume_failures).unwrap_or(u32::MAX),
+            failed_storage_locations: snap.failed_storage_locations.clone(),
+            last_volume_failure_date: snap.last_volume_failure_date,
+            estimated_capacity_lost_total: snap.estimated_capacity_lost_total,
         }
     }
 
@@ -183,9 +195,45 @@ impl DnMetrics {
         self.lock().volume_failures = n;
     }
 
+    /// Record one failed storage volume and its estimated capacity lost (bytes).
+    /// Repeated checks for the same location are idempotent.
+    pub fn record_volume_failure(&self, location: &str, capacity_lost_bytes: u64, at_ms: u64) {
+        let mut snap = self.lock();
+        if !snap
+            .failed_storage_locations
+            .iter()
+            .any(|existing| existing == location)
+        {
+            snap.failed_storage_locations.push(location.to_string());
+            snap.volume_failures = snap.volume_failures.saturating_add(1);
+            snap.estimated_capacity_lost_total = snap
+                .estimated_capacity_lost_total
+                .saturating_add(capacity_lost_bytes);
+        }
+        snap.last_volume_failure_date = at_ms;
+    }
+
+    /// Check whether a data volume root is accessible; if not, record a volume failure
+    /// using the last known volume capacity.
+    pub fn check_volume_health(&self, root: &std::path::Path) -> bool {
+        let healthy = root.is_dir() && std::fs::read_dir(root).is_ok();
+        if !healthy {
+            let last_cap = self.lock().last_known_capacity;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            self.record_volume_failure(&root.display().to_string(), last_cap, now_ms);
+        }
+        healthy
+    }
+
     pub fn set_dataset(&self, capacity: u64, dfs_used: u64, remaining: u64, num_blocks: u64) {
         let mut snap = self.lock();
         snap.capacity = capacity;
+        if capacity > 0 {
+            snap.last_known_capacity = capacity;
+        }
         snap.dfs_used = dfs_used;
         snap.remaining = remaining;
         snap.num_blocks = num_blocks;
@@ -203,20 +251,37 @@ impl DnMetrics {
 
     /// One full block report, plus the `For{nameservice}-{nnid}` counter.
     pub fn incr_block_report(&self, rpc_suffix: &str) {
+        self.record_block_report(rpc_suffix, std::time::Duration::ZERO);
+    }
+
+    /// Record one full block report and its elapsed latency.
+    pub fn record_block_report(&self, rpc_suffix: &str, elapsed: std::time::Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         let mut snap = self.lock();
         snap.block_reports = snap.block_reports.saturating_add(1);
+        snap.block_report_total_us = snap.block_report_total_us.saturating_add(us);
         if !rpc_suffix.is_empty() {
             let row = touch(&mut snap.per_nn, rpc_suffix);
             row.block_reports = row.block_reports.saturating_add(1);
+            row.block_report_total_us = row.block_report_total_us.saturating_add(us);
         }
     }
 
     pub fn incr_incremental_block_report(&self, rpc_suffix: &str) {
+        self.record_incremental_block_report(rpc_suffix, std::time::Duration::ZERO);
+    }
+
+    /// Record one incremental block report and its elapsed latency.
+    pub fn record_incremental_block_report(&self, rpc_suffix: &str, elapsed: std::time::Duration) {
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
         let mut snap = self.lock();
         snap.incremental_block_reports = snap.incremental_block_reports.saturating_add(1);
+        snap.incremental_block_report_total_us =
+            snap.incremental_block_report_total_us.saturating_add(us);
         if !rpc_suffix.is_empty() {
             let row = touch(&mut snap.per_nn, rpc_suffix);
             row.incremental = row.incremental.saturating_add(1);
+            row.incremental_total_us = row.incremental_total_us.saturating_add(us);
         }
     }
 
@@ -316,6 +381,65 @@ impl DnMetrics {
             "FSDatasetState",
             hostname,
             snap.num_blocks,
+        );
+        prom_gauge(
+            &mut out,
+            "FSDatasetState",
+            "NumFailedVolumes",
+            "FSDatasetState",
+            hostname,
+            snap.volume_failures,
+        );
+        prom_gauge(
+            &mut out,
+            "FSDatasetState",
+            "EstimatedCapacityLostTotal",
+            "FSDatasetState",
+            hostname,
+            snap.estimated_capacity_lost_total,
+        );
+        prom_gauge(
+            &mut out,
+            "DataNodeActivity",
+            "VolumeFailuresTotal",
+            "DataNodeActivity",
+            hostname,
+            snap.volume_failures,
+        );
+        prom_gauge(
+            &mut out,
+            "DataNodeActivity",
+            "BlockReportsNumOps",
+            "DataNodeActivity",
+            hostname,
+            snap.block_reports,
+        );
+        prom_gauge_f64(
+            &mut out,
+            "DataNodeActivity",
+            "BlockReportsAvgTime",
+            "DataNodeActivity",
+            hostname,
+            avg_ms(snap.block_report_total_us, snap.block_reports),
+        );
+        prom_gauge(
+            &mut out,
+            "DataNodeActivity",
+            "IncrementalBlockReportsNumOps",
+            "DataNodeActivity",
+            hostname,
+            snap.incremental_block_reports,
+        );
+        prom_gauge_f64(
+            &mut out,
+            "DataNodeActivity",
+            "IncrementalBlockReportsAvgTime",
+            "DataNodeActivity",
+            hostname,
+            avg_ms(
+                snap.incremental_block_report_total_us,
+                snap.incremental_block_reports,
+            ),
         );
         prom_gauge(
             &mut out,
@@ -488,9 +612,11 @@ impl DnMetrics {
         for row in &snap.per_nn {
             let suffix = json_escape(&row.suffix);
             per_nn.push_str(&format!(
-                ",\"BlockReportsFor{suffix}NumOps\":{br},\"BlockReportsFor{suffix}AvgTime\":0,\"IncrementalBlockReportsFor{suffix}NumOps\":{inc},\"IncrementalBlockReportsFor{suffix}AvgTime\":0",
+                ",\"BlockReportsFor{suffix}NumOps\":{br},\"BlockReportsFor{suffix}AvgTime\":{br_avg:.3},\"IncrementalBlockReportsFor{suffix}NumOps\":{inc},\"IncrementalBlockReportsFor{suffix}AvgTime\":{inc_avg:.3}",
                 br = row.block_reports,
+                br_avg = avg_ms(row.block_report_total_us, row.block_reports),
                 inc = row.incremental,
+                inc_avg = avg_ms(row.incremental_total_us, row.incremental),
             ));
         }
         let beans = [
@@ -501,10 +627,10 @@ impl DnMetrics {
                     "\"tag.Hostname\":\"{hostname}\",",
                     "\"BytesWritten\":{bytes_written},\"BytesRead\":{bytes_read},",
                     "\"BlocksWritten\":{blocks_written},\"BlocksRead\":{blocks_read},",
-                    "\"BlocksRemoved\":{blocks_removed},\"VolumeFailures\":{volume_failures},",
+                    "\"BlocksRemoved\":{blocks_removed},\"VolumeFailures\":{volume_failures},\"VolumeFailuresTotal\":{volume_failures},",
                     "\"RamDiskBlocksEvictedWithoutRead\":{ram},",
-                    "\"BlockReportsNumOps\":{br},\"BlockReportsAvgTime\":0,",
-                    "\"IncrementalBlockReportsNumOps\":{ibr},\"IncrementalBlockReportsAvgTime\":0",
+                    "\"BlockReportsNumOps\":{br},\"BlockReportsAvgTime\":{br_avg:.3},",
+                    "\"IncrementalBlockReportsNumOps\":{ibr},\"IncrementalBlockReportsAvgTime\":{ibr_avg:.3}",
                     "{per_nn}}}"
                 ),
                 activity = json_escape(&activity),
@@ -517,7 +643,9 @@ impl DnMetrics {
                 volume_failures = snap.volume_failures,
                 ram = snap.ram_disk_blocks_evicted_without_read,
                 br = snap.block_reports,
+                br_avg = avg_ms(snap.block_report_total_us, snap.block_reports),
                 ibr = snap.incremental_block_reports,
+                ibr_avg = avg_ms(snap.incremental_block_report_total_us, snap.incremental_block_reports),
                 per_nn = per_nn,
             ),
             format!(
@@ -526,7 +654,7 @@ impl DnMetrics {
                     "\"modelerType\":\"org.apache.hadoop.hdfs.server.datanode.fsdataset.impl.FsDatasetImpl\",",
                     "\"tag.Hostname\":\"{hostname}\",",
                     "\"Capacity\":{capacity},\"DfsUsed\":{dfs_used},\"Remaining\":{remaining},",
-                    "\"NumBlocks\":{num_blocks},\"NumFailedVolumes\":{volume_failures}}}"
+                    "\"NumBlocks\":{num_blocks},\"NumFailedVolumes\":{volume_failures},\"EstimatedCapacityLostTotal\":{est_cap_lost}}}"
                 ),
                 dataset = json_escape(&dataset),
                 hostname = json_escape(hostname),
@@ -535,6 +663,7 @@ impl DnMetrics {
                 remaining = snap.remaining,
                 num_blocks = snap.num_blocks,
                 volume_failures = snap.volume_failures,
+                est_cap_lost = snap.estimated_capacity_lost_total,
             ),
             format!(
                 concat!(
@@ -707,6 +836,43 @@ fn prom_line(
     out.push('\n');
 }
 
+fn avg_ms(total_us: u64, ops: u64) -> f64 {
+    if ops == 0 {
+        0.0
+    } else {
+        (total_us as f64) / (ops as f64) / 1000.0
+    }
+}
+
+fn prom_gauge_f64(
+    out: &mut String,
+    bean: &str,
+    field: &str,
+    name: &str,
+    hostname: &str,
+    value: f64,
+) {
+    let metric = prometheus_name(bean, field);
+    out.push_str("# HELP ");
+    out.push_str(&metric);
+    out.push(' ');
+    out.push_str(bean);
+    out.push(' ');
+    out.push_str(field);
+    out.push_str(" (ms)\n");
+    out.push_str("# TYPE ");
+    out.push_str(&metric);
+    out.push_str(" gauge\n");
+    out.push_str(&metric);
+    out.push_str("{name=\"");
+    out.push_str(name);
+    out.push_str("\",hostname=\"");
+    out.push_str(hostname);
+    out.push_str("\"} ");
+    out.push_str(&format!("{value:.3}"));
+    out.push('\n');
+}
+
 fn json_escape(value: &str) -> String {
     value.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -728,7 +894,9 @@ fn touch<'a>(rows: &'a mut Vec<NnReport>, suffix: &str) -> &'a mut NnReport {
     rows.push(NnReport {
         suffix: suffix.to_string(),
         block_reports: 0,
+        block_report_total_us: 0,
         incremental: 0,
+        incremental_total_us: 0,
     });
     rows.last_mut().expect("just pushed")
 }
@@ -999,5 +1167,36 @@ mod tests {
         assert!(prom.contains("data_node_info_xmits_in_progress"));
         assert!(prom.contains("data_node_info_dn_started_time_in_millis"));
         assert!(prom.contains("} 2\n"));
+    }
+
+    #[test]
+    fn datanode_metrics_tracks_volume_failures_and_block_report_latency() {
+        let m = DnMetrics::new();
+        m.set_dataset(2_000_000_000, 100_000, 1_999_900_000, 5);
+        let missing_dir = std::env::temp_dir().join("hdfs-dn-nonexistent-vol-check-test");
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        assert!(!m.check_volume_health(&missing_dir));
+
+        m.record_block_report("ns1-nn1", std::time::Duration::from_millis(24));
+        m.record_incremental_block_report("ns1-nn1", std::time::Duration::from_millis(6));
+
+        let stats = m.storage_view();
+        assert_eq!(stats.failed_volumes, 1);
+        assert_eq!(stats.estimated_capacity_lost_total, 2_000_000_000);
+        assert_eq!(stats.failed_storage_locations.len(), 1);
+
+        let jmx = m.jmx("nodea.example", 9866, "dn-1", None);
+        assert!(jmx.contains("\"VolumeFailures\":1"));
+        assert!(jmx.contains("\"VolumeFailuresTotal\":1"));
+        assert!(jmx.contains("\"NumFailedVolumes\":1"));
+        assert!(jmx.contains("\"EstimatedCapacityLostTotal\":2000000000"));
+        assert!(jmx.contains("\"BlockReportsNumOps\":1"));
+        assert!(jmx.contains("\"BlockReportsAvgTime\":24.000"));
+        assert!(jmx.contains("\"IncrementalBlockReportsAvgTime\":6.000"));
+
+        let prom = m.prometheus("nodea.example", 9866);
+        assert!(prom.contains("fs_dataset_state_num_failed_volumes"));
+        assert!(prom.contains("fs_dataset_state_estimated_capacity_lost_total"));
+        assert!(prom.contains("data_node_activity_block_reports_avg_time"));
     }
 }

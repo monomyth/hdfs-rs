@@ -1525,6 +1525,7 @@ struct RpcJob<C: FailoverController> {
     peer_ip: Option<String>,
     supergroup: Arc<str>,
     conn: Arc<ConnRpc>,
+    enqueued_at: Instant,
 }
 
 struct RpcPool<C: FailoverController> {
@@ -1610,6 +1611,7 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
             continue;
         };
         if !job.conn.dead.load(Ordering::SeqCst) {
+            crate::metrics::nn_metrics().record_rpc_queue(job.enqueued_at.elapsed());
             let caller = job
                 .caller
                 .lock()
@@ -1705,6 +1707,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             peer_ip: peer_ip.clone(),
             supergroup: Arc::clone(&supergroup),
             conn: Arc::clone(&conn),
+            enqueued_at: Instant::now(),
         });
     }
     conn.wait_idle();
@@ -1746,17 +1749,23 @@ fn handle_frame<C: FailoverController + Clone>(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body =
         take_delimited(rest.get(request_end..).unwrap_or_default()).unwrap_or_else(|_| Vec::new());
+    let proc_started = Instant::now();
     if !crate::nnrpc::is_namesystem_method(&request.method_name) {
         if let Err(err) = require_superuser(caller, supergroup, &request.method_name) {
+            crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
                 other => (None, other.to_string()),
             };
+            crate::metrics::nn_metrics()
+                .record_rpc_error(class.as_deref().unwrap_or("IOException"));
             let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
             return write_failure(&mut *stream, header.call_id, class, &message);
         }
     }
-    match dispatch(&request.method_name, &body, service, peer_ip, promoting_now) {
+    let result = dispatch(&request.method_name, &body, service, peer_ip, promoting_now);
+    crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
+    match result {
         Ok(bytes) => {
             let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
             write_success(&mut *stream, header.call_id, &bytes)
@@ -1766,6 +1775,8 @@ fn handle_frame<C: FailoverController + Clone>(
                 HdfsError::Remote { class, message } => (Some(class), message),
                 other => (None, other.to_string()),
             };
+            crate::metrics::nn_metrics()
+                .record_rpc_error(class.as_deref().unwrap_or("IOException"));
             let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
             write_failure(&mut *stream, header.call_id, class, &message)
         }

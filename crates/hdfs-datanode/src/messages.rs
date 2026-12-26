@@ -42,8 +42,8 @@ pub struct Registration {
     pub storage_uuid: String,
 }
 
-/// Byte counts on a heartbeat. All of them are `u64`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Byte counts and volume failure state on a heartbeat.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StorageStats {
     pub capacity: u64,
     pub dfs_used: u64,
@@ -52,6 +52,10 @@ pub struct StorageStats {
     pub blocks: u64,
     pub xmits_in_progress: u32,
     pub xceiver_count: u32,
+    pub failed_volumes: u32,
+    pub failed_storage_locations: Vec<String>,
+    pub last_volume_failure_date: u64,
+    pub estimated_capacity_lost_total: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,10 +122,22 @@ pub fn encode_heartbeat(reg: &Registration, stats: &StorageStats) -> Vec<u8> {
         reports: vec![storage_report(reg, stats)],
         xmits_in_progress: Some(stats.xmits_in_progress),
         xceiver_count: Some(stats.xceiver_count),
-        failed_volumes: Some(0),
+        failed_volumes: Some(stats.failed_volumes),
         cache_capacity: Some(0),
         cache_used: Some(0),
-        volume_failure_summary: None,
+        volume_failure_summary: if stats.failed_volumes > 0
+            || !stats.failed_storage_locations.is_empty()
+        {
+            Some(
+                hdfs_proto::vendor::hadoop::hdfs::datanode::VolumeFailureSummaryProto {
+                    failed_storage_locations: stats.failed_storage_locations.clone(),
+                    last_volume_failure_date: stats.last_volume_failure_date,
+                    estimated_capacity_lost_total: stats.estimated_capacity_lost_total,
+                },
+            )
+        } else {
+            None
+        },
         request_full_block_report_lease: Some(false),
         slow_peers: Vec::new(),
         slow_disks: Vec::new(),

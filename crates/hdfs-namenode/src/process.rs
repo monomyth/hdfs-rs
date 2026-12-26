@@ -1650,6 +1650,29 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub fn block_health(&self) -> crate::blockmap::BlockHealth {
+        self.ns.block_health()
+    }
+
+    pub fn note_volume_failures(
+        &mut self,
+        uuid: &str,
+        report: crate::blockmap::VolumeFailureReport,
+    ) {
+        self.ns.note_volume_failures(uuid, report);
+    }
+
+    #[must_use]
+    pub fn node_volume_failures(&self, uuid: &str) -> crate::blockmap::VolumeFailureReport {
+        self.ns.node_volume_failures(uuid)
+    }
+
+    #[must_use]
+    pub fn volume_failures_total(&self) -> (u64, u64) {
+        self.ns.volume_failures_total()
+    }
+
+    #[must_use]
     pub fn node_last(&self, uuid: &str) -> u64 {
         self.ns.node_last(uuid)
     }

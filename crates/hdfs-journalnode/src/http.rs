@@ -332,6 +332,9 @@ fn render_jmx(snap: &NodeSnapshot, proc_sample: ProcessSample, qry: Option<&str>
                 "\"CommittedTxId\":{committed},",
                 "\"LastWrittenTxId\":{highest},",
                 "\"CurrentLagTxns\":{lag},",
+                "\"Syncs60sNumOps\":{syncs},",
+                "\"Syncs60s50thPercentileLatencyMicros\":{sync_p50},",
+                "\"Syncs60s99thPercentileLatencyMicros\":{sync_p99},",
                 "\"BatchesWritten\":{batches},",
                 "\"TxnsWritten\":{txns},",
                 "\"BytesWritten\":{bytes},",
@@ -352,6 +355,9 @@ fn render_jmx(snap: &NodeSnapshot, proc_sample: ProcessSample, qry: Option<&str>
             committed = j.committed_txid,
             highest = j.highest_txid,
             lag = j.current_lag_txns,
+            syncs = j.syncs_60s_num_ops,
+            sync_p50 = j.syncs_60s_p50_micros,
+            sync_p99 = j.syncs_60s_p99_micros,
             batches = j.batches_written,
             txns = j.txns_written,
             bytes = j.bytes_written,
@@ -589,6 +595,40 @@ fn render_prometheus(snap: &NodeSnapshot, proc_sample: ProcessSample) -> String 
             "hdfs_journalnode_journal_bytes_written_total{{journal_id=\"{jid}\",hostname=\"{host}\"}} {}",
             j.bytes_written
         );
+    }
+
+    let sync_series = [
+        (
+            "hdfs_journalnode_journal_syncs_60s_num_ops",
+            "Journal syncs recorded (Syncs60sNumOps, count)",
+            "counter",
+        ),
+        (
+            "hdfs_journalnode_journal_syncs_60s_p50_latency_micros",
+            "Journal sync latency 50th percentile (Syncs60s50thPercentileLatencyMicros, microseconds)",
+            "gauge",
+        ),
+        (
+            "hdfs_journalnode_journal_syncs_60s_p99_latency_micros",
+            "Journal sync latency 99th percentile (Syncs60s99thPercentileLatencyMicros, microseconds)",
+            "gauge",
+        ),
+    ];
+    for (idx, (metric, help, kind)) in sync_series.iter().enumerate() {
+        let _ = writeln!(out, "# HELP {metric} {help}");
+        let _ = writeln!(out, "# TYPE {metric} {kind}");
+        for j in &snap.journals {
+            let jid = prom_escape(&j.journal_id);
+            let val = match idx {
+                0 => j.syncs_60s_num_ops,
+                1 => j.syncs_60s_p50_micros,
+                _ => j.syncs_60s_p99_micros,
+            };
+            let _ = writeln!(
+                out,
+                "{metric}{{journal_id=\"{jid}\",hostname=\"{host}\"}} {val}"
+            );
+        }
     }
 
     let _ = writeln!(
@@ -1283,6 +1323,61 @@ mod tests {
         let (head_seg, _) = http_get(http_addr, "/getJournal?jid=cluster-a&segmentTxId=1");
         assert!(head_seg.contains("404 Not Found"), "head_seg={head_seg}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journalnode_http_serves_jmx_and_prom_metrics() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("hdfs-jn-http-met-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(crate::service::Node::new(
+            dir.clone(),
+            std::collections::BTreeMap::new(),
+            addr,
+        ));
+        node.metrics.record_sync("ns1", 320, 4, 512, 99, 3, 3);
+        let server_node = Arc::clone(&node);
+        std::thread::spawn(move || super::serve(listener, server_node));
+
+        let get = |path: &str| -> String {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).unwrap();
+            out
+        };
+        let jmx = get("/jmx");
+        assert!(jmx.contains("200 OK"), "{jmx}");
+        assert!(
+            jmx.contains("Hadoop:service=JournalNode,name=Journal-ns1"),
+            "{jmx}"
+        );
+        assert!(jmx.contains("\"Syncs60sNumOps\":1"), "{jmx}");
+        assert!(
+            jmx.contains("\"Syncs60s50thPercentileLatencyMicros\":320"),
+            "{jmx}"
+        );
+        assert!(jmx.contains("\"BatchesWritten\":1"), "{jmx}");
+        assert!(jmx.contains("\"TxnsWritten\":4"), "{jmx}");
+        assert!(jmx.contains("\"BytesWritten\":512"), "{jmx}");
+        assert!(jmx.contains("\"LastWrittenTxId\":99"), "{jmx}");
+
+        let prom = get("/prom");
+        assert!(prom.contains("200 OK"), "{prom}");
+        assert!(
+            prom.contains("hdfs_journalnode_journal_syncs_60s_num_ops{journal_id=\"ns1\""),
+            "{prom}"
+        );
+        assert!(
+            prom.contains("hdfs_journalnode_journal_last_written_txid{journal_id=\"ns1\""),
+            "{prom}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

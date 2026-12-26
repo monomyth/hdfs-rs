@@ -143,6 +143,26 @@ impl AdminState {
     }
 }
 
+/// Live block health counters exposed by `FSNamesystem` / `FSNamesystemState`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockHealth {
+    pub missing_blocks: u64,
+    pub missing_repl_one_blocks: u64,
+    pub corrupt_blocks: u64,
+    pub under_replicated_blocks: u64,
+    pub pending_replication_blocks: u64,
+    pub pending_deletion_blocks: u64,
+}
+
+/// Per-DataNode volume failure state reported via `HeartbeatRequestProto`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeFailureReport {
+    pub failed_volumes: u32,
+    pub last_volume_failure_date: u64,
+    pub estimated_capacity_lost_total: u64,
+    pub failed_storage_locations: Vec<String>,
+}
+
 #[derive(Debug)]
 struct Node {
     alive: bool,
@@ -163,6 +183,7 @@ struct Node {
     contents_stale: BTreeSet<String>,
     /// `heartbeatedSinceFailover`. A block report clears stale only after one.
     heartbeated: BTreeSet<String>,
+    volume_failures: VolumeFailureReport,
 }
 
 /// Block map, replica queues, and the DataNode protocol handlers.
@@ -463,6 +484,7 @@ impl BlockManager {
                 known: BTreeSet::new(),
                 contents_stale: BTreeSet::new(),
                 heartbeated: BTreeSet::new(),
+                volume_failures: VolumeFailureReport::default(),
             },
         );
         if self.min_datanodes > 0 {
@@ -834,6 +856,67 @@ impl BlockManager {
                 self.service_replicas(block) + block.pending.len() < block.replication as usize
             })
             .count()
+    }
+
+    /// Live block health counters matching Hadoop `FSNamesystem` / `FSNamesystemState`.
+    #[must_use]
+    pub fn block_health(&self) -> BlockHealth {
+        let mut health = BlockHealth {
+            pending_deletion_blocks: self.pending_deletion_blocks(),
+            ..BlockHealth::default()
+        };
+        for (&id, tracked) in &self.blocks {
+            let census = self.replica_census(id);
+            if census.corrupt > 0 {
+                health.corrupt_blocks += 1;
+            }
+            if !tracked.pending.is_empty() {
+                health.pending_replication_blocks += 1;
+            }
+            if tracked.complete {
+                if census.total() == 0 {
+                    health.missing_blocks += 1;
+                    if tracked.replication == 1 {
+                        health.missing_repl_one_blocks += 1;
+                    }
+                }
+                if self.service_replicas(tracked) + tracked.pending.len()
+                    < tracked.replication as usize
+                {
+                    health.under_replicated_blocks += 1;
+                }
+            }
+        }
+        health
+    }
+
+    /// Record the latest failed-volume summary reported by one DataNode.
+    pub fn note_volume_failures(&mut self, uuid: &str, report: VolumeFailureReport) {
+        if let Some(node) = self.nodes.get_mut(uuid) {
+            node.volume_failures = report;
+        }
+    }
+
+    /// Latest failed-volume summary for one DataNode.
+    #[must_use]
+    pub fn node_volume_failures(&self, uuid: &str) -> VolumeFailureReport {
+        self.nodes
+            .get(uuid)
+            .map(|node| node.volume_failures.clone())
+            .unwrap_or_default()
+    }
+
+    /// Cluster-wide `(VolumeFailuresTotal, EstimatedCapacityLostTotal)` across all nodes.
+    #[must_use]
+    pub fn volume_failures_total(&self) -> (u64, u64) {
+        let mut failures = 0u64;
+        let mut capacity_lost = 0u64;
+        for node in self.nodes.values() {
+            failures = failures.saturating_add(u64::from(node.volume_failures.failed_volumes));
+            capacity_lost =
+                capacity_lost.saturating_add(node.volume_failures.estimated_capacity_lost_total);
+        }
+        (failures, capacity_lost)
     }
 
     /// Blocks queued for invalidation, matching `getPendingDeletionBlocksCount`.
@@ -2400,5 +2483,58 @@ mod tests {
         assert!(blocks.in_safemode());
         blocks.advance_ms(500);
         assert!(!blocks.in_safemode());
+    }
+
+    #[test]
+    fn block_health_and_volume_failures_report_live_nonzero_counts() {
+        let mut blocks = BlockManager::new(3).with_safemode(0.0, 0);
+        blocks.register_datanode("dn1");
+        blocks.register_datanode("dn2");
+        blocks.register_datanode("dn3");
+        blocks.initialize_repl_queues();
+
+        // Block 100: missing with replication=1
+        blocks.expect_meta(100, 1, 1024, 1001);
+        // Block 101: missing with replication=3
+        blocks.expect_meta(101, 3, 1024, 1002);
+        // Block 102: corrupt replica on dn1 (wrong length)
+        blocks.expect_meta(102, 2, 1024, 1003);
+        // Block 103: healthy on dn1 only -> under-replicated, then scheduled -> pending_replication
+        blocks.expect_meta(103, 2, 1024, 1004);
+        blocks
+            .block_report(
+                "dn1",
+                "s1",
+                &[(102, 999, 1003), (103, 1024, 1004), (999, 10, 1005)],
+            )
+            .unwrap();
+        // Report unknown block 999 on a second report so dn1 gets an invalidation queued
+        blocks
+            .block_report(
+                "dn1",
+                "s1",
+                &[(102, 999, 1003), (103, 1024, 1004), (999, 10, 1005)],
+            )
+            .unwrap();
+        blocks.schedule();
+
+        let health = blocks.block_health();
+        assert_eq!(health.missing_blocks, 3); // 100, 101, 102 (only corrupt replica)
+        assert_eq!(health.missing_repl_one_blocks, 1); // 100
+        assert_eq!(health.corrupt_blocks, 1); // 102
+        assert!(health.under_replicated_blocks >= 3);
+        assert_eq!(health.pending_replication_blocks, 1); // 103 scheduled to dn2/dn3
+        assert!(health.pending_deletion_blocks >= 1); // 999 queued for invalidation
+
+        blocks.note_volume_failures(
+            "dn1",
+            VolumeFailureReport {
+                failed_volumes: 1,
+                last_volume_failure_date: 1_700_000_000_000,
+                estimated_capacity_lost_total: 500_000_000,
+                failed_storage_locations: vec!["/data/dfs/dn".into()],
+            },
+        );
+        assert_eq!(blocks.volume_failures_total(), (1, 500_000_000));
     }
 }

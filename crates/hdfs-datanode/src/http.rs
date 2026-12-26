@@ -389,8 +389,10 @@ fn handle_request(stream: &mut TcpStream, state: &HttpState, head: &str) {
 fn refresh_dataset(state: &HttpState) {
     let root = state.replicas.storage().root();
     let Some((capacity, avail)) = disk_bytes(&root) else {
+        let _ = state.metrics.check_volume_health(&root);
         return;
     };
+    let _ = state.metrics.check_volume_health(&root);
     let reserved = state
         .extra
         .get("dfs.datanode.du.reserved")

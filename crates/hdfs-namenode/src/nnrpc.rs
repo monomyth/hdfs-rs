@@ -722,6 +722,22 @@ pub fn dispatch(
                 remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
             }
             process.heartbeat(&uuid, capacity, used, remaining);
+            let failed_volumes = request.failed_volumes.unwrap_or(0);
+            let vol_report = match &request.volume_failure_summary {
+                Some(summary) => crate::blockmap::VolumeFailureReport {
+                    failed_volumes: failed_volumes.max(
+                        u32::try_from(summary.failed_storage_locations.len()).unwrap_or(u32::MAX),
+                    ),
+                    last_volume_failure_date: summary.last_volume_failure_date,
+                    estimated_capacity_lost_total: summary.estimated_capacity_lost_total,
+                    failed_storage_locations: summary.failed_storage_locations.clone(),
+                },
+                None => crate::blockmap::VolumeFailureReport {
+                    failed_volumes,
+                    ..crate::blockmap::VolumeFailureReport::default()
+                },
+            };
+            process.note_volume_failures(&uuid, vol_report);
             let storages: Vec<String> = request
                 .reports
                 .iter()
@@ -855,9 +871,11 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "blockReport" => {
+            let br_started = std::time::Instant::now();
             let request = BlockReportRequestProto::decode(body).map_err(proto)?;
             let uuid = request.registration.datanode_id.datanode_uuid.clone();
             for report in &request.reports {
+                let storage_started = std::time::Instant::now();
                 let storage = report.storage.storage_uuid.clone();
                 let blocks = if !report.blocks_buffers.is_empty() {
                     decode_buffers(&report.blocks_buffers)?
@@ -866,7 +884,9 @@ pub fn dispatch(
                 };
                 process.full_report(&uuid, &storage, &blocks)?;
                 process.noted_block_report(&uuid, &storage);
+                crate::metrics::nn_metrics().record_storage_block_report(storage_started.elapsed());
             }
+            crate::metrics::nn_metrics().record_block_report(br_started.elapsed());
             let mut out = Vec::new();
             BlockReportResponseProto { cmd: None }
                 .encode(&mut out)

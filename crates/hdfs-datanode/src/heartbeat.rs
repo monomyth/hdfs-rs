@@ -193,7 +193,8 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             blocks = reported.len(),
             "block report sent"
         );
-        self.metrics.incr_block_report(&rpc_suffix(&self.endpoint));
+        self.metrics
+            .record_block_report(&rpc_suffix(&self.endpoint), report_started.elapsed());
         self.started = true;
         let mut effects = Vec::new();
         if let Some(cmd) = response.cmd {
@@ -211,6 +212,7 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         &mut self,
         replicas: &crate::replica::ReplicaSet,
     ) -> Result<ActorBeat, HdfsError> {
+        let report_started = Instant::now();
         let reported = self.blocks_for_report(&replicas.block_report());
         let report = encode_block_report(&self.registration, self.report_id, &reported)?;
         let report_bytes = u64::try_from(report.len()).unwrap_or(u64::MAX);
@@ -219,6 +221,8 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         replicas.note_block_report_sent();
         self.status
             .note_block_report(&self.endpoint.rpc_address, report_bytes);
+        self.metrics
+            .record_block_report(&rpc_suffix(&self.endpoint), report_started.elapsed());
         tracing::info!(blocks = reported.len(), "full block report sent");
         let mut effects = Vec::new();
         if let Some(cmd) = response.cmd {
@@ -379,10 +383,11 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         if mine.is_empty() {
             return Ok(());
         }
+        let ibr_started = Instant::now();
         let request = encode_incremental(&self.registration, &mine)?;
         decode_incremental_ack(&self.rpc.call("blockReceivedAndDeleted", &request)?)?;
         self.metrics
-            .incr_incremental_block_report(&rpc_suffix(&self.endpoint));
+            .record_incremental_block_report(&rpc_suffix(&self.endpoint), ibr_started.elapsed());
         Ok(())
     }
 
@@ -645,6 +650,7 @@ mod tests {
             blocks: 0,
             xmits_in_progress: 0,
             xceiver_count: 0,
+            ..StorageStats::default()
         };
         let event = BlockEvent {
             block_id: 7,

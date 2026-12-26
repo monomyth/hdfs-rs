@@ -130,6 +130,7 @@ pub(crate) struct Node {
     sync: SyncRuntime,
     started_ms: u64,
     started_at: Instant,
+    pub(crate) metrics: crate::metrics::JournalNodeMetrics,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +161,10 @@ pub(crate) struct JournalSnapshot {
     pub last_journal_timestamp_ms: u64,
     pub storage_dir: String,
     pub segments: Vec<SegmentSnapshot>,
+    /// Journal sync latency and write counters (Hadoop `JournalMetrics`).
+    pub syncs_60s_num_ops: u64,
+    pub syncs_60s_p50_micros: u64,
+    pub syncs_60s_p99_micros: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +339,7 @@ impl Node {
             sync: SyncRuntime::new(sync),
             started_ms: now_epoch_ms(),
             started_at: Instant::now(),
+            metrics: crate::metrics::JournalNodeMetrics::new(),
         }
     }
 
@@ -396,7 +402,44 @@ impl Node {
                 last_journal_timestamp_ms: live.last_journal_timestamp_ms,
                 storage_dir: current_dir.display().to_string(),
                 segments,
+                syncs_60s_num_ops: 0,
+                syncs_60s_p50_micros: 0,
+                syncs_60s_p99_micros: 0,
             });
+        }
+        // Merge the per-journal sync metrics recorded on each `journal()` call.
+        for sync in self.metrics.snapshots() {
+            if let Some(j) = journals
+                .iter_mut()
+                .find(|j| j.journal_id == sync.journal_id)
+            {
+                j.syncs_60s_num_ops = sync.syncs_60s_num_ops;
+                j.syncs_60s_p50_micros = sync.syncs_60s_p50_micros;
+                j.syncs_60s_p99_micros = sync.syncs_60s_p99_micros;
+            } else {
+                journals.push(JournalSnapshot {
+                    journal_id: sync.journal_id.clone(),
+                    formatted: false,
+                    layout_version: 0,
+                    namespace_id: 0,
+                    cluster_id: String::new(),
+                    ctime: 0,
+                    last_promised_epoch: sync.last_promised_epoch,
+                    last_writer_epoch: sync.last_writer_epoch,
+                    committed_txid: 0,
+                    highest_txid: sync.last_written_txid,
+                    current_lag_txns: 0,
+                    batches_written: sync.batches_written,
+                    txns_written: sync.txns_written,
+                    bytes_written: sync.bytes_written,
+                    last_journal_timestamp_ms: 0,
+                    storage_dir: self.default_edits.display().to_string(),
+                    segments: Vec::new(),
+                    syncs_60s_num_ops: sync.syncs_60s_num_ops,
+                    syncs_60s_p50_micros: sync.syncs_60s_p50_micros,
+                    syncs_60s_p99_micros: sync.syncs_60s_p99_micros,
+                });
+            }
         }
 
         let (disk_total_bytes, disk_avail_bytes) = disk_space(&self.default_edits);
@@ -632,6 +675,7 @@ impl Node {
                         ops.len()
                     )));
                 }
+                let sync_started = std::time::Instant::now();
                 live.journal
                     .journal(
                         Epoch::new(request.req_info.epoch),
@@ -648,6 +692,22 @@ impl Node {
                     .bytes_written
                     .saturating_add(u64::try_from(request.records.len()).unwrap_or(u64::MAX));
                 live.last_journal_timestamp_ms = now_epoch_ms();
+                let elapsed_us =
+                    u64::try_from(sync_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                let last_txid = request
+                    .first_txn_id
+                    .saturating_add(u64::from(request.num_txns).saturating_sub(1));
+                let writer_epoch = live.journal.last_writer_epoch();
+                let promised_epoch = live.journal.last_promised_epoch();
+                self.metrics.record_sync(
+                    &request.req_info.journal_id.identifier,
+                    elapsed_us,
+                    u64::from(request.num_txns),
+                    request.records.len() as u64,
+                    last_txid,
+                    writer_epoch,
+                    promised_epoch,
+                );
                 Ok(encoded(&qj::JournalResponseProto {}))
             },
         )
