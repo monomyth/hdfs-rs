@@ -239,6 +239,11 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             checkpoint_txns: follow.checkpoint_txns,
             upload_targets: hdfs_namenode::ha_upload_targets(&loaded.extra),
             transfer_timeout: follow.transfer_timeout,
+            safemode_min_datanodes: follow.safemode_min_datanodes,
+            retention_purge: follow.purge,
+            retention_checkpoints: follow.retain,
+            extra_edits_retained: follow.extra_edits_retained,
+            max_extra_edits_segments: follow.max_extra_edits_segments,
         });
         warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");

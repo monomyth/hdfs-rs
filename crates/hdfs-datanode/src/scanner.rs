@@ -1,0 +1,348 @@
+//! Lightweight DataNode directory scanner and volume health checker.
+//!
+//! Models Hadoop 3.5.0 DirectoryScanner (DirectoryScanner.java):
+//! - Reconciles on-disk finalized block files against the in-memory ReplicaSet.
+//! - Checks storage volume health (root exists, readable directory, statvfs succeeds).
+//! - Records scan statistics and volume health into DnMetrics for /jmx and /prom.
+//! - Never deletes block files or metadata files automatically.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tracing::{info, warn};
+
+use crate::metrics::DnMetrics;
+use crate::replica::{self, ReplicaSet};
+
+/// DFSConfigKeys.DFS_DATANODE_DIRECTORYSCAN_INTERVAL_DEFAULT (6 hours).
+pub const DEFAULT_SCAN_INTERVAL_SECS: i64 = 21_600;
+
+/// Result of one directory scan + volume health check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanReport {
+    pub last_scan_ms: u64,
+    pub duration_ms: u64,
+    pub blocks_on_disk: u64,
+    pub blocks_in_memory: u64,
+    pub missing_meta_files: u64,
+    pub missing_block_files: u64,
+    pub missing_memory_blocks: u64,
+    pub missing_disk_blocks: u64,
+    pub mismatch_blocks: u64,
+    pub volume_healthy: bool,
+    pub volume_error: Option<String>,
+}
+
+/// Parse dfs.datanode.directoryscan.interval in seconds.
+/// Returns None when <= 0 (periodic scanning disabled, matching Hadoop 3.5.0).
+#[must_use]
+pub fn scan_interval_from_extra(extra: &BTreeMap<String, String>) -> Option<Duration> {
+    let secs = extra
+        .get("dfs.datanode.directoryscan.interval")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(DEFAULT_SCAN_INTERVAL_SECS);
+    if secs <= 0 {
+        None
+    } else {
+        Some(Duration::from_secs(secs as u64))
+    }
+}
+
+/// Check whether the DataNode storage root is mounted, readable, and stat-able.
+pub fn check_volume_health(root: &Path) -> Result<(), String> {
+    let meta = fs::metadata(root)
+        .map_err(|err| format!("volume {} unreachable: {err}", root.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("volume {} is not a directory", root.display()));
+    }
+    fs::read_dir(root).map_err(|err| format!("volume {} unreadable: {err}", root.display()))?;
+    rustix::fs::statvfs(root)
+        .map_err(|err| format!("volume {} statvfs failed: {err}", root.display()))?;
+    Ok(())
+}
+
+/// Run one on-demand directory scan and volume health check, updating metrics.
+///
+/// This function is strictly read-only on disk and never removes block files.
+pub fn scan_once(replicas: &ReplicaSet, metrics: &DnMetrics) -> ScanReport {
+    let started = Instant::now();
+    let root = replicas.storage().root();
+    let (volume_healthy, volume_error) = match check_volume_health(&root) {
+        Ok(()) => (true, None),
+        Err(err) => (false, Some(err)),
+    };
+
+    let mem_blocks: BTreeMap<u64, (u64, u64)> = replicas
+        .finalized()
+        .into_iter()
+        .map(|b| (b.block_id, (b.len, b.generation)))
+        .collect();
+
+    let mut disk_blocks: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    let mut missing_meta_files = 0u64;
+    let mut missing_block_files = 0u64;
+
+    if volume_healthy {
+        if let Some(java_reps) = replicas.storage().java_replicas() {
+            for rep in java_reps {
+                let data_ok = rep.data.is_file();
+                let meta_ok = rep.meta.is_file();
+                if data_ok && !meta_ok {
+                    missing_meta_files += 1;
+                } else if !data_ok && meta_ok {
+                    missing_block_files += 1;
+                }
+                if data_ok {
+                    let len = fs::metadata(&rep.data).map(|m| m.len()).unwrap_or(0);
+                    disk_blocks.insert(rep.block_id, (len, rep.generation));
+                }
+            }
+        } else {
+            // Native layout: <root>/blocks/<id> and <root>/blocks/<id>.chk
+            let blocks_dir = root.join("blocks");
+            if let Ok(entries) = fs::read_dir(&blocks_dir) {
+                let mut data_ids: BTreeMap<u64, u64> = BTreeMap::new();
+                let mut meta_ids: BTreeMap<u64, u64> = BTreeMap::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(name_str) = name.to_str() else {
+                        continue;
+                    };
+                    if let Some(stem) = name_str.strip_suffix(".chk") {
+                        if let Ok(id) = stem.parse::<u64>() {
+                            let gs = replica::read_sidecar(&entry.path())
+                                .map(|s| s.generation)
+                                .unwrap_or(0);
+                            meta_ids.insert(id, gs);
+                        }
+                    } else if let Ok(id) = name_str.parse::<u64>() {
+                        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        data_ids.insert(id, len);
+                    }
+                }
+                for (&id, &len) in &data_ids {
+                    if let Some(&gs) = meta_ids.get(&id) {
+                        disk_blocks.insert(id, (len, gs));
+                    } else {
+                        missing_meta_files += 1;
+                        disk_blocks.insert(id, (len, 0));
+                    }
+                }
+                for &id in meta_ids.keys() {
+                    if !data_ids.contains_key(&id) {
+                        missing_block_files += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut missing_memory_blocks = 0u64;
+    let mut mismatch_blocks = 0u64;
+    for (&id, &(disk_len, disk_gs)) in &disk_blocks {
+        match mem_blocks.get(&id) {
+            None => missing_memory_blocks += 1,
+            Some(&(mem_len, mem_gs)) => {
+                if disk_len != mem_len || (disk_gs != 0 && mem_gs != 0 && disk_gs != mem_gs) {
+                    mismatch_blocks += 1;
+                }
+            }
+        }
+    }
+
+    let mut missing_disk_blocks = 0u64;
+    for &id in mem_blocks.keys() {
+        if !disk_blocks.contains_key(&id) {
+            missing_disk_blocks += 1;
+        }
+    }
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let report = ScanReport {
+        last_scan_ms: now_ms,
+        duration_ms,
+        blocks_on_disk: disk_blocks.len() as u64,
+        blocks_in_memory: mem_blocks.len() as u64,
+        missing_meta_files,
+        missing_block_files,
+        missing_memory_blocks,
+        missing_disk_blocks,
+        mismatch_blocks,
+        volume_healthy,
+        volume_error,
+    };
+
+    metrics.record_directory_scan(&report);
+    if !report.volume_healthy {
+        warn!(
+            error = report.volume_error.as_deref().unwrap_or("unknown"),
+            "datanode volume health check failed"
+        );
+    } else if report.missing_meta_files > 0
+        || report.missing_block_files > 0
+        || report.missing_disk_blocks > 0
+        || report.mismatch_blocks > 0
+    {
+        warn!(
+            blocks_on_disk = report.blocks_on_disk,
+            missing_meta = report.missing_meta_files,
+            missing_block = report.missing_block_files,
+            missing_disk = report.missing_disk_blocks,
+            mismatches = report.mismatch_blocks,
+            "directory scan found block discrepancies (no files deleted)"
+        );
+    } else {
+        info!(
+            blocks_on_disk = report.blocks_on_disk,
+            duration_ms = report.duration_ms,
+            "directory scan completed cleanly"
+        );
+    }
+    report
+}
+
+/// Periodic background directory scanner loop.
+pub fn scanner_loop(replicas: ReplicaSet, metrics: DnMetrics, interval: Duration) {
+    loop {
+        let _ = scan_once(&replicas, &metrics);
+        std::thread::sleep(interval);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replica::{write_sidecar, Sidecar};
+    use crate::storage::BlockStorage;
+
+    #[test]
+    fn scan_once_reconciles_native_blocks_and_never_deletes_files() {
+        let root = std::env::temp_dir().join(format!(
+            "hdfs-dn-scanner-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let storage = BlockStorage::open(root.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let blocks_dir = storage.root().join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+
+        // 1. Healthy block (data + meta)
+        let b1 = blocks_dir.join("1001");
+        let m1 = blocks_dir.join("1001.chk");
+        fs::write(&b1, b"hello world").unwrap();
+        write_sidecar(
+            &m1,
+            &Sidecar {
+                generation: 1001,
+                kind: crate::checksum::ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 11,
+                crcs: vec![0, 0, 0, 0],
+                block_pool_id: String::new(),
+            },
+        )
+        .unwrap();
+
+        // 2. Block data missing meta file
+        let b2 = blocks_dir.join("1002");
+        fs::write(&b2, b"orphan data").unwrap();
+
+        // 3. Orphan meta file missing data file
+        let m3 = blocks_dir.join("1003.chk");
+        write_sidecar(
+            &m3,
+            &Sidecar {
+                generation: 1003,
+                kind: crate::checksum::ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 11,
+                crcs: vec![0, 0, 0, 0],
+                block_pool_id: String::new(),
+            },
+        )
+        .unwrap();
+
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let report = scan_once(&replicas, &metrics);
+
+        assert!(report.volume_healthy);
+        assert_eq!(report.blocks_on_disk, 2);
+        assert_eq!(report.missing_meta_files, 1);
+        assert_eq!(report.missing_block_files, 1);
+        // Critical invariant: scanner NEVER deletes any block or meta file
+        assert!(b1.is_file());
+        assert!(m1.is_file());
+        assert!(b2.is_file());
+        assert!(m3.is_file());
+
+        // Verify /jmx and /prom expose the scan stats
+        let jmx = metrics.jmx("dn1", 9866, "DS-1", None);
+        assert!(jmx.contains("DirectoryScanner"), "jmx={jmx}");
+        assert!(jmx.contains("\"ScansCompleted\":1"), "jmx={jmx}");
+        assert!(jmx.contains("\"MissingMetaFiles\":1"), "jmx={jmx}");
+        assert!(jmx.contains("\"MissingBlockFiles\":1"), "jmx={jmx}");
+        assert!(jmx.contains("\"VolumeHealthy\":true"), "jmx={jmx}");
+
+        let prom = metrics.prometheus("dn1", 9866);
+        assert!(
+            prom.contains("directory_scanner_scans_completed"),
+            "prom={prom}"
+        );
+        assert!(
+            prom.contains("directory_scanner_volume_healthy"),
+            "prom={prom}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_once_reports_unhealthy_volume_and_increments_volume_failures() {
+        let missing =
+            std::env::temp_dir().join(format!("hdfs-dn-scanner-missing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let storage = BlockStorage::open(missing.to_string_lossy().to_string(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        // Simulate volume becoming unavailable after startup
+        let _ = fs::remove_dir_all(&missing);
+        let metrics = DnMetrics::new();
+
+        let report = scan_once(&replicas, &metrics);
+        assert!(!report.volume_healthy);
+        assert!(report.volume_error.is_some());
+        let jmx = metrics.jmx("dn1", 9866, "DS-1", None);
+        assert!(jmx.contains("\"VolumeFailures\":1"), "jmx={jmx}");
+        assert!(jmx.contains("\"VolumeHealthy\":false"), "jmx={jmx}");
+    }
+
+    #[test]
+    fn scan_interval_from_extra_matches_hadoop_defaults() {
+        let mut extra = BTreeMap::new();
+        assert_eq!(
+            scan_interval_from_extra(&extra),
+            Some(Duration::from_secs(21_600))
+        );
+        extra.insert("dfs.datanode.directoryscan.interval".into(), "300".into());
+        assert_eq!(
+            scan_interval_from_extra(&extra),
+            Some(Duration::from_secs(300))
+        );
+        extra.insert("dfs.datanode.directoryscan.interval".into(), "-1".into());
+        assert_eq!(scan_interval_from_extra(&extra), None);
+    }
+}

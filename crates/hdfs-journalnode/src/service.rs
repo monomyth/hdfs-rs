@@ -8,6 +8,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hdfs_config::HdfsSettings;
 use hdfs_proto::vendor::hadoop::hdfs::qjournal as qj;
@@ -81,6 +82,10 @@ struct Live {
     journal: Arc<Journal>,
     /// `None` is Java's `-1`: no IPC has been accepted in this epoch yet.
     ipc_serial: Option<u64>,
+    batches_written: u64,
+    txns_written: u64,
+    bytes_written: u64,
+    last_journal_timestamp_ms: u64,
 }
 
 /// `JournalNode.journalsById` (`JournalNode.java` 80, 98-109). One journal id
@@ -123,6 +128,51 @@ pub(crate) struct Node {
     journals: Mutex<JournalTable>,
     edits_locks: Mutex<Vec<File>>,
     sync: SyncRuntime,
+    started_ms: u64,
+    started_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SegmentSnapshot {
+    pub name: String,
+    pub start_txid: u64,
+    pub end_txid: Option<u64>,
+    pub in_progress: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct JournalSnapshot {
+    pub journal_id: String,
+    pub formatted: bool,
+    pub layout_version: i32,
+    pub namespace_id: i32,
+    pub cluster_id: String,
+    pub ctime: i64,
+    pub last_promised_epoch: u64,
+    pub last_writer_epoch: u64,
+    pub committed_txid: u64,
+    pub highest_txid: u64,
+    pub current_lag_txns: u64,
+    pub batches_written: u64,
+    pub txns_written: u64,
+    pub bytes_written: u64,
+    pub last_journal_timestamp_ms: u64,
+    pub storage_dir: String,
+    pub segments: Vec<SegmentSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NodeSnapshot {
+    pub hostname: String,
+    pub http_port: u32,
+    pub started_ms: u64,
+    pub uptime_secs: u64,
+    pub storage_dir: String,
+    pub disk_total_bytes: u64,
+    pub disk_avail_bytes: u64,
+    pub disk_used_bytes: u64,
+    pub journals: Vec<JournalSnapshot>,
 }
 
 pub(crate) fn run(
@@ -282,6 +332,8 @@ impl Node {
             journals: Mutex::new(JournalTable::new()),
             edits_locks: Mutex::new(Vec::new()),
             sync: SyncRuntime::new(sync),
+            started_ms: now_epoch_ms(),
+            started_at: Instant::now(),
         }
     }
 
@@ -299,6 +351,67 @@ impl Node {
         let live = live.lock().unwrap_or_else(|err| err.into_inner());
         live.journal
             .with_current(|dir| open_segment_file(dir, start, in_progress_ok, storage_info))
+    }
+
+    /// Point-in-time snapshot of the JournalNode for `/`, `/jmx`, and `/prom`.
+    pub(crate) fn snapshot(&self) -> NodeSnapshot {
+        let live_entries: Vec<(String, Arc<Mutex<Live>>)> = {
+            let table = self.journals.lock().unwrap_or_else(|err| err.into_inner());
+            let mut entries: Vec<(String, Arc<Mutex<Live>>)> = table
+                .by_name
+                .iter()
+                .map(|(id, live)| (id.clone(), Arc::clone(live)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+
+        let mut journals = Vec::with_capacity(live_entries.len());
+        for (jid, live_arc) in live_entries {
+            let live = live_arc.lock().unwrap_or_else(|err| err.into_inner());
+            let state = live.journal.state();
+            let committed = live.journal.stored_committed().unwrap_or(0);
+            let highest = live.journal.highest_txid();
+            let lag = committed.saturating_sub(highest);
+            let current_dir = live.journal.current_dir();
+            let segments = live
+                .journal
+                .with_current(snapshot_segments)
+                .unwrap_or_default();
+            journals.push(JournalSnapshot {
+                journal_id: jid,
+                formatted: true,
+                layout_version: state.layout_version,
+                namespace_id: state.namespace_id,
+                cluster_id: state.cluster_id,
+                ctime: 0,
+                last_promised_epoch: state.last_promised_epoch,
+                last_writer_epoch: state.last_writer_epoch,
+                committed_txid: committed,
+                highest_txid: highest,
+                current_lag_txns: lag,
+                batches_written: live.batches_written,
+                txns_written: live.txns_written,
+                bytes_written: live.bytes_written,
+                last_journal_timestamp_ms: live.last_journal_timestamp_ms,
+                storage_dir: current_dir.display().to_string(),
+                segments,
+            });
+        }
+
+        let (disk_total_bytes, disk_avail_bytes) = disk_space(&self.default_edits);
+        let disk_used_bytes = disk_total_bytes.saturating_sub(disk_avail_bytes);
+        NodeSnapshot {
+            hostname: local_hostname(),
+            http_port: self.http_port,
+            started_ms: self.started_ms,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            storage_dir: self.default_edits.display().to_string(),
+            disk_total_bytes,
+            disk_avail_bytes,
+            disk_used_bytes,
+            journals,
+        }
     }
 
     // java: Journal.doRollback
@@ -527,6 +640,14 @@ impl Node {
                         &request.records,
                     )
                     .map_err(map_err)?;
+                live.batches_written = live.batches_written.saturating_add(1);
+                live.txns_written = live
+                    .txns_written
+                    .saturating_add(u64::from(request.num_txns));
+                live.bytes_written = live
+                    .bytes_written
+                    .saturating_add(u64::try_from(request.records.len()).unwrap_or(u64::MAX));
+                live.last_journal_timestamp_ms = now_epoch_ms();
                 Ok(encoded(&qj::JournalResponseProto {}))
             },
         )
@@ -1136,6 +1257,10 @@ fn remember_journal(map: &mut JournalTable, journal: Arc<Journal>) -> Arc<Mutex<
     let live = Arc::new(Mutex::new(Live {
         journal: Arc::clone(&journal),
         ipc_serial: None,
+        batches_written: 0,
+        txns_written: 0,
+        bytes_written: 0,
+        last_journal_timestamp_ms: 0,
     }));
     map.by_inode
         .insert(journal.directory_id(), Arc::clone(&live));
@@ -1853,6 +1978,78 @@ fn decode<T: Message + Default>(bytes: &[u8]) -> Result<T, RpcError> {
 
 fn encoded<T: Message>(message: &T) -> Vec<u8> {
     message.encode_to_vec()
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn local_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "localhost".to_string())
+}
+
+fn disk_space(path: &Path) -> (u64, u64) {
+    let Ok(stat) = rustix::fs::statvfs(path) else {
+        return (0, 0);
+    };
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let total = stat.f_blocks.saturating_mul(frsize);
+    let avail = stat.f_bavail.saturating_mul(frsize);
+    (total, avail)
+}
+
+fn snapshot_segments(dir: &JournalDir<'_>) -> Result<Vec<SegmentSnapshot>, HdfsError> {
+    let mut segments = Vec::new();
+    for name in dir.file_names()? {
+        match segment::classify_segment_name(&name) {
+            Some(segment::SegmentFile::Finalized { start, end }) => {
+                let size_bytes = dir.file_size(&name);
+                segments.push(SegmentSnapshot {
+                    name,
+                    start_txid: start,
+                    end_txid: Some(end),
+                    in_progress: false,
+                    size_bytes,
+                });
+            }
+            Some(segment::SegmentFile::InProgress { start }) => {
+                let size_bytes = dir.file_size(&name);
+                segments.push(SegmentSnapshot {
+                    name,
+                    start_txid: start,
+                    end_txid: None,
+                    in_progress: true,
+                    size_bytes,
+                });
+            }
+            None => {}
+        }
+    }
+    segments.sort_by_key(|seg| {
+        (
+            seg.start_txid,
+            seg.in_progress,
+            seg.end_txid.unwrap_or(u64::MAX),
+        )
+    });
+    Ok(segments)
 }
 
 #[cfg(test)]

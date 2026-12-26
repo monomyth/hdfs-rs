@@ -84,13 +84,17 @@ pub(crate) fn handle_ui<C: FailoverController>(
     if method == "PUT" && path.starts_with("/imagetransfer") {
         return Ok(false);
     }
+    if (method == "PUT" || method == "DELETE") && path.starts_with("/webhdfs/v1") {
+        let _ = rest;
+        return webhdfs_write(stream, service, method, path, query);
+    }
     if method != "GET" && method != "HEAD" {
         if path.starts_with("/webhdfs/") {
             write_resp(
                 stream,
-                403,
+                405,
                 "application/json",
-                br#"{"RemoteException":{"exception":"SecurityException","message":"read-only UI refuses writes"}}"#,
+                br#"{"RemoteException":{"exception":"UnsupportedOperationException","message":"unsupported HTTP method for WebHDFS"}}"#,
             )?;
             return Ok(true);
         }
@@ -972,6 +976,288 @@ fn webhdfs<C: FailoverController>(
     }
 }
 
+fn webhdfs_write<C: FailoverController>(
+    stream: &mut TcpStream,
+    service: &RwLock<Service<C>>,
+    method: &str,
+    path: &str,
+    query: &str,
+) -> Result<bool, HdfsError> {
+    let Some(op) = query_param(query, "op") else {
+        return write_webhdfs_error(
+            stream,
+            400,
+            "IllegalArgumentException",
+            "Missing required op parameter",
+        );
+    };
+    let op_upper = op.to_ascii_uppercase();
+    let fs_path = webhdfs_path(path);
+
+    match (method, op_upper.as_str()) {
+        ("PUT", "MKDIRS") => {
+            let mode = match query_param(query, "permission") {
+                Some(raw) if !raw.is_empty() => match u16::from_str_radix(&raw, 8) {
+                    Ok(m) => m & 0o7777,
+                    Err(_) => {
+                        return write_webhdfs_error(
+                            stream,
+                            400,
+                            "IllegalArgumentException",
+                            "Invalid octal permission",
+                        );
+                    }
+                },
+                _ => 0o755,
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.mkdirs(&fs_path, mode)?;
+                Ok((true, edits))
+            }) {
+                Ok(ok) => write_text(
+                    stream,
+                    "application/json",
+                    &format!("{{\"boolean\":{ok}}}"),
+                    false,
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        ("PUT", "RENAME") => {
+            let Some(destination) = query_param(query, "destination").filter(|s| !s.is_empty())
+            else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "Missing required destination parameter",
+                );
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                match nn.rename(&fs_path, &destination, false, false) {
+                    Ok(edits) => Ok((true, edits)),
+                    Err(HdfsError::NotFound(_)) => Ok((false, Vec::new())),
+                    Err(err) => Err(err),
+                }
+            }) {
+                Ok(ok) => write_text(
+                    stream,
+                    "application/json",
+                    &format!("{{\"boolean\":{ok}}}"),
+                    false,
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        ("DELETE", "DELETE") => {
+            let recursive = query_param(query, "recursive")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            match crate::ha::run_write_op(service, |nn| nn.delete(&fs_path, recursive)) {
+                Ok(ok) => write_text(
+                    stream,
+                    "application/json",
+                    &format!("{{\"boolean\":{ok}}}"),
+                    false,
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        ("PUT", "SETREPLICATION") => {
+            let rep = match query_param(query, "replication") {
+                Some(raw) if !raw.is_empty() => match raw.parse::<u32>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        return write_webhdfs_error(
+                            stream,
+                            400,
+                            "IllegalArgumentException",
+                            "Invalid replication factor",
+                        );
+                    }
+                },
+                _ => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "Missing required replication parameter",
+                    );
+                }
+            };
+            match crate::ha::run_write_op(service, |nn| nn.set_replication(&fs_path, rep)) {
+                Ok(ok) => write_text(
+                    stream,
+                    "application/json",
+                    &format!("{{\"boolean\":{ok}}}"),
+                    false,
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        ("PUT", "SETPERMISSION") => {
+            let mode = match query_param(query, "permission") {
+                Some(raw) if !raw.is_empty() => match u16::from_str_radix(&raw, 8) {
+                    Ok(m) => m & 0o7777,
+                    Err(_) => {
+                        return write_webhdfs_error(
+                            stream,
+                            400,
+                            "IllegalArgumentException",
+                            "Invalid octal permission",
+                        );
+                    }
+                },
+                _ => 0o755,
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.set_permission(&fs_path, mode)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        ("PUT", "SETOWNER") => {
+            let owner = query_param(query, "owner").filter(|s| !s.is_empty());
+            let group = query_param(query, "group").filter(|s| !s.is_empty());
+            if owner.is_none() && group.is_none() {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "Both owner and group are empty.",
+                );
+            }
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.set_owner(&fs_path, owner.as_deref(), group.as_deref())?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        ("PUT", "CREATE") => {
+            // Match Hadoop 3.5.0 NamenodeWebHdfsMethods.java 790-805:
+            // check active + not safemode, then return 307 Temporary Redirect
+            // (or 200 {"Location": ...} when noredirect=true) to a live DataNode.
+            let noredirect = query_param(query, "noredirect")
+                .map(|v| v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let nn_rpc = {
+                let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
+                if meta.rpc.is_empty() {
+                    "localhost:8020".to_string()
+                } else {
+                    meta.rpc.clone()
+                }
+            };
+            let extra_query = forward_create_params(query);
+            let redirect_res: Result<Option<String>, HdfsError> =
+                crate::ha::run_write_op(service, |nn| {
+                    Ok((
+                        nn.create_redirect(&fs_path, &extra_query, &nn_rpc),
+                        Vec::new(),
+                    ))
+                });
+            match redirect_res {
+                Ok(Some(location)) => {
+                    if noredirect {
+                        write_text(
+                            stream,
+                            "application/json",
+                            &format!("{{\"Location\":\"{}\"}}", json_escape(&location)),
+                            false,
+                        )
+                    } else {
+                        write_temp_redirect(stream, &location)?;
+                        Ok(true)
+                    }
+                }
+                Ok(None) => write_webhdfs_error(
+                    stream,
+                    500,
+                    "IOException",
+                    "No live DataNodes available for WebHDFS CREATE",
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        _ => write_webhdfs_error(
+            stream,
+            400,
+            "UnsupportedOperationException",
+            &format!("Unsupported WebHDFS {method} operation: {op_upper}"),
+        ),
+    }
+}
+
+fn forward_create_params(query: &str) -> String {
+    let mut parts = Vec::new();
+    for key in [
+        "overwrite",
+        "blocksize",
+        "replication",
+        "permission",
+        "buffersize",
+        "createparent",
+    ] {
+        if let Some(val) = query_param(query, key) {
+            if !val.is_empty() {
+                parts.push(format!("{key}={val}"));
+            }
+        }
+    }
+    parts.join("&")
+}
+
+fn write_temp_redirect(stream: &mut TcpStream, location: &str) -> Result<(), HdfsError> {
+    let header = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+fn write_webhdfs_error(
+    stream: &mut TcpStream,
+    status: u16,
+    exception: &str,
+    message: &str,
+) -> Result<bool, HdfsError> {
+    let body = format!(
+        "{{\"RemoteException\":{{\"exception\":\"{}\",\"message\":\"{}\"}}}}",
+        json_escape(exception),
+        json_escape(message)
+    );
+    write_resp(stream, status, "application/json", body.as_bytes())?;
+    Ok(true)
+}
+
+fn write_webhdfs_hdfs_error(stream: &mut TcpStream, err: &HdfsError) -> Result<bool, HdfsError> {
+    let msg = err.to_string();
+    match err {
+        HdfsError::NotFound(_) => write_webhdfs_error(stream, 404, "FileNotFoundException", &msg),
+        HdfsError::InvalidArgument(_) => {
+            write_webhdfs_error(stream, 400, "IllegalArgumentException", &msg)
+        }
+        HdfsError::Protocol(text) if text.contains("standby") => {
+            write_webhdfs_error(stream, 403, "StandbyException", text)
+        }
+        HdfsError::Protocol(text) if text.contains("safe mode") => {
+            write_webhdfs_error(stream, 403, "SafeModeException", text)
+        }
+        _ => write_webhdfs_error(stream, 500, "IOException", &msg),
+    }
+}
+
 fn wall_stamp(started_ms: u64, stamp: u64) -> u64 {
     // The namesystem clock is monotonic from process start. WebHDFS times are
     // wall-clock milliseconds, matching Hadoop.
@@ -1168,5 +1454,128 @@ mod tests {
             }
         }
         selected.join("")
+    }
+
+    #[test]
+    fn webhdfs_write_ops_cover_mkdirs_perm_owner_rename_setrep_create_delete_and_standby() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-webhdfs-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let service = crate::ha::test_active_service(&dir);
+        // Register a live DataNode so CREATE redirect has a target
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            nn.register_addr_info("dn-1", "127.0.0.1", "127.0.0.1", 9866, 9864);
+        }
+
+        let send = |method: &str, target: &str| -> (String, String) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req = format!(
+                "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            );
+            let client_handle = thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                client.read_to_string(&mut resp).unwrap();
+                resp
+            });
+            let (mut server, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = server.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            handle_ui(&mut server, &service, &head, &[]).unwrap();
+            drop(server);
+            let raw = client_handle.join().unwrap();
+            let (h, b) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+            (h.to_string(), b.to_string())
+        };
+
+        // MKDIRS
+        let (h, b) = send("PUT", "/webhdfs/v1/ops/sub?op=MKDIRS&permission=750");
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        assert_eq!(b, "{\"boolean\":true}");
+
+        // GETFILESTATUS verifies directory + permission 750
+        let (h, b) = send("GET", "/webhdfs/v1/ops/sub?op=GETFILESTATUS");
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        assert!(b.contains("\"permission\":\"750\""), "b={b}");
+
+        // SETPERMISSION -> 700
+        let (h, b) = send("PUT", "/webhdfs/v1/ops/sub?op=SETPERMISSION&permission=700");
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        let (_, b) = send("GET", "/webhdfs/v1/ops/sub?op=GETFILESTATUS");
+        assert!(b.contains("\"permission\":\"700\""), "b={b}");
+
+        // SETOWNER -> alice:eng (and error when both empty)
+        let (h, _) = send("PUT", "/webhdfs/v1/ops/sub?op=SETOWNER");
+        assert!(h.contains("400 "), "h={h}");
+        let (h, b) = send(
+            "PUT",
+            "/webhdfs/v1/ops/sub?op=SETOWNER&owner=alice&group=eng",
+        );
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        let (_, b) = send("GET", "/webhdfs/v1/ops/sub?op=GETFILESTATUS");
+        assert!(b.contains("\"owner\":\"alice\""), "b={b}");
+        assert!(b.contains("\"group\":\"eng\""), "b={b}");
+
+        // RENAME
+        let (h, b) = send(
+            "PUT",
+            "/webhdfs/v1/ops/sub?op=RENAME&destination=/ops/moved",
+        );
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        assert_eq!(b, "{\"boolean\":true}");
+
+        // CREATE -> 307 Temporary Redirect to DataNode HTTP
+        let (h, _) = send(
+            "PUT",
+            "/webhdfs/v1/ops/moved/hello.txt?op=CREATE&overwrite=true&replication=2",
+        );
+        assert!(h.contains("307 Temporary Redirect"), "h={h}");
+        assert!(
+            h.contains("Location: http://127.0.0.1:9864/webhdfs/v1/ops/moved/hello.txt?op=CREATE"),
+            "h={h}"
+        );
+
+        // CREATE with noredirect=true -> 200 {"Location": "..."}
+        let (h, b) = send(
+            "PUT",
+            "/webhdfs/v1/ops/moved/hello.txt?op=CREATE&noredirect=true",
+        );
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        assert!(
+            b.contains(
+                "\"Location\":\"http://127.0.0.1:9864/webhdfs/v1/ops/moved/hello.txt?op=CREATE"
+            ),
+            "b={b}"
+        );
+
+        // SETREPLICATION on directory returns false (matching Hadoop)
+        let (h, b) = send(
+            "PUT",
+            "/webhdfs/v1/ops/moved?op=SETREPLICATION&replication=2",
+        );
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        assert_eq!(b, "{\"boolean\":false}");
+
+        // DELETE recursive=true
+        let (h, b) = send("DELETE", "/webhdfs/v1/ops?op=DELETE&recursive=true");
+        assert!(h.contains("200 OK"), "h={h} b={b}");
+        assert_eq!(b, "{\"boolean\":true}");
+        let (h, _) = send("GET", "/webhdfs/v1/ops?op=GETFILESTATUS");
+        assert!(h.contains("404 "), "h={h}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

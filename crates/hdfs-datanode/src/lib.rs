@@ -22,6 +22,7 @@ mod nn_blocks;
 mod replica;
 mod rpc;
 mod runtime;
+mod scanner;
 mod status;
 mod storage;
 mod transfer;
@@ -43,6 +44,7 @@ pub use heartbeat::{ActorBeat, BpOfferService, BpServiceActor};
 pub use messages::{BlockChange, BlockEvent, HaRole, Registration, StorageStats};
 pub use metrics::DnMetrics;
 pub use rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN, RPC_VERSION};
+pub use scanner::{check_volume_health, scan_once, ScanReport};
 pub use storage::BlockStorage;
 pub use transfer::{
     Packet, PacketReader, PacketWriter, DEFAULT_BYTES_PER_CHECKSUM, DEFAULT_PACKET_DATA,

@@ -55,6 +55,17 @@ struct Snapshot {
     threads_runnable: u64,
     cpu_nanos: u64,
     xmits_in_progress: u32,
+    scanner_scans_completed: u64,
+    scanner_last_scan_ms: u64,
+    scanner_last_duration_ms: u64,
+    scanner_blocks_on_disk: u64,
+    scanner_blocks_in_memory: u64,
+    scanner_missing_meta_files: u64,
+    scanner_missing_block_files: u64,
+    scanner_missing_memory_blocks: u64,
+    scanner_missing_disk_blocks: u64,
+    scanner_mismatch_blocks: u64,
+    scanner_volume_healthy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +78,10 @@ struct NnReport {
 impl Default for DnMetrics {
     fn default() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(Snapshot::default())),
+            inner: Arc::new(Mutex::new(Snapshot {
+                scanner_volume_healthy: true,
+                ..Snapshot::default()
+            })),
             xceivers: Arc::new(AtomicU32::new(0)),
         }
     }
@@ -96,6 +110,27 @@ impl DnMetrics {
     pub fn add_blocks_removed(&self, n: u64) {
         let mut snap = self.lock();
         snap.blocks_removed = snap.blocks_removed.saturating_add(n);
+    }
+
+    /// Record the outcome of one directory scan + volume health check.
+    pub fn record_directory_scan(&self, report: &crate::scanner::ScanReport) {
+        let mut snap = self.lock();
+        snap.scanner_scans_completed = snap.scanner_scans_completed.saturating_add(1);
+        snap.scanner_last_scan_ms = report.last_scan_ms;
+        snap.scanner_last_duration_ms = report.duration_ms;
+        snap.scanner_blocks_on_disk = report.blocks_on_disk;
+        snap.scanner_blocks_in_memory = report.blocks_in_memory;
+        snap.scanner_missing_meta_files = report.missing_meta_files;
+        snap.scanner_missing_block_files = report.missing_block_files;
+        snap.scanner_missing_memory_blocks = report.missing_memory_blocks;
+        snap.scanner_missing_disk_blocks = report.missing_disk_blocks;
+        snap.scanner_mismatch_blocks = report.mismatch_blocks;
+        snap.scanner_volume_healthy = report.volume_healthy;
+        if !report.volume_healthy && snap.volume_failures == 0 {
+            snap.volume_failures = 1;
+        } else if report.volume_healthy {
+            snap.volume_failures = 0;
+        }
     }
 
     /// `None` when 32 transfers are already in progress.
@@ -299,6 +334,86 @@ impl DnMetrics {
             hostname,
             snap.threads_runnable,
         );
+        prom_counter(
+            &mut out,
+            "DirectoryScanner",
+            "ScansCompleted",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_scans_completed,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "LastScanMs",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_last_scan_ms,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "LastScanDurationMs",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_last_duration_ms,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "BlocksOnDisk",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_blocks_on_disk,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "MissingMetaFiles",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_missing_meta_files,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "MissingBlockFiles",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_missing_block_files,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "MissingMemoryBlocks",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_missing_memory_blocks,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "MissingDiskBlocks",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_missing_disk_blocks,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "MismatchBlocks",
+            "DirectoryScanner",
+            hostname,
+            snap.scanner_mismatch_blocks,
+        );
+        prom_gauge(
+            &mut out,
+            "DirectoryScanner",
+            "VolumeHealthy",
+            "DirectoryScanner",
+            hostname,
+            u64::from(snap.scanner_volume_healthy),
+        );
         if let Some(info) = info {
             prom_gauge(
                 &mut out,
@@ -433,6 +548,36 @@ impl DnMetrics {
                 committed = snap.mem_heap_committed_m,
                 max = snap.mem_heap_max_m,
                 threads = snap.threads_runnable,
+            ),
+            format!(
+                concat!(
+                    "{{\"name\":\"Hadoop:service=DataNode,name=DirectoryScanner\",",
+                    "\"modelerType\":\"org.apache.hadoop.hdfs.server.datanode.DirectoryScanner\",",
+                    "\"tag.Hostname\":\"{hostname}\",",
+                    "\"ScansCompleted\":{scans},",
+                    "\"LastScanMs\":{last_ms},",
+                    "\"LastScanDurationMs\":{dur_ms},",
+                    "\"BlocksOnDisk\":{on_disk},",
+                    "\"BlocksInMemory\":{in_mem},",
+                    "\"MissingMetaFiles\":{miss_meta},",
+                    "\"MissingBlockFiles\":{miss_blk},",
+                    "\"MissingMemoryBlocks\":{miss_mem},",
+                    "\"MissingDiskBlocks\":{miss_disk},",
+                    "\"MismatchBlocks\":{mismatch},",
+                    "\"VolumeHealthy\":{healthy}}}"
+                ),
+                hostname = json_escape(hostname),
+                scans = snap.scanner_scans_completed,
+                last_ms = snap.scanner_last_scan_ms,
+                dur_ms = snap.scanner_last_duration_ms,
+                on_disk = snap.scanner_blocks_on_disk,
+                in_mem = snap.scanner_blocks_in_memory,
+                miss_meta = snap.scanner_missing_meta_files,
+                miss_blk = snap.scanner_missing_block_files,
+                miss_mem = snap.scanner_missing_memory_blocks,
+                miss_disk = snap.scanner_missing_disk_blocks,
+                mismatch = snap.scanner_mismatch_blocks,
+                healthy = snap.scanner_volume_healthy,
             ),
             format!(
                 "{{\"name\":\"java.lang:type=OperatingSystem\",\"ProcessCpuTime\":{}}}",

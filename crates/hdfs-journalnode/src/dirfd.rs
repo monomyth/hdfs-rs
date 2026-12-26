@@ -48,6 +48,13 @@ impl<'a> JournalDir<'a> {
             .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode).is_dir())
     }
 
+    pub(crate) fn file_size(&self, name: &str) -> u64 {
+        self.stat(name)
+            .ok()
+            .and_then(|stat| u64::try_from(stat.st_size).ok())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn read(&self, name: &str) -> Result<Vec<u8>, HdfsError> {
         let mut file = self.open(name, OFlags::RDONLY, Mode::empty())?;
         let mut body = Vec::new();

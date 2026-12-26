@@ -355,6 +355,11 @@ impl NameNodeProcess {
         self.ns.in_safemode()
     }
 
+    /// `dfs.namenode.safemode.min.datanodes`.
+    pub fn set_safemode_min_datanodes(&mut self, min_datanodes: u32) {
+        self.ns.set_safemode_min_datanodes(min_datanodes);
+    }
+
     #[must_use]
     pub fn lease_monitor_running(&self) -> bool {
         self.lease_monitor
@@ -1565,6 +1570,28 @@ impl NameNodeProcess {
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<crate::client::FileInfo>, HdfsError> {
         self.ns.get_file_info(path)
+    }
+
+    /// First live in-service DataNode HTTP URL for a WebHDFS `CREATE` redirect
+    /// (`NamenodeWebHdfsMethods.java` 790-804).
+    pub fn create_redirect(
+        &self,
+        path: &str,
+        extra_query: &str,
+        nn_rpc_addr: &str,
+    ) -> Option<String> {
+        let live = self.ns.in_service_nodes();
+        let uuid = live.into_iter().find(|u| self.nodes.contains_key(u))?;
+        let addr = self.nodes.get(&uuid)?;
+        let suffix = if extra_query.is_empty() {
+            String::new()
+        } else {
+            format!("&{extra_query}")
+        };
+        Some(format!(
+            "http://{}:{}/webhdfs/v1{}?op=CREATE&namenoderpcaddress={}{}",
+            addr.host, addr.info, path, nn_rpc_addr, suffix
+        ))
     }
 
     /// First live replica HTTP URL for a read-only WebHDFS `OPEN` redirect.

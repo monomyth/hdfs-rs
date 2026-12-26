@@ -131,6 +131,14 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         .name("http".into())
         .spawn(move || serve_http(http_listener, http_state))
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if let Some(scan_interval) = crate::scanner::scan_interval_from_extra(&loaded.extra) {
+        let scan_replicas = replicas.clone();
+        let scan_metrics = metrics.clone();
+        thread::Builder::new()
+            .name("dir-scanner".into())
+            .spawn(move || crate::scanner::scanner_loop(scan_replicas, scan_metrics, scan_interval))
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    }
     let ipc_replicas = replicas.clone();
     let ipc_identity = registration.clone();
     thread::Builder::new()
