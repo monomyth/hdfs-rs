@@ -31,6 +31,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     UpdateBlockForPipelineResponseProto, UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -75,17 +76,29 @@ pub fn is_namesystem_method(method: &str) -> bool {
     )
 }
 
-/// Handle one namesystem RPC.
-///
-/// `peer_ip` is the TCP peer of the incoming connection. Hadoop 3.5.0
-/// `DatanodeManager.registerDatanode` uses `Server.getRemoteIp()`; an empty
-/// or unspecified DataNode `ip_addr` is replaced with that peer IP.
-pub fn dispatch(
+/// Read-only ClientProtocol / DatanodeProtocol methods. These need only
+/// `&NameNodeProcess`, so concurrent RPCs can share the namesystem read lock.
+#[must_use]
+pub fn is_readonly_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getServerDefaults"
+            | "getFileInfo"
+            | "getListing"
+            | "getBlockLocations"
+            | "getFsStats"
+            | "versionRequest"
+            | "getDatanodeReport"
+    )
+}
+
+/// Handle one read-only namesystem RPC.
+pub fn dispatch_readonly(
     method: &str,
     body: &[u8],
-    process: &mut NameNodeProcess,
-    peer_ip: Option<&str>,
-) -> Result<(Vec<u8>, Vec<PendingEdit>), HdfsError> {
+    process: &NameNodeProcess,
+    _peer_ip: Option<&str>,
+) -> Result<Vec<u8>, HdfsError> {
     match method {
         "getServerDefaults" => {
             process.require_readable("getServerDefaults")?;
@@ -109,7 +122,7 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
-            Ok((out, Vec::new()))
+            Ok(out)
         }
         "getBlockLocations" => {
             process.require_readable("getBlockLocations")?;
@@ -121,6 +134,11 @@ pub fn dispatch(
                 .enumerate()
                 .map(|(index, (block, holders))| {
                     let offset = blocks[..index].iter().map(|(item, _)| item.num_bytes).sum();
+                    // Every registered DataNode is on `/default-rack`, so the
+                    // live holders are equal-distance. Rotate them so
+                    // `locs[0]` is not pinned to the BTreeMap UUID order.
+                    let mut holders = holders.clone();
+                    rotate_equal_holders(&mut holders);
                     LocatedBlockProto {
                         b: ExtendedBlockProto {
                             pool_id: process.block_pool().to_string(),
@@ -137,7 +155,7 @@ pub fn dispatch(
                         block_token: empty_token(),
                         is_cached: Vec::new(),
                         storage_types: storage_types(holders.len()),
-                        storage_i_ds: storage_ids(process, holders),
+                        storage_i_ds: storage_ids(process, &holders),
                         block_indices: None,
                         block_tokens: Vec::new(),
                     }
@@ -157,26 +175,7 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
-            Ok((out, Vec::new()))
-        }
-        "setReplication" => {
-            let request = SetReplicationRequestProto::decode(body).map_err(proto)?;
-            let (changed, edits) = process.set_replication(&request.src, request.replication)?;
-            let mut out = Vec::new();
-            SetReplicationResponseProto { result: changed }
-                .encode(&mut out)
-                .map_err(proto)?;
-            Ok((out, edits))
-        }
-        "refreshNodes" => {
-            let _ = RefreshNodesRequestProto::decode(body);
-            let exclude = process.exclude_hosts()?;
-            process.refresh_nodes(&exclude)?;
-            let mut out = Vec::new();
-            RefreshNodesResponseProto {}
-                .encode(&mut out)
-                .map_err(proto)?;
-            Ok((out, Vec::new()))
+            Ok(out)
         }
         "getListing" => {
             process.require_readable("getListing")?;
@@ -202,7 +201,7 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
-            Ok((out, Vec::new()))
+            Ok(out)
         }
         "getFileInfo" => {
             process.require_readable("getFileInfo")?;
@@ -214,6 +213,111 @@ pub fn dispatch(
             }
             .encode(&mut out)
             .map_err(proto)?;
+            Ok(out)
+        }
+        "getFsStats" => {
+            process.require_readable("getFsStats")?;
+            let _ = GetFsStatusRequestProto::decode(body);
+            let stats = process.fs_stats();
+            let mut out = Vec::new();
+            GetFsStatsResponseProto {
+                capacity: stats.capacity,
+                used: stats.used,
+                remaining: stats.remaining,
+                under_replicated: stats.under_replicated,
+                corrupt_blocks: stats.corrupt_blocks,
+                missing_blocks: stats.missing_blocks,
+                missing_repl_one_blocks: Some(stats.missing_repl_one_blocks),
+                blocks_in_future: Some(stats.blocks_in_future),
+                pending_deletion_blocks: Some(stats.pending_deletion_blocks),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "versionRequest" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::VersionRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::VersionResponseProto {
+                info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
+                    build_version: "hdfs-rs".into(),
+                    unused: 0,
+                    block_pool_id: process.identity().block_pool.clone(),
+                    storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                        layout_version: process.identity().layout_version as u32,
+                        namespce_id: process.identity().namespace_id as u32,
+                        cluster_id: process.identity().cluster_id.clone(),
+                        c_time: process.identity().ctime as u64,
+                    },
+                    software_version: "3.5.0".into(),
+                    capabilities: Some(process.capabilities()),
+                    state: Some(match process.role() {
+                        ProcessRole::Active => 0,
+                        ProcessRole::Standby => 1,
+                        ProcessRole::Observer => 2,
+                    }),
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getDatanodeReport" => {
+            process.require_readable("getDatanodeReport")?;
+            let _ = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto {
+                di: process
+                    .datanode_report()
+                    .into_iter()
+                    .map(|(uuid, ip, host, xfer)| {
+                        let mut info = datanode_with(&uuid, &ip, &host, xfer);
+                        info.admin_state = Some(process.admin_state(&uuid));
+                        info
+                    })
+                    .collect(),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        other => Err(HdfsError::Protocol(format!("no such method {other}"))),
+    }
+}
+
+/// Handle one namesystem RPC.
+///
+/// `peer_ip` is the TCP peer of the incoming connection. Hadoop 3.5.0
+/// `DatanodeManager.registerDatanode` uses `Server.getRemoteIp()`; an empty
+/// or unspecified DataNode `ip_addr` is replaced with that peer IP.
+pub fn dispatch(
+    method: &str,
+    body: &[u8],
+    process: &mut NameNodeProcess,
+    peer_ip: Option<&str>,
+) -> Result<(Vec<u8>, Vec<PendingEdit>), HdfsError> {
+    if is_readonly_method(method) {
+        let bytes = dispatch_readonly(method, body, process, peer_ip)?;
+        return Ok((bytes, Vec::new()));
+    }
+    match method {
+        "setReplication" => {
+            let request = SetReplicationRequestProto::decode(body).map_err(proto)?;
+            let (changed, edits) = process.set_replication(&request.src, request.replication)?;
+            let mut out = Vec::new();
+            SetReplicationResponseProto { result: changed }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "refreshNodes" => {
+            let _ = RefreshNodesRequestProto::decode(body);
+            let exclude = process.exclude_hosts()?;
+            process.refresh_nodes(&exclude)?;
+            let mut out = Vec::new();
+            RefreshNodesResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "rename" => {
@@ -420,26 +524,6 @@ pub fn dispatch(
             process.renew_lease(&request.client_name)?;
             let mut out = Vec::new();
             RenewLeaseResponseProto {}.encode(&mut out).map_err(proto)?;
-            Ok((out, Vec::new()))
-        }
-        "getFsStats" => {
-            process.require_readable("getFsStats")?;
-            let _ = GetFsStatusRequestProto::decode(body);
-            let stats = process.fs_stats();
-            let mut out = Vec::new();
-            GetFsStatsResponseProto {
-                capacity: stats.capacity,
-                used: stats.used,
-                remaining: stats.remaining,
-                under_replicated: stats.under_replicated,
-                corrupt_blocks: stats.corrupt_blocks,
-                missing_blocks: stats.missing_blocks,
-                missing_repl_one_blocks: Some(stats.missing_repl_one_blocks),
-                blocks_in_future: Some(stats.blocks_in_future),
-                pending_deletion_blocks: Some(stats.pending_deletion_blocks),
-            }
-            .encode(&mut out)
-            .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "recoverLease" => {
@@ -653,52 +737,6 @@ pub fn dispatch(
             BlockReportResponseProto { cmd: None }
                 .encode(&mut out)
                 .map_err(proto)?;
-            Ok((out, Vec::new()))
-        }
-        "versionRequest" => {
-            let _ = hdfs_proto::vendor::hadoop::hdfs::VersionRequestProto::decode(body);
-            let mut out = Vec::new();
-            hdfs_proto::vendor::hadoop::hdfs::VersionResponseProto {
-                info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
-                    build_version: "hdfs-rs".into(),
-                    unused: 0,
-                    block_pool_id: process.identity().block_pool.clone(),
-                    storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
-                        layout_version: process.identity().layout_version as u32,
-                        namespce_id: process.identity().namespace_id as u32,
-                        cluster_id: process.identity().cluster_id.clone(),
-                        c_time: process.identity().ctime as u64,
-                    },
-                    software_version: "3.5.0".into(),
-                    capabilities: Some(process.capabilities()),
-                    state: Some(match process.role() {
-                        ProcessRole::Active => 0,
-                        ProcessRole::Standby => 1,
-                        ProcessRole::Observer => 2,
-                    }),
-                },
-            }
-            .encode(&mut out)
-            .map_err(proto)?;
-            Ok((out, Vec::new()))
-        }
-        "getDatanodeReport" => {
-            process.require_readable("getDatanodeReport")?;
-            let _ = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(body);
-            let mut out = Vec::new();
-            hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto {
-                di: process
-                    .datanode_report()
-                    .into_iter()
-                    .map(|(uuid, ip, host, xfer)| {
-                        let mut info = datanode_with(&uuid, &ip, &host, xfer);
-                        info.admin_state = Some(process.admin_state(&uuid));
-                        info
-                    })
-                    .collect(),
-            }
-            .encode(&mut out)
-            .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "setSafeMode" => {
@@ -926,6 +964,17 @@ fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoPro
         num_blocks: Some(0),
         software_version: None,
     }
+}
+
+/// Rotate equal-distance replica holders so successive `getBlockLocations`
+/// calls do not pin `locs[0]` to the first UUID in `BTreeMap` order.
+fn rotate_equal_holders(holders: &mut [String]) {
+    if holders.len() < 2 {
+        return;
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let start = NEXT.fetch_add(1, Ordering::Relaxed) % holders.len();
+    holders.rotate_left(start);
 }
 
 /// `StorageType.DISK`. Hadoop 3.5.0 `LocatedBlock` requires one storage id
@@ -1204,6 +1253,52 @@ mod tests {
             .locations
             .unwrap();
         assert!(located.blocks[0].corrupt);
+    }
+
+    /// `readable_holders` walks a `BTreeMap`, so UUID order used to pin
+    /// `locs[0]` to one or two DataNodes. Equal-distance holders rotate.
+    #[test]
+    fn get_block_locations_spreads_first_replica_across_datanodes() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            nn.register_addr(uuid, "127.0.0.1", uuid, 9866);
+            nn.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        nn.mkdirs("/spread", 0o755).unwrap();
+        nn.create("/spread/f", "client", 4, 0o644, true, 1024)
+            .unwrap();
+        let (block, targets, _) = nn.add_block("/spread/f", "client", None).unwrap();
+        assert_eq!(targets.len(), 4, "{targets:?}");
+        for uuid in &targets {
+            nn.received(uuid, "s1", block.id, 10, block.gen_stamp)
+                .unwrap();
+        }
+        nn.complete("/spread/f", "client", Some(10)).unwrap();
+
+        let mut firsts = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            let located = locations(&mut nn, "/spread/f");
+            let located_block = &located.blocks[0];
+            assert_eq!(located_block.locs.len(), 4);
+            assert_eq!(located_block.storage_i_ds.len(), located_block.locs.len());
+            let uuids: Vec<_> = located_block
+                .locs
+                .iter()
+                .map(|loc| loc.id.datanode_uuid.clone())
+                .collect();
+            let mut sorted = uuids.clone();
+            sorted.sort();
+            assert_eq!(sorted, vec!["dn1", "dn2", "dn3", "dn4"]);
+            firsts.insert(located_block.locs[0].id.datanode_uuid.clone());
+        }
+        assert_eq!(
+            firsts,
+            ["dn1", "dn2", "dn3", "dn4"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
     }
 
     fn active_with_dn() -> NameNodeProcess {
