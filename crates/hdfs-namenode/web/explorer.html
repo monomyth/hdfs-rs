@@ -5,18 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Browsing HDFS</title>
   <link rel="stylesheet" href="/static/app.css" />
+  <script>(function(){try{var t=localStorage.getItem("hdfs-rs-theme");if(t){document.documentElement.setAttribute("data-theme",t);}}catch(e){}})();</script>
 </head>
 <body data-page="browse">
   <div class="shell">
     <nav>
-      <h1>hdfs-rs NameNode</h1>
+      <div class="brand"><span class="logo" aria-hidden="true"></span><h1>hdfs-rs NameNode</h1></div>
       <div class="sub">Read-only cluster view</div>
+      <div class="group">Cluster</div>
       <a class="item" href="/dfshealth.html#overview">Overview</a>
       <a class="item" href="/dfshealth.html#datanodes">Datanodes</a>
       <a class="item" href="/dfshealth.html#volumefailures">Datanode Volume Failures</a>
       <a class="item" href="/dfshealth.html#snapshots">Snapshot</a>
       <a class="item" href="/dfshealth.html#startup">Startup Progress</a>
       <a class="item" href="/explorer.html">Browse the file system</a>
+      <div class="group">Diagnostics</div>
       <a class="item" href="/logs">Logs</a>
       <a class="item" href="/logLevel">Log Level</a>
       <a class="item" href="/jmx">JMX</a>
@@ -27,30 +30,68 @@
       <a class="item" href="/fsck?path=/">FSCK</a>
     </nav>
     <main>
-      <div id="alert" class="alert" hidden></div>
+      <div id="alert" class="alert" role="alert" hidden></div>
       <section id="browse" class="tab">
-        <h2>Browse the file system</h2>
-        <p class="muted">Read-only listing. Create, delete, rename, and upload are refused.</p>
-        <div class="crumb" id="crumb">/</div>
-        <table>
-          <thead><tr><th>Type</th><th>Name</th><th>Size</th><th>Replication</th><th>Block Size</th><th>Owner</th><th>Mode</th><th>Modified</th></tr></thead>
+        <div class="top">
+          <div>
+            <h2>Browse the file system</h2>
+            <p class="muted">Read-only listing. Create, delete, rename, and upload are refused.</p>
+          </div>
+          <div class="tools">
+            <button type="button" id="theme-toggle" aria-label="Toggle light or dark theme">Theme</button>
+          </div>
+        </div>
+        <div class="pathbar">
+          <button type="button" id="go-up" title="Parent directory">&#8593; Up</button>
+          <div class="crumb" id="crumb" aria-label="Current path">/</div>
+          <form id="goto-form">
+            <input type="text" id="goto-path" placeholder="/path/to/directory" aria-label="Go to path" spellcheck="false" />
+            <button type="submit">Go</button>
+          </form>
+        </div>
+        <div class="toolbar">
+          <input type="search" id="browse-filter" placeholder="Filter this directory" aria-label="Filter entries" />
+          <span class="muted small" id="browse-count"></span>
+        </div>
+        <div class="tablewrap">
+        <table class="sortable-table" id="browse-table-el">
+          <thead><tr>
+            <th class="sortable" data-sort="type">Type</th>
+            <th class="sortable" data-sort="name">Name</th>
+            <th class="sortable" data-sort="perm">Permission</th>
+            <th class="sortable" data-sort="owner">Owner</th>
+            <th class="sortable" data-sort="group">Group</th>
+            <th class="sortable num" data-sort="size" data-type="num">Size</th>
+            <th class="sortable num" data-sort="repl" data-type="num">Replication</th>
+            <th class="sortable num" data-sort="block" data-type="num">Block Size</th>
+            <th class="sortable num" data-sort="mtime" data-type="num">Modified</th>
+          </tr></thead>
           <tbody id="browse-table"></tbody>
         </table>
-        <div class="section">Directory summary</div>
-        <table><tbody id="browse-summary"></tbody></table>
-        <div id="file-info" hidden>
-          <div class="section">File information</div>
-          <p><a id="file-download" href="#">Download</a></p>
-          <table><tbody id="file-info-table"></tbody></table>
-          <div class="section">Block information</div>
-          <table>
-            <thead><tr><th>Block</th><th>Offset</th><th>Length</th><th>Replicas</th></tr></thead>
-            <tbody id="file-blocks"></tbody>
-          </table>
         </div>
+        <div class="section">Directory summary</div>
+        <div class="tablewrap"><table class="kv"><tbody id="browse-summary"></tbody></table></div>
+        <div id="file-info" hidden></div>
       </section>
     </main>
   </div>
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="drawer" class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+    <header>
+      <h3 id="drawer-title">File information</h3>
+      <button type="button" id="drawer-close" aria-label="Close file details">Close</button>
+    </header>
+    <p><a id="file-download" class="btn" href="#">Download via WebHDFS OPEN</a></p>
+    <div class="section">File information</div>
+    <div class="tablewrap"><table class="kv"><tbody id="file-info-table"></tbody></table></div>
+    <div class="section">Block information</div>
+    <div class="tablewrap">
+    <table>
+      <thead><tr><th>Block</th><th class="num">Offset</th><th class="num">Length</th><th>Replicas</th></tr></thead>
+      <tbody id="file-blocks"></tbody>
+    </table>
+    </div>
+  </aside>
   <script src="/static/app.js"></script>
 </body>
 </html>

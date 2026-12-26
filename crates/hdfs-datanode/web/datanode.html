@@ -5,15 +5,19 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DataNode Information</title>
   <link rel="stylesheet" href="/static/app.css" />
+  <script>(function(){try{var t=localStorage.getItem("hdfs-rs-theme");if(t){document.documentElement.setAttribute("data-theme",t);}}catch(e){}})();</script>
 </head>
 <body data-page="overview">
   <div class="shell">
     <nav>
-      <h1>hdfs-rs DataNode</h1>
+      <div class="brand"><span class="logo" aria-hidden="true"></span><h1>hdfs-rs DataNode</h1></div>
       <div class="sub">Read-only node view</div>
+      <div class="group">Node</div>
       <a class="item" href="#overview">Overview</a>
       <a class="item" href="#blockpools">Block Pools</a>
       <a class="item" href="#volumes">Volume Information</a>
+      <a class="item" href="#activity">Activity</a>
+      <div class="group">Diagnostics</div>
       <a class="item" href="/logs">Logs</a>
       <a class="item" href="/logLevel">Log Level</a>
       <a class="item" href="/jmx">JMX</a>
@@ -22,20 +26,54 @@
       <a class="item" href="/stacks">Thread dump</a>
     </nav>
     <main>
-      <div id="alert" class="alert" hidden></div>
+      <div id="alert" class="alert" role="alert" hidden></div>
       <section id="overview">
         <div class="top">
           <div>
-            <h2>DataNode on <span id="host-port"></span></h2>
+            <h2>DataNode on <span id="host-port"></span> <span id="state-badge"></span></h2>
             <div class="muted" id="version-line"></div>
+            <div class="muted">Datanode UUID <span class="mono" id="dn-uuid"></span></div>
+          </div>
+          <div class="tools">
+            <label><input type="checkbox" id="live-refresh" checked /> Live refresh (every 5 s)</label>
+            <button type="button" id="refresh-now">Refresh now</button>
+            <button type="button" id="theme-toggle" aria-label="Toggle light or dark theme">Theme</button>
           </div>
         </div>
+        <nav class="quick" aria-label="Quick links">
+          <a href="/jmx">JMX</a>
+          <a href="/prom">Prometheus metrics</a>
+          <a href="/conf">Configuration</a>
+          <a href="/logs">Logs</a>
+          <a href="/stacks">Thread dump</a>
+        </nav>
         <div class="cards" id="cards"></div>
         <div class="section">Summary</div>
-        <table><tbody id="overview-table"></tbody></table>
+        <div class="tablewrap"><table class="kv"><tbody id="overview-table"></tbody></table></div>
+      </section>
+      <section id="volumes">
+        <div class="section">Volume Information</div>
+        <div id="volume-bars"></div>
+        <div class="tablewrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Directory</th>
+              <th>StorageType</th>
+              <th class="num">Capacity Used</th>
+              <th class="num">Capacity Left</th>
+              <th class="num">Capacity Reserved</th>
+              <th class="num">Reserved Space for Replicas</th>
+              <th class="num">Blocks</th>
+            </tr>
+          </thead>
+          <tbody id="volume-table"></tbody>
+        </table>
+        </div>
       </section>
       <section id="blockpools">
         <div class="section">Block Pools</div>
+        <div class="tablewrap">
         <table>
           <thead>
             <tr>
@@ -43,32 +81,22 @@
               <th>Namenode HA State</th>
               <th>Block Pool ID</th>
               <th>Actor State</th>
-              <th>Last Heartbeat Sent</th>
-              <th>Last Heartbeat Response</th>
-              <th>Last Block Report</th>
-              <th>Last Block Report Size (Max Size)</th>
+              <th class="num">Last Heartbeat Sent</th>
+              <th class="num">Last Heartbeat Response</th>
+              <th class="num">Last Block Report</th>
+              <th class="num">Last Block Report Size (Max Size)</th>
             </tr>
           </thead>
           <tbody id="pool-table"></tbody>
         </table>
+        </div>
       </section>
-      <section id="volumes">
-        <div class="section">Volume Information</div>
-        <table>
-          <thead>
-            <tr>
-              <th>Directory</th>
-              <th>StorageType</th>
-              <th>Capacity Used</th>
-              <th>Capacity Left</th>
-              <th>Capacity Reserved</th>
-              <th>Reserved Space for Replicas</th>
-              <th>Blocks</th>
-            </tr>
-          </thead>
-          <tbody id="volume-table"></tbody>
-        </table>
+      <section id="activity">
+        <div class="section">Activity</div>
+        <p class="muted small">Counters since start from the DataNodeActivity bean. Throughput is the change between refreshes.</p>
+        <div class="tablewrap"><table class="kv"><tbody id="activity-table"></tbody></table></div>
       </section>
+      <div class="footer">Updated <span id="updated-at">never</span>. All sizes use binary units (1 KiB = 1024 B).</div>
     </main>
   </div>
   <script src="/static/app.js"></script>
