@@ -43,7 +43,7 @@ The HA HTTP address (`dfs.namenode.http-address`, default port 9870) serves:
 - `/logLevel` — read-only
 - `/webhdfs/v1` — read operations `GETFILESTATUS`, `LISTSTATUS`, `GETCONTENTSUMMARY`, `GETBLOCKLOCATIONS`, `OPEN`, and `GETFILECHECKSUM`
 
-Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `setReplication`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `setSafeMode`, `saveNamespace`, `rollEdits`, and `rollEditLog`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
+Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setReplication`, `setPermission`, `setOwner`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `append`, `truncate` (block-boundary), `concat`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `renewLease`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `refreshNodes`, `setSafeMode`, `saveNamespace`, `rollEdits`, and `rollEditLog`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
 
 The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applies the common namespace edits, including permissions, owner, quotas, storage-type quotas, cache pools, cache directives, concat, append, truncate, and storage policy. Images that already contain access-control lists, extended attributes, snapshots, or delegation-token records can be loaded and written back. See [What is not implemented](#what-is-not-implemented-inside-the-converted-hdfs-components) for the edits and image sections that still stop a checkpoint.
 
@@ -71,10 +71,11 @@ The parent ZooKeeper path must already exist. This process does not run `hdfs zk
 
 The Rust `hdfs` command accepts:
 
-- `hdfs dfs -ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`
+- `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`
+- `hdfs dfs -ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`, `-setrep [-w] [-R]`
 - `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`
 - `hdfs fsck` with `-files`, `-blocks`, `-locations`
-- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`
+- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
 - `hdfs config convert` from Hadoop XML to JSON
 
 Hadoop 3.5.0 Java clients can also talk to these servers. The parity gate runs that Java client against the Rust NameNode.
@@ -108,12 +109,11 @@ Each item below was checked against the current source on `main`.
 
 - `hdfs-namenode` with no flags, and `hdfs namenode`, do not serve RPC.
 - `--standby --follow` never becomes active. Its HTTP port is a JSON status page, not `dfshealth.html`.
-- There is no `hdfs namenode -format` in this tree. A served NameNode expects an existing name directory with `current/VERSION`.
+- `hdfs namenode -format` writes Hadoop 3.5.0 `current/VERSION` (`layoutVersion=-67`), `seen_txid`, and `fsimage_0000000000000000000`; it does not format ZooKeeper or remote JournalNodes.
 - Edit replay refuses delegation-token opcodes, snapshot opcodes, `OP_SET_ACL`, `OP_SET_XATTR`, `OP_REMOVE_XATTR`, and erasure-coding policy opcodes. The checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`).
 - Image load refuses `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` sections, compressed images, striped files, and snapshot diffs that are not empty directory-root records (`crates/hdfs-namenode/src/fsimage.rs`).
-- Copy-on-truncate is refused. Striped block ids are refused.
-- The RPC port does not implement `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setPermission`, `setOwner`, `append`, `truncate`, `concat`, snapshot methods, ACL methods, xattr methods, or delegation-token methods. A call to one of those names returns `no such method`.
-- `getServerDefaults` always reports replication 1, block size 128 MiB, and no checksum type (`crates/hdfs-namenode/src/nnrpc.rs`). The Rust `hdfs dfs -put` path requires CRC32C from that reply, so that Rust put does not complete against this NameNode. A Hadoop 3.5.0 Java client is the client the parity gate uses.
+- Mid-block `truncate` (which requires DataNode block recovery) returns `UnsupportedOperationException`. Copy-on-truncate and striped block ids are refused.
+- The RPC port does not implement snapshot methods, ACL methods, xattr methods, or delegation-token methods. A call to one of those names returns `no such method`.
 - Located blocks carry empty block tokens. File status carries no encryption info.
 - Authentication is Hadoop `SIMPLE`. Kerberos is not implemented.
 - Safe-mode tip strings, striped safe-block counts, and `dfs.namenode.safemode.min.datanodes` are not implemented (`crates/hdfs-namenode/src/blockmap.rs`).
@@ -144,16 +144,13 @@ Each item below was checked against the current source on `main`.
 - The controller does not format ZooKeeper.
 - ZooKeeper TLS is refused. If `hadoop.zk.ssl.enabled` or `dfs.ha.zkfc.client.ssl.enabled` is true, the process exits before connecting (`crates/hdfs-zkfc/src/config.rs`).
 - Kerberos is not implemented. Health and RPC identity follow Hadoop `SIMPLE`.
-- `hdfs haadmin -failover` is refused in the Rust client. A Java `haadmin` can still call `gracefulFailover` on a running controller.
+- `hdfs haadmin -failover` delegates to ZKFC `gracefulFailover` when `dfs.ha.automatic-failover.enabled` is true, and performs manual standby/active transitions otherwise.
 
 ### Rust `hdfs` command
 
-- `hdfs dfs -setrep` is refused.
 - `hdfs fsck -delete` and `hdfs fsck -move` are refused.
-- `hdfs haadmin -failover` is refused.
 - Other Hadoop `dfs`, `dfsadmin`, `fsck`, and `haadmin` verbs are not accepted.
 - `dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config. With no address they exit non-zero and do not open a socket.
-- `dfsadmin -report` and `hdfs fsck` call `getFsStats`, and `fsck` also calls `getContentSummary` and `listCorruptFileBlocks`. Those methods are present on a Java NameNode. They are not present on the Rust NameNode RPC port.
 
 ## Build
 

@@ -16,9 +16,10 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use connect::{connect_peers, TcpBlocks};
 use hdfs_client::{
-    admin_text, fsck_text, ha_text, roll_edits_report, roll_edits_targets, AdminAction,
-    AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION, HA_PROTOCOL,
-    HA_PROTOCOL_VERSION,
+    admin_text, fsck_text, ha_text, roll_edits_report, roll_edits_targets, zkfc_graceful_failover,
+    AdminAction, AuthorityDial, HaAction, Names, Peer, Rpc, CLIENT_PROTOCOL,
+    CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL,
+    ZKFC_PROTOCOL_VERSION,
 };
 use hdfs_config::{
     current_user_name, init_tracing, load_from_flags, report_warnings, to_json_pretty, ConfigFlags,
@@ -41,13 +42,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Filesystem commands: -ls, -put, -get, -mkdir, -rm, -cat.
+    /// Filesystem commands: -ls, -put, -get, -mkdir, -rm, -cat, -setrep.
     Dfs {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
         args: Vec<String>,
     },
-    /// Initialize a NameNode and return. Does not serve RPC.
-    Namenode(ServerArgs),
+    /// Format or initialize a NameNode (`-format [-force] [-nonInteractive] [-clusterid <id>]`).
+    Namenode {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
     /// Initialize a DataNode and return. Does not register with a NameNode.
     Datanode(ServerArgs),
     /// Initialize a JournalNode and return. Does not accept journal writes.
@@ -152,7 +156,7 @@ pub fn run() -> Result<(), CliError> {
                 .map_err(|err| CliError::Io(err.to_string()))?;
             Ok(())
         }
-        Command::Namenode(args) => run_server(&args, hdfs_namenode::run),
+        Command::Namenode { args } => run_namenode_command(&args),
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_journalnode(&args),
         Command::Dfsadmin { args } => {
@@ -186,14 +190,7 @@ pub fn run() -> Result<(), CliError> {
             server,
             namenode_id,
         } => run_zkfc(&server, namenode_id.as_deref()),
-        Command::Haadmin { args } => {
-            let action = haadmin::parse_haadmin(&args).map_err(CliError::Usage)?;
-            let (_nameservice, endpoints) = client_config()?;
-            let user = current_user_name();
-            let mut peers = connect_peers(&endpoints, &user, HA_PROTOCOL, HA_PROTOCOL_VERSION)?;
-            let text = ha_text(&mut peers, &action)?;
-            print_text(&text)
-        }
+        Command::Haadmin { args } => run_haadmin(&args),
         Command::Config {
             command:
                 ConfigCommand::Convert {
@@ -388,6 +385,209 @@ fn run_journalnode(args: &ServerArgs) -> Result<(), CliError> {
     report_warnings(&loaded.warnings);
     hdfs_journalnode::run_with(&loaded.settings, &loaded.extra)?;
     Ok(())
+}
+
+fn run_namenode_command(args: &[String]) -> Result<(), CliError> {
+    let mut server = ServerArgs {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        no_drop_in: false,
+        allow_xml: false,
+    };
+    let mut format = false;
+    let mut force = false;
+    let mut non_interactive = false;
+    let mut cluster_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-format" | "--format" => format = true,
+            "-force" | "--force" => force = true,
+            "-nonInteractive" | "--non-interactive" | "-non-interactive" => {
+                non_interactive = true;
+            }
+            "-clusterid" | "--clusterid" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(CliError::Usage("missing value for -clusterid".into()));
+                };
+                cluster_id = Some(val.clone());
+            }
+            "--config" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(CliError::Usage("missing value for --config".into()));
+                };
+                server.config = Some(PathBuf::from(val));
+            }
+            "--core-site" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(CliError::Usage("missing value for --core-site".into()));
+                };
+                server.core_site = Some(PathBuf::from(val));
+            }
+            "--hdfs-site" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(CliError::Usage("missing value for --hdfs-site".into()));
+                };
+                server.hdfs_site = Some(PathBuf::from(val));
+            }
+            "--no-drop-in" => server.no_drop_in = true,
+            "--allow-xml" => server.allow_xml = true,
+            other => {
+                return Err(CliError::Usage(format!(
+                    "unknown namenode option {other}; expected -format [-clusterid <id>] [-force] [-nonInteractive] or config flags"
+                )));
+            }
+        }
+        i += 1;
+    }
+    if !format {
+        return run_server(&server, hdfs_namenode::run);
+    }
+    let loaded = load_from_flags(&ConfigFlags {
+        config: server.config,
+        core_site: server.core_site,
+        hdfs_site: server.hdfs_site,
+        extra_xml: Vec::new(),
+        drop_in: !server.no_drop_in,
+        allow_xml: server.allow_xml,
+    })?;
+    report_warnings(&loaded.warnings);
+    let dirs = hdfs_namenode::local_name_dirs(&loaded.settings.dfs_namenode_name_dir)?;
+    let report = hdfs_namenode::format_name_dirs(
+        &dirs,
+        &hdfs_namenode::FormatOptions {
+            cluster_id,
+            force,
+            non_interactive,
+        },
+    )?;
+    for dir in &report.directories {
+        print_text(&format!(
+            "Formatted {} (namespaceID={}, clusterID={}, blockpoolID={}, layoutVersion={})\n",
+            dir.display(),
+            report.namespace_id,
+            report.cluster_id,
+            report.blockpool_id,
+            report.layout_version,
+        ))?;
+    }
+    Ok(())
+}
+
+fn run_haadmin(args: &[String]) -> Result<(), CliError> {
+    let action = haadmin::parse_haadmin(args).map_err(CliError::Usage)?;
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    report_warnings(&loaded.warnings);
+    let endpoints = namenode_endpoints(&loaded.settings, &loaded.extra);
+    if endpoints.is_empty() {
+        return Err(CliError::Usage("no namenode address".into()));
+    }
+    let user = current_user_name();
+    if let HaAction::Failover {
+        ref from,
+        ref to,
+        force_fence,
+        force_active,
+    } = action
+    {
+        let ns = endpoints
+            .iter()
+            .find(|e| e.namenode_id == *to)
+            .map(|e| e.nameservice.as_str())
+            .unwrap_or("");
+        let auto_enabled = auto_failover_enabled(&loaded.extra, ns);
+        if auto_enabled {
+            if force_fence || force_active {
+                return Err(CliError::Usage(
+                    "forcefence and forceactive flags not supported with auto-failover enabled."
+                        .into(),
+                ));
+            }
+            let target = endpoints
+                .iter()
+                .find(|e| e.namenode_id == *to)
+                .ok_or_else(|| {
+                    CliError::Hdfs(HdfsError::InvalidArgument(format!("unknown namenode {to}")))
+                })?;
+            if !endpoints.iter().any(|e| e.namenode_id == *from) {
+                return Err(CliError::Hdfs(HdfsError::InvalidArgument(format!(
+                    "unknown namenode {from}"
+                ))));
+            }
+            let host = target
+                .rpc_address
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(&target.rpc_address);
+            let port = zkfc_port(&loaded.extra, ns, to);
+            let zkfc_addr = format!("{host}:{port}");
+            let mut zkfc = connect::dial(&zkfc_addr, &user, ZKFC_PROTOCOL, ZKFC_PROTOCOL_VERSION)?;
+            let text = zkfc_graceful_failover(&mut zkfc, to)?;
+            return print_text(&text);
+        }
+    }
+    let mut peers = connect_peers(&endpoints, &user, HA_PROTOCOL, HA_PROTOCOL_VERSION)?;
+    let text = ha_text(&mut peers, &action)?;
+    print_text(&text)
+}
+
+fn auto_failover_enabled(extra: &std::collections::BTreeMap<String, String>, ns: &str) -> bool {
+    let candidates = [
+        if ns.is_empty() {
+            String::new()
+        } else {
+            format!("dfs.ha.automatic-failover.enabled.{ns}")
+        },
+        "dfs.ha.automatic-failover.enabled".to_string(),
+    ];
+    for key in candidates {
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(val) = extra.get(&key) {
+            return val.trim().eq_ignore_ascii_case("true");
+        }
+    }
+    false
+}
+
+fn zkfc_port(extra: &std::collections::BTreeMap<String, String>, ns: &str, nn_id: &str) -> u16 {
+    let candidates = [
+        if ns.is_empty() {
+            String::new()
+        } else {
+            format!("dfs.ha.zkfc.port.{ns}.{nn_id}")
+        },
+        if ns.is_empty() {
+            String::new()
+        } else {
+            format!("dfs.ha.zkfc.port.{ns}")
+        },
+        "dfs.ha.zkfc.port".to_string(),
+    ];
+    for key in candidates {
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(val) = extra.get(&key) {
+            if let Ok(port) = val.trim().parse::<u16>() {
+                return port;
+            }
+        }
+    }
+    8019
 }
 
 fn run_server(

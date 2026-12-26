@@ -1,5 +1,8 @@
-use hdfs_client::{cat, format_entry, get, list_status, mkdir, put, remove, Blocks, Names, Rpc};
+use hdfs_client::{
+    cat, format_entry, get, list_status, mkdir, put, remove, set_replication, Blocks, Names, Rpc,
+};
 use hdfs_proto::HdfsError;
+use hdfs_proto::INodeKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DfsOp {
@@ -26,6 +29,12 @@ pub enum DfsOp {
     Cat {
         paths: Vec<String>,
     },
+    SetRep {
+        replication: u16,
+        wait: bool,
+        recursive: bool,
+        paths: Vec<String>,
+    },
 }
 
 pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
@@ -39,11 +48,9 @@ pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
         "-mkdir" => parse_mkdir(rest),
         "-rm" => parse_rm(rest),
         "-cat" => parse_cat(rest),
-        "-setrep" => {
-            Err("hdfs dfs -setrep is refused; this client does not change replication".into())
-        }
+        "-setrep" => parse_setrep(rest),
         other => Err(format!(
-            "unknown dfs command {other}; expected -ls, -put, -get, -mkdir, -rm, or -cat"
+            "unknown dfs command {other}; expected -ls, -put, -get, -mkdir, -rm, -cat, or -setrep"
         )),
     }
 }
@@ -103,11 +110,52 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             }
             Ok(out)
         }
+        DfsOp::SetRep {
+            replication,
+            wait,
+            recursive,
+            paths,
+        } => {
+            let mut out = String::new();
+            for path in paths {
+                apply_setrep(names, path, *replication, *wait, *recursive, &mut out)?;
+            }
+            Ok(out.into_bytes())
+        }
     }
 }
 
+fn apply_setrep<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+    replication: u16,
+    wait: bool,
+    recursive: bool,
+    out: &mut String,
+) -> Result<(), HdfsError> {
+    if recursive {
+        let listing = list_status(names, path)?;
+        if listing.directory {
+            for entry in listing.entries {
+                if entry.kind == INodeKind::Directory {
+                    apply_setrep(names, &entry.path, replication, wait, true, out)?;
+                } else {
+                    if set_replication(names, &entry.path, replication, wait)? {
+                        out.push_str(&format!("Replication {replication} set: {}\n", entry.path));
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    if set_replication(names, path, replication, wait)? {
+        out.push_str(&format!("Replication {replication} set: {path}\n"));
+    }
+    Ok(())
+}
+
 fn usage() -> String {
-    "usage: hdfs dfs -ls|-put|-get|-mkdir|-rm|-cat ...".to_string()
+    "usage: hdfs dfs -ls|-put|-get|-mkdir|-rm|-cat|-setrep ...".to_string()
 }
 
 fn parse_ls(args: &[String]) -> Result<DfsOp, String> {
@@ -193,6 +241,44 @@ fn parse_cat(args: &[String]) -> Result<DfsOp, String> {
     })
 }
 
+fn parse_setrep(args: &[String]) -> Result<DfsOp, String> {
+    let mut wait = false;
+    let mut recursive = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-w" => wait = true,
+            "-R" | "-r" => recursive = true,
+            "-wR" | "-Rw" | "-wr" | "-rw" => {
+                wait = true;
+                recursive = true;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown setrep flag {flag}"));
+            }
+            value => positional.push(value.to_string()),
+        }
+    }
+    let Some((rep_str, paths)) = positional.split_first() else {
+        return Err("usage: hdfs dfs -setrep [-w] [-R] <rep> <path>...".into());
+    };
+    if paths.is_empty() {
+        return Err("usage: hdfs dfs -setrep [-w] [-R] <rep> <path>...".into());
+    }
+    let replication: u16 = rep_str
+        .parse()
+        .map_err(|_| format!("invalid replication factor {rep_str}"))?;
+    if replication == 0 {
+        return Err("replication factor must be at least 1".into());
+    }
+    Ok(DfsOp::SetRep {
+        replication,
+        wait,
+        recursive,
+        paths: paths.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,7 +328,14 @@ mod tests {
                 paths: vec!["/a".into()],
             }
         );
-        let refused = parse_dfs(&args(&["-setrep", "3", "/a"])).unwrap_err();
-        assert!(refused.contains("refused"), "{refused}");
+        assert_eq!(
+            parse_dfs(&args(&["-setrep", "-w", "3", "/a"])).unwrap(),
+            DfsOp::SetRep {
+                replication: 3,
+                wait: true,
+                recursive: false,
+                paths: vec!["/a".into()],
+            }
+        );
     }
 }

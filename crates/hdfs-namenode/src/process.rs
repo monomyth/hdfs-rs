@@ -20,14 +20,19 @@ const OP_ADD: u8 = 0;
 const OP_MKDIR: u8 = 3;
 const OP_DELETE: u8 = 2;
 const OP_SET_REPLICATION: u8 = 4;
+const OP_SET_PERMISSIONS: u8 = 7;
+const OP_SET_OWNER: u8 = 8;
 const OP_RENAME_OLD: u8 = 1;
 const OP_RENAME: u8 = 15;
+const OP_CONCAT_DELETE: u8 = 16;
 const OP_CLOSE: u8 = 9;
 const OP_REASSIGN_LEASE: u8 = 22;
 const OP_UPDATE_BLOCKS: u8 = 25;
 const OP_SET_GENSTAMP_V2: u8 = 31;
 const OP_ALLOCATE_BLOCK_ID: u8 = 32;
 const OP_ADD_BLOCK: u8 = 33;
+const OP_TRUNCATE: u8 = 46;
+const OP_APPEND: u8 = 47;
 
 /// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
 /// false when the call id is this value, so `FSEditLogLoader` does not put the
@@ -873,6 +878,144 @@ impl NameNodeProcess {
                 body,
             }],
         ))
+    }
+
+    pub fn content_summary(&self, path: &str) -> Result<crate::client::ContentSummary, HdfsError> {
+        self.require_readable("getContentSummary")?;
+        self.ns.content_summary(path)
+    }
+
+    pub fn list_corrupt_file_blocks(
+        &self,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> Result<(Vec<String>, String), HdfsError> {
+        self.require_readable("listCorruptFileBlocks")?;
+        self.ns.list_corrupt_file_blocks(path, cookie)
+    }
+
+    #[must_use]
+    pub fn is_node_alive(&self, uuid: &str) -> bool {
+        self.ns.is_node_alive(uuid)
+    }
+
+    pub fn set_permission(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setPermission")?;
+        self.ns.set_permission(path, mode)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        body.extend_from_slice(&mode.to_be_bytes());
+        Ok(vec![PendingEdit {
+            code: OP_SET_PERMISSIONS,
+            body,
+        }])
+    }
+
+    pub fn set_owner(
+        &mut self,
+        path: &str,
+        user: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setOwner")?;
+        let user = user.filter(|s| !s.is_empty());
+        let group = group.filter(|s| !s.is_empty());
+        self.ns.set_owner_optional(path, user, group)?;
+        if user.is_none() && group.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        put_utf8(&mut body, user.unwrap_or(""));
+        put_utf8(&mut body, group.unwrap_or(""));
+        Ok(vec![PendingEdit {
+            code: OP_SET_OWNER,
+            body,
+        }])
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        path: &str,
+        client: &str,
+        machine: &str,
+        new_block: bool,
+    ) -> Result<
+        (
+            Option<crate::client::AppendBlock>,
+            crate::client::FileInfo,
+            Vec<PendingEdit>,
+        ),
+        HdfsError,
+    > {
+        self.require_active("append")?;
+        self.touch_clock();
+        let (located, info) = self.ns.append(path, client, machine, new_block)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        put_utf8(&mut body, client);
+        put_utf8(&mut body, machine);
+        body.push(u8::from(new_block));
+        put_absent_rpc_ids(&mut body);
+        Ok((
+            located,
+            info,
+            vec![PendingEdit {
+                code: OP_APPEND,
+                body,
+            }],
+        ))
+    }
+
+    pub fn truncate(
+        &mut self,
+        path: &str,
+        new_length: u64,
+        client: &str,
+        machine: &str,
+    ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
+        self.require_active("truncate")?;
+        self.touch_clock();
+        let Some(mtime) = self.ns.truncate(path, new_length, client, machine)? else {
+            return Ok((true, Vec::new()));
+        };
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        put_utf8(&mut body, client);
+        put_utf8(&mut body, machine);
+        body.extend_from_slice(&new_length.to_be_bytes());
+        body.extend_from_slice(&mtime.to_be_bytes());
+        // On a block boundary, TruncateOp writes 0 blocks in the compact block array.
+        put_vint(&mut body, 0);
+        Ok((
+            true,
+            vec![PendingEdit {
+                code: OP_TRUNCATE,
+                body,
+            }],
+        ))
+    }
+
+    pub fn concat(
+        &mut self,
+        target: &str,
+        sources: &[String],
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("concat")?;
+        self.touch_clock();
+        let mtime = self.ns.concat(target, sources)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, target);
+        body.extend_from_slice(&(sources.len() as u32).to_be_bytes());
+        for src in sources {
+            put_utf8(&mut body, src);
+        }
+        body.extend_from_slice(&mtime.to_be_bytes());
+        put_absent_rpc_ids(&mut body);
+        Ok(vec![PendingEdit {
+            code: OP_CONCAT_DELETE,
+            body,
+        }])
     }
 
     pub fn set_exclude_file(&mut self, path: PathBuf) {

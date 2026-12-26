@@ -72,6 +72,147 @@ pub fn checkpoint(journals: &[PathBuf], name_dir: &Path) -> Result<Checkpoint, H
     checkpoint_with(journals, name_dir, &CheckpointOptions::default())
 }
 
+/// Options for `hdfs namenode -format`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormatOptions {
+    pub cluster_id: Option<String>,
+    pub force: bool,
+    pub non_interactive: bool,
+}
+
+/// Identity written by `hdfs namenode -format`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormatReport {
+    pub directories: Vec<PathBuf>,
+    pub namespace_id: i32,
+    pub cluster_id: String,
+    pub blockpool_id: String,
+    pub layout_version: i32,
+}
+
+/// Parse all entries of `dfs.namenode.name.dir` (comma-separated `file:` URIs or paths).
+pub fn local_name_dirs(value: &str) -> Result<Vec<PathBuf>, HdfsError> {
+    let mut dirs = Vec::new();
+    for entry in value.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = trimmed
+            .strip_prefix("file://")
+            .or_else(|| trimmed.strip_prefix("file:"))
+            .unwrap_or(trimmed);
+        if path.is_empty() {
+            return Err(HdfsError::InvalidArgument(
+                "dfs.namenode.name.dir has an empty path".into(),
+            ));
+        }
+        dirs.push(PathBuf::from(path));
+    }
+    if dirs.is_empty() {
+        return Err(HdfsError::InvalidArgument(
+            "dfs.namenode.name.dir is empty".into(),
+        ));
+    }
+    Ok(dirs)
+}
+
+/// Format one or more NameNode storage directories with Hadoop 3.5.0
+/// `current/VERSION` (`layoutVersion=-67`), `current/seen_txid`,
+/// `current/fsimage_0000000000000000000`, and its `.md5` sidecar.
+///
+/// Refuses to overwrite an existing formatted directory unless `opts.force` is
+/// true.
+pub fn format_name_dirs(dirs: &[PathBuf], opts: &FormatOptions) -> Result<FormatReport, HdfsError> {
+    if dirs.is_empty() {
+        return Err(HdfsError::InvalidArgument(
+            "no name directory configured".into(),
+        ));
+    }
+    if !opts.force {
+        for dir in dirs {
+            let version = dir.join("current").join("VERSION");
+            if version.exists() {
+                return Err(HdfsError::AlreadyExists(format!(
+                    "Storage directory {} is already formatted (pass -force to re-format)",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let now_ms = (now_nanos / 1_000_000) as u64;
+    let pid = u128::from(std::process::id());
+    let mixed = now_nanos ^ (pid.rotate_left(32)) ^ 0x9e37_79b9_7f4a_7c15;
+    let namespace_id = ((mixed as u32) & 0x7fff_ffff).max(1) as i32;
+    let cluster_id = match opts.cluster_id.as_deref().map(str::trim) {
+        Some(cid) if !cid.is_empty() => cid.to_string(),
+        _ => format!("CID-{:016x}-{:016x}", (mixed >> 64) as u64, mixed as u64),
+    };
+    let blockpool_id = format!("BP-{namespace_id}-127.0.0.1-{now_ms}");
+    let version_text = format!(
+        "#Formatted by hdfs-rs
+namespaceID={namespace_id}
+clusterID={cluster_id}
+cTime=0
+storageType=NAME_NODE
+blockpoolID={blockpool_id}
+layoutVersion={LAYOUT_VERSION}
+"
+    );
+    let namespace = crate::namespace::Namespace::fresh(namespace_id);
+
+    for dir in dirs {
+        let current = dir.join("current");
+        if opts.force && current.exists() {
+            fs::remove_dir_all(&current).map_err(|err| {
+                HdfsError::Protocol(format!("remove {}: {err}", current.display()))
+            })?;
+        }
+        fs::create_dir_all(&current)
+            .map_err(|err| HdfsError::Protocol(format!("mkdir {}: {err}", current.display())))?;
+        fs::write(current.join("VERSION"), &version_text)
+            .map_err(|err| HdfsError::Protocol(format!("write VERSION: {err}")))?;
+        fs::write(
+            current.join("seen_txid"),
+            "0
+",
+        )
+        .map_err(|err| HdfsError::Protocol(format!("write seen_txid: {err}")))?;
+        let image = current.join("fsimage_0000000000000000000");
+        let mut file = File::create(&image)
+            .map_err(|err| HdfsError::Protocol(format!("create {}: {err}", image.display())))?;
+        crate::fsimage::write_image(&namespace, &mut file)?;
+        file.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("sync {}: {err}", image.display())))?;
+        drop(file);
+        let bytes = fs::read(&image)
+            .map_err(|err| HdfsError::Protocol(format!("read {}: {err}", image.display())))?;
+        let mut hasher = crate::md5::Md5::new();
+        hasher.update(&bytes);
+        let digest = crate::md5::hex(&hasher.finish());
+        fs::write(
+            current.join("fsimage_0000000000000000000.md5"),
+            format!(
+                "{digest} *fsimage_0000000000000000000
+"
+            ),
+        )
+        .map_err(|err| HdfsError::Protocol(format!("write fsimage md5: {err}")))?;
+    }
+
+    Ok(FormatReport {
+        directories: dirs.to_vec(),
+        namespace_id,
+        cluster_id,
+        blockpool_id,
+        layout_version: LAYOUT_VERSION,
+    })
+}
+
 /// Write a fresh `fsimage_0` and `VERSION` for namespace 7, cluster `CID-tail-ha`.
 pub fn write_fresh_name_dir(name_dir: &Path) -> Result<(), HdfsError> {
     let current = name_dir.join("current");

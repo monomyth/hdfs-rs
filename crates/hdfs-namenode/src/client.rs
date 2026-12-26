@@ -116,6 +116,25 @@ fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
+/// Last block location returned by `append`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppendBlock {
+    pub block: BlockMeta,
+    pub offset: u64,
+    pub holders: Vec<String>,
+}
+
+/// Counts `FSDirStatAndListingOp.getContentSummary` returns for `getContentSummary`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentSummary {
+    pub length: u64,
+    pub file_count: u64,
+    pub directory_count: u64,
+    pub quota: i64,
+    pub space_consumed: u64,
+    pub space_quota: i64,
+}
+
 /// Counts `NameNode.getStats` returns for `getFsStats`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FsStats {
@@ -1624,6 +1643,332 @@ impl ClientNamesystem {
             self.blocks.schedule();
         }
         Ok(true)
+    }
+
+    #[must_use]
+    pub fn content_summary_subtree(&self, id: u64) -> (u64, u64, u64, u64) {
+        let Ok(node) = self.namespace.node(id) else {
+            return (0, 0, 0, 0);
+        };
+        if node.kind == Kind::Directory {
+            let mut length = 0u64;
+            let mut files = 0u64;
+            let mut dirs = 1u64;
+            let mut space = 0u64;
+            for &child in &node.child_ids {
+                let (cl, cf, cd, cs) = self.content_summary_subtree(child);
+                length = length.saturating_add(cl);
+                files = files.saturating_add(cf);
+                dirs = dirs.saturating_add(cd);
+                space = space.saturating_add(cs);
+            }
+            (length, files, dirs, space)
+        } else {
+            let len: u64 = node.blocks.iter().map(|b| b.num_bytes).sum();
+            let space = len.saturating_mul(u64::from(node.replication));
+            (len, 1, 0, space)
+        }
+    }
+
+    pub fn content_summary(&self, path: &str) -> Result<ContentSummary, HdfsError> {
+        let id = self
+            .namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.namespace.node(id)?;
+        let (length, file_count, directory_count, space_consumed) =
+            self.content_summary_subtree(id);
+        Ok(ContentSummary {
+            length,
+            file_count,
+            directory_count,
+            quota: node.ns_quota,
+            space_consumed,
+            space_quota: node.ds_quota,
+        })
+    }
+
+    /// `FSNamesystem.listCorruptFileBlocks`. Returns up to 100 corrupt/missing
+    /// file paths under `path` starting after `cookie` (integer skip count).
+    pub fn list_corrupt_file_blocks(
+        &self,
+        path: &str,
+        cookie: Option<&str>,
+    ) -> Result<(Vec<String>, String), HdfsError> {
+        const MAX_CORRUPT_RETURN: usize = 100;
+        let mut skip = cookie
+            .and_then(|c| c.parse::<i64>().ok())
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0);
+        let prefix = if path == "/" {
+            "/".to_string()
+        } else {
+            path.trim_end_matches('/').to_string()
+        };
+        let mut corrupt_paths = Vec::new();
+        for (&id, node) in &self.namespace.nodes {
+            if node.kind != Kind::File {
+                continue;
+            }
+            let open = node
+                .client_name
+                .as_ref()
+                .is_some_and(|client| !client.is_empty());
+            let last = node.blocks.len().saturating_sub(1);
+            for (index, block) in node.blocks.iter().enumerate() {
+                if open && index == last {
+                    continue;
+                }
+                if self.blocks.block_complete(block.id) == Some(false) {
+                    continue;
+                }
+                let census = self.blocks.replica_census(block.id);
+                if self.blocks.block_corrupt(block.id) || census.stored == 0 {
+                    if let Ok(full) = self.namespace.full_path(id) {
+                        corrupt_paths.push(full);
+                    }
+                }
+            }
+        }
+        if corrupt_paths.is_empty() {
+            return Ok((Vec::new(), skip.to_string()));
+        }
+        let mut out = Vec::new();
+        for src in corrupt_paths.into_iter().skip(skip) {
+            skip += 1;
+            let matches = prefix == "/"
+                || src == prefix
+                || src
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            if matches {
+                out.push(src);
+                if out.len() >= MAX_CORRUPT_RETURN {
+                    break;
+                }
+            }
+        }
+        Ok((out, skip.to_string()))
+    }
+
+    pub fn set_owner_optional(
+        &mut self,
+        path: &str,
+        user: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_owner(path, user, group)
+    }
+
+    /// `FSDirAppendOp.appendFile`. Reopens a closed file for append.
+    pub(crate) fn append(
+        &mut self,
+        path: &str,
+        client: &str,
+        machine: &str,
+        new_block: bool,
+    ) -> Result<(Option<AppendBlock>, FileInfo), HdfsError> {
+        self.write_allowed(path)?;
+        let id = self
+            .namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.namespace.node(id)?;
+        if node.kind == Kind::Directory {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.fs.FileAlreadyExistsException".into(),
+                message: format!(
+                    "Cannot append to directory {path}; already exists as a directory."
+                ),
+            });
+        }
+        if node
+            .client_name
+            .as_deref()
+            .is_some_and(|holder| !holder.is_empty())
+        {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.hdfs.protocol.AlreadyBeingCreatedException".into(),
+                message: format!(
+                    "Failed to APPEND_FILE {path} for {client} on {machine} because lease is already held"
+                ),
+            });
+        }
+        let block_size = node.block_size;
+        let blocks = node.blocks.clone();
+        self.namespace.append(path, client, machine)?;
+        self.leases.grant(client, path, self.now)?;
+        let located = if let Some(last) = blocks.last().cloned() {
+            let offset: u64 = blocks[..blocks.len() - 1].iter().map(|b| b.num_bytes).sum();
+            if new_block {
+                Some(AppendBlock {
+                    block: last,
+                    offset,
+                    holders: Vec::new(),
+                })
+            } else if last.num_bytes < block_size {
+                let holders = self.blocks.holders(last.id);
+                Some(AppendBlock {
+                    block: last,
+                    offset,
+                    holders,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let info = self
+            .get_file_info(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        Ok((located, info))
+    }
+
+    /// `FSDirTruncateOp.truncate`. Supports truncating to current length
+    /// (no-op returning `Ok(None)`) and truncating on a block boundary
+    /// (including 0, returning `Ok(Some(mtime))`). Mid-block truncate requires
+    /// DataNode block recovery and returns `UnsupportedOperationException`.
+    pub fn truncate(
+        &mut self,
+        path: &str,
+        new_length: u64,
+        client: &str,
+        machine: &str,
+    ) -> Result<Option<u64>, HdfsError> {
+        self.write_allowed(path)?;
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        if node
+            .client_name
+            .as_deref()
+            .is_some_and(|holder| !holder.is_empty())
+        {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.hdfs.protocol.AlreadyBeingCreatedException".into(),
+                message: format!(
+                    "Failed to TRUNCATE_FILE {path} for {client} on {machine} because lease is already held"
+                ),
+            });
+        }
+        let blocks = node.blocks.clone();
+        let old_length: u64 = blocks.iter().map(|b| b.num_bytes).sum();
+        if new_length == old_length {
+            return Ok(None);
+        }
+        if new_length > old_length {
+            return Err(HdfsError::InvalidArgument(format!(
+                "Cannot truncate to a larger file size. Current size: {old_length}, truncate size: {new_length}."
+            )));
+        }
+        let mut seen = 0u64;
+        let mut kept = 0usize;
+        for block in &blocks {
+            if seen == new_length {
+                break;
+            }
+            let next = seen.saturating_add(block.num_bytes);
+            if next <= new_length {
+                seen = next;
+                kept += 1;
+            } else {
+                return Err(HdfsError::Remote {
+                    class: "java.lang.UnsupportedOperationException".into(),
+                    message: format!(
+                        "Mid-block truncate of {path} to {new_length} requires DataNode block recovery, which is not yet supported"
+                    ),
+                });
+            }
+        }
+        let dropped: Vec<u64> = blocks[kept..].iter().map(|b| b.id).collect();
+        let mtime = self.now;
+        self.namespace
+            .truncate(path, new_length, mtime, client, machine, None)?;
+        self.blocks.forget_blocks(&dropped);
+        Ok(Some(mtime))
+    }
+
+    /// `FSDirConcatOp.concat`. Appends all blocks of `sources` onto `target`
+    /// and deletes `sources`, enforcing Hadoop 3.5.0 preconditions.
+    pub fn concat(&mut self, target: &str, sources: &[String]) -> Result<u64, HdfsError> {
+        self.write_allowed(target)?;
+        if target.is_empty() {
+            return Err(HdfsError::InvalidArgument(
+                "Target file name is empty".into(),
+            ));
+        }
+        if sources.is_empty() {
+            return Err(HdfsError::InvalidArgument("No sources given".into()));
+        }
+        let target_id = self.namespace.file_id_of(target)?;
+        let (target_parent, target_block_size, target_repl) = {
+            let tnode = self.namespace.node(target_id)?;
+            if tnode
+                .client_name
+                .as_deref()
+                .is_some_and(|holder| !holder.is_empty())
+            {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "concat: target file {target} is under construction"
+                )));
+            }
+            (tnode.parent, tnode.block_size, tnode.replication)
+        };
+        let mut seen_ids = std::collections::BTreeSet::new();
+        let mut moved_blocks = Vec::new();
+        for src in sources {
+            let sid = self.namespace.file_id_of(src)?;
+            if sid == target_id {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "concat: the src file {src} is the same with the target file {target}"
+                )));
+            }
+            if !seen_ids.insert(sid) {
+                return Err(HdfsError::InvalidArgument(
+                    "concat: at least two of the source files are the same".into(),
+                ));
+            }
+            let snode = self.namespace.node(sid)?;
+            if snode.parent != target_parent {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "Source file {src} is not in the same directory with the target {target}"
+                )));
+            }
+            if snode
+                .client_name
+                .as_deref()
+                .is_some_and(|holder| !holder.is_empty())
+                || snode.blocks.is_empty()
+            {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "concat: source file {src} is invalid or empty or underConstruction"
+                )));
+            }
+            if snode.block_size > target_block_size {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "concat: source file {src} has preferred block size {} which is greater than the target file's preferred block size {target_block_size}",
+                    snode.block_size
+                )));
+            }
+            if snode.replication != target_repl {
+                moved_blocks.extend(snode.blocks.iter().map(|b| b.id));
+            }
+        }
+        let mtime = self.now;
+        self.namespace.concat(target, sources, mtime)?;
+        for block_id in moved_blocks {
+            self.blocks.set_block_replication(block_id, target_repl);
+        }
+        if !self.in_safemode() {
+            self.blocks.schedule();
+        }
+        Ok(mtime)
+    }
+
+    #[must_use]
+    pub fn is_node_alive(&self, uuid: &str) -> bool {
+        self.blocks.live_nodes().iter().any(|live| live == uuid)
     }
 
     #[must_use]

@@ -15,19 +15,24 @@ use hdfs_proto::vendor::hadoop::hdfs::datanode::{
     RegisterDatanodeRequestProto, RegisterDatanodeResponseProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
-    hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto, BlockProto,
-    ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto, CreateRequestProto,
-    CreateResponseProto, DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto,
+    datanode_info_proto, hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto,
+    AppendRequestProto, AppendResponseProto, BlockProto, ChecksumTypeProto, CompleteRequestProto,
+    CompleteResponseProto, ConcatRequestProto, ConcatResponseProto, ContentSummaryProto,
+    CorruptFileBlocksProto, CreateFlagProto, CreateRequestProto, CreateResponseProto,
+    DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto,
     ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
     GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
-    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
-    GetFileInfoResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, HdfsFileStatusProto,
-    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
-    NnhaStatusHeartbeatProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
-    RecoveringBlockProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
-    RenewLeaseRequestProto, RenewLeaseResponseProto, SetReplicationRequestProto,
-    SetReplicationResponseProto, UpdateBlockForPipelineRequestProto,
+    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
+    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFileInfoResponseProto,
+    GetFsStatsResponseProto, GetFsStatusRequestProto, GetServerDefaultsRequestProto,
+    GetServerDefaultsResponseProto, HdfsFileStatusProto, ListCorruptFileBlocksRequestProto,
+    ListCorruptFileBlocksResponseProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
+    MkdirsResponseProto, NnhaStatusHeartbeatProto, RecoverLeaseRequestProto,
+    RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
+    RefreshNodesResponseProto, RenewLeaseRequestProto, RenewLeaseResponseProto,
+    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
+    SetPermissionResponseProto, SetReplicationRequestProto, SetReplicationResponseProto,
+    TruncateRequestProto, TruncateResponseProto, UpdateBlockForPipelineRequestProto,
     UpdateBlockForPipelineResponseProto, UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -47,7 +52,14 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getListing"
             | "getBlockLocations"
             | "getFsStats"
+            | "getContentSummary"
+            | "listCorruptFileBlocks"
             | "setReplication"
+            | "setPermission"
+            | "setOwner"
+            | "append"
+            | "truncate"
+            | "concat"
             | "mkdirs"
             | "rename"
             | "rename2"
@@ -86,6 +98,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getListing"
             | "getBlockLocations"
             | "getFsStats"
+            | "getContentSummary"
+            | "listCorruptFileBlocks"
             | "versionRequest"
             | "getDatanodeReport"
     )
@@ -255,16 +269,84 @@ pub fn dispatch_readonly(
             .map_err(proto)?;
             Ok(out)
         }
+        "getContentSummary" => {
+            process.require_readable("getContentSummary")?;
+            let request = GetContentSummaryRequestProto::decode(body).map_err(proto)?;
+            let summary = process.content_summary(&request.path)?;
+            let mut out = Vec::new();
+            GetContentSummaryResponseProto {
+                summary: ContentSummaryProto {
+                    length: summary.length,
+                    file_count: summary.file_count,
+                    directory_count: summary.directory_count,
+                    quota: summary.quota as u64,
+                    space_consumed: summary.space_consumed,
+                    space_quota: summary.space_quota as u64,
+                    type_quota_infos: None,
+                    snapshot_length: Some(0),
+                    snapshot_file_count: Some(0),
+                    snapshot_directory_count: Some(0),
+                    snapshot_space_consumed: Some(0),
+                    erasure_coding_policy: Some("Replicated".into()),
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "listCorruptFileBlocks" => {
+            process.require_readable("listCorruptFileBlocks")?;
+            let request = ListCorruptFileBlocksRequestProto::decode(body).map_err(proto)?;
+            let (files, cookie) =
+                process.list_corrupt_file_blocks(&request.path, request.cookie.as_deref())?;
+            let mut out = Vec::new();
+            ListCorruptFileBlocksResponseProto {
+                corrupt: CorruptFileBlocksProto { files, cookie },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
         "getDatanodeReport" => {
             process.require_readable("getDatanodeReport")?;
-            let _ = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(body);
+            let request =
+                hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto::decode(body)
+                    .map_err(proto)?;
+            let report_type = DatanodeReportTypeProto::try_from(request.r#type)
+                .unwrap_or(DatanodeReportTypeProto::All);
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto {
                 di: process
                     .datanode_report()
                     .into_iter()
+                    .filter(|(uuid, _, _, _)| {
+                        let alive = process.is_node_alive(uuid);
+                        let admin = process.admin_state(uuid);
+                        match report_type {
+                            DatanodeReportTypeProto::All => true,
+                            DatanodeReportTypeProto::Live => alive,
+                            DatanodeReportTypeProto::Dead => !alive,
+                            DatanodeReportTypeProto::Decommissioning => {
+                                admin
+                                    == datanode_info_proto::AdminState::DecommissionInprogress
+                                        as i32
+                                    || admin
+                                        == datanode_info_proto::AdminState::Decommissioned as i32
+                            }
+                            DatanodeReportTypeProto::EnteringMaintenance => {
+                                admin == datanode_info_proto::AdminState::EnteringMaintenance as i32
+                            }
+                            DatanodeReportTypeProto::InMaintenance => {
+                                admin == datanode_info_proto::AdminState::InMaintenance as i32
+                            }
+                        }
+                    })
                     .map(|(uuid, ip, host, xfer)| {
                         let mut info = datanode_with(&uuid, &ip, &host, xfer);
+                        let (capacity, used, remaining) = process.node_storage(&uuid);
+                        info.capacity = Some(capacity);
+                        info.dfs_used = Some(used);
+                        info.remaining = Some(remaining);
                         info.admin_state = Some(process.admin_state(&uuid));
                         info
                     })
@@ -301,6 +383,65 @@ pub fn dispatch(
             SetReplicationResponseProto { result: changed }
                 .encode(&mut out)
                 .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "setPermission" => {
+            let request = SetPermissionRequestProto::decode(body).map_err(proto)?;
+            let mode = request.permission.perm as u16;
+            let edits = process.set_permission(&request.src, mode)?;
+            let mut out = Vec::new();
+            SetPermissionResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "setOwner" => {
+            let request = SetOwnerRequestProto::decode(body).map_err(proto)?;
+            let edits = process.set_owner(
+                &request.src,
+                request.username.as_deref(),
+                request.groupname.as_deref(),
+            )?;
+            let mut out = Vec::new();
+            SetOwnerResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "append" => {
+            let request = AppendRequestProto::decode(body).map_err(proto)?;
+            let new_block = (request.flag.unwrap_or(0) & CreateFlagProto::NewBlock as u32) != 0;
+            let machine = peer_ip.unwrap_or("127.0.0.1");
+            let (located, info, edits) =
+                process.append(&request.src, &request.client_name, machine, new_block)?;
+            let block = located.map(|ab| located_block(process, &ab.block, &ab.holders, ab.offset));
+            let mut out = Vec::new();
+            AppendResponseProto {
+                block,
+                stat: Some(status(&info, false)),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "truncate" => {
+            let request = TruncateRequestProto::decode(body).map_err(proto)?;
+            let machine = peer_ip.unwrap_or("127.0.0.1");
+            let (result, edits) = process.truncate(
+                &request.src,
+                request.new_length,
+                &request.client_name,
+                machine,
+            )?;
+            let mut out = Vec::new();
+            TruncateResponseProto { result }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "concat" => {
+            let request = ConcatRequestProto::decode(body).map_err(proto)?;
+            let edits = process.concat(&request.trg, &request.srcs)?;
+            let mut out = Vec::new();
+            ConcatResponseProto {}.encode(&mut out).map_err(proto)?;
             Ok((out, edits))
         }
         "refreshNodes" => {
@@ -1937,6 +2078,18 @@ mod tests {
             ),
             ("getFsStats", GetFsStatusRequestProto {}.encode_to_vec()),
             (
+                "getContentSummary",
+                GetContentSummaryRequestProto { path: "/".into() }.encode_to_vec(),
+            ),
+            (
+                "listCorruptFileBlocks",
+                ListCorruptFileBlocksRequestProto {
+                    path: "/".into(),
+                    cookie: None,
+                }
+                .encode_to_vec(),
+            ),
+            (
                 "getDatanodeReport",
                 hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto { r#type: 1 }
                     .encode_to_vec(),
@@ -1987,5 +2140,409 @@ mod tests {
                 Err(_) => {}
             }
         }
+    }
+
+    fn replay_pending_edits(edits: &[PendingEdit]) -> crate::namespace::Namespace {
+        let mut ns = crate::namespace::Namespace::new();
+        for (idx, edit) in edits.iter().enumerate() {
+            let txid = (idx as u64) + 1;
+            let _encoded = hdfs_journalnode::encode_edit(edit.code, txid, &edit.body).unwrap();
+            crate::edits::apply(&mut ns, edit.code, &edit.body).unwrap();
+        }
+        ns
+    }
+
+    fn create_closed_file(
+        nn: &mut NameNodeProcess,
+        path: &str,
+        client: &str,
+        replication: u32,
+        block_sizes: &[u64],
+        dn_uuid: &str,
+        all_edits: &mut Vec<PendingEdit>,
+    ) {
+        let (_, edits) = rpc(
+            "create",
+            &CreateRequestProto {
+                src: path.into(),
+                masked: FsPermissionProto { perm: 0o644 },
+                client_name: client.into(),
+                create_flag: 1,
+                create_parent: true,
+                replication,
+                block_size: 1024 * 1024,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        all_edits.extend(edits);
+
+        let mut prev: Option<ExtendedBlockProto> = None;
+        for &size in block_sizes {
+            let (resp, edits) = rpc(
+                "addBlock",
+                &AddBlockRequestProto {
+                    src: path.into(),
+                    client_name: client.into(),
+                    previous: prev.clone(),
+                    exclude_nodes: Vec::new(),
+                    file_id: None,
+                    favored_nodes: Vec::new(),
+                    flags: Vec::new(),
+                }
+                .encode_to_vec(),
+                nn,
+            )
+            .unwrap();
+            all_edits.extend(edits);
+            let lb = AddBlockResponseProto::decode(resp.as_slice())
+                .unwrap()
+                .block;
+            nn.received(dn_uuid, "DS-1", lb.b.block_id, size, lb.b.generation_stamp)
+                .unwrap();
+            let mut completed = lb.b;
+            completed.num_bytes = Some(size);
+            prev = Some(completed);
+        }
+
+        let (resp, edits) = rpc(
+            "complete",
+            &CompleteRequestProto {
+                src: path.into(),
+                client_name: client.into(),
+                last: prev,
+                file_id: None,
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        assert!(
+            CompleteResponseProto::decode(resp.as_slice())
+                .unwrap()
+                .result
+        );
+        all_edits.extend(edits);
+    }
+
+    #[test]
+    fn content_summary_corrupt_blocks_and_datanode_report_filtering() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-1", "10.0.0.1", "dn1"),
+            &mut nn,
+        )
+        .unwrap();
+        nn.heartbeat("dn-1", 10_000, 1_000, 9_000);
+
+        let mut all_edits = Vec::new();
+        create_closed_file(
+            &mut nn,
+            "/dir/a.bin",
+            "c1",
+            1,
+            &[100, 200],
+            "dn-1",
+            &mut all_edits,
+        );
+        create_closed_file(
+            &mut nn,
+            "/dir/b.bin",
+            "c1",
+            2,
+            &[50],
+            "dn-1",
+            &mut all_edits,
+        );
+
+        // getContentSummary on /dir
+        let (bytes, _) = rpc(
+            "getContentSummary",
+            &GetContentSummaryRequestProto {
+                path: "/dir".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let summary = GetContentSummaryResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .summary;
+        assert_eq!(summary.length, 350);
+        assert_eq!(summary.file_count, 2);
+        assert_eq!(summary.directory_count, 1);
+        assert_eq!(summary.space_consumed, 300 + 100);
+
+        // listCorruptFileBlocks when healthy
+        let (bytes, _) = rpc(
+            "listCorruptFileBlocks",
+            &ListCorruptFileBlocksRequestProto {
+                path: "/".into(),
+                cookie: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let corrupt = ListCorruptFileBlocksResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .corrupt;
+        assert!(corrupt.files.is_empty());
+        assert_eq!(corrupt.cookie, "0");
+
+        // getDatanodeReport: Live has dn-1 with capacity, Dead is empty
+        let (live_bytes, _) = rpc(
+            "getDatanodeReport",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto {
+                r#type: DatanodeReportTypeProto::Live as i32,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let live = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto::decode(
+            live_bytes.as_slice(),
+        )
+        .unwrap()
+        .di;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].capacity, Some(10_000));
+        assert_eq!(live[0].dfs_used, Some(1_000));
+        assert_eq!(live[0].remaining, Some(9_000));
+
+        let (dead_bytes, _) = rpc(
+            "getDatanodeReport",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto {
+                r#type: DatanodeReportTypeProto::Dead as i32,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let dead = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto::decode(
+            dead_bytes.as_slice(),
+        )
+        .unwrap()
+        .di;
+        assert!(dead.is_empty());
+    }
+
+    #[test]
+    fn set_permission_and_set_owner_update_state_and_replay_edits() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        let mut all_edits = Vec::new();
+        let (_, edits) = rpc(
+            "mkdirs",
+            &MkdirsRequestProto {
+                src: "/perm-test".into(),
+                masked: FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(edits);
+
+        let (_, edits) = rpc(
+            "setPermission",
+            &SetPermissionRequestProto {
+                src: "/perm-test".into(),
+                permission: FsPermissionProto { perm: 0o700 },
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(edits);
+
+        let (_, edits) = rpc(
+            "setOwner",
+            &SetOwnerRequestProto {
+                src: "/perm-test".into(),
+                username: Some("alice".into()),
+                groupname: Some("staff".into()),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(edits);
+
+        let info = nn.get_file_info("/perm-test").unwrap().unwrap();
+        assert_eq!(info.mode, 0o700);
+        assert_eq!(info.owner, "alice");
+        assert_eq!(info.group, "staff");
+
+        let replayed = replay_pending_edits(&all_edits);
+        let id = replayed.lookup("/perm-test").unwrap().unwrap();
+        let node = replayed.node(id).unwrap();
+        assert_eq!(node.mode, 0o700);
+        assert_eq!(node.user, "alice");
+        assert_eq!(node.group, "staff");
+    }
+
+    #[test]
+    fn append_truncate_and_concat_update_state_and_replay_edits() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-a", "10.0.0.2", "dna"),
+            &mut nn,
+        )
+        .unwrap();
+        nn.heartbeat("dn-a", 10_000, 0, 10_000);
+
+        let mut all_edits = Vec::new();
+        create_closed_file(&mut nn, "/work/t", "c1", 1, &[1024], "dn-a", &mut all_edits);
+        create_closed_file(&mut nn, "/work/s1", "c1", 1, &[512], "dn-a", &mut all_edits);
+        create_closed_file(&mut nn, "/work/s2", "c1", 1, &[256], "dn-a", &mut all_edits);
+
+        // concat /work/s1, /work/s2 onto /work/t
+        let (_, edits) = rpc(
+            "concat",
+            &ConcatRequestProto {
+                trg: "/work/t".into(),
+                srcs: vec!["/work/s1".into(), "/work/s2".into()],
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(edits);
+        assert!(nn.get_file_info("/work/s1").unwrap().is_none());
+        assert!(nn.get_file_info("/work/s2").unwrap().is_none());
+        assert_eq!(
+            nn.get_file_info("/work/t").unwrap().unwrap().len,
+            1024 + 512 + 256
+        );
+
+        // mid-block truncate is refused honestly with UnsupportedOperationException
+        let err = rpc(
+            "truncate",
+            &TruncateRequestProto {
+                src: "/work/t".into(),
+                new_length: 1200,
+                client_name: "c1".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.ends_with("UnsupportedOperationException")),
+            "{err:?}"
+        );
+
+        // block-boundary truncate drops the last two blocks cleanly
+        let (resp, edits) = rpc(
+            "truncate",
+            &TruncateRequestProto {
+                src: "/work/t".into(),
+                new_length: 1024,
+                client_name: "c1".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(
+            TruncateResponseProto::decode(resp.as_slice())
+                .unwrap()
+                .result
+        );
+        all_edits.extend(edits);
+        assert_eq!(nn.get_file_info("/work/t").unwrap().unwrap().len, 1024);
+
+        // append reopens /work/t with NEW_BLOCK
+        let (resp, edits) = rpc(
+            "append",
+            &AppendRequestProto {
+                src: "/work/t".into(),
+                client_name: "c2".into(),
+                flag: Some(CreateFlagProto::Append as u32 | CreateFlagProto::NewBlock as u32),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let append_resp = AppendResponseProto::decode(resp.as_slice()).unwrap();
+        assert!(append_resp.stat.is_some());
+        assert!(append_resp.block.is_some());
+        all_edits.extend(edits);
+        assert!(
+            nn.get_file_info("/work/t")
+                .unwrap()
+                .unwrap()
+                .under_construction
+        );
+
+        // Replay all emitted edits into a fresh Namespace and verify parity
+        let replayed = replay_pending_edits(&all_edits);
+        assert!(replayed.lookup("/work/s1").unwrap().is_none());
+        assert!(replayed.lookup("/work/s2").unwrap().is_none());
+        let tid = replayed.lookup("/work/t").unwrap().unwrap();
+        let tnode = replayed.node(tid).unwrap();
+        assert_eq!(tnode.blocks.len(), 1);
+        assert_eq!(tnode.blocks[0].num_bytes, 1024);
+        assert_eq!(tnode.client_name.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn format_name_dirs_writes_loadable_hadoop_35_storage() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-format-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let report = crate::standby::format_name_dirs(
+            std::slice::from_ref(&dir),
+            &crate::standby::FormatOptions {
+                cluster_id: Some("CID-unit-test".into()),
+                force: false,
+                non_interactive: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(report.cluster_id, "CID-unit-test");
+        assert_eq!(report.layout_version, hdfs_journalnode::LAYOUT_VERSION);
+        assert!(dir.join("current/VERSION").is_file());
+        assert!(dir.join("current/seen_txid").is_file());
+        assert!(dir.join("current/fsimage_0000000000000000000").is_file());
+        assert!(dir
+            .join("current/fsimage_0000000000000000000.md5")
+            .is_file());
+
+        // Refuses re-format without force
+        let err = crate::standby::format_name_dirs(
+            std::slice::from_ref(&dir),
+            &crate::standby::FormatOptions {
+                cluster_id: None,
+                force: false,
+                non_interactive: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, HdfsError::AlreadyExists(_)), "{err:?}");
+
+        // Loads cleanly for serving
+        let (_ns, _txid, identity) = crate::standby::load_namespace_for_serve(&dir, &[]).unwrap();
+        assert_eq!(identity.cluster_id, "CID-unit-test");
+        assert_eq!(identity.layout_version, hdfs_journalnode::LAYOUT_VERSION);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
