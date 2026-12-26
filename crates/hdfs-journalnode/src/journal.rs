@@ -52,6 +52,9 @@ struct JournalCore {
     stalled: Arc<AtomicBool>,
     history_stalled: Arc<AtomicBool>,
     fail_commits: u32,
+    /// Open `committed-txid` handle. Hadoop `BestEffortLongFile` keeps this
+    /// for the journal's life and `pwrite`s eight bytes at offset 0.
+    committed_file: Option<File>,
     /// Txids written by this process. `getJournaledEdits` serves only this
     /// cache. A restart starts empty, which is Java's `JournaledEditsCache`.
     cached_from: Option<u64>,
@@ -687,6 +690,7 @@ impl JournalCore {
             stalled: Arc::new(AtomicBool::new(false)),
             history_stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
+            committed_file: None,
             cached_from: None,
             cached_through: 0,
         })
@@ -746,6 +750,7 @@ impl JournalCore {
             stalled: Arc::new(AtomicBool::new(false)),
             history_stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
+            committed_file: None,
             cached_from: None,
             cached_through: 0,
         })
@@ -1086,7 +1091,7 @@ impl JournalCore {
                 self.highest
             )));
         }
-        storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
+        self.write_committed(txid)?;
         self.committed = Some(txid);
         Ok(())
     }
@@ -1273,22 +1278,35 @@ impl JournalCore {
                 return Ok(());
             }
         }
-        storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
+        self.write_committed(txid)?;
         self.committed = Some(txid);
         Ok(())
     }
 
     /// `Journal.discardSegments` sets the tracker to `startTxId - 1`, including 0.
     pub(crate) fn reset_committed(&mut self, txid: u64) -> Result<(), HdfsError> {
-        storage::store_committed_in(&self.dir(), "committed-txid", txid)?;
+        self.write_committed(txid)?;
         self.committed = Some(txid);
         Ok(())
+    }
+
+    fn write_committed(&mut self, txid: u64) -> Result<(), HdfsError> {
+        if self.committed_file.is_none() {
+            let file = storage::open_committed_in(&self.dir(), "committed-txid")?;
+            self.committed_file = Some(file);
+        }
+        let file = self
+            .committed_file
+            .as_ref()
+            .expect("committed-txid handle is open");
+        storage::write_committed_at(file, "committed-txid", txid)
     }
 
     /// `Journal.format(force)` / `StorageDirectory.clearDirectory` on the held
     /// `current` fd. The directory inode does not change.
     pub(crate) fn force_format(&mut self, format: &JournalFormat) -> Result<(), HdfsError> {
         self.segment = None;
+        self.committed_file = None;
         storage::format_directory(&self.dir(), format)?;
         self.format = format.clone();
         self.last_promised = 0;

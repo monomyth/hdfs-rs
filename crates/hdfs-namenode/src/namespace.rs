@@ -656,6 +656,15 @@ impl Namespace {
     }
 
     pub(crate) fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {
+        Ok(self
+            .list_children(path)?
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect())
+    }
+
+    /// Directory children as `(inode, local name)`, sorted by name.
+    pub(crate) fn list_children(&self, path: &str) -> Result<Vec<(u64, String)>, HdfsError> {
         let id = self
             .find(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
@@ -663,12 +672,33 @@ impl Namespace {
         if node.kind != Kind::Directory {
             return Err(HdfsError::NotADirectory(path.to_string()));
         }
-        let mut names = Vec::new();
+        let mut children = Vec::with_capacity(node.child_ids.len());
         for child in &node.child_ids {
-            names.push(self.node(*child)?.name.clone());
+            children.push((*child, self.node(*child)?.name.clone()));
         }
-        names.sort();
-        Ok(names)
+        children.sort_by(|left, right| left.1.cmp(&right.1));
+        Ok(children)
+    }
+
+    /// Block ids owned by `path` and, for a directory, every descendant.
+    pub(crate) fn collect_block_ids(&self, path: &str) -> Result<Vec<u64>, HdfsError> {
+        let Some(id) = self.find(path)? else {
+            return Ok(Vec::new());
+        };
+        let mut ids = Vec::new();
+        let mut stack = vec![id];
+        let mut guard = 0usize;
+        let limit = self.nodes.len().saturating_add(1);
+        while let Some(current) = stack.pop() {
+            guard += 1;
+            if guard > limit {
+                return Err(HdfsError::Protocol("inode tree has a cycle".into()));
+            }
+            let node = self.node(current)?;
+            ids.extend(node.blocks.iter().map(|block| block.id));
+            stack.extend(node.child_ids.iter().copied());
+        }
+        Ok(ids)
     }
 
     pub(crate) fn lookup(&self, path: &str) -> Result<Option<u64>, HdfsError> {

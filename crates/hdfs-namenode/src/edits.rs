@@ -63,6 +63,38 @@ const OP_ENABLE_ERASURE_CODING_POLICY: u8 = 50;
 const OP_DISABLE_ERASURE_CODING_POLICY: u8 = 51;
 const OP_REMOVE_ERASURE_CODING_POLICY: u8 = 52;
 
+/// Paths whose blocks a replayed edit can add, rewrite, or drop.
+pub(crate) fn affected_paths(code: u8, body: &[u8]) -> Result<Vec<String>, HdfsError> {
+    let mut cursor = Cursor::new(body);
+    match code {
+        OP_ADD | OP_CLOSE => {
+            let file = read_add_prefix(&mut cursor, code == OP_CLOSE)?;
+            Ok(vec![file.path])
+        }
+        OP_ADD_BLOCK | OP_UPDATE_BLOCKS | OP_SET_REPLICATION | OP_DELETE | OP_TRUNCATE => {
+            Ok(vec![cursor.utf8()?])
+        }
+        OP_RENAME_OLD | OP_RENAME => {
+            let src = cursor.utf8()?;
+            let dst = cursor.utf8()?;
+            Ok(vec![src, dst])
+        }
+        OP_CONCAT_DELETE => {
+            let target = cursor.utf8()?;
+            let count = cursor.u32()?;
+            if count > 1024 {
+                return Err(HdfsError::Protocol(format!("concat has {count} sources")));
+            }
+            let mut paths = vec![target];
+            for _ in 0..count {
+                paths.push(cursor.utf8()?);
+            }
+            Ok(paths)
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
 pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<(), HdfsError> {
     match code {
         OP_START_LOG_SEGMENT | OP_END_LOG_SEGMENT => empty(body),
