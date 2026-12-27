@@ -1202,6 +1202,11 @@ impl BlockManager {
         block.replicas.retain(|_, replica| !replica.corrupt);
     }
 
+    /// `DatanodeManager.setDatanodeDead` for a disallowed heartbeat.
+    pub fn mark_dead(&mut self, uuid: &str) {
+        self.kill_node(uuid);
+    }
+
     fn kill_node(&mut self, uuid: &str) {
         let ids: Vec<u64> = self.blocks.keys().copied().collect();
         for id in ids {

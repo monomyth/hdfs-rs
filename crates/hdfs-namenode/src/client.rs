@@ -348,6 +348,12 @@ impl ClientNamesystem {
         self.blocks.note_heartbeat_at(uuid, self.now);
     }
 
+    /// `DatanodeManager.handleHeartbeat` marks a disallowed node dead.
+    pub fn mark_datanode_dead(&mut self, uuid: &str) {
+        self.blocks.set_now_ms(self.now);
+        self.blocks.mark_dead(uuid);
+    }
+
     #[must_use]
     pub fn now_ms(&self) -> u64 {
         self.now

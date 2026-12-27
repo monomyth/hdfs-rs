@@ -753,7 +753,7 @@ pub fn dispatch(
                 &id.host_name,
                 id.xfer_port,
                 id.info_port,
-            );
+            )?;
             let mut out = Vec::new();
             RegisterDatanodeResponseProto {
                 registration: request.registration,
@@ -763,8 +763,19 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "sendHeartbeat" => {
-            let request = HeartbeatRequestProto::decode(body).map_err(proto)?;
-            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            let mut request = HeartbeatRequestProto::decode(body).map_err(proto)?;
+            rewrite_unspecified_registration(&mut request.registration.datanode_id, peer_ip);
+            let id = request.registration.datanode_id.clone();
+            let uuid = id.datanode_uuid.clone();
+            if process.node(&uuid).is_none() {
+                process.register_addr_info(
+                    &uuid,
+                    &id.ip_addr,
+                    &id.host_name,
+                    id.xfer_port,
+                    id.info_port,
+                )?;
+            }
             let mut capacity = 0u64;
             let mut used = 0u64;
             let mut remaining = 0u64;
@@ -773,7 +784,7 @@ pub fn dispatch(
                 used = used.saturating_add(report.dfs_used.unwrap_or(0));
                 remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
             }
-            process.heartbeat(&uuid, capacity, used, remaining);
+            process.try_heartbeat(&uuid, capacity, used, remaining)?;
             let failed_volumes = request.failed_volumes.unwrap_or(0);
             let vol_report = match &request.volume_failure_summary {
                 Some(summary) => crate::blockmap::VolumeFailureReport {

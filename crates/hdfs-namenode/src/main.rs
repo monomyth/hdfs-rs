@@ -410,6 +410,11 @@ fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, 
             hdfs_namenode::set_served_exclude_file(PathBuf::from(path.trim()));
         }
     }
+    if let Some(path) = extra.get("dfs.hosts") {
+        if !path.trim().is_empty() {
+            hdfs_namenode::set_served_include_file(PathBuf::from(path.trim()));
+        }
+    }
 }
 
 fn configured_supergroup(extra: &std::collections::BTreeMap<String, String>) -> &str {
