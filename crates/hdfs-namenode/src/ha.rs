@@ -699,6 +699,42 @@ fn redact_register_keys(
     Ok(out)
 }
 
+fn redact_heartbeat_keys(
+    request: &[u8],
+    response: Vec<u8>,
+    caller: Option<&str>,
+    supergroup: &str,
+    pqe_verified: bool,
+    process: &crate::process::NameNodeProcess,
+) -> Result<Vec<u8>, HdfsError> {
+    let req = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatRequestProto::decode(request)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let id = &req.registration.datanode_id;
+    let trusted = process.trusted_datanode_identity(
+        &id.datanode_uuid,
+        &id.host_name,
+        &id.ip_addr,
+        id.xfer_port,
+    );
+    if may_export_block_keys(caller, supergroup, pqe_verified, trusted) {
+        return Ok(response);
+    }
+    let mut decoded = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+        response.as_slice(),
+    )
+    .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    decoded.cmds.retain(|cmd| {
+        cmd.cmd_type
+            != hdfs_proto::vendor::hadoop::hdfs::datanode::datanode_command_proto::Type::KeyUpdateCommand
+                as i32
+    });
+    let mut out = Vec::new();
+    decoded
+        .encode(&mut out)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(out)
+}
+
 fn require_pqe_peer(pqe_verified: bool, operation: &str) -> Result<(), HdfsError> {
     if !rpc_security().requires_pqe() || pqe_verified {
         return Ok(());
@@ -2032,6 +2068,20 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
             let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
             let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
             redact_register_keys(
+                body,
+                bytes,
+                caller_name.as_deref(),
+                supergroup,
+                pqe_verified,
+                &proc_guard,
+            )
+        }
+        Ok(bytes)
+            if request.method_name == "sendHeartbeat" && crate::block_tokens::tokens_enabled() =>
+        {
+            let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
+            let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
+            redact_heartbeat_keys(
                 body,
                 bytes,
                 caller_name.as_deref(),
@@ -5941,6 +5991,125 @@ mod tests {
             .key_bytes
             .as_ref()
             .is_none_or(Vec::is_empty));
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn heartbeat_request(uuid: &str) -> Vec<u8> {
+        hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatRequestProto {
+            registration: hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+                datanode_id: hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto {
+                    ip_addr: "127.0.0.1".into(),
+                    host_name: "localhost".into(),
+                    datanode_uuid: uuid.into(),
+                    xfer_port: 9866,
+                    info_port: 9864,
+                    ipc_port: 9867,
+                    info_secure_port: Some(0),
+                },
+                storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: 0,
+                    namespce_id: 0,
+                    cluster_id: String::new(),
+                    c_time: 0,
+                },
+                keys: crate::block_tokens::disabled_exported_keys(),
+                software_version: "3.5.0".into(),
+            },
+            reports: Vec::new(),
+            xmits_in_progress: Some(0),
+            xceiver_count: Some(0),
+            failed_volumes: Some(0),
+            cache_capacity: Some(0),
+            cache_used: Some(0),
+            volume_failure_summary: None,
+            request_full_block_report_lease: Some(false),
+            slow_peers: Vec::new(),
+            slow_disks: Vec::new(),
+        }
+        .encode_to_vec()
+    }
+
+    fn heartbeat_has_secret_keys(
+        response: &hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto,
+    ) -> bool {
+        response.cmds.iter().any(|cmd| {
+            cmd.cmd_type
+                == hdfs_proto::vendor::hadoop::hdfs::datanode::datanode_command_proto::Type::KeyUpdateCommand
+                    as i32
+                && cmd.key_update_cmd.as_ref().is_some_and(|update| {
+                    update.keys.is_block_token_enabled
+                        && update
+                            .keys
+                            .current_key
+                            .key_bytes
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.len() >= 64)
+                })
+        })
+    }
+
+    #[test]
+    fn unauthorized_heartbeat_does_not_receive_secret_block_keys() {
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy {
+            tokens_enabled: true,
+            encrypt: false,
+            cipher: "AES-256-GCM".into(),
+            key_update_interval_ms: 600_000,
+            token_lifetime_ms: 600_000,
+            identity: None,
+        });
+        let (scratch, _dirs, port) = boot_local_ha("heartbeat-key-auth");
+        let mut ha = ha_client(port);
+        assert_rpc_ok(&rpc(&mut ha, 1, "transitionToActive", &active_request()));
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut alice = hdfs_datanode::RpcClient::handshake(
+            stream,
+            "alice",
+            [6; hdfs_datanode::CLIENT_ID_LEN],
+            "org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol",
+            1,
+        )
+        .unwrap();
+        let denied = alice
+            .call("sendHeartbeat", &heartbeat_request("dn-alice-hb"))
+            .unwrap();
+        let denied = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+            denied.as_slice(),
+        )
+        .unwrap();
+        assert!(
+            !heartbeat_has_secret_keys(&denied),
+            "unauthorized heartbeat leaked block keys: {denied:?}"
+        );
+
+        let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut admin = hdfs_datanode::RpcClient::handshake(
+            stream,
+            &process_user(),
+            [7; hdfs_datanode::CLIENT_ID_LEN],
+            "org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol",
+            1,
+        )
+        .unwrap();
+        let allowed = admin
+            .call("sendHeartbeat", &heartbeat_request("dn-admin-hb"))
+            .unwrap();
+        let allowed = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+            allowed.as_slice(),
+        )
+        .unwrap();
+        assert!(
+            heartbeat_has_secret_keys(&allowed),
+            "authorized heartbeat omitted block keys: {allowed:?}"
+        );
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
         let _ = std::fs::remove_dir_all(&scratch);
     }
