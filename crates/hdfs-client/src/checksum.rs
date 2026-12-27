@@ -122,50 +122,94 @@ fn hex_nibble(byte: u8) -> Result<u8, String> {
 }
 
 /// Verify `data` against stored chunk checksums. `offset` is the block offset
-/// of `data[0]`.
-pub fn verify_range(meta: &ReplicaMeta, data: &[u8], offset: u64) -> Result<(), String> {
+/// of `data[0]` and must sit on a chunk boundary. Full chunks are hashed as
+/// stored; a trailing partial chunk is accepted only when it reaches
+/// `block_len`, matching Hadoop `DataChecksum.verifyChunkedSums`.
+pub fn verify_range(
+    meta: &ReplicaMeta,
+    data: &[u8],
+    offset: u64,
+    block_len: u64,
+) -> Result<(), String> {
     if meta.kind == ChecksumKind::Null || data.is_empty() {
         return Ok(());
     }
     let chunk = u64::from(meta.bytes_per_checksum.max(1));
+    if !offset.is_multiple_of(chunk) {
+        return Err(format!(
+            "checksum window at offset {offset} is not aligned to {chunk}-byte chunks"
+        ));
+    }
     let width = meta.kind.width();
     let mut at = 0usize;
     while at < data.len() {
         let abs = offset.saturating_add(at as u64);
         let chunk_index = abs / chunk;
-        let chunk_off = abs % chunk;
-        let take = usize::try_from((chunk - chunk_off).min((data.len() - at) as u64)).unwrap_or(0);
+        let remaining = data.len() - at;
+        let chunk_bytes = usize::try_from(chunk).unwrap_or(usize::MAX);
+        let take = remaining.min(chunk_bytes);
         if take == 0 {
             break;
         }
-        // Partial first/last chunks still hash the bytes we have when the
-        // stored CRC covers a full chunk and we read the whole chunk.
-        if chunk_off == 0 && (take as u64) == chunk {
-            let start =
-                usize::try_from(chunk_index.saturating_mul(width as u64)).unwrap_or(usize::MAX);
-            let end = start.saturating_add(width);
-            let Some(stored) = meta.crcs.get(start..end) else {
-                return Err("meta checksums are shorter than the requested range".into());
-            };
-            let expect = u32::from_be_bytes(stored.try_into().unwrap_or([0; 4]));
-            let actual = meta.kind.of_chunk(&data[at..at + take]);
-            if actual != expect {
-                return Err(format!("checksum mismatch at offset {abs}"));
-            }
-        } else if chunk_off == 0 && at + take == data.len() {
-            // Trailing partial chunk: hash what we read and compare when the
-            // sidecar stored a CRC for that last chunk.
-            let start =
-                usize::try_from(chunk_index.saturating_mul(width as u64)).unwrap_or(usize::MAX);
-            if let Some(stored) = meta.crcs.get(start..start.saturating_add(width)) {
-                let expect = u32::from_be_bytes(stored.try_into().unwrap_or([0; 4]));
-                let actual = meta.kind.of_chunk(&data[at..at + take]);
-                if actual != expect {
-                    return Err(format!("checksum mismatch at offset {abs}"));
-                }
-            }
+        let window_end = abs.saturating_add(take as u64);
+        if take < chunk_bytes && window_end != block_len {
+            return Err(format!(
+                "checksum chunk at offset {abs} is partial before end of block"
+            ));
+        }
+        let start = usize::try_from(chunk_index.saturating_mul(width as u64)).unwrap_or(usize::MAX);
+        let end = start.saturating_add(width);
+        let Some(stored) = meta.crcs.get(start..end) else {
+            return Err("meta checksums are shorter than the requested range".into());
+        };
+        let expect = u32::from_be_bytes(stored.try_into().unwrap_or([0; 4]));
+        let actual = meta.kind.of_chunk(&data[at..at + take]);
+        if actual != expect {
+            return Err(format!("checksum mismatch at offset {abs}"));
         }
         at = at.saturating_add(take);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crc32c_meta(bytes: &[u8], bpc: u32) -> ReplicaMeta {
+        let mut crcs = Vec::new();
+        let chunk = bpc as usize;
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let take = (bytes.len() - at).min(chunk);
+            crcs.extend_from_slice(&crc32c::crc32c(&bytes[at..at + take]).to_be_bytes());
+            at += take;
+        }
+        ReplicaMeta {
+            kind: ChecksumKind::Crc32c,
+            bytes_per_checksum: bpc,
+            crcs,
+            generation: None,
+            length: Some(bytes.len() as u64),
+        }
+    }
+
+    #[test]
+    fn verify_range_accepts_full_chunks_and_a_final_partial_chunk() {
+        let bytes: Vec<u8> = (0..1500).map(|i| (i % 251) as u8).collect();
+        let meta = crc32c_meta(&bytes, 512);
+        verify_range(&meta, &bytes, 0, bytes.len() as u64).unwrap();
+        verify_range(&meta, &bytes[512..1500], 512, bytes.len() as u64).unwrap();
+        verify_range(&meta, &bytes[1024..1500], 1024, bytes.len() as u64).unwrap();
+    }
+
+    #[test]
+    fn verify_range_rejects_a_partial_chunk_before_eof() {
+        let bytes: Vec<u8> = (0..1500).map(|i| (i % 251) as u8).collect();
+        let meta = crc32c_meta(&bytes, 512);
+        let err = verify_range(&meta, &bytes[0..100], 0, bytes.len() as u64).unwrap_err();
+        assert!(err.contains("partial"), "{err}");
+        let err = verify_range(&meta, &bytes[100..150], 100, bytes.len() as u64).unwrap_err();
+        assert!(err.contains("not aligned"), "{err}");
+    }
 }

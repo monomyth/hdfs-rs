@@ -263,6 +263,12 @@ impl ShortCircuitRegistry {
         let mut inner = self.lock();
         inner.segments.remove(&shm_id);
     }
+
+    /// Number of shared-memory segments currently registered.
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.lock().segments.len()
+    }
 }
 
 fn random_shm_id() -> io::Result<ShmId> {
