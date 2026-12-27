@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Decide which hdfs-rs checks a diff must run.
 
-Stdout is a shell env file. Stderr lists precise test picks, one `pick` line each.
-Keyless: this never reads TYPESAFE_API_KEY or AI_GATEWAY_API_KEY.
+Stdout is a shell env file. Stderr logs the selection, the reason, and precise
+test picks. Keyless: this never reads TYPESAFE_API_KEY or AI_GATEWAY_API_KEY.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -42,7 +43,28 @@ def is_ancestor(repo: Path, older: str, newer: str) -> bool:
     return git(repo, "merge-base", "--is-ancestor", older, newer).returncode == 0
 
 
+def log(message: str) -> None:
+    print(f"affected: {message}", file=sys.stderr)
+
+
 def emit(values: dict[str, str]) -> None:
+    journal = (
+        values.get("gate_crash_images") == "1"
+        or values.get("gate_differential") == "1"
+        or values.get("gate_qjm") == "1"
+    )
+    log(
+        "selection={selection} reason={reason} journal={journal} "
+        "cross_full={cross_full} map={map} tests={test_count} filter={filter}".format(
+            selection=values.get("selection", ""),
+            reason=values.get("reason", ""),
+            journal="1" if journal else "0",
+            cross_full=values.get("cross_full", "0"),
+            map=values.get("map") or "-",
+            test_count=values.get("test_count", "0"),
+            filter=values.get("filter") or "-",
+        )
+    )
     for key, value in values.items():
         print(f"{key}={shlex.quote(value)}")
 
@@ -90,6 +112,19 @@ def is_harness(path: str) -> bool:
         or path == ".github/workflows/ci.yml"
         or path == "jevtest.toml"
     )
+
+
+def is_journal_path(path: str) -> bool:
+    return path.startswith("crates/hdfs-journalnode/") or path.startswith("verify/")
+
+
+def is_ci_config(path: str) -> bool:
+    return path.startswith(".github/") or path == "jevtest.toml"
+
+
+def needs_full_cross(path: str) -> bool:
+    name = path.rsplit("/", 1)[-1]
+    return name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rust-toolchain"}
 
 
 def is_journal_rust(path: str) -> bool:
@@ -179,20 +214,35 @@ def intersects(spans: list[tuple[int, int]], start: int, end: int) -> bool:
 
 
 def load_maps(repo: Path, extra: str) -> list[tuple[str, dict[str, object], Path]]:
-    dirs = [repo / "internal" / "test-map"]
-    if extra:
-        dirs.append(Path(extra))
+    dirs: list[Path] = [repo / "internal" / "test-map"]
+    env_dir = os.environ.get("HDFS_RS_TEST_MAP_DIR", "").strip()
+    for raw in (extra, env_dir):
+        if not raw:
+            continue
+        path = Path(raw)
+        if path not in dirs:
+            dirs.append(path)
     found = []
+    seen: set[Path] = set()
     for directory in dirs:
         if not directory.is_dir():
+            log(f"map dir missing {directory}")
             continue
+        log(f"map dir {directory}")
         for path in sorted(directory.glob("*.json")):
+            resolved = path.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
             try:
                 data = json.loads(path.read_text())
             except json.JSONDecodeError:
+                log(f"map unreadable {path}")
                 continue
             commit = str(data.get("commit") or path.stem)
             found.append((commit, data, path))
+    if not found:
+        log("no test-map json found")
     return found
 
 
@@ -221,10 +271,26 @@ def choose_map(
     return newest
 
 
+def ensure_cargo_path() -> None:
+    cargo_home = Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    bin_dir = str(cargo_home / "bin")
+    path = os.environ.get("PATH", "")
+    parts = path.split(os.pathsep) if path else []
+    if bin_dir not in parts:
+        os.environ["PATH"] = bin_dir + (os.pathsep + path if path else "")
+
+
 def jevtest_must(repo: Path, uncommitted: bool, base: str, head: str) -> set[str]:
+    ensure_cargo_path()
+    cargo = shutil.which("cargo")
+    jevtest = shutil.which("cargo-jevtest") or shutil.which("jevtest")
+    if cargo is None:
+        raise RuntimeError("jevtest failed: cargo is not on PATH")
+    if jevtest is None:
+        raise RuntimeError("jevtest failed: cargo-jevtest is not installed")
     report = Path(os.environ.get("TMPDIR", "/tmp")) / f"jevtest-affected-{os.getpid()}.json"
     cmd = [
-        "cargo",
+        cargo,
         "jevtest",
         "--no-jev",
         "--without-jev",
@@ -236,16 +302,29 @@ def jevtest_must(repo: Path, uncommitted: bool, base: str, head: str) -> set[str
     ]
     if uncommitted:
         cmd.append("--uncommitted")
+        log("jevtest --uncommitted")
     else:
         cmd.extend(["--base", base, "--head", head])
+        log(f"jevtest --base {base} --head {head}")
     env = os.environ.copy()
     env.pop("TYPESAFE_API_KEY", None)
     env.pop("AI_GATEWAY_API_KEY", None)
-    result = subprocess.run(cmd, cwd=repo, env=env, text=True, capture_output=True)
-    if result.returncode != 0 or not report.is_file():
+    try:
+        result = subprocess.run(cmd, cwd=repo, env=env, text=True, capture_output=True)
+    except OSError as exc:
+        raise RuntimeError(f"jevtest failed: {exc}") from exc
+    if result.stderr:
         sys.stderr.write(result.stderr)
-        raise RuntimeError("jevtest failed")
+        if not result.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+    if result.returncode != 0 or not report.is_file():
+        if result.stdout:
+            sys.stderr.write(result.stdout)
+        raise RuntimeError(
+            f"jevtest failed: exit {result.returncode} report={'yes' if report.is_file() else 'missing'}"
+        )
     data = json.loads(report.read_text())
+    log(f"jevtest ok candidates={len(data.get('candidates') or [])}")
     picked: set[str] = set()
     for cand in data.get("candidates", []):
         evidence = cand.get("evidence") or {}
@@ -344,6 +423,7 @@ def main() -> None:
         "gate_parity": "0",
         "gate_ui": "0",
         "test_count": "0",
+        "cross_full": "0",
     }
     if run_all:
         values.update(
@@ -363,6 +443,7 @@ def main() -> None:
                 "gate_parity": "1",
                 "gate_ui": "1",
                 "test_count": "-1",
+                "cross_full": "1",
             }
         )
         emit(values)
@@ -378,11 +459,16 @@ def main() -> None:
     packages = package_names(repo)
     journal = any(is_journal_rust(path) for path in files)
     harness = any(is_harness(path) for path in files)
+    journal_scope = any(is_journal_path(path) for path in files)
     crate_code = any(is_crate_code(path) for path in files)
+    ci_config = any(is_ci_config(path) for path in files)
     outside = [
         path
         for path in files
-        if not is_doc(path) and not is_harness(path) and not is_crate_code(path)
+        if not is_doc(path)
+        and not is_harness(path)
+        and not is_crate_code(path)
+        and not is_ci_config(path)
     ]
     changed_packages = sorted(
         {
@@ -417,6 +503,7 @@ def main() -> None:
                 "gate_parity": "1",
                 "gate_ui": "1",
                 "test_count": "-1",
+                "cross_full": "1",
             }
         )
         if workspace_fallback and not any(path.startswith("rust-toolchain") for path in files):
@@ -424,11 +511,13 @@ def main() -> None:
         emit(values)
         return
 
-    values["gate_build"] = "1" if (journal or harness or crate_code) else "0"
+    values["cross_full"] = "1" if any(needs_full_cross(path) for path in files) else "0"
+    values["gate_build"] = "1" if (journal or harness or crate_code or ci_config) else "0"
     values["gate_fmt"] = "1" if crate_code else "0"
-    values["gate_cross"] = "1" if crate_code else "0"
+    values["gate_cross"] = "1" if crate_code or any(needs_full_cross(path) for path in files) else "0"
     values["gate_portcheck"] = "1" if journal or any(path.startswith("crates/hdfs-journalnode/verify/") for path in files) else "0"
-    slow = journal or harness
+    # Java journal-gate runs only when JournalNode or verify/ changed.
+    slow = journal_scope
     values["gate_crash_images"] = "1" if slow else "0"
     values["gate_differential"] = "1" if slow else "0"
     values["gate_qjm"] = "1" if slow else "0"
@@ -439,8 +528,16 @@ def main() -> None:
     values["gate_parity"] = "1" if slow or namenode else "0"
     values["gate_ui"] = "1" if namenode else "0"
     if not crate_code:
-        values["selection"] = "harness"
-        values["reason"] = "harness"
+        if any(path == "jevtest.toml" for path in files):
+            values["gate_unit"] = "1"
+            values["selection"] = "all"
+            values["reason"] = "jevtest-config"
+            values["filter"] = "all()"
+            values["test_count"] = "-1"
+            emit(values)
+            return
+        values["selection"] = "harness" if harness or journal_scope else "none"
+        values["reason"] = "harness" if harness or journal_scope else "ci-config"
         emit(values)
         return
 
@@ -468,8 +565,10 @@ def main() -> None:
 
     chosen = choose_map(repo, load_maps(repo, map_dir), base, head)
     if uncommitted and (chosen is None or chosen[0] != head):
+        log("uncommitted tree needs a map at HEAD")
         chosen = None
     if chosen is None:
+        log("map-missing-or-stale: no usable internal/test-map commit between base and head")
         values.update(
             {
                 "selection": "reach",
@@ -480,6 +579,7 @@ def main() -> None:
         )
         emit(values)
         return
+    log(f"using map {chosen[2]} commit={chosen[0]}")
 
     map_commit, data, map_path = chosen
     values["map"] = str(map_path)
@@ -495,7 +595,10 @@ def main() -> None:
 
     try:
         must = jevtest_must(repo, uncommitted, base, head)
-    except RuntimeError:
+    except RuntimeError as exc:
+        log(str(exc))
+        if os.environ.get("AFFECTED_REQUIRE_JEVTEST") == "1":
+            sys.exit(str(exc))
         values.update(
             {
                 "selection": "reach",

@@ -208,7 +208,7 @@ verify/run-gates.sh <commit>
 verify/run-gates.sh --all <commit>
 ```
 
-Continuous integration is `.github/workflows/ci.yml`. On a normal push or pull request it formats, runs Clippy, runs the selected tests, builds with the lockfile, and cross-builds the four targets above. When journal code changes, the `journal-gate` job also runs the port check, the crash-image check, the differential, and the quorum journal tests on a GitHub-hosted runner. The NameNode walks (namespace, client, high availability, long run, standby tail, and the read-only merge walk) are part of `verify/run-gates.sh --all`, not that GitHub job.
+Continuous integration is `.github/workflows/ci.yml`. On a normal push or pull request it formats, runs Clippy, runs the selected tests, builds with the lockfile, and cross-builds `x86_64-unknown-linux-gnu` plus `armv7-unknown-linux-gnueabihf`. A push to `main`, a full `workflow_dispatch`, or a manifest change also builds `aarch64-unknown-linux-gnu` and `i686-unknown-linux-gnu`. The `select` job installs keyless `cargo-jevtest`, restores the latest `internal/test-map` cache, and logs whether the unit filter is `precise`, `reach`, or `all`. When `crates/hdfs-journalnode/` or `verify/` changes, the `journal-gate` job also runs the port check, the crash-image check, the differential, and the quorum journal tests on a GitHub-hosted runner. The NameNode walks (namespace, client, high availability, long run, standby tail, and the read-only merge walk) are part of `verify/run-gates.sh --all`, not that GitHub job.
 
 ## Performance
 

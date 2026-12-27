@@ -15,9 +15,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       selection: ${{ steps.s.outputs.selection }}
+      reason: ${{ steps.s.outputs.reason }}
       fmt: ${{ steps.s.outputs.fmt }}
       unit: ${{ steps.s.outputs.unit }}
       cross: ${{ steps.s.outputs.cross }}
+      cross_full: ${{ steps.s.outputs.cross_full }}
+      cross_targets: ${{ steps.s.outputs.cross_targets }}
       portcheck: ${{ steps.s.outputs.portcheck }}
       build: ${{ steps.s.outputs.build }}
       journal: ${{ steps.s.outputs.journal }}
@@ -26,38 +29,100 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        id: cargo-jevtest-cache
+        with:
+          path: |
+            ~/.cargo/bin/cargo-jevtest
+            ~/.cargo/bin/jevtest
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-jevtest-0.3.1-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}
+      - name: install cargo-jevtest
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          if ! command -v cargo-jevtest >/dev/null 2>&1; then
+            cargo install jevtest --locked --version 0.3.1
+          fi
+          command -v cargo
+          command -v cargo-jevtest
+          cargo jevtest --version
+      - uses: actions/cache/restore@v4
+        id: test-map
+        with:
+          path: internal/test-map
+          key: test-map-${{ github.sha }}
+          restore-keys: |
+            test-map-
       - id: s
         env:
           EVENT_NAME: ${{ github.event_name }}
           FULL: ${{ inputs.full }}
           BEFORE: ${{ github.event.before }}
           SHA: ${{ github.sha }}
+          REF: ${{ github.ref }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          HDFS_RS_TEST_MAP_DIR: ${{ github.workspace }}/internal/test-map
+          AFFECTED_REQUIRE_JEVTEST: "1"
         run: |
           set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          unset TYPESAFE_API_KEY AI_GATEWAY_API_KEY || true
+          echo "test-map cache hit=${{ steps.test-map.outputs.cache-hit }} key=${{ steps.test-map.outputs.cache-primary-key }}"
+          ls -la internal/test-map 2>/dev/null || echo "test-map directory is empty"
           args=()
+          zero=0000000000000000000000000000000000000000
           if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FULL" == "true" ]]; then
             args+=(--all)
           elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             args+=(--base "$PR_BASE" --head "$PR_HEAD")
-          elif [[ -z "$BEFORE" || "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
-            args+=(--all)
-          else
+          elif [[ -n "$BEFORE" && "$BEFORE" != "$zero" ]]; then
             args+=(--base "$BEFORE" --head "$SHA")
+          else
+            # First push of a branch used to pass --all, which ran Java
+            # journal-gate on NameNode-only work. Diff against main instead.
+            if git rev-parse --verify origin/main >/dev/null 2>&1; then
+              base="$(git merge-base "$SHA" origin/main)"
+              args+=(--base "$base" --head "$SHA")
+            else
+              args+=(--all)
+            fi
           fi
-          verify/affected.sh "${args[@]}" > affected.env
+          echo "affected args: ${args[*]}"
+          verify/affected.sh --map-dir "$HDFS_RS_TEST_MAP_DIR" "${args[@]}" > affected.env
+          cat affected.env
           # shellcheck disable=SC1091
           source affected.env
           journal=0
           if [[ "$gate_crash_images" == 1 || "$gate_differential" == 1 || "$gate_qjm" == 1 ]]; then
             journal=1
           fi
+          cross_full="${cross_full:-0}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FULL" == "true" ]]; then
+            cross_full=1
+          elif [[ "$REF" == "refs/heads/main" && "$EVENT_NAME" == "push" ]]; then
+            cross_full=1
+          elif [[ "$selection" == "all" ]]; then
+            cross_full=1
+          fi
+          if [[ "$cross_full" == "1" ]]; then
+            cross_targets='["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","armv7-unknown-linux-gnueabihf","i686-unknown-linux-gnu"]'
+          else
+            cross_targets='["x86_64-unknown-linux-gnu","armv7-unknown-linux-gnueabihf"]'
+          fi
+          echo "select: selection=$selection reason=$reason journal=$journal cross=$gate_cross cross_full=$cross_full targets=$cross_targets"
           {
             echo "selection=$selection"
+            echo "reason=$reason"
             echo "fmt=$gate_fmt"
             echo "unit=$gate_unit"
             echo "cross=$gate_cross"
+            echo "cross_full=$cross_full"
+            echo "cross_targets=$cross_targets"
             echo "portcheck=$gate_portcheck"
             echo "build=$gate_build"
             echo "journal=$journal"
@@ -82,6 +147,8 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-rust-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-rust-
       - name: fmt
         if: needs.select.outputs.fmt == '1'
         run: cargo fmt --all -- --check
@@ -110,11 +177,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - x86_64-unknown-linux-gnu
-          - aarch64-unknown-linux-gnu
-          - armv7-unknown-linux-gnueabihf
-          - i686-unknown-linux-gnu
+        target: ${{ fromJSON(needs.select.outputs.cross_targets) }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -129,6 +192,8 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-cross-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-cross-${{ matrix.target }}-
       - name: build
         run: cargo zigbuild --workspace --target ${{ matrix.target }}
 
@@ -151,6 +216,8 @@ jobs:
             ~/.cargo/git
             target
           key: cargo-journal-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-journal-
       - uses: actions/cache@v4
         with:
           path: |
@@ -193,3 +260,34 @@ jobs:
             ${{ runner.temp }}/jn-diff/differential.log
             ${{ runner.temp }}/jn-diff/seeds.log
             ${{ runner.temp }}/jn-qjm/junit/
+
+  test-map:
+    needs: select
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-nextest
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-test-map-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-test-map-
+            cargo-rust-
+      - name: build coverage map
+        run: verify/build-test-map.sh --repo "$GITHUB_WORKSPACE"
+      - uses: actions/cache/save@v4
+        with:
+          path: internal/test-map
+          key: test-map-${{ github.sha }}
