@@ -54,6 +54,9 @@ pub fn run(loaded: &LoadedConfig, namenode_id: Option<&str>) -> Result<(), ZkfcE
             .entry("dfs.namenode.name.dir".into())
             .or_insert_with(|| loaded.settings.dfs_namenode_name_dir.clone());
     }
+    let security = hdfs_config::rpc_security(&loaded.settings)
+        .map_err(|err| ZkfcError::msg(err.to_string()))?;
+    hdfs_pqe::install_rpc_security(security);
     let config = ZkfcConfig::parse(&extra, namenode_id, &zkfc_user())?;
     serve(&config)
 }

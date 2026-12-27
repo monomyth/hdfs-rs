@@ -422,6 +422,14 @@ fn parse_loaded(
             &require(&expanded, keys::DFS_HEARTBEAT_INTERVAL, false)?,
         )?,
         dfs_checksum_type: parse_checksum(&require(&expanded, keys::DFS_CHECKSUM_TYPE, false)?)?,
+        hadoop_security_authentication: parse_authentication(&require(
+            &expanded,
+            keys::HADOOP_SECURITY_AUTHENTICATION,
+            false,
+        )?)?,
+        dfs_pqe_key_file: require(&expanded, keys::DFS_PQE_KEY_FILE, true)?,
+        dfs_pqe_truststore_file: require(&expanded, keys::DFS_PQE_TRUSTSTORE_FILE, true)?,
+        dfs_pqe_cipher: parse_pqe_cipher(&require(&expanded, keys::DFS_PQE_CIPHER, false)?)?,
     };
     let extra = expanded
         .into_iter()
@@ -576,6 +584,23 @@ fn parse_checksum(raw: &str) -> Result<String, ConfigError> {
     }
 }
 
+fn parse_authentication(raw: &str) -> Result<String, ConfigError> {
+    hdfs_pqe::AlgorithmValidator::authentication(raw).map_err(|err| ConfigError::InvalidValue {
+        key: keys::HADOOP_SECURITY_AUTHENTICATION.to_string(),
+        message: err.to_string(),
+    })?;
+    Ok(raw.trim().to_ascii_lowercase())
+}
+
+fn parse_pqe_cipher(raw: &str) -> Result<String, ConfigError> {
+    let cipher =
+        hdfs_pqe::AlgorithmValidator::cipher(raw).map_err(|err| ConfigError::InvalidValue {
+            key: keys::DFS_PQE_CIPHER.to_string(),
+            message: err.to_string(),
+        })?;
+    Ok(cipher.as_str().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +730,30 @@ mod tests {
         let loaded = load(&[site], None, &LoadOptions::for_user("ada")).unwrap();
         assert_eq!(loaded.settings.dfs_bytes_per_checksum, 1024);
         assert_eq!(loaded.settings.dfs_checksum_type, "CRC32");
+    }
+
+    #[test]
+    fn security_defaults_to_simple_and_rejects_kerberos() {
+        let loaded = load(&[], None, &LoadOptions::for_user("ada")).unwrap();
+        assert_eq!(loaded.settings.hadoop_security_authentication, "simple");
+        assert_eq!(loaded.settings.dfs_pqe_cipher, "AES-256-GCM");
+        let bad = JsonSource {
+            source: "hdfs.json".into(),
+            text: r#"{"hadoop.security.authentication": "kerberos"}"#.into(),
+        };
+        assert!(load(&[], Some(&bad), &LoadOptions::for_user("ada")).is_err());
+        let weak = JsonSource {
+            source: "hdfs.json".into(),
+            text: r#"{"dfs.pqe.cipher": "AES-128-GCM"}"#.into(),
+        };
+        assert!(load(&[], Some(&weak), &LoadOptions::for_user("ada")).is_err());
+        let pqe = JsonSource {
+            source: "hdfs.json".into(),
+            text: r#"{"hadoop.security.authentication": "pqe", "dfs.pqe.cipher": "CHACHA20-POLY1305"}"#
+                .into(),
+        };
+        let loaded = load(&[], Some(&pqe), &LoadOptions::for_user("ada")).unwrap();
+        assert_eq!(loaded.settings.hadoop_security_authentication, "pqe");
+        assert_eq!(loaded.settings.dfs_pqe_cipher, "CHACHA20-POLY1305");
     }
 }

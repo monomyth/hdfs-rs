@@ -77,6 +77,22 @@ fn serve_connection(mut stream: std::net::TcpStream, node: &Node) -> Result<(), 
             "journal rpc preamble is not hrpc version 9".into(),
         ));
     }
+    if node.security.requires_pqe() {
+        if preamble[6] != AUTH_SASL {
+            return Err(HdfsError::Protocol(
+                "journal rpc requires PQE SASL; SIMPLE and other mechanisms are rejected".into(),
+            ));
+        }
+        let mut wrapped = hdfs_pqe::server_handshake(stream, &node.security)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        loop {
+            let frame = match read_frame(&mut wrapped) {
+                Ok(frame) => frame,
+                Err(_) => return Ok(()),
+            };
+            handle_frame(&mut wrapped, &frame, node)?;
+        }
+    }
     if preamble[6] != AUTH_NONE && preamble[6] != AUTH_SASL {
         return Err(HdfsError::Protocol(format!(
             "journal rpc auth protocol {} is not simple",

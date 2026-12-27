@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/hdfs-proto",
+    "crates/hdfs-pqe",
     "crates/hdfs-config",
     "crates/hdfs-namenode",
     "crates/hdfs-datanode",
@@ -26,6 +27,7 @@ hdfs-datanode = { path = "crates/hdfs-datanode" }
 hdfs-journalnode = { path = "crates/hdfs-journalnode" }
 hdfs-namenode = { path = "crates/hdfs-namenode" }
 hdfs-zkfc = { path = "crates/hdfs-zkfc" }
+hdfs-pqe = { path = "crates/hdfs-pqe" }
 hdfs-proto = { path = "crates/hdfs-proto" }
 prost = "0.13"
 prost-build = "0.13"

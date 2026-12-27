@@ -117,6 +117,8 @@ pub(crate) struct Service<C: FailoverController> {
     promoting: bool,
     /// Same flag as `promoting`, readable without the service lock.
     promoting_now: Arc<AtomicBool>,
+    /// RPC authentication. SIMPLE unless the process loaded PQE credentials.
+    rpc_security: hdfs_pqe::RpcSecurity,
     /// Set when the HA accept loop stops. The tailer exits on the next pass.
     halt: Arc<AtomicBool>,
     /// Set when promotion fails after the journals are fenced. The HA loop
@@ -198,9 +200,31 @@ fn new_service<C: FailoverController>(
             .clone(),
         promoting: false,
         promoting_now: Arc::new(AtomicBool::new(false)),
+        rpc_security: rpc_security(),
         halt: Arc::new(AtomicBool::new(false)),
         fatal: Arc::new(AtomicBool::new(false)),
     }
+}
+
+static RPC_SECURITY: Mutex<hdfs_pqe::RpcSecurity> = Mutex::new(hdfs_pqe::RpcSecurity {
+    policy: hdfs_pqe::PqePolicy {
+        authentication: hdfs_pqe::AuthMode::Simple,
+        cipher: hdfs_pqe::PqeCipher::Aes256Gcm,
+    },
+    identity: None,
+    trust: None,
+});
+
+/// Install NameNode RPC security for later `serve_ha*` calls.
+pub fn set_rpc_security(security: hdfs_pqe::RpcSecurity) {
+    *RPC_SECURITY.lock().unwrap_or_else(|err| err.into_inner()) = security;
+}
+
+fn rpc_security() -> hdfs_pqe::RpcSecurity {
+    RPC_SECURITY
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
 }
 
 impl<C: FailoverController> Service<C> {
@@ -1513,10 +1537,10 @@ impl ConnRpc {
         }
     }
 
-    fn mark_dead(&self, writer: &Mutex<TcpStream>) {
+    fn mark_dead(&self, writer: &Mutex<NnWriter>) {
         self.dead.store(true, Ordering::SeqCst);
         if let Ok(stream) = writer.lock() {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = stream.shutdown();
         }
     }
 }
@@ -1525,7 +1549,7 @@ struct RpcJob<C: FailoverController> {
     frame: Vec<u8>,
     call_id: i32,
     header_end: usize,
-    writer: Arc<Mutex<TcpStream>>,
+    writer: Arc<Mutex<NnWriter>>,
     service: Arc<RwLock<Service<C>>>,
     process: Arc<RwLock<crate::process::NameNodeProcess>>,
     promoting_now: Arc<AtomicBool>,
@@ -1645,24 +1669,64 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
     }
 }
 
+enum NnWriter {
+    Plain(TcpStream),
+    Pqe(hdfs_pqe::PqeWrite<TcpStream>),
+}
+
+impl NnWriter {
+    fn shutdown(&self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.shutdown(Shutdown::Both),
+            Self::Pqe(_) => Ok(()),
+        }
+    }
+}
+
+impl Write for NnWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Pqe(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Pqe(stream) => stream.flush(),
+        }
+    }
+}
+
+enum NnReader {
+    Plain(BufReader<TcpStream>),
+    Pqe(BufReader<hdfs_pqe::PqeRead<TcpStream>>),
+}
+
+impl Read for NnReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Pqe(stream) => stream.read(buf),
+        }
+    }
+}
+
 fn serve_connection<C: FailoverController + Clone + 'static>(
-    stream: TcpStream,
+    mut stream: TcpStream,
     service: Arc<RwLock<Service<C>>>,
     pool: Arc<RpcPool<C>>,
     halt: Arc<AtomicBool>,
     supergroup: Arc<str>,
 ) -> Result<(), HdfsError> {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(RPC_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_IO_TIMEOUT));
-    let cloned = stream
-        .try_clone()
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    let peer_ip = cloned.peer_addr().ok().map(|addr| addr.ip().to_string());
-    let mut reader = BufReader::new(cloned);
-    let writer = Arc::new(Mutex::new(stream));
+    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
     let mut preamble = [0u8; 7];
-    reader
+    stream
         .read_exact(&mut preamble)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     if &preamble[0..4] != b"hrpc" || preamble[4] != RPC_VERSION {
@@ -1670,6 +1734,41 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             "namenode ha preamble is not hrpc version 9".into(),
         ));
     }
+    let security = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        guard.rpc_security.clone()
+    };
+    let (mut reader, writer) = if security.requires_pqe() {
+        if preamble[6] != hdfs_pqe::AUTH_SASL {
+            return Err(HdfsError::Protocol(
+                "namenode rpc requires PQE SASL; SIMPLE and other mechanisms are rejected".into(),
+            ));
+        }
+        let (stream, channel) = hdfs_pqe::server_handshake_channel(stream, &security)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let cloned = stream
+            .try_clone()
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let _ = cloned.set_nonblocking(false);
+        let _ = stream.set_nonblocking(false);
+        let (send, recv) = channel.split();
+        (
+            NnReader::Pqe(BufReader::new(hdfs_pqe::PqeRead::new(cloned, recv))),
+            Arc::new(Mutex::new(NnWriter::Pqe(hdfs_pqe::PqeWrite::new(
+                stream, send,
+            )))),
+        )
+    } else {
+        let cloned = stream
+            .try_clone()
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let _ = cloned.set_nonblocking(false);
+        let _ = stream.set_nonblocking(false);
+        (
+            NnReader::Plain(BufReader::new(cloned)),
+            Arc::new(Mutex::new(NnWriter::Plain(stream))),
+        )
+    };
     let caller = Arc::new(Mutex::new(None));
     let (promoting_now, process) = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
@@ -1787,7 +1886,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
     }
     conn.wait_idle();
     if let Ok(stream) = writer.lock() {
-        let _ = stream.shutdown(Shutdown::Both);
+        let _ = stream.shutdown();
     }
     Ok(())
 }
@@ -1801,7 +1900,7 @@ fn frame_call_id(frame: &[u8]) -> Result<(i32, usize), HdfsError> {
 
 #[allow(clippy::too_many_arguments)]
 fn handle_parsed_frame<C: FailoverController + Clone>(
-    writer: &Mutex<TcpStream>,
+    writer: &Mutex<NnWriter>,
     frame: &[u8],
     call_id: i32,
     header_end: usize,

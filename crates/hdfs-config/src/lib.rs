@@ -18,6 +18,20 @@ pub use load::{
 };
 pub use model::{config_schema, HdfsSettings};
 
+/// Load PQE credentials from typed settings. SIMPLE returns an empty policy.
+pub fn rpc_security(settings: &HdfsSettings) -> Result<hdfs_pqe::RpcSecurity, ConfigError> {
+    hdfs_pqe::RpcSecurity::from_files(
+        &settings.hadoop_security_authentication,
+        &settings.dfs_pqe_cipher,
+        &settings.dfs_pqe_key_file,
+        &settings.dfs_pqe_truststore_file,
+    )
+    .map_err(|err| ConfigError::InvalidValue {
+        key: keys::HADOOP_SECURITY_AUTHENTICATION.to_string(),
+        message: err.to_string(),
+    })
+}
+
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));

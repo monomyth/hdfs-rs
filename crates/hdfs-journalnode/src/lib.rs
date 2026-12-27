@@ -90,3 +90,12 @@ pub fn serve_loopback_advertised(
 ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
     service::serve_loopback_advertised(edits_dir, advertised_host)
 }
+
+/// [`serve_loopback`] with explicit RPC security. SIMPLE tests keep using
+/// [`serve_loopback`].
+pub fn serve_loopback_with_security(
+    edits_dir: &std::path::Path,
+    security: hdfs_pqe::RpcSecurity,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    service::serve_loopback_with_security(edits_dir, security)
+}

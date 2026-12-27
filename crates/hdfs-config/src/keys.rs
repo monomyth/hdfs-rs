@@ -15,6 +15,10 @@ pub const DFS_JOURNALNODE_EDITS_DIR: &str = "dfs.journalnode.edits.dir";
 pub const DFS_HEARTBEAT_INTERVAL: &str = "dfs.heartbeat.interval";
 pub const DFS_CHECKSUM_TYPE: &str = "dfs.checksum.type";
 pub const HADOOP_TMP_DIR: &str = "hadoop.tmp.dir";
+pub const HADOOP_SECURITY_AUTHENTICATION: &str = "hadoop.security.authentication";
+pub const DFS_PQE_KEY_FILE: &str = "dfs.pqe.key.file";
+pub const DFS_PQE_TRUSTSTORE_FILE: &str = "dfs.pqe.truststore.file";
+pub const DFS_PQE_CIPHER: &str = "dfs.pqe.cipher";
 
 pub fn is_numeric(key: &str) -> bool {
     matches!(
@@ -42,5 +46,9 @@ pub fn is_typed(key: &str) -> bool {
             | DFS_JOURNALNODE_EDITS_DIR
             | DFS_HEARTBEAT_INTERVAL
             | DFS_CHECKSUM_TYPE
+            | HADOOP_SECURITY_AUTHENTICATION
+            | DFS_PQE_KEY_FILE
+            | DFS_PQE_TRUSTSTORE_FILE
+            | DFS_PQE_CIPHER
     )
 }
