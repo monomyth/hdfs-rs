@@ -5,7 +5,7 @@
 //! Active and Observer; Standby throws the same exception so a client can
 //! fail over (`StandbyState.checkOperation`).
 
-use hdfs_proto::vendor::hadoop::common::TokenProto;
+use hdfs_proto::vendor::hadoop::common::{HaServiceStateProto, TokenProto};
 use hdfs_proto::vendor::hadoop::hdfs::datanode::{
     block_command_proto, datanode_command_proto, received_deleted_block_info_proto,
     BlockCommandProto, BlockReceivedAndDeletedRequestProto, BlockReceivedAndDeletedResponseProto,
@@ -20,16 +20,17 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     CompleteResponseProto, ConcatRequestProto, ConcatResponseProto, ContentSummaryProto,
     CorruptFileBlocksProto, CreateFlagProto, CreateRequestProto, CreateResponseProto,
     DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto,
-    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
-    GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
+    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto,
+    FsyncResponseProto, GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
     GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
     GetFsStatusRequestProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
-    HdfsFileStatusProto, ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto,
-    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
-    NnhaStatusHeartbeatProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
-    RecoveringBlockProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
-    RenewLeaseRequestProto, RenewLeaseResponseProto, SetOwnerRequestProto, SetOwnerResponseProto,
+    HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
+    ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto, LocatedBlockProto,
+    LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto, NnhaStatusHeartbeatProto,
+    RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
+    RefreshNodesRequestProto, RefreshNodesResponseProto, RenewLeaseRequestProto,
+    RenewLeaseResponseProto, SetOwnerRequestProto, SetOwnerResponseProto,
     SetPermissionRequestProto, SetPermissionResponseProto, SetReplicationRequestProto,
     SetReplicationResponseProto, TruncateRequestProto, TruncateResponseProto,
     UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
@@ -84,6 +85,8 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "rollEdits"
             | "setSafeMode"
             | "saveNamespace"
+            | "fsync"
+            | "getHAServiceState"
     )
 }
 
@@ -648,6 +651,35 @@ pub fn dispatch(
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, edits))
+        }
+        "fsync" => {
+            let request = FsyncRequestProto::decode(body).map_err(proto)?;
+            // Hadoop 3.5.0 `FsyncRequestProto`: omitted `lastBlockLength` is -1
+            // and omitted `fileId` is `GRANDFATHER_INODE_ID` (0).
+            let last_block_length = request.last_block_length.unwrap_or(-1);
+            let file_id = request.file_id.unwrap_or(0);
+            let edits = process.fsync(&request.src, &request.client, last_block_length, file_id)?;
+            let mut out = Vec::new();
+            FsyncResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "getHAServiceState" => {
+            let _ = HaServiceStateRequestProto::decode(body);
+            // Hadoop 3.5.0 `NameNodeRpcServer.getHAServiceState` returns
+            // `nn.getServiceStatus().getState()`. Standby and observer answer
+            // this ClientProtocol call; it is not a namesystem read.
+            let state = match process.role() {
+                ProcessRole::Active => HaServiceStateProto::Active,
+                ProcessRole::Standby => HaServiceStateProto::Standby,
+                ProcessRole::Observer => HaServiceStateProto::Observer,
+            };
+            let mut out = Vec::new();
+            HaServiceStateResponseProto {
+                state: state as i32,
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
         }
         "commitBlockSynchronization" => {
             let request = CommitBlockSynchronizationRequestProto::decode(body).map_err(proto)?;
@@ -1450,8 +1482,10 @@ mod tests {
     use hdfs_proto::vendor::hadoop::hdfs::GetFileInfoResponseProto;
     use hdfs_proto::vendor::hadoop::hdfs::{
         AbandonBlockRequestProto, BlockKeyProto, ChecksumTypeProto, DatanodeIdProto,
-        ExportedBlockKeysProto, GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
-        GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, StorageInfoProto,
+        ExportedBlockKeysProto, FsyncRequestProto, FsyncResponseProto,
+        GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+        GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, HaServiceStateRequestProto,
+        HaServiceStateResponseProto, StorageInfoProto,
     };
 
     fn rpc(
@@ -1766,6 +1800,168 @@ mod tests {
         );
         assert!(is_namesystem_method("renewLease"));
         assert!(is_namesystem_method("getFsStats"));
+        assert!(is_namesystem_method("fsync"));
+        assert!(is_namesystem_method("getHAServiceState"));
+    }
+
+    #[test]
+    fn get_ha_service_state_answers_on_standby_and_active() {
+        let mut standby = NameNodeProcess::new();
+        let (bytes, edits) = rpc(
+            "getHAServiceState",
+            &HaServiceStateRequestProto {}.encode_to_vec(),
+            &mut standby,
+        )
+        .unwrap();
+        assert!(edits.is_empty());
+        let state = HaServiceStateResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.state, HaServiceStateProto::Standby as i32);
+
+        let mut nn = active_with_dn();
+        let (bytes, edits) = rpc(
+            "getHAServiceState",
+            &HaServiceStateRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(edits.is_empty());
+        let state = HaServiceStateResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.state, HaServiceStateProto::Active as i32);
+
+        nn.become_observer();
+        let (bytes, _) = rpc(
+            "getHAServiceState",
+            &HaServiceStateRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let state = HaServiceStateResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.state, HaServiceStateProto::Observer as i32);
+    }
+
+    #[test]
+    fn fsync_rpc_persists_last_block_length_and_replays() {
+        let mut standby = NameNodeProcess::new();
+        let refused = rpc(
+            "fsync",
+            &FsyncRequestProto {
+                src: "/fsync/f".into(),
+                client: "client".into(),
+                last_block_length: Some(4),
+                file_id: Some(0),
+            }
+            .encode_to_vec(),
+            &mut standby,
+        )
+        .expect_err("standby fsync");
+        assert!(
+            matches!(&refused, HdfsError::Remote { class, .. } if class.ends_with("StandbyException")),
+            "{refused}"
+        );
+
+        let mut nn = active_with_dn();
+        let mut edits = Vec::new();
+        edits.extend(nn.mkdirs("/fsync", 0o755).unwrap());
+        edits.extend(
+            nn.create("/fsync/f", "client", 1, 0o644, true, 1024)
+                .unwrap(),
+        );
+        let (block, add) = add_block_rpc(&mut nn, "/fsync/f", None);
+        edits.extend(add);
+
+        let (bytes, synced) = rpc(
+            "fsync",
+            &FsyncRequestProto {
+                src: "/fsync/f".into(),
+                client: "client".into(),
+                last_block_length: Some(4),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        FsyncResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(synced.len(), 1);
+        assert_eq!(synced[0].code, OP_UPDATE_BLOCKS);
+        edits.extend(synced);
+        let located = locations(&mut nn, "/fsync/f");
+        assert_eq!(located.blocks[0].b.num_bytes, Some(4));
+        assert_eq!(located.file_length, 4);
+        let info = nn.get_file_info("/fsync/f").unwrap().unwrap();
+        assert!(info.under_construction);
+
+        let (bytes, skipped) = rpc(
+            "fsync",
+            &FsyncRequestProto {
+                src: "/fsync/f".into(),
+                client: "client".into(),
+                last_block_length: Some(-1),
+                file_id: Some(0),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        FsyncResponseProto::decode(bytes.as_slice()).unwrap();
+        assert_eq!(skipped.len(), 1);
+        edits.extend(skipped);
+        let located = locations(&mut nn, "/fsync/f");
+        assert_eq!(located.file_length, 4);
+
+        let wrong = rpc(
+            "fsync",
+            &FsyncRequestProto {
+                src: "/fsync/f".into(),
+                client: "other".into(),
+                last_block_length: Some(8),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect_err("lease owner");
+        assert!(wrong.to_string().contains("lease owner"), "{wrong}");
+
+        let mismatch = rpc(
+            "fsync",
+            &FsyncRequestProto {
+                src: "/fsync/f".into(),
+                client: "client".into(),
+                last_block_length: Some(8),
+                file_id: Some(u64::MAX),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect_err("fileId");
+        assert!(mismatch.to_string().contains("fileId"), "{mismatch}");
+
+        nn.received("dn-a", "s1", block.b.block_id, 4, block.b.generation_stamp)
+            .unwrap();
+        nn.complete("/fsync/f", "client", Some(4)).unwrap();
+        let closed = rpc(
+            "fsync",
+            &FsyncRequestProto {
+                src: "/fsync/f".into(),
+                client: "client".into(),
+                last_block_length: Some(4),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect_err("closed file");
+        assert!(
+            closed.to_string().contains("not open for writing"),
+            "{closed}"
+        );
+
+        let (segment, end_txid) = journal_segment(&edits);
+        let replayed = replay_on_standby(segment, end_txid);
+        let blocks = replayed.file_blocks("/fsync/f").unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].num_bytes, 4);
     }
 
     #[test]

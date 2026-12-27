@@ -728,6 +728,27 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
         String::from_utf8_lossy(&act.stderr)
     );
 
+    let rolled = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-rollEdits"])
+        .output()
+        .unwrap();
+    assert!(
+        rolled.status.success(),
+        "dfsadmin -rollEdits failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rolled.stdout),
+        String::from_utf8_lossy(&rolled.stderr)
+    );
+    let rolled_out = String::from_utf8_lossy(&rolled.stdout);
+    assert!(
+        rolled_out.contains("Successfully rolled edit logs."),
+        "{rolled_out}"
+    );
+    assert!(
+        rolled_out.contains("New segment starts at txid"),
+        "{rolled_out}"
+    );
+
     let mut dn_child = hdfs()
         .env("HADOOP_CONF_DIR", &conf_dir_path)
         .env("HDFS_RS_NEW_DATANODE", "1")

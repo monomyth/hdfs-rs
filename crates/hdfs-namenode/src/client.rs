@@ -852,16 +852,74 @@ impl ClientNamesystem {
         }
     }
 
-    pub fn fsync(&mut self, path: &str, client: &str, len: u64) -> Result<(), HdfsError> {
+    /// Hadoop 3.5.0 `FSNamesystem.fsync`. The file stays under construction.
+    /// `last_block_length > 0` updates the last block (`updateLengthOfLastBlock`).
+    /// `file_id` 0 is `INodeId.GRANDFATHER_INODE_ID` and skips the inode check.
+    pub fn fsync(
+        &mut self,
+        path: &str,
+        client: &str,
+        last_block_length: i64,
+        file_id: u64,
+    ) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
-        self.require_holder(path, client)?;
-        let id = self.namespace.file_id_of(path)?;
-        let node = self.namespace.node_mut_of(id)?;
-        if let Some(last) = node.blocks.last_mut() {
-            last.num_bytes = len;
+        let id = self.check_open_lease(path, client, file_id)?;
+        if last_block_length > 0 {
+            let len = last_block_length as u64;
+            {
+                let node = self.namespace.node_mut_of(id)?;
+                let Some(last) = node.blocks.last_mut() else {
+                    return Err(HdfsError::Protocol(format!(
+                        "{path} has no block under construction"
+                    )));
+                };
+                last.num_bytes = len;
+            }
+            let node = self.namespace.node(id)?;
+            if let Some(block) = node.blocks.last() {
+                self.blocks.remember_block(
+                    block.id,
+                    node.replication,
+                    block.num_bytes,
+                    block.gen_stamp,
+                    false,
+                );
+            }
         }
-        node.mtime = self.now;
         Ok(())
+    }
+
+    /// Hadoop 3.5.0 `FSNamesystem.checkLease`.
+    fn check_open_lease(&self, path: &str, client: &str, file_id: u64) -> Result<u64, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!(
+                "File does not exist: {path} (inode {file_id}) holder {client}"
+            )));
+        };
+        if file_id != 0 && file_id != id {
+            return Err(HdfsError::Protocol(format!(
+                "{path} inode {id} does not match fileId {file_id}"
+            )));
+        }
+        let node = self.namespace.node(id)?;
+        if node.kind != Kind::File {
+            return Err(HdfsError::Protocol(format!(
+                "INode is not a regular file: {path} (inode {file_id})"
+            )));
+        }
+        if node.client_name.is_none() {
+            return Err(HdfsError::Protocol(format!(
+                "File is not open for writing: {path} (inode {file_id})"
+            )));
+        }
+        let owner = node.client_name.clone().unwrap_or_default();
+        if owner != client {
+            return Err(HdfsError::Protocol(format!(
+                "Client (={client}) is not the lease owner (={owner}): {path} (inode {file_id})"
+            )));
+        }
+        self.require_holder(path, client)?;
+        Ok(id)
     }
 
     /// `FSNamesystem.bumpBlockGenerationStamp`. The stored last-block stamp
@@ -2299,7 +2357,7 @@ fn client_protocol_trace() -> String {
         "STATE renew client {}",
         ns.lease_paths("client").join(",")
     ));
-    ns.fsync("/data/a", "client", 4).unwrap();
+    ns.fsync("/data/a", "client", 4, 0).unwrap();
     let updated = ns.update_block_for_pipeline("/data/a", "client").unwrap();
     lines.push(format!(
         "STATE pipeline /data/a id={} stamp={}",

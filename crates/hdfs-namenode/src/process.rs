@@ -1204,6 +1204,26 @@ impl NameNodeProcess {
         self.ns.renew_lease(client)
     }
 
+    /// Hadoop 3.5.0 `FSNamesystem.fsync`: persist the open file's block list
+    /// (`FSDirWriteFileOp.persistBlocks` / `OP_UPDATE_BLOCKS`) and, when
+    /// `last_block_length > 0`, record the client's last-block length.
+    pub fn fsync(
+        &mut self,
+        path: &str,
+        client: &str,
+        last_block_length: i64,
+        file_id: u64,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("fsync")?;
+        self.touch_clock();
+        self.ns.fsync(path, client, last_block_length, file_id)?;
+        let blocks = self.ns.file_blocks(path)?;
+        Ok(vec![PendingEdit {
+            code: OP_UPDATE_BLOCKS,
+            body: update_blocks_body(path, &blocks),
+        }])
+    }
+
     #[must_use]
     pub fn lease_last(&self, holder: &str) -> Option<u64> {
         self.ns.lease_last(holder)
