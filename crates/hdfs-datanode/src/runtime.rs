@@ -73,6 +73,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     if short_circuit.enabled {
         replicas.set_short_circuit(crate::short_circuit::ShortCircuitRegistry::enabled());
     }
+    replicas.configure_balancer_bandwidth(&loaded.extra);
     let reserved = reserved_bytes(&loaded.extra);
     status.set_identity(&registration, storage.data_dir(), reserved);
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
@@ -202,6 +203,7 @@ fn actor_loop(
                 }
                 match actor.startup_reporting(Some(&replicas)) {
                     Ok(beat) => {
+                        apply_balancer_bandwidth(&replicas, &beat.effects);
                         for effect in &beat.effects {
                             if let CommandEffect::Invalidate { block_ids } = effect {
                                 for id in block_ids {
@@ -317,6 +319,7 @@ fn run_actor_session<C: NamenodeRpc>(
                         match actor.send_full_report(replicas) {
                             Ok(report) => {
                                 last_report = Instant::now();
+                                apply_balancer_bandwidth(replicas, &report.effects);
                                 if report.role == HaRole::Active {
                                     apply_invalidate(replicas, &report.effects);
                                     replicas.flush_deferred_invalidates();
@@ -328,6 +331,7 @@ fn run_actor_session<C: NamenodeRpc>(
                             }
                         }
                     }
+                    apply_balancer_bandwidth(replicas, &beat.effects);
                     if beat.role == HaRole::Active {
                         apply_invalidate(replicas, &beat.effects);
                         replicas.flush_deferred_invalidates();
@@ -490,6 +494,18 @@ fn apply_recovery<C: NamenodeRpc>(
                     );
                 }
             }
+        }
+    }
+}
+
+fn apply_balancer_bandwidth(replicas: &ReplicaSet, effects: &[CommandEffect]) {
+    for effect in effects {
+        if let CommandEffect::SetBalancerBandwidth { bytes_per_sec } = effect {
+            replicas.set_balancer_bandwidth(*bytes_per_sec);
+            info!(
+                bandwidth = bytes_per_sec,
+                "DNA_BALANCERBANDWIDTHUPDATE applied"
+            );
         }
     }
 }

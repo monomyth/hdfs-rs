@@ -31,6 +31,7 @@ fn help_lists_server_commands() {
     assert!(text.contains("dfsadmin"));
     assert!(text.contains("fsck"));
     assert!(text.contains("haadmin"));
+    assert!(text.contains("balancer"));
     assert!(text.contains("config"));
 }
 
@@ -112,6 +113,14 @@ fn unknown_dfsadmin_command_still_fails_before_a_connection() {
     let err = String::from_utf8(quota.stderr).unwrap();
     assert!(err.contains("no namenode address"), "{err}");
     assert!(!err.contains("unknown dfsadmin command"), "{err}");
+
+    let bandwidth = hdfs()
+        .args(["dfsadmin", "-setBalancerBandwidth", "1048576"])
+        .output()
+        .unwrap();
+    assert_eq!(bandwidth.status.code(), Some(2));
+    let err = String::from_utf8(bandwidth.stderr).unwrap();
+    assert!(err.contains("no namenode address"), "{err}");
 }
 
 #[test]
@@ -945,4 +954,263 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     let _ = TcpStream::connect(nn_addr);
     let _ = nn_thread.join();
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn balancer_bandwidth_and_rebalance_between_two_datanodes() {
+    use hdfs_journalnode::{JournalFormat, Quorum};
+    use hdfs_namenode::{
+        format_name_dirs, prepare_served, serve_ha, set_served_settings, FailoverLease,
+        FormatOptions,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let base = std::env::temp_dir().join(format!(
+        "hdfs-rs-balancer-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let name_dir = base.join("name");
+    let journal_dir = base.join("jn1");
+    let dn1_dir = base.join("dn1");
+    let dn2_dir = base.join("dn2");
+    let conf1 = base.join("conf1");
+    let conf2 = base.join("conf2");
+    std::fs::create_dir_all(&conf1).unwrap();
+    std::fs::create_dir_all(&conf2).unwrap();
+    std::fs::create_dir_all(&dn1_dir).unwrap();
+    std::fs::create_dir_all(&dn2_dir).unwrap();
+
+    let report = format_name_dirs(
+        std::slice::from_ref(&name_dir),
+        &FormatOptions {
+            cluster_id: Some("CID-balancer".into()),
+            force: true,
+            non_interactive: true,
+        },
+    )
+    .unwrap();
+    let settings = hdfs_config::HdfsSettings {
+        dfs_replication: 1,
+        dfs_blocksize: 1024 * 1024,
+        dfs_bytes_per_checksum: 512,
+        dfs_checksum_type: "CRC32C".into(),
+        ..Default::default()
+    };
+    prepare_served(&name_dir, &[]).unwrap();
+    set_served_settings(&settings);
+    let format = JournalFormat {
+        layout_version: report.layout_version,
+        namespace_id: report.namespace_id,
+        cluster_id: report.cluster_id.clone(),
+        ctime: 0,
+    };
+    let quorum = Quorum::open(std::slice::from_ref(&journal_dir), "balancer", &format).unwrap();
+    drop(quorum);
+
+    let nn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let nn_addr = nn_listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_nn = Arc::clone(&stop);
+    let lease = FailoverLease::held();
+    let jn_path = journal_dir.clone();
+    let nn_thread = thread::spawn(move || {
+        let _ = serve_ha(
+            nn_listener,
+            vec![jn_path],
+            "balancer".into(),
+            format,
+            0,
+            lease,
+            &stop_nn,
+        );
+    });
+
+    let ports = |dir: &std::path::Path, conf: &std::path::Path| {
+        let xfer = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let ipc = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let http = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::fs::write(
+            conf.join("core-site.xml"),
+            format!(
+                "<configuration><property><name>fs.defaultFS</name><value>hdfs://{nn_addr}</value></property></configuration>"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("hdfs-site.xml"),
+            format!(
+                "<configuration>\
+                 <property><name>dfs.namenode.rpc-address</name><value>{nn_addr}</value></property>\
+                 <property><name>dfs.replication</name><value>1</value></property>\
+                 <property><name>dfs.blocksize</name><value>1048576</value></property>\
+                 <property><name>dfs.bytes-per-checksum</name><value>512</value></property>\
+                 <property><name>dfs.checksum.type</name><value>CRC32C</value></property>\
+                 <property><name>dfs.datanode.data.dir</name><value>{}</value></property>\
+                 <property><name>dfs.datanode.address</name><value>127.0.0.1:{xfer}</value></property>\
+                 <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{ipc}</value></property>\
+                 <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{http}</value></property>\
+                 <property><name>dfs.heartbeat.interval</name><value>1</value></property>\
+                 <property><name>dfs.balancer.getBlocks.min-block-size</name><value>1</value></property>\
+                 </configuration>",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        ipc
+    };
+    let dn1_ipc = ports(&dn1_dir, &conf1);
+    let _dn2_ipc = ports(&dn2_dir, &conf2);
+
+    let act = hdfs()
+        .env("HADOOP_CONF_DIR", &conf1)
+        .args(["haadmin", "-transitionToActive", &nn_addr.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        act.status.success(),
+        "transitionToActive failed: {}",
+        String::from_utf8_lossy(&act.stderr)
+    );
+
+    let mut dn1 = hdfs()
+        .env("HADOOP_CONF_DIR", &conf1)
+        .env("HDFS_RS_NEW_DATANODE", "1")
+        .args(["datanode"])
+        .spawn()
+        .unwrap();
+    wait_live(&conf1, 1);
+
+    for index in 0..4 {
+        let local = base.join(format!("f{index}.txt"));
+        std::fs::write(&local, vec![b'a' + index as u8; 4096]).unwrap();
+        let put = hdfs()
+            .env("HADOOP_CONF_DIR", &conf1)
+            .args([
+                "dfs",
+                "-put",
+                local.to_str().unwrap(),
+                &format!("/f{index}.txt"),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            put.status.success(),
+            "put failed: {}",
+            String::from_utf8_lossy(&put.stderr)
+        );
+    }
+
+    let set_bw = hdfs()
+        .env("HADOOP_CONF_DIR", &conf1)
+        .args(["dfsadmin", "-setBalancerBandwidth", "12345"])
+        .output()
+        .unwrap();
+    assert!(
+        set_bw.status.success(),
+        "setBalancerBandwidth failed: {}",
+        String::from_utf8_lossy(&set_bw.stderr)
+    );
+    let mut saw_bw = false;
+    for _ in 0..20 {
+        let get_bw = hdfs()
+            .env("HADOOP_CONF_DIR", &conf1)
+            .args([
+                "dfsadmin",
+                "-getBalancerBandwidth",
+                &format!("127.0.0.1:{dn1_ipc}"),
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&get_bw.stdout);
+        if get_bw.status.success() && text.contains("12345") {
+            saw_bw = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    assert!(saw_bw, "DataNode did not apply balancer bandwidth");
+
+    let mut dn2 = hdfs()
+        .env("HADOOP_CONF_DIR", &conf2)
+        .env("HDFS_RS_NEW_DATANODE", "1")
+        .args(["datanode"])
+        .spawn()
+        .unwrap();
+    wait_live(&conf1, 2);
+
+    let balanced = hdfs()
+        .env("HADOOP_CONF_DIR", &conf1)
+        .args(["balancer", "-threshold", "10", "-idleiterations", "3"])
+        .output()
+        .unwrap();
+    assert!(
+        balanced.status.success(),
+        "balancer failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&balanced.stdout),
+        String::from_utf8_lossy(&balanced.stderr)
+    );
+    let report = hdfs()
+        .env("HADOOP_CONF_DIR", &conf1)
+        .args(["dfsadmin", "-report"])
+        .output()
+        .unwrap();
+    let report_text = String::from_utf8_lossy(&report.stdout);
+    assert!(report_text.contains("Live datanodes (2):"), "{report_text}");
+    let used: Vec<u64> = report_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("DFS Used: "))
+        .filter_map(|value| value.parse().ok())
+        .collect();
+    assert!(
+        used.iter().filter(|value| **value > 0).count() >= 2,
+        "balancer did not move blocks onto the empty DataNode: {report_text}"
+    );
+    let cat = hdfs()
+        .env("HADOOP_CONF_DIR", &conf1)
+        .args(["dfs", "-cat", "/f0.txt"])
+        .output()
+        .unwrap();
+    assert!(cat.status.success());
+    assert_eq!(cat.stdout, vec![b'a'; 4096]);
+
+    let _ = dn1.kill();
+    let _ = dn1.wait();
+    let _ = dn2.kill();
+    let _ = dn2.wait();
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(nn_addr);
+    let _ = nn_thread.join();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn wait_live(conf: &std::path::Path, count: usize) {
+    for _ in 0..50 {
+        let rep = hdfs()
+            .env("HADOOP_CONF_DIR", conf)
+            .args(["dfsadmin", "-report"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&rep.stdout);
+        if rep.status.success() && out.contains(&format!("Live datanodes ({count}):")) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    panic!("expected {count} live datanodes");
 }

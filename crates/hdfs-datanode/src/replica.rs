@@ -23,6 +23,7 @@ use std::os::unix::fs::MetadataExt;
 use hdfs_proto::HdfsError;
 use rustix::fs::{open, openat, Mode, OFlags};
 
+use crate::bandwidth::BalancerBandwidth;
 use crate::checksum::{self, ChecksumKind, ChunkChecksum};
 use crate::java_layout::{
     self, MetaHeader, ReplicaState, StoredReplica, META_HEADER_LEN, META_VERSION,
@@ -40,6 +41,7 @@ pub struct ReplicaSet {
     storage: BlockStorage,
     inner: Arc<Mutex<Queues>>,
     short_circuit: crate::short_circuit::ShortCircuitRegistry,
+    bandwidth: BalancerBandwidth,
     #[cfg(test)]
     probe: Arc<ActorProbe>,
 }
@@ -122,6 +124,7 @@ impl ReplicaSet {
                 adopting: false,
                 live_rbw: BTreeMap::new(),
             })),
+            bandwidth: BalancerBandwidth::default(),
             #[cfg(test)]
             probe: {
                 let probe = Arc::new(ActorProbe::new());
@@ -196,6 +199,28 @@ impl ReplicaSet {
     /// Enable or replace the short-circuit registry for this volume.
     pub fn set_short_circuit(&mut self, registry: crate::short_circuit::ShortCircuitRegistry) {
         self.short_circuit = registry;
+    }
+
+    /// Active `dfs.datanode.balance.bandwidthPerSec` for this DataNode.
+    #[must_use]
+    pub fn balancer_bandwidth(&self) -> u64 {
+        self.bandwidth.get()
+    }
+
+    /// Apply a NameNode `BalancerBandwidthCommand` or the startup config.
+    pub fn set_balancer_bandwidth(&self, bytes_per_sec: u64) {
+        self.bandwidth.set(bytes_per_sec);
+    }
+
+    /// Load the configured balancer bandwidth at process start.
+    pub fn configure_balancer_bandwidth(&self, extra: &std::collections::BTreeMap<String, String>) {
+        let configured = BalancerBandwidth::from_extra(extra);
+        self.bandwidth.set(configured.get());
+    }
+
+    /// Token-bucket delay for one balancer transfer chunk.
+    pub fn throttle_balance(&self, bytes: u64) {
+        self.bandwidth.throttle(bytes);
     }
 
     /// Locate a replica, preferring an in-flight native RBW overlay.

@@ -1014,6 +1014,16 @@ impl BlockManager {
             .count() as u64
     }
 
+    /// Block ids stored on one DataNode, in id order.
+    #[must_use]
+    pub fn blocks_on_node(&self, uuid: &str) -> Vec<u64> {
+        self.blocks
+            .iter()
+            .filter(|(_, tracked)| tracked.replicas.contains_key(uuid))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Every node that still holds the block, excess and corrupt included.
     #[must_use]
     pub fn holders(&self, block: u64) -> Vec<String> {

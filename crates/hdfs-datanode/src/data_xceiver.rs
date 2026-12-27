@@ -22,8 +22,8 @@ use std::os::unix::fs::FileExt;
 use hdfs_proto::vendor::hadoop::hdfs::{
     BlockChecksumOptionsProto, BlockChecksumTypeProto, BlockOpResponseProto, ChecksumProto,
     ChecksumTypeProto, DatanodeIdProto, DatanodeInfoProto, OpBlockChecksumProto,
-    OpBlockChecksumResponseProto, OpReadBlockProto, OpTransferBlockProto, OpWriteBlockProto,
-    PipelineAckProto, ReadOpChecksumInfoProto, Status,
+    OpBlockChecksumResponseProto, OpCopyBlockProto, OpReadBlockProto, OpReplaceBlockProto,
+    OpTransferBlockProto, OpWriteBlockProto, PipelineAckProto, ReadOpChecksumInfoProto, Status,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -110,6 +110,8 @@ const STAGE_TRANSFER_FINALIZED: i32 = 8;
 const DATA_TRANSFER_VERSION: u16 = 28;
 const OP_WRITE_BLOCK: u8 = 80;
 const OP_READ_BLOCK: u8 = 81;
+const OP_REPLACE_BLOCK: u8 = 83;
+const OP_COPY_BLOCK: u8 = 84;
 const OP_BLOCK_CHECKSUM: u8 = 85;
 const OP_TRANSFER_BLOCK: u8 = 86;
 
@@ -210,6 +212,8 @@ fn dispatch(
                 stream, reader, &body, replicas, metrics, identity, block_size, config,
             )?,
             OP_READ_BLOCK => read_block(stream, &body, replicas, metrics, config)?,
+            OP_REPLACE_BLOCK => replace_block(stream, reader, &body, replicas, identity)?,
+            OP_COPY_BLOCK => copy_block(stream, &body, replicas, config)?,
             OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas)?,
             OP_TRANSFER_BLOCK => transfer_block(stream, &body, replicas, identity)?,
             crate::domain::OP_REQUEST_SHORT_CIRCUIT_FDS
@@ -1076,6 +1080,178 @@ fn transfer_block(
     write_response(client, Status::Success, None, None, None)
 }
 
+/// `DataXceiver.copyBlock`. Streams the replica with the balancer throttler.
+fn copy_block(
+    stream: &mut TcpStream,
+    body: &[u8],
+    replicas: &ReplicaSet,
+    config: XceiverConfig,
+) -> io::Result<()> {
+    let op = OpCopyBlockProto::decode(body)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let block_id = op.header.block.block_id;
+    let Some((located, meta)) = replicas.live_sidecar(block_id).or_else(|| {
+        replicas
+            .locate(block_id)
+            .and_then(|located| replica::read_sidecar(&located.meta).map(|side| (located, side)))
+    }) else {
+        write_response(stream, Status::Error, None, None, Some("block not found"))?;
+        return Ok(());
+    };
+    if located.generation < op.header.block.generation_stamp {
+        write_response(
+            stream,
+            Status::Error,
+            None,
+            None,
+            Some("stored generation stamp is behind the request"),
+        )?;
+        return Ok(());
+    }
+    let info = ReadOpChecksumInfoProto {
+        checksum: ChecksumProto {
+            r#type: proto_type(meta.kind),
+            bytes_per_checksum: meta.bpc,
+        },
+        chunk_offset: 0,
+    };
+    write_response(stream, Status::Success, Some(info), None, None)?;
+    let mut file = replica::open_read_nofollow(&located.data)?;
+    let mut writer =
+        PacketWriter::with_packet_size(&mut *stream, meta.kind, meta.bpc, DEFAULT_PACKET_DATA)?;
+    if meta.kind != ChecksumKind::Null {
+        writer.set_stored_checksums(meta.crcs.clone());
+    }
+    let mut left = located.length;
+    while left > 0 {
+        let want = left.min(u64::try_from(DEFAULT_PACKET_DATA).unwrap_or(u64::MAX));
+        let mut limited = (&mut file).take(want);
+        let sent = writer.write_from(&mut limited)?;
+        if sent == 0 {
+            break;
+        }
+        replicas.throttle_balance(sent);
+        left = left.saturating_sub(sent);
+    }
+    writer.finish(false)?;
+    drop(writer);
+    let _ = config;
+    stream.write_all(b"d")?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// `DataXceiver.replaceBlock`. The target pulls the replica from `source`
+/// with `COPY_BLOCK`, stores it, and reports the receive to the NameNode.
+fn replace_block(
+    client: &mut TcpStream,
+    _reader: &mut BufReader<TcpStream>,
+    body: &[u8],
+    replicas: &ReplicaSet,
+    identity: &Registration,
+) -> io::Result<()> {
+    let op = OpReplaceBlockProto::decode(body)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let block = &op.header.block;
+    if replicas.locate(block.block_id).is_some() {
+        write_response(client, Status::Success, None, None, None)?;
+        return Ok(());
+    }
+    let source = TransferNode {
+        ip: op.source.id.ip_addr.clone(),
+        host: op.source.id.host_name.clone(),
+        uuid: op.source.id.datanode_uuid.clone(),
+        xfer_port: op.source.id.xfer_port,
+        info_port: op.source.id.info_port,
+        ipc_port: op.source.id.ipc_port,
+    };
+    let mut proxy = match connect_transfer(&source) {
+        Ok(stream) => stream,
+        Err(err) => {
+            write_response(client, Status::Error, None, None, Some(&err.to_string()))?;
+            return Ok(());
+        }
+    };
+    proxy.write_all(&DATA_TRANSFER_VERSION.to_be_bytes())?;
+    proxy.write_all(&[OP_COPY_BLOCK])?;
+    write_delimited(
+        &mut proxy,
+        &OpCopyBlockProto {
+            header: op.header.clone(),
+        }
+        .encode_to_vec(),
+    )?;
+    let bytes = read_delimited(&mut proxy)?;
+    let resp = BlockOpResponseProto::decode(bytes.as_slice())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    if resp.status != Status::Success as i32 {
+        write_response(
+            client,
+            Status::Error,
+            None,
+            None,
+            Some("copy block from proxy failed"),
+        )?;
+        return Ok(());
+    }
+    let info = resp.read_op_checksum_info.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "copy block omitted checksum info",
+        )
+    })?;
+    let kind = kind_of(info.checksum.r#type);
+    let bpc = info.checksum.bytes_per_checksum.max(1);
+    let generation = block.generation_stamp;
+    let pool = block.pool_id.clone();
+    let block_id = block.block_id;
+    let (file, _) = open_replica(replicas, block_id, generation, STAGE_CREATE, 0, &pool)?;
+    let mut sums = ChunkChecksum::new(kind, bpc);
+    let mut meta = open_rbw_meta(RbwSetup {
+        replicas,
+        block_id,
+        generation,
+        kind,
+        bpc,
+        len: 0,
+        sums: &sums,
+        pool: &pool,
+        create: true,
+    })?;
+    let mut reader = PacketReader::new(&mut proxy, kind, bpc)?;
+    let mut on_disk = 0u64;
+    while let Some(packet) = reader.read_packet()? {
+        if !packet.data().is_empty() {
+            file.write_all_at(packet.data(), on_disk)?;
+            if !sums.push_verified(packet.data(), packet.checksums()) {
+                sums.push(packet.data());
+            }
+            on_disk = on_disk.saturating_add(u64::try_from(packet.data().len()).unwrap_or(0));
+            replicas.throttle_balance(u64::try_from(packet.data().len()).unwrap_or(0));
+            meta.append_checksums(&sums, on_disk)?;
+        }
+        let last = packet.last_in_block;
+        reader.recycle(packet);
+        if last {
+            break;
+        }
+    }
+    meta.flush()?;
+    drop(meta);
+    finalize_replica(replicas, block_id, true, on_disk, kind, bpc, &sums)?;
+    replicas.publish(BlockEvent {
+        block_id,
+        generation,
+        num_bytes: on_disk,
+        change: BlockChange::Received,
+        block_pool_id: pool,
+    });
+    let mut trailer = [0u8; 1];
+    let _ = proxy.read_exact(&mut trailer);
+    let _ = identity;
+    write_response(client, Status::Success, None, None, None)
+}
+
 fn read_block(
     stream: &mut TcpStream,
     body: &[u8],
@@ -1702,6 +1878,100 @@ pub fn client_append_block(
     expect_success(&mut acks, block_id)
 }
 
+/// Ask `source` to stream one replica with `COPY_BLOCK`.
+pub fn client_copy_block(
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    source: &TransferNode,
+) -> Result<Vec<u8>, HdfsError> {
+    let mut stream = connect_transfer(source)?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_COPY_BLOCK]).map_err(transfer_io)?;
+    let op = OpCopyBlockProto {
+        header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+            block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                pool_id: pool_id.to_string(),
+                block_id,
+                generation_stamp: generation,
+                num_bytes: None,
+            },
+            token: None,
+            trace_info: None,
+        },
+    };
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
+    let resp = BlockOpResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if resp.status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "copy block {block_id} status {}",
+            resp.status
+        )));
+    }
+    let info = resp.read_op_checksum_info.ok_or_else(|| {
+        HdfsError::Protocol(format!("copy block {block_id} omitted checksum info"))
+    })?;
+    let kind = kind_of(info.checksum.r#type);
+    let bpc = info.checksum.bytes_per_checksum.max(1);
+    let mut reader = PacketReader::new(&mut stream, kind, bpc).map_err(transfer_io)?;
+    let mut data = Vec::new();
+    while let Some(packet) = reader.read_packet().map_err(transfer_io)? {
+        data.extend_from_slice(packet.data());
+        let last = packet.last_in_block;
+        reader.recycle(packet);
+        if last {
+            break;
+        }
+    }
+    let mut trailer = [0u8; 1];
+    let _ = stream.read_exact(&mut trailer);
+    Ok(data)
+}
+
+/// Ask `target` to pull `block_id` from `source` with `REPLACE_BLOCK`.
+pub fn client_replace_block(
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    source: &TransferNode,
+    target: &TransferNode,
+    del_hint: &str,
+) -> Result<(), HdfsError> {
+    let mut stream = connect_transfer(target)?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_REPLACE_BLOCK]).map_err(transfer_io)?;
+    let op = OpReplaceBlockProto {
+        header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+            block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                pool_id: pool_id.to_string(),
+                block_id,
+                generation_stamp: generation,
+                num_bytes: None,
+            },
+            token: None,
+            trace_info: None,
+        },
+        del_hint: del_hint.to_string(),
+        source: transfer_info(source),
+        storage_type: None,
+        storage_id: None,
+    };
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let status = read_response_status(&mut stream).map_err(transfer_io)?;
+    if status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "replace block {block_id} status {status}"
+        )));
+    }
+    Ok(())
+}
+
 /// Ask `source` to copy its replica of `block_id` to `targets`.
 pub fn client_transfer_block(
     client_name: &str,
@@ -2177,6 +2447,78 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&src_dir);
         let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn replace_block_copies_through_copy_block_and_throttles() {
+        let src_dir = std::env::temp_dir().join(format!("hdfs-rs-bal-src-{}", std::process::id()));
+        let dst_dir = std::env::temp_dir().join(format!("hdfs-rs-bal-dst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+        let (src_port, src_replicas) = serve_with_replicas(&src_dir);
+        let dst_port = serve_concurrent(&dst_dir);
+        let source = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "src".into(),
+            xfer_port: u32::from(src_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let dest = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dst".into(),
+            xfer_port: u32::from(dst_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = vec![7u8; 2048];
+        let mut writer = TcpStream::connect(("127.0.0.1", src_port)).unwrap();
+        send_write(&mut writer, 21, &payload);
+        let copied = client_copy_block("BP", 21, 1001, &source).unwrap();
+        assert_eq!(copied, payload);
+        client_replace_block("BP", 21, 1001, &source, &dest, "src").unwrap();
+        assert_eq!(
+            fs::read(dst_dir.join("blocks").join("21")).unwrap(),
+            payload
+        );
+
+        src_replicas.set_balancer_bandwidth(1024);
+        let started = std::time::Instant::now();
+        let again = client_copy_block("BP", 21, 1001, &source).unwrap();
+        assert_eq!(again, payload);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(800),
+            "COPY_BLOCK was not throttled: {:?}",
+            started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    fn serve_with_replicas(dir: &std::path::Path) -> (u16, ReplicaSet) {
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = identity();
+        thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let Ok(sock) = incoming else {
+                    continue;
+                };
+                let replicas = replicas_bg.clone();
+                let metrics = metrics.clone();
+                let ident = ident.clone();
+                thread::spawn(move || {
+                    handle_connection(sock, &replicas, &metrics, &ident, 128 * 1024 * 1024);
+                });
+            }
+        });
+        (port, replicas)
     }
 
     #[test]

@@ -1822,6 +1822,8 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
     let proc_started = Instant::now();
     if !crate::nnrpc::is_namesystem_method(&request.method_name)
         || request.method_name == "setQuota"
+        || request.method_name == "getBlocks"
+        || request.method_name == "setBalancerBandwidth"
     {
         let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
         if let Err(err) =

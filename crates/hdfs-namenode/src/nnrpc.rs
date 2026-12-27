@@ -90,6 +90,10 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "saveNamespace"
             | "fsync"
             | "getHAServiceState"
+            | "getBlocks"
+            | "setBalancerBandwidth"
+            | "isUpgradeFinalized"
+            | "isRollingUpgrade"
     )
 }
 
@@ -109,6 +113,9 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "listCorruptFileBlocks"
             | "versionRequest"
             | "getDatanodeReport"
+            | "getBlocks"
+            | "isUpgradeFinalized"
+            | "isRollingUpgrade"
     )
 }
 
@@ -308,6 +315,79 @@ pub fn dispatch_readonly(
             let mut out = Vec::new();
             ListCorruptFileBlocksResponseProto {
                 corrupt: CorruptFileBlocksProto { files, cookie },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getBlocks" => {
+            process.require_readable("getBlocks")?;
+            let request =
+                hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlocksRequestProto::decode(body)
+                    .map_err(proto)?;
+            let uuid = process
+                .datanode_uuid_for(
+                    &request.datanode.datanode_uuid,
+                    &request.datanode.ip_addr,
+                    request.datanode.xfer_port,
+                )
+                .unwrap_or_else(|| request.datanode.datanode_uuid.clone());
+            let min_block_size = request.min_block_size.unwrap_or(10_485_760);
+            let blocks = process.get_blocks(&uuid, request.size, min_block_size)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlocksResponseProto {
+                blocks: hdfs_proto::vendor::hadoop::hdfs::BlocksWithLocationsProto {
+                    blocks: blocks
+                        .into_iter()
+                        .map(|located| {
+                            let holders = located.holders;
+                            hdfs_proto::vendor::hadoop::hdfs::BlockWithLocationsProto {
+                                block: BlockProto {
+                                    block_id: located.block_id,
+                                    gen_stamp: located.generation,
+                                    num_bytes: Some(located.bytes),
+                                },
+                                datanode_uuids: holders.clone(),
+                                storage_uuids: holders
+                                    .iter()
+                                    .map(|holder| {
+                                        process.storage_id(holder).unwrap_or_else(|| holder.clone())
+                                    })
+                                    .collect(),
+                                storage_types: storage_types(holders.len()),
+                                indices: None,
+                                data_block_num: None,
+                                cell_size: None,
+                            }
+                        })
+                        .collect(),
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "isUpgradeFinalized" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::namenode::IsUpgradeFinalizedRequestProto::decode(
+                    body,
+                );
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::namenode::IsUpgradeFinalizedResponseProto {
+                is_upgrade_finalized: true,
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "isRollingUpgrade" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::namenode::IsRollingUpgradeRequestProto::decode(
+                    body,
+                );
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::namenode::IsRollingUpgradeResponseProto {
+                is_rolling_upgrade: false,
             }
             .encode(&mut out)
             .map_err(proto)?;
@@ -866,6 +946,23 @@ pub fn dispatch(
                 }]
             };
             cmds.extend(block_commands(process, &work));
+            if let Some(bandwidth) = process.take_balancer_bandwidth(&uuid) {
+                cmds.push(DatanodeCommandProto {
+                    cmd_type: datanode_command_proto::Type::BalancerBandwidthCommand as i32,
+                    balancer_cmd: Some(
+                        hdfs_proto::vendor::hadoop::hdfs::datanode::BalancerBandwidthCommandProto {
+                            bandwidth,
+                        },
+                    ),
+                    blk_cmd: None,
+                    recovery_cmd: None,
+                    finalize_cmd: None,
+                    key_update_cmd: None,
+                    register_cmd: None,
+                    blk_id_cmd: None,
+                    blk_ec_reconstruction_cmd: None,
+                });
+            }
             let state = match process.role() {
                 ProcessRole::Active => 0,
                 ProcessRole::Standby => 1,
@@ -951,6 +1048,17 @@ pub fn dispatch(
             crate::metrics::nn_metrics().record_block_report(br_started.elapsed());
             let mut out = Vec::new();
             BlockReportResponseProto { cmd: None }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "setBalancerBandwidth" => {
+            let request =
+                hdfs_proto::vendor::hadoop::hdfs::SetBalancerBandwidthRequestProto::decode(body)
+                    .map_err(proto)?;
+            process.set_balancer_bandwidth(request.bandwidth)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::SetBalancerBandwidthResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, Vec::new()))
@@ -3491,5 +3599,147 @@ mod tests {
             matches!(append_err, HdfsError::Remote { ref class, .. } if class.ends_with("DSQuotaExceededException")),
             "{append_err}"
         );
+    }
+
+    #[test]
+    fn get_blocks_returns_locations_up_to_the_requested_size() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register_addr("dn-a", "127.0.0.1", "dn-a", 9866);
+        nn.heartbeat("dn-a", 1_000_000, 100, 999_900);
+        nn.mkdirs("/data", 0o755).unwrap();
+        nn.create("/data/f", "client", 1, 0o644, true, 1024)
+            .unwrap();
+        let (block, _, _) = nn.add_block("/data/f", "client", None).unwrap();
+        nn.received("dn-a", "s1", block.id, 64, block.gen_stamp)
+            .unwrap();
+        nn.complete("/data/f", "client", Some(64)).unwrap();
+
+        let bytes = dispatch_readonly(
+            "getBlocks",
+            &hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlocksRequestProto {
+                datanode: DatanodeIdProto {
+                    ip_addr: "127.0.0.1".into(),
+                    host_name: "dn-a".into(),
+                    datanode_uuid: "dn-a".into(),
+                    xfer_port: 9866,
+                    info_port: 9864,
+                    ipc_port: 9867,
+                    info_secure_port: None,
+                },
+                size: 1024,
+                min_block_size: Some(0),
+                time_interval: Some(0),
+                storage_type: None,
+            }
+            .encode_to_vec(),
+            &nn,
+            None,
+        )
+        .unwrap();
+        let response = hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlocksResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(response.blocks.blocks.len(), 1);
+        assert_eq!(response.blocks.blocks[0].block.block_id, block.id);
+        assert_eq!(
+            response.blocks.blocks[0].datanode_uuids,
+            vec!["dn-a".to_string()]
+        );
+        assert!(is_readonly_method("getBlocks"));
+    }
+
+    #[test]
+    fn set_balancer_bandwidth_is_queued_on_the_next_heartbeat() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-a", "127.0.0.1", "dn-a"),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "setBalancerBandwidth",
+            &hdfs_proto::vendor::hadoop::hdfs::SetBalancerBandwidthRequestProto { bandwidth: 4096 }
+                .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let heartbeat = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatRequestProto {
+            registration: hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+                datanode_id: DatanodeIdProto {
+                    ip_addr: "127.0.0.1".into(),
+                    host_name: "dn-a".into(),
+                    datanode_uuid: "dn-a".into(),
+                    xfer_port: 9866,
+                    info_port: 9864,
+                    ipc_port: 9867,
+                    info_secure_port: Some(0),
+                },
+                storage_info: StorageInfoProto {
+                    layout_version: 0,
+                    namespce_id: 0,
+                    cluster_id: String::new(),
+                    c_time: 0,
+                },
+                keys: ExportedBlockKeysProto {
+                    is_block_token_enabled: false,
+                    key_update_interval: 0,
+                    token_life_time: 0,
+                    current_key: BlockKeyProto {
+                        key_id: 0,
+                        expiry_date: 0,
+                        key_bytes: None,
+                    },
+                    all_keys: Vec::new(),
+                },
+                software_version: "3.5.0".into(),
+            },
+            reports: vec![hdfs_proto::vendor::hadoop::hdfs::StorageReportProto {
+                #[allow(deprecated)]
+                storage_uuid: "s1".into(),
+                failed: Some(false),
+                capacity: Some(1_000_000),
+                dfs_used: Some(0),
+                remaining: Some(1_000_000),
+                block_pool_used: Some(0),
+                storage: None,
+                non_dfs_used: None,
+                mount: None,
+            }],
+            xmits_in_progress: Some(0),
+            xceiver_count: Some(0),
+            failed_volumes: Some(0),
+            cache_capacity: Some(0),
+            cache_used: Some(0),
+            volume_failure_summary: None,
+            request_full_block_report_lease: Some(false),
+            slow_peers: Vec::new(),
+            slow_disks: Vec::new(),
+        };
+        let (bytes, _) = rpc("sendHeartbeat", &heartbeat.encode_to_vec(), &mut nn).unwrap();
+        let response = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap();
+        let cmd = response
+            .cmds
+            .iter()
+            .find(|cmd| {
+                cmd.cmd_type
+                    == hdfs_proto::vendor::hadoop::hdfs::datanode::datanode_command_proto::Type::BalancerBandwidthCommand
+                        as i32
+            })
+            .expect("bandwidth command");
+        assert_eq!(cmd.balancer_cmd.as_ref().unwrap().bandwidth, 4096);
+        let (bytes, _) = rpc("sendHeartbeat", &heartbeat.encode_to_vec(), &mut nn).unwrap();
+        let response = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap();
+        assert!(response.cmds.iter().all(|cmd| cmd.balancer_cmd.is_none()));
+        assert!(is_namesystem_method("setBalancerBandwidth"));
     }
 }

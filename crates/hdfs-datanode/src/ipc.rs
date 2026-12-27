@@ -254,6 +254,16 @@ fn dispatch(
         "initReplicaRecovery" => init_recovery(body, replicas),
         "updateReplicaUnderRecovery" => update_recovery(body, replicas, identity),
         "getBlockLocalPathInfo" => block_local_path(body, replicas, config, user),
+        "getBalancerBandwidth" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::GetBalancerBandwidthRequestProto::decode(body);
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::GetBalancerBandwidthResponseProto {
+                    bandwidth: replicas.balancer_bandwidth(),
+                }
+                .encode_to_vec(),
+            )
+        }
         _ => Err(IpcFailure::NoSuchMethod),
     }
 }
@@ -641,6 +651,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(length.length, Some(b"rbw-replica".len() as u64));
+
+        replicas.set_balancer_bandwidth(12345);
+        let bandwidth =
+            hdfs_proto::vendor::hadoop::hdfs::GetBalancerBandwidthResponseProto::decode(
+                rpc.call(
+                    "getBalancerBandwidth",
+                    &hdfs_proto::vendor::hadoop::hdfs::GetBalancerBandwidthRequestProto {}
+                        .encode_to_vec(),
+                )
+                .unwrap()
+                .as_slice(),
+            )
+            .unwrap();
+        assert_eq!(bandwidth.bandwidth, 12345);
 
         let init = InitReplicaRecoveryResponse::decode(
             rpc.call(

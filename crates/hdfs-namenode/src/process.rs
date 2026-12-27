@@ -96,6 +96,9 @@ pub struct NameNodeProcess {
     /// `dfs.hosts` is set and the file could not be read. Fail closed.
     include_unreadable: bool,
     disallowed: BTreeSet<String>,
+    /// Pending `BalancerBandwidthCommand` values, keyed by DataNode uuid.
+    /// Hadoop clears the stored value after the heartbeat command is issued.
+    balancer_bandwidth: BTreeMap<String, u64>,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -104,6 +107,15 @@ const STORAGE_BLOCK_REPORT_BUFFERS: u64 = 1;
 /// `0.75 * dfs.namenode.checkpoint.period` (`ImageServlet.java` 109, 623).
 const RECENT_CHECKPOINT_SECS: u64 = 2700;
 const CHECKPOINT_TXNS: u64 = 1_000_000;
+
+/// One block `getBlocks` returns for a DataNode, with every current holder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocatedBlocksOnNode {
+    pub block_id: u64,
+    pub bytes: u64,
+    pub generation: u64,
+    pub holders: Vec<String>,
+}
 
 /// Registered DataNode address returned by `addBlock`.
 #[derive(Clone, Debug)]
@@ -276,6 +288,7 @@ impl NameNodeProcess {
             includes: Vec::new(),
             include_unreadable: false,
             disallowed: BTreeSet::new(),
+            balancer_bandwidth: BTreeMap::new(),
         };
         process.touch_clock();
         process
@@ -1405,6 +1418,113 @@ impl NameNodeProcess {
     #[must_use]
     pub fn holders(&self, block: u64) -> Vec<String> {
         self.ns.holders(block)
+    }
+
+    #[must_use]
+    pub fn blocks_on_node(&self, uuid: &str) -> Vec<u64> {
+        self.ns.blocks_on_node(uuid)
+    }
+
+    /// Resolve a `NamenodeProtocol.getBlocks` DataNode id to a registered uuid.
+    #[must_use]
+    pub fn datanode_uuid_for(&self, uuid: &str, ip: &str, xfer: u32) -> Option<String> {
+        if !uuid.is_empty() && (self.nodes.contains_key(uuid) || self.ns.node_alive(uuid)) {
+            return Some(uuid.to_string());
+        }
+        self.nodes.iter().find_map(|(id, addr)| {
+            if addr.xfer == xfer && (addr.ip == ip || addr.host == ip) {
+                Some(id.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Hadoop 3.5.0 `BlockManager.getBlocksWithLocations`.
+    pub fn get_blocks(
+        &self,
+        uuid: &str,
+        size: u64,
+        min_block_size: u64,
+    ) -> Result<Vec<LocatedBlocksOnNode>, HdfsError> {
+        self.require_readable("getBlocks")?;
+        if self.in_safemode() {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.hdfs.server.namenode.SafeModeException".into(),
+                message: "Cannot execute getBlocks".into(),
+            });
+        }
+        if size == 0 {
+            return Err(HdfsError::Remote {
+                class: "java.lang.IllegalArgumentException".into(),
+                message: "Unexpected not positive size: 0".into(),
+            });
+        }
+        if self.node(uuid).is_none() && !self.ns.node_alive(uuid) {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                message: format!("Datanode {uuid} not found."),
+            });
+        }
+        let mut total = 0u64;
+        let mut out = Vec::new();
+        for block in self.blocks_on_node(uuid) {
+            if self.block_complete(block) != Some(true) {
+                continue;
+            }
+            let (bytes, stamp) = self.block_meta(block);
+            if bytes < min_block_size {
+                continue;
+            }
+            let holders = self.holders(block);
+            if holders.is_empty() {
+                continue;
+            }
+            total = total.saturating_add(bytes);
+            out.push(LocatedBlocksOnNode {
+                block_id: block,
+                bytes,
+                generation: stamp,
+                holders,
+            });
+            if total >= size {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hadoop 3.5.0 `DatanodeManager.setBalancerBandwidth`.
+    pub fn set_balancer_bandwidth(&mut self, bandwidth: i64) -> Result<(), HdfsError> {
+        self.require_active("setBalancerBandwidth")?;
+        const MAX_BANDWIDTH_PER_DATANODE: i64 = 1_099_511_627_776;
+        if bandwidth > MAX_BANDWIDTH_PER_DATANODE {
+            return Err(HdfsError::Remote {
+                class: "java.lang.IllegalArgumentException".into(),
+                message: format!(
+                    "Bandwidth should not exceed maximum limit {MAX_BANDWIDTH_PER_DATANODE} bytes per second"
+                ),
+            });
+        }
+        if bandwidth < 0 {
+            return Err(HdfsError::Remote {
+                class: "java.lang.IllegalArgumentException".into(),
+                message: "Bandwidth should be a non-negative integer".into(),
+            });
+        }
+        let value = bandwidth as u64;
+        let uuids: Vec<String> = self.nodes.keys().cloned().collect();
+        for uuid in uuids {
+            self.balancer_bandwidth.insert(uuid, value);
+        }
+        Ok(())
+    }
+
+    /// Take the pending balancer bandwidth for one DataNode heartbeat.
+    pub fn take_balancer_bandwidth(&mut self, uuid: &str) -> Option<u64> {
+        self.balancer_bandwidth
+            .remove(uuid)
+            .filter(|value| *value > 0)
     }
 
     pub fn tick_leases(&mut self) -> Vec<PendingEdit> {
