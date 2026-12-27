@@ -32,6 +32,7 @@ mod nnrpc;
 mod pipeline_recovery_gate;
 mod process;
 mod qtail;
+mod quota;
 mod qwriter;
 #[cfg(test)]
 mod recovery_gate;

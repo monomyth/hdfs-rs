@@ -16,8 +16,8 @@ mod rpc;
 use hdfs_proto::{FileStatus, INodeKind};
 
 pub use admin::{
-    admin_text, roll_edits_report, roll_edits_targets, AdminAction, RollFailure, RollReport,
-    RollTarget, SafeMode,
+    admin_text, parse_quota_value, parse_storage_type, roll_edits_report, roll_edits_targets,
+    AdminAction, RollFailure, RollReport, RollTarget, SafeMode, QUOTA_DONT_SET, QUOTA_RESET,
 };
 pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
@@ -146,6 +146,67 @@ mod tests {
         let mode = admin_text(&mut names, AdminAction::Safemode(SafeMode::Get)).unwrap();
         assert_eq!(mode, "Safe mode is OFF\n");
         assert!(!seq.calls.iter().any(|call| call == "setReplication"));
+    }
+
+    #[test]
+    fn dfsadmin_quota_commands_call_set_quota() {
+        let mut seq = Seq::new(|method, request| match method {
+            "setQuota" => {
+                let req = hdfs_proto::vendor::hadoop::hdfs::SetQuotaRequestProto::decode(request)
+                    .unwrap();
+                assert_eq!(req.path, "/data");
+                Ok(hdfs_proto::vendor::hadoop::hdfs::SetQuotaResponseProto {}.encode_to_vec())
+            }
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let mut names = Names {
+            client_name: "hdfs-rs",
+            user: "hdfs",
+            nameservice: "ns1",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn1".into(),
+                nameservice: String::new(),
+                rpc: &mut seq,
+            }],
+        };
+        admin_text(
+            &mut names,
+            AdminAction::SetQuota {
+                quota: 100,
+                paths: vec!["/data".into()],
+            },
+        )
+        .unwrap();
+        admin_text(
+            &mut names,
+            AdminAction::ClrQuota {
+                paths: vec!["/data".into()],
+            },
+        )
+        .unwrap();
+        admin_text(
+            &mut names,
+            AdminAction::SetSpaceQuota {
+                quota: 2 * 1024 * 1024 * 1024,
+                storage_type: None,
+                paths: vec!["/data".into()],
+            },
+        )
+        .unwrap();
+        admin_text(
+            &mut names,
+            AdminAction::ClrSpaceQuota {
+                storage_type: None,
+                paths: vec!["/data".into()],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seq.calls.iter().filter(|call| *call == "setQuota").count(),
+            4
+        );
     }
 
     #[test]

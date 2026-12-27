@@ -34,6 +34,8 @@ const OP_ALLOCATE_BLOCK_ID: u8 = 32;
 const OP_ADD_BLOCK: u8 = 33;
 const OP_TRUNCATE: u8 = 46;
 const OP_APPEND: u8 = 47;
+const OP_SET_QUOTA: u8 = 14;
+const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
 
 /// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
 /// false when the call id is this value, so `FSEditLogLoader` does not put the
@@ -891,6 +893,42 @@ impl NameNodeProcess {
     pub fn content_summary(&self, path: &str) -> Result<crate::client::ContentSummary, HdfsError> {
         self.require_readable("getContentSummary")?;
         self.ns.content_summary(path)
+    }
+
+    pub fn get_quota_usage(&self, path: &str) -> Result<crate::client::QuotaUsage, HdfsError> {
+        self.require_readable("getQuotaUsage")?;
+        self.ns.get_quota_usage(path)
+    }
+
+    /// Hadoop 3.5.0 `FSNamesystem.setQuota`. Logs `OP_SET_QUOTA` with the
+    /// merged namespace and diskspace quotas, or `OP_SET_QUOTA_BY_STORAGETYPE`.
+    pub fn set_quota(
+        &mut self,
+        path: &str,
+        ns_quota: i64,
+        ss_quota: i64,
+        storage_type: Option<u32>,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setQuota")?;
+        let Some((ns, ss)) = self.ns.set_quota(path, ns_quota, ss_quota, storage_type)? else {
+            return Ok(Vec::new());
+        };
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        if let Some(kind) = storage_type {
+            body.extend_from_slice(&kind.to_be_bytes());
+            body.extend_from_slice(&(ss as u64).to_be_bytes());
+            return Ok(vec![PendingEdit {
+                code: OP_SET_QUOTA_BY_STORAGETYPE,
+                body,
+            }]);
+        }
+        body.extend_from_slice(&(ns as u64).to_be_bytes());
+        body.extend_from_slice(&(ss as u64).to_be_bytes());
+        Ok(vec![PendingEdit {
+            code: OP_SET_QUOTA,
+            body,
+        }])
     }
 
     pub fn list_corrupt_file_blocks(

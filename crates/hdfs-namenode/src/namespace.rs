@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto;
 use hdfs_proto::HdfsError;
 
+use crate::quota::{self, QuotaCounts};
+
 /// `INodeId.ROOT_INODE_ID` on the Hadoop 3.5.0 tag.
 pub const ROOT_INODE_ID: u64 = 16_385;
 
@@ -761,6 +763,128 @@ impl Namespace {
         Ok(())
     }
 
+    /// Namespace names and replicated bytes under `id`, including a directory itself.
+    pub(crate) fn quota_counts(&self, id: u64) -> Result<QuotaCounts, HdfsError> {
+        let node = self.node(id)?;
+        match node.kind {
+            Kind::Directory => {
+                let mut counts = QuotaCounts { ns: 1, ss: 0 };
+                for &child in &node.child_ids {
+                    counts = counts.saturating_add(self.quota_counts(child)?);
+                }
+                Ok(counts)
+            }
+            Kind::File => {
+                let length: u64 = node.blocks.iter().map(|block| block.num_bytes).sum();
+                let ss = length.saturating_mul(u64::from(node.replication));
+                Ok(QuotaCounts {
+                    ns: 1,
+                    ss: i64::try_from(ss).unwrap_or(i64::MAX),
+                })
+            }
+            Kind::Symlink => Ok(QuotaCounts { ns: 1, ss: 0 }),
+        }
+    }
+
+    /// True when Hadoop would keep a `DirectoryWithQuotaFeature` on this inode.
+    pub(crate) fn quota_is_set(&self, id: u64) -> Result<bool, HdfsError> {
+        let node = self.node(id)?;
+        Ok(node.kind == Kind::Directory
+            && (node.ns_quota >= 0
+                || node.ds_quota >= 0
+                || node.type_quotas.iter().any(|(_, quota)| *quota >= 0)))
+    }
+
+    /// Walk `dir_id` and its ancestors, stopping before `stop_at`.
+    pub(crate) fn verify_quota(
+        &self,
+        dir_id: u64,
+        delta: QuotaCounts,
+        stop_at: Option<u64>,
+    ) -> Result<(), HdfsError> {
+        if delta.ns <= 0 && delta.ss <= 0 {
+            return Ok(());
+        }
+        let mut current = Some(dir_id);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return Err(HdfsError::Protocol(
+                    "quota walk is deeper than the namespace limit".into(),
+                ));
+            }
+            if stop_at == Some(id) {
+                return Ok(());
+            }
+            let node = self.node(id)?;
+            if node.kind == Kind::Directory && (node.ns_quota >= 0 || node.ds_quota >= 0) {
+                let usage = self.quota_counts(id)?;
+                let path = self.full_path(id)?;
+                if quota::is_violated(node.ns_quota, usage.ns, delta.ns) {
+                    return Err(quota::ns_exceeded(
+                        &path,
+                        node.ns_quota,
+                        usage.ns.saturating_add(delta.ns),
+                    ));
+                }
+                if quota::is_violated(node.ds_quota, usage.ss, delta.ss) {
+                    return Err(quota::ds_exceeded(
+                        &path,
+                        node.ds_quota,
+                        usage.ss.saturating_add(delta.ss),
+                    ));
+                }
+            }
+            current = node.parent;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn parent_id(&self, id: u64) -> Result<Option<u64>, HdfsError> {
+        Ok(self.node(id)?.parent)
+    }
+
+    pub(crate) fn common_ancestor(&self, left: u64, right: u64) -> Result<u64, HdfsError> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = Some(left);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return Err(HdfsError::Protocol(
+                    "ancestor walk is deeper than the namespace limit".into(),
+                ));
+            }
+            seen.insert(id);
+            current = self.node(id)?.parent;
+        }
+        current = Some(right);
+        guard = 0;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return Err(HdfsError::Protocol(
+                    "ancestor walk is deeper than the namespace limit".into(),
+                ));
+            }
+            if seen.contains(&id) {
+                return Ok(id);
+            }
+            current = self.node(id)?.parent;
+        }
+        Ok(ROOT_INODE_ID)
+    }
+
+    pub(crate) fn directory_id_of(&self, path: &str) -> Result<u64, HdfsError> {
+        self.directory_id(path)
+    }
+
+    pub(crate) fn parent_path_id(&self, path: &str) -> Result<u64, HdfsError> {
+        let (parent, _) = self.parent_of(path)?;
+        Ok(parent)
+    }
+
     pub(crate) fn set_ns_quota(&mut self, path: &str, ns_quota: i64) -> Result<(), HdfsError> {
         let id = self.directory_id(path)?;
         self.node_mut(id)?.ns_quota = ns_quota;
@@ -1277,6 +1401,38 @@ impl Namespace {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use crate::quota::{self, QuotaCounts};
+
+    fn dir(ns: &mut Namespace, path: &str) {
+        let id = ns.alloc_inode();
+        ns.mkdir(id, path, 1, "hdfs", "supergroup", 0o755).unwrap();
+    }
+
+    #[test]
+    fn empty_directory_counts_itself_and_quota_one_stays_empty() {
+        let mut ns = Namespace::new();
+        dir(&mut ns, "/q");
+        let id = ns.lookup("/q").unwrap().unwrap();
+        assert_eq!(ns.quota_counts(id).unwrap(), QuotaCounts { ns: 1, ss: 0 });
+        ns.set_quota("/q", 1, -1).unwrap();
+        let parent = ns.lookup("/q").unwrap().unwrap();
+        let err = ns
+            .verify_quota(parent, QuotaCounts { ns: 1, ss: 0 }, None)
+            .unwrap_err();
+        match err {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("NSQuotaExceededException"), "{class}");
+                assert!(message.contains("quota=1"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+        let _ = quota::QUOTA_RESET;
     }
 }
 

@@ -103,6 +103,15 @@ fn unknown_dfsadmin_command_still_fails_before_a_connection() {
     assert!(err.contains("no namenode address"), "{err}");
     assert!(!err.contains("unknown dfsadmin command"), "{err}");
     assert!(rolled.stdout.is_empty());
+
+    let quota = hdfs()
+        .args(["dfsadmin", "-setQuota", "10", "/data"])
+        .output()
+        .unwrap();
+    assert_eq!(quota.status.code(), Some(2));
+    let err = String::from_utf8(quota.stderr).unwrap();
+    assert!(err.contains("no namenode address"), "{err}");
+    assert!(!err.contains("unknown dfsadmin command"), "{err}");
 }
 
 #[test]

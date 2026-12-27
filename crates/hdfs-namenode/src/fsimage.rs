@@ -2022,6 +2022,7 @@ mod tests {
         namespace
             .mkdir(16_600, "/q", 1, "alice", "staff", 0o755)
             .unwrap();
+        namespace.set_quota("/q", 10, 20).unwrap();
         namespace.set_quota_by_storage_type("/q", 1, 30).unwrap();
         namespace
             .add_cache_pool(crate::namespace::CachePool {
@@ -2051,6 +2052,8 @@ mod tests {
         write_image(&namespace, &mut file).unwrap();
         drop(file);
         let loaded = read_image(&path).unwrap();
+        assert_eq!(loaded.node(16_600).unwrap().ns_quota, 10);
+        assert_eq!(loaded.node(16_600).unwrap().ds_quota, 20);
         assert_eq!(loaded.node(16_600).unwrap().type_quotas, vec![(1, 30)]);
         let pool = loaded.cache_pools.get("pool").unwrap();
         assert_eq!(pool.owner.as_deref(), Some("alice"));
