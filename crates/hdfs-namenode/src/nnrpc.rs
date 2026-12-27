@@ -3815,6 +3815,7 @@ mod tests {
 
     #[test]
     fn get_block_keys_and_data_encryption_key_follow_pqe_policy() {
+        let _policy = crate::block_tokens::lock_policy_tests();
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
         let mut nn = active_with_dn();
         let (bytes, _) = rpc(

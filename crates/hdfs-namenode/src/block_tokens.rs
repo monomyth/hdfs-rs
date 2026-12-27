@@ -121,6 +121,13 @@ impl Manager {
     }
 }
 
+/// Serialize tests that install the process-wide token policy.
+#[cfg(test)]
+pub(crate) fn lock_policy_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// Install token and encryption policy from configuration.
 pub fn install_policy(policy: TokenPolicy) {
     let mut guard = manager().lock().unwrap_or_else(|err| err.into_inner());
@@ -258,6 +265,7 @@ mod tests {
 
     #[test]
     fn disabled_tokens_stay_empty() {
+        let _policy = lock_policy_tests();
         install_policy(TokenPolicy::default());
         let token = block_token("BP-1", 7, AccessMode::READ, "ada");
         assert!(token.identifier.is_empty());
@@ -267,6 +275,7 @@ mod tests {
 
     #[test]
     fn enabled_tokens_verify_and_encryption_key_is_pqe() {
+        let _policy = lock_policy_tests();
         install_policy(TokenPolicy {
             tokens_enabled: true,
             encrypt: true,

@@ -753,7 +753,23 @@ fn may_export_block_keys(
     pqe_verified: bool,
     trusted_dn: bool,
 ) -> bool {
-    if rpc_security().requires_pqe() {
+    may_export_block_keys_for(
+        rpc_security().requires_pqe(),
+        caller,
+        supergroup,
+        pqe_verified,
+        trusted_dn,
+    )
+}
+
+fn may_export_block_keys_for(
+    requires_pqe: bool,
+    caller: Option<&str>,
+    supergroup: &str,
+    pqe_verified: bool,
+    trusted_dn: bool,
+) -> bool {
+    if requires_pqe {
         return pqe_verified;
     }
     superuser_code(caller, supergroup) == "ok" || trusted_dn
@@ -5902,6 +5918,7 @@ mod tests {
 
     #[test]
     fn non_superuser_cannot_read_block_keys_or_extract_them_from_register() {
+        let _policy = crate::block_tokens::lock_policy_tests();
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy {
             tokens_enabled: true,
             encrypt: false,
@@ -6051,6 +6068,7 @@ mod tests {
 
     #[test]
     fn unauthorized_heartbeat_does_not_receive_secret_block_keys() {
+        let _policy = crate::block_tokens::lock_policy_tests();
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy {
             tokens_enabled: true,
             encrypt: false,
@@ -6086,6 +6104,14 @@ mod tests {
             !heartbeat_has_secret_keys(&denied),
             "unauthorized heartbeat leaked block keys: {denied:?}"
         );
+        assert!(
+            denied.cmds.iter().all(|cmd| {
+                cmd.cmd_type
+                    != hdfs_proto::vendor::hadoop::hdfs::datanode::datanode_command_proto::Type::KeyUpdateCommand
+                        as i32
+            }),
+            "unauthorized heartbeat still carried KeyUpdateCommand: {denied:?}"
+        );
 
         let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
@@ -6112,5 +6138,129 @@ mod tests {
         );
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    fn heartbeat_response_with_keys() -> Vec<u8> {
+        hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto {
+            cmds: vec![hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeCommandProto {
+                cmd_type: hdfs_proto::vendor::hadoop::hdfs::datanode::datanode_command_proto::Type::KeyUpdateCommand
+                    as i32,
+                balancer_cmd: None,
+                blk_cmd: None,
+                recovery_cmd: None,
+                finalize_cmd: None,
+                key_update_cmd: Some(
+                    hdfs_proto::vendor::hadoop::hdfs::datanode::KeyUpdateCommandProto {
+                        keys: crate::block_tokens::exported_keys(),
+                    },
+                ),
+                register_cmd: None,
+                blk_id_cmd: None,
+                blk_ec_reconstruction_cmd: None,
+            }],
+            ha_status: hdfs_proto::vendor::hadoop::hdfs::NnhaStatusHeartbeatProto {
+                state: 0,
+                txid: 1,
+            },
+            rolling_upgrade_status: None,
+            rolling_upgrade_status_v2: None,
+            full_block_report_lease_id: Some(0),
+            is_slownode: Some(false),
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn heartbeat_key_export_follows_register_datanode_authorization() {
+        let _policy = crate::block_tokens::lock_policy_tests();
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy {
+            tokens_enabled: true,
+            encrypt: false,
+            cipher: "AES-256-GCM".into(),
+            key_update_interval_ms: 600_000,
+            token_lifetime_ms: 600_000,
+            identity: None,
+        });
+        let request = heartbeat_request("dn-auth-matrix");
+        let response = heartbeat_response_with_keys();
+        let mut process = crate::process::NameNodeProcess::new();
+
+        let denied = redact_heartbeat_keys(
+            &request,
+            response.clone(),
+            Some("alice"),
+            "supergroup",
+            false,
+            &process,
+        )
+        .unwrap();
+        let denied = hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+            denied.as_slice(),
+        )
+        .unwrap();
+        assert!(!heartbeat_has_secret_keys(&denied));
+
+        let allowed_super = redact_heartbeat_keys(
+            &request,
+            response.clone(),
+            Some(&process_user()),
+            "supergroup",
+            false,
+            &process,
+        )
+        .unwrap();
+        let allowed_super =
+            hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+                allowed_super.as_slice(),
+            )
+            .unwrap();
+        assert!(heartbeat_has_secret_keys(&allowed_super));
+
+        let include = std::env::temp_dir().join(format!(
+            "hdfs-hb-hosts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&include, "127.0.0.1\nlocalhost\n").unwrap();
+        process.set_include_file(include.clone());
+        let allowed_dn = redact_heartbeat_keys(
+            &request,
+            response.clone(),
+            Some("alice"),
+            "supergroup",
+            false,
+            &process,
+        )
+        .unwrap();
+        let allowed_dn =
+            hdfs_proto::vendor::hadoop::hdfs::datanode::HeartbeatResponseProto::decode(
+                allowed_dn.as_slice(),
+            )
+            .unwrap();
+        assert!(
+            heartbeat_has_secret_keys(&allowed_dn),
+            "allowlisted DataNode omitted block keys: {allowed_dn:?}"
+        );
+
+        assert!(may_export_block_keys_for(
+            true,
+            Some("alice"),
+            "supergroup",
+            true,
+            false
+        ));
+        assert!(!may_export_block_keys_for(
+            true,
+            Some(&process_user()),
+            "supergroup",
+            false,
+            true
+        ));
+
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
+        let _ = std::fs::remove_file(&include);
     }
 }
