@@ -87,6 +87,21 @@ impl RpcSecurity {
 
 static INSTALLED: RwLock<Option<RpcSecurity>> = RwLock::new(None);
 
+thread_local! {
+    static PRESENTED_TOKEN: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Install a PQE delegation token for later RPC connection contexts on this thread.
+pub fn install_presented_token(token: Option<String>) {
+    PRESENTED_TOKEN.with(|slot| *slot.borrow_mut() = token);
+}
+
+/// Presented PQE delegation token for the next RPC handshake, if any.
+#[must_use]
+pub fn current_presented_token() -> Option<String> {
+    PRESENTED_TOKEN.with(|slot| slot.borrow().clone())
+}
+
 /// Install process-wide RPC security. Production binaries call this after load.
 pub fn install_rpc_security(security: RpcSecurity) {
     *INSTALLED.write().unwrap_or_else(|err| err.into_inner()) = Some(security);

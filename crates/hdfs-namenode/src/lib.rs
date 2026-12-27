@@ -5,8 +5,8 @@
 //! [`transition_to_active`] recovers the edit log and becomes the writer when
 //! the failover controller still holds the lock. The process does not install,
 //! restart, or fail a cluster over.
-//! ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits
-//! fail that checkpoint. Java applies them. They are open work here.
+//! ACL, xattr, snapshot, and erasure-coding policy edits fail that checkpoint.
+//! PQE delegation-token edits are applied. Java classical tokens are rejected.
 
 mod active;
 mod blockmap;
@@ -45,6 +45,7 @@ mod replication_gate;
 mod roll;
 mod standby;
 mod statecheck;
+mod token;
 mod topology;
 mod wire;
 

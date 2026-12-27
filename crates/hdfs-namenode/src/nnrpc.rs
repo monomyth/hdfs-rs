@@ -94,6 +94,9 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "setBalancerBandwidth"
             | "isUpgradeFinalized"
             | "isRollingUpgrade"
+            | "getDelegationToken"
+            | "renewDelegationToken"
+            | "cancelDelegationToken"
     )
 }
 
@@ -1098,6 +1101,43 @@ pub fn dispatch(
                 });
             }
             Ok((Vec::new(), Vec::new()))
+        }
+        "getDelegationToken" => {
+            let request =
+                hdfs_proto::vendor::hadoop::common::GetDelegationTokenRequestProto::decode(body)
+                    .map_err(proto)?;
+            let (token, edits) = process.get_delegation_token(&request.renewer)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::GetDelegationTokenResponseProto {
+                token: Some(token),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "renewDelegationToken" => {
+            let request =
+                hdfs_proto::vendor::hadoop::common::RenewDelegationTokenRequestProto::decode(body)
+                    .map_err(proto)?;
+            let (expiry, edits) = process.renew_delegation_token(&request.token)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RenewDelegationTokenResponseProto {
+                new_expiry_time: expiry,
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "cancelDelegationToken" => {
+            let request =
+                hdfs_proto::vendor::hadoop::common::CancelDelegationTokenRequestProto::decode(body)
+                    .map_err(proto)?;
+            let edits = process.cancel_delegation_token(&request.token)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::CancelDelegationTokenResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
         }
         other => Err(HdfsError::Protocol(format!("no such method {other}"))),
     }

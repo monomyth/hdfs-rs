@@ -1,7 +1,7 @@
 //! Client protocol operations on the in-memory namespace.
 //!
 //! This is not a socket server. `dfs.replication` is read as the server
-//! default and is never written. ACL, xattr, snapshot, delegation-token, and
+//! default and is never written. ACL, xattr, snapshot, and
 //! erasure-coding edits stay refused. The side-by-side test is what calls
 //! these operations until RPC serving is wired.
 
@@ -1347,6 +1347,10 @@ impl ClientNamesystem {
 
     pub(crate) fn namespace(&self) -> &crate::namespace::Namespace {
         &self.namespace
+    }
+
+    pub(crate) fn namespace_mut(&mut self) -> &mut crate::namespace::Namespace {
+        &mut self.namespace
     }
 
     pub fn list_names(&self, path: &str) -> Result<Vec<String>, HdfsError> {

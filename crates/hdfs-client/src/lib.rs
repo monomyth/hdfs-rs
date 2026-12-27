@@ -18,6 +18,7 @@ mod rpc;
 mod short_circuit;
 #[cfg(test)]
 mod short_circuit_tests;
+mod token;
 mod transfer;
 
 use hdfs_proto::{FileStatus, INodeKind};
@@ -49,6 +50,10 @@ pub use rpc::{
 };
 pub use short_circuit::{
     read_prefer_short_circuit, short_circuit_read_block, ShortCircuitClientConfig,
+};
+pub use token::{
+    cancel_delegation_token, clear_delegation_token, get_delegation_token,
+    install_delegation_token, renew_delegation_token, SerializedPqeToken,
 };
 pub use transfer::tcp_read_block;
 

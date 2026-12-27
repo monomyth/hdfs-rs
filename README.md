@@ -78,6 +78,7 @@ The Rust `hdfs` command accepts:
 - `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
+- `hdfs fetchdt [--renewer <name>] [--cancel|--renew|--print] <tokenfile>`
 - `hdfs config convert` from Hadoop XML to JSON
 
 Hadoop 3.5.0 Java clients can also talk to these servers. The parity gate runs that Java client against the Rust NameNode.
@@ -112,12 +113,12 @@ Each item below was checked against the current source on `main`.
 - `hdfs-namenode` with no flags, and `hdfs namenode`, do not serve RPC.
 - `--standby --follow` never becomes active. Its HTTP port is a JSON status page, not `dfshealth.html`.
 - `hdfs namenode -format` writes Hadoop 3.5.0 `current/VERSION` (`layoutVersion=-67`), `seen_txid`, and `fsimage_0000000000000000000`; it does not format ZooKeeper or remote JournalNodes.
-- Edit replay refuses delegation-token opcodes, snapshot opcodes, `OP_SET_ACL`, `OP_SET_XATTR`, `OP_REMOVE_XATTR`, and erasure-coding policy opcodes. The checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`).
+- Edit replay refuses snapshot opcodes, `OP_SET_ACL`, `OP_SET_XATTR`, `OP_REMOVE_XATTR`, and erasure-coding policy opcodes. The checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`). PQE delegation-token opcodes are applied.
 - Image load refuses `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` sections, compressed images, striped files, and snapshot diffs that are not empty directory-root records (`crates/hdfs-namenode/src/fsimage.rs`).
 - Mid-block `truncate` (which requires DataNode block recovery) returns `UnsupportedOperationException`. Copy-on-truncate and striped block ids are refused.
-- The RPC port does not implement snapshot methods, ACL methods, xattr methods, or delegation-token methods. A call to one of those names returns `no such method`.
+- The RPC port does not implement snapshot methods, ACL methods, or xattr methods. A call to one of those names returns `no such method`.
 - Located blocks carry empty block tokens. File status carries no encryption info.
-- Authentication is Hadoop `SIMPLE`. Kerberos is not implemented.
+- Authentication is Hadoop `SIMPLE` or PQE. Kerberos is not implemented. When `hadoop.security.authentication=pqe`, `getDelegationToken`, `renewDelegationToken`, and `cancelDelegationToken` issue and verify ML-DSA-87 + HMAC-SHA-512 tokens only. Classical HMAC-SHA1, MD5, RSA, ECDSA, and unsigned tokens are rejected. `hdfs fetchdt` writes a JSON PQE token file.
 - Safe-mode tip strings and striped safe-block counts are not implemented (`crates/hdfs-namenode/src/blockmap.rs`). `dfs.namenode.safemode.min.datanodes` is enforced alongside the block threshold.
 - Edit-log retention (`dfs.namenode.retention.purge`, `dfs.namenode.num.extra.edits.retained`, `dfs.namenode.max.extra.edits.segments.retained`) purges local finalized edits on the standby after checkpointing and purges QJM segments from the active NameNode on checkpoint upload; the read-only standby never calls QJM `newEpoch`.
 - Log-level changes from the UI are refused. WebHDFS `CREATE` redirects (`307 Temporary Redirect` / `noredirect=true`) to a live DataNode HTTP address.
@@ -268,6 +269,7 @@ Do not start a DataNode with a freshly generated identifier on an address the Na
 
 ```
 crates/hdfs-proto        block ids, errors, Hadoop protocol buffers
+crates/hdfs-pqe          post-quantum identity, RPC, and delegation tokens
 crates/hdfs-config       Hadoop XML and JSON, one typed config
 crates/hdfs-datanode     DataNode, datanode.html, /jmx, /metrics
 crates/hdfs-namenode     HA NameNode, standby checkpoint, dfshealth.html, /jmx, /metrics

@@ -3,6 +3,13 @@ use sha2::{Digest, Sha384, Sha512};
 
 use crate::error::PqeError;
 
+/// Cryptographically strong random bytes from the OS CSPRNG.
+pub fn random_bytes(len: usize) -> Result<Vec<u8>, PqeError> {
+    let mut out = vec![0u8; len];
+    getrandom::fill(&mut out).map_err(|err| PqeError::identity(format!("CSPRNG failed: {err}")))?;
+    Ok(out)
+}
+
 /// SHA-384 digest.
 #[must_use]
 pub fn sha384(data: &[u8]) -> [u8; 48] {

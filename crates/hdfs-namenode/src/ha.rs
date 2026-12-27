@@ -187,10 +187,17 @@ fn new_service<C: FailoverController>(
         process: {
             let proc = crate::process::take_served();
             let min_dn = ha_tail_settings().safemode_min_datanodes;
-            if min_dn > 0 {
-                proc.write()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .set_safemode_min_datanodes(min_dn);
+            {
+                let mut guard = proc.write().unwrap_or_else(|err| err.into_inner());
+                if min_dn > 0 {
+                    guard.set_safemode_min_datanodes(min_dn);
+                }
+                let security = rpc_security();
+                if security.requires_pqe() {
+                    if let Some(identity) = security.identity.clone() {
+                        guard.enable_pqe_tokens_shared(identity);
+                    }
+                }
             }
             proc
         },
@@ -657,12 +664,73 @@ pub(crate) fn superuser_code(caller: Option<&str>, supergroup: &str) -> &'static
     }
 }
 
-fn connection_user(frame: &[u8]) -> Option<String> {
+fn verify_presented_token(
+    process: &RwLock<crate::process::NameNodeProcess>,
+    presented_token: &Mutex<Option<hdfs_proto::vendor::hadoop::common::TokenProto>>,
+) -> Result<(), HdfsError> {
+    let token = presented_token
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    let Some(token) = token else {
+        return Ok(());
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .verify_delegation_token(&token)
+        .map(|_| ())
+}
+
+fn presented_token_is_set(
+    presented_token: &Mutex<Option<hdfs_proto::vendor::hadoop::common::TokenProto>>,
+) -> bool {
+    presented_token
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .is_some()
+}
+
+fn bind_connection_caller(
+    process: &RwLock<crate::process::NameNodeProcess>,
+    presented_token: &Mutex<Option<hdfs_proto::vendor::hadoop::common::TokenProto>>,
+    user: &str,
+    real_user: Option<&str>,
+) -> Result<String, HdfsError> {
+    let Some(real_user) = real_user.filter(|value| !value.is_empty()) else {
+        return Ok(user.to_string());
+    };
+    if let Some(token) = hdfs_pqe::parse_presented_token(real_user)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?
+    {
+        let ident = process
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .verify_delegation_token(&token)?;
+        *presented_token
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(token);
+        return Ok(ident.owner);
+    }
+    if real_user.starts_with(hdfs_pqe::TOKEN_PRESENT_PREFIX)
+        || real_user.contains("HDFS_DELEGATION_TOKEN")
+        || real_user.to_ascii_lowercase().contains("hmac-sha1")
+    {
+        return Err(HdfsError::Protocol(
+            "presented delegation token is not a PQE ML-DSA-87 authenticator".into(),
+        ));
+    }
+    Ok(user.to_string())
+}
+
+fn connection_identity(frame: &[u8]) -> Option<(String, Option<String>)> {
     let (_header, header_end) = split_delimited(frame).ok()?;
     let rest = frame.get(header_end..)?;
     let (body, _) = split_delimited(rest).ok()?;
     let context = IpcConnectionContextProto::decode(body).ok()?;
-    context.user_info.and_then(|info| info.effective_user)
+    let info = context.user_info?;
+    let user = info.effective_user?;
+    Some((user, info.real_user))
 }
 
 fn require_superuser(
@@ -1554,6 +1622,7 @@ struct RpcJob<C: FailoverController> {
     process: Arc<RwLock<crate::process::NameNodeProcess>>,
     promoting_now: Arc<AtomicBool>,
     caller: Arc<Mutex<Option<String>>>,
+    presented_token: Arc<Mutex<Option<hdfs_proto::vendor::hadoop::common::TokenProto>>>,
     peer_ip: Option<String>,
     supergroup: Arc<str>,
     conn: Arc<ConnRpc>,
@@ -1657,6 +1726,7 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
                 &job.service,
                 &job.process,
                 &job.caller,
+                &job.presented_token,
                 job.peer_ip.as_deref(),
                 job.supergroup.as_ref(),
                 &job.promoting_now,
@@ -1770,6 +1840,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         )
     };
     let caller = Arc::new(Mutex::new(None));
+    let presented_token = Arc::new(Mutex::new(None));
     let (promoting_now, process) = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
         (Arc::clone(&guard.promoting_now), Arc::clone(&guard.process))
@@ -1803,8 +1874,18 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             continue;
         }
         if call_id == CONNECTION_CONTEXT_CALL_ID {
-            if let Some(user) = connection_user(&frame_buf) {
-                *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(user);
+            if let Some((user, real_user)) = connection_identity(&frame_buf) {
+                match bind_connection_caller(
+                    &process,
+                    &presented_token,
+                    &user,
+                    real_user.as_deref(),
+                ) {
+                    Ok(bound) => {
+                        *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(bound);
+                    }
+                    Err(_) => break,
+                }
             }
             continue;
         }
@@ -1820,7 +1901,9 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             let rest = frame_buf.get(header_end..).unwrap_or_default();
             if let Ok((request_bytes, request_end)) = split_delimited(rest) {
                 if let Ok(request) = RequestHeaderProto::decode(request_bytes) {
-                    if is_readonly_namesystem_method(&request.method_name) {
+                    if is_readonly_namesystem_method(&request.method_name)
+                        && !presented_token_is_set(&presented_token)
+                    {
                         if let Ok(proc_guard) = process.try_read() {
                             let body = split_delimited(rest.get(request_end..).unwrap_or_default())
                                 .map(|(b, _)| b)
@@ -1878,6 +1961,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             process: Arc::clone(&process),
             promoting_now: Arc::clone(&promoting_now),
             caller: Arc::clone(&caller),
+            presented_token: Arc::clone(&presented_token),
             peer_ip: peer_ip.clone(),
             supergroup: Arc::clone(&supergroup),
             conn: Arc::clone(&conn),
@@ -1907,6 +1991,7 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
     service: &RwLock<Service<C>>,
     process: &RwLock<crate::process::NameNodeProcess>,
     caller: &Mutex<Option<String>>,
+    presented_token: &Mutex<Option<hdfs_proto::vendor::hadoop::common::TokenProto>>,
     peer_ip: Option<&str>,
     supergroup: &str,
     promoting_now: &AtomicBool,
@@ -1919,6 +2004,19 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         .map(|(bytes, _)| bytes)
         .unwrap_or(&[]);
     let proc_started = Instant::now();
+    if let Err(err) = verify_presented_token(process, presented_token) {
+        crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
+        let (class, message) = match err {
+            HdfsError::Remote { class, message } => (Some(class), message),
+            other => (None, other.to_string()),
+        };
+        crate::metrics::nn_metrics().record_rpc_error(class.as_deref().unwrap_or("IOException"));
+        let reply = encode_failure_frame(call_id, class, &message)?;
+        let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
+        return stream
+            .write_all(&reply)
+            .map_err(|err| HdfsError::Protocol(err.to_string()));
+    }
     if !crate::nnrpc::is_namesystem_method(&request.method_name)
         || request.method_name == "setQuota"
         || request.method_name == "getBlocks"
@@ -1949,7 +2047,15 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
         crate::nnrpc::dispatch_readonly(&request.method_name, body, &proc_guard, peer_ip)
     } else {
-        dispatch(&request.method_name, body, service, peer_ip, promoting_now)
+        let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        dispatch(
+            &request.method_name,
+            body,
+            service,
+            peer_ip,
+            promoting_now,
+            caller_name.as_deref(),
+        )
     };
     crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
     let reply = match result {
@@ -1976,6 +2082,7 @@ fn dispatch<C: FailoverController + Clone>(
     service: &RwLock<Service<C>>,
     peer_ip: Option<&str>,
     promoting_now: &AtomicBool,
+    caller: Option<&str>,
 ) -> Result<Vec<u8>, HdfsError> {
     match method {
         "getServiceStatus" => {
@@ -2231,6 +2338,9 @@ fn dispatch<C: FailoverController + Clone>(
                         writer.drain()?;
                     }
                 }
+                guard
+                    .namesystem()
+                    .set_rpc_caller(caller.map(str::to_string), None);
                 let (bytes, edits) =
                     crate::nnrpc::dispatch(other, body, &mut guard.namesystem(), peer_ip)?;
                 let last = append_service_edits(&mut guard, &edits)?;
@@ -3073,6 +3183,7 @@ pub(crate) fn tail_only_active_is_refused() {
             &service,
             None,
             &promoting_flag(&service),
+            None,
         )
         .unwrap()
         .as_slice(),
@@ -3090,6 +3201,7 @@ pub(crate) fn tail_only_active_is_refused() {
         &service,
         None,
         &promoting_flag(&service),
+        None,
     )
     .unwrap_err();
     let HdfsError::Remote { class, message } = err else {
@@ -3103,6 +3215,7 @@ pub(crate) fn tail_only_active_is_refused() {
         &service,
         None,
         &promoting_flag(&service),
+        None,
     )
     .unwrap();
     dispatch(
@@ -3111,6 +3224,7 @@ pub(crate) fn tail_only_active_is_refused() {
         &service,
         None,
         &promoting_flag(&service),
+        None,
     )
     .unwrap();
 }
@@ -3529,6 +3643,7 @@ mod tests {
                 &service,
                 None,
                 &promoting_flag(&service),
+                None,
             )
             .unwrap()
             .as_slice(),
@@ -3556,6 +3671,7 @@ mod tests {
             &service,
             None,
             &promoting_flag(&service),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -3568,6 +3684,7 @@ mod tests {
             &service,
             None,
             &promoting_flag(&service),
+            None,
         )
         .unwrap_err();
         assert!(
@@ -3587,6 +3704,7 @@ mod tests {
             &service,
             None,
             &promoting_flag(&service),
+            None,
         )
         .unwrap_err();
         assert!(
