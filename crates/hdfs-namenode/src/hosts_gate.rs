@@ -1,0 +1,629 @@
+//! `dfs.hosts` include allowlist: registration, heartbeat, refresh, and exclude.
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use hdfs_config::{load, JsonSource, LoadOptions, XmlSource};
+use hdfs_journalnode::{Epoch, JournalFormat, Quorum};
+use hdfs_proto::vendor::hadoop::common::{
+    RequestHeaderProto, RpcRequestHeaderProto, RpcResponseHeaderProto,
+};
+use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+    DatanodeRegistrationProto, HeartbeatRequestProto, RegisterDatanodeRequestProto,
+};
+use hdfs_proto::vendor::hadoop::hdfs::{
+    BlockKeyProto, DatanodeIdProto, ExportedBlockKeysProto, RefreshNodesRequestProto,
+    StorageInfoProto,
+};
+use hdfs_proto::HdfsError;
+use prost::Message;
+
+use crate::fsimage;
+use crate::md5::{hex, Md5};
+use crate::namespace::Namespace;
+use crate::nnrpc::dispatch;
+use crate::process::NameNodeProcess;
+
+fn includes_file(name: &str, body: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "hdfs-hosts-{}-{}-{}",
+        name,
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("includes");
+    fs::write(&path, body).unwrap();
+    path
+}
+
+fn registration(uuid: &str, ip: &str, host: &str, xfer: u32) -> Vec<u8> {
+    RegisterDatanodeRequestProto {
+        registration: registration_proto(uuid, ip, host, xfer),
+    }
+    .encode_to_vec()
+}
+
+fn heartbeat(uuid: &str, ip: &str, host: &str, xfer: u32) -> Vec<u8> {
+    HeartbeatRequestProto {
+        registration: registration_proto(uuid, ip, host, xfer),
+        reports: Vec::new(),
+        xmits_in_progress: None,
+        xceiver_count: None,
+        failed_volumes: None,
+        cache_capacity: None,
+        cache_used: None,
+        volume_failure_summary: None,
+        request_full_block_report_lease: None,
+        slow_peers: Vec::new(),
+        slow_disks: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
+fn registration_proto(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeRegistrationProto {
+    DatanodeRegistrationProto {
+        datanode_id: DatanodeIdProto {
+            ip_addr: ip.into(),
+            host_name: host.into(),
+            datanode_uuid: uuid.into(),
+            xfer_port: xfer,
+            info_port: 9864,
+            ipc_port: 9867,
+            info_secure_port: Some(0),
+        },
+        storage_info: StorageInfoProto {
+            layout_version: 0,
+            namespce_id: 0,
+            cluster_id: String::new(),
+            c_time: 0,
+        },
+        keys: ExportedBlockKeysProto {
+            is_block_token_enabled: false,
+            key_update_interval: 0,
+            token_life_time: 0,
+            current_key: BlockKeyProto {
+                key_id: 0,
+                expiry_date: 0,
+                key_bytes: None,
+            },
+            all_keys: Vec::new(),
+        },
+        software_version: "3.5.0".into(),
+    }
+}
+
+fn assert_disallowed(err: HdfsError) {
+    match err {
+        HdfsError::Remote { class, message } => {
+            assert!(
+                class.ends_with("DisallowedDatanodeException"),
+                "{class}: {message}"
+            );
+            assert!(
+                message.contains("include-list"),
+                "unexpected disallow message: {message}"
+            );
+        }
+        other => panic!("expected DisallowedDatanodeException, got {other}"),
+    }
+}
+
+#[test]
+fn unset_include_file_admits_every_datanode() {
+    let mut process = NameNodeProcess::new();
+    process.become_active(1).unwrap();
+    process
+        .register_addr_info("dn-a", "10.0.0.1", "host-a", 9866, 9864)
+        .unwrap();
+    process.try_heartbeat("dn-a", 1_000, 0, 1_000).unwrap();
+    dispatch(
+        "registerDatanode",
+        &registration("dn-b", "10.0.0.2", "host-b", 9866),
+        &mut process,
+        None,
+    )
+    .unwrap();
+}
+
+#[test]
+fn empty_include_file_admits_every_datanode() {
+    let path = includes_file("empty", "# none\n");
+    let mut process = NameNodeProcess::new();
+    process.become_active(1).unwrap();
+    process.set_include_file(path);
+    process
+        .register_addr_info("dn-a", "10.0.0.1", "host-a", 9866, 9864)
+        .unwrap();
+}
+
+#[test]
+fn include_matches_hostname_ip_and_host_port() {
+    let path = includes_file("match", "host-a\n10.0.0.2\nhost-c:1000\n");
+    let mut process = NameNodeProcess::new();
+    process.become_active(1).unwrap();
+    process.set_include_file(path);
+
+    dispatch(
+        "registerDatanode",
+        &registration("dn-a", "192.0.2.1", "host-a", 9866),
+        &mut process,
+        None,
+    )
+    .unwrap();
+    dispatch(
+        "registerDatanode",
+        &registration("dn-b", "10.0.0.2", "other", 9866),
+        &mut process,
+        None,
+    )
+    .unwrap();
+    dispatch(
+        "registerDatanode",
+        &registration("dn-c", "192.0.2.3", "host-c", 1000),
+        &mut process,
+        None,
+    )
+    .unwrap();
+
+    let refused_port = dispatch(
+        "registerDatanode",
+        &registration("dn-c-wrong", "192.0.2.3", "host-c", 1001),
+        &mut process,
+        None,
+    )
+    .unwrap_err();
+    assert_disallowed(refused_port);
+
+    let refused = dispatch(
+        "registerDatanode",
+        &registration("dn-z", "192.0.2.9", "host-z", 9866),
+        &mut process,
+        None,
+    )
+    .unwrap_err();
+    assert_disallowed(refused);
+    assert!(process.node("dn-z").is_none());
+}
+
+#[test]
+fn heartbeat_rejects_a_datanode_removed_from_includes() {
+    let path = includes_file("refresh", "host-a\nhost-b\n");
+    let mut process = NameNodeProcess::new();
+    process.become_active(1).unwrap();
+    process.set_include_file(path.clone());
+    process
+        .register_addr_info("dn-a", "10.0.0.1", "host-a", 9866, 9864)
+        .unwrap();
+    process
+        .register_addr_info("dn-b", "10.0.0.2", "host-b", 9866, 9864)
+        .unwrap();
+
+    fs::write(&path, "host-a\n").unwrap();
+    process.refresh_nodes(&[]).unwrap();
+    process.try_heartbeat("dn-a", 1_000, 0, 1_000).unwrap();
+    let err = process.try_heartbeat("dn-b", 1_000, 0, 1_000).unwrap_err();
+    assert_disallowed(err);
+
+    let rpc_err = dispatch(
+        "sendHeartbeat",
+        &heartbeat("dn-b", "10.0.0.2", "host-b", 9866),
+        &mut process,
+        None,
+    )
+    .unwrap_err();
+    assert_disallowed(rpc_err);
+
+    fs::write(&path, "host-a\nhost-b\n").unwrap();
+    process.refresh_nodes(&[]).unwrap();
+    dispatch(
+        "registerDatanode",
+        &registration("dn-b", "10.0.0.2", "host-b", 9866),
+        &mut process,
+        None,
+    )
+    .unwrap();
+    process.try_heartbeat("dn-b", 1_000, 0, 1_000).unwrap();
+}
+
+#[test]
+fn include_and_exclude_interact_on_refresh() {
+    let include = includes_file("both-in", "host-a\nhost-b\n");
+    let exclude = include.parent().unwrap().join("exclude");
+    fs::write(&exclude, "host-b\n").unwrap();
+    let mut process = NameNodeProcess::new();
+    process.become_active(1).unwrap();
+    process.set_include_file(include.clone());
+    process.set_exclude_file(exclude);
+    process
+        .register_addr_info("dn-a", "10.0.0.1", "host-a", 9866, 9864)
+        .unwrap();
+    process
+        .register_addr_info("dn-b", "10.0.0.2", "host-b", 9866, 9864)
+        .unwrap();
+    process
+        .register_addr_info("dn-c", "10.0.0.3", "host-c", 9866, 9864)
+        .unwrap_err();
+
+    let excluded = process.exclude_hosts().unwrap();
+    process.refresh_nodes(&excluded).unwrap();
+    assert_eq!(process.admin_state("dn-a"), 0);
+    assert_eq!(
+        process.admin_state("dn-b"),
+        1,
+        "included and excluded decommissions"
+    );
+    process
+        .try_heartbeat("dn-b", 1_000, 0, 1_000)
+        .expect("excluded nodes stay allowed to heartbeat");
+
+    fs::write(&include, "host-a\n").unwrap();
+    process.refresh_nodes(&excluded).unwrap();
+    let err = process.try_heartbeat("dn-b", 1_000, 0, 1_000).unwrap_err();
+    assert_disallowed(err);
+}
+
+#[test]
+fn unreadable_include_file_fails_closed() {
+    let path = includes_file("missing", "host-a\n");
+    let mut process = NameNodeProcess::new();
+    process.set_include_file(path.clone());
+    fs::remove_file(&path).unwrap();
+    process.set_include_file(path);
+    let err = process
+        .register_addr_info("dn-a", "10.0.0.1", "host-a", 9866, 9864)
+        .unwrap_err();
+    assert_disallowed(err);
+}
+
+#[test]
+fn xml_and_json_config_keep_dfs_hosts() {
+    let xml = XmlSource {
+        source: "hdfs-site.xml".into(),
+        text: "<configuration><property><name>dfs.hosts</name><value>/etc/hadoop/includes</value></property></configuration>".into(),
+    };
+    let loaded = load(&[xml], None, &LoadOptions::for_user("hdfs")).unwrap();
+    assert_eq!(
+        loaded.extra.get("dfs.hosts").map(String::as_str),
+        Some("/etc/hadoop/includes")
+    );
+
+    let json = JsonSource {
+        source: "hdfs.json".into(),
+        text: r#"{"dfs.hosts":"/etc/hadoop/includes-json"}"#.into(),
+    };
+    let loaded = load(&[], Some(&json), &LoadOptions::for_user("hdfs")).unwrap();
+    assert_eq!(
+        loaded.extra.get("dfs.hosts").map(String::as_str),
+        Some("/etc/hadoop/includes-json")
+    );
+}
+
+#[test]
+fn namenode_enforces_dfs_hosts_from_xml_and_json() {
+    enforce_live_includes(ConfigKind::Xml);
+    enforce_live_includes(ConfigKind::Json);
+}
+
+enum ConfigKind {
+    Xml,
+    Json,
+}
+
+fn enforce_live_includes(kind: ConfigKind) {
+    let bin_nn = workspace_bin("hdfs-namenode");
+    assert!(bin_nn.is_file(), "missing {}", bin_nn.display());
+
+    let root = std::env::temp_dir().join(format!(
+        "hdfs-hosts-live-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let nn_rpc = free_port();
+    let nn_http = free_port();
+    let include = root.join("includes");
+    fs::write(&include, "allowed-dn\n127.0.0.1\n").unwrap();
+
+    let journal = root.join("jn").join("hostsjn");
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let format = JournalFormat::hadoop_3_5(671_032_140, "CID-hosts");
+    {
+        let parent = root.join("jn");
+        let quorum = Quorum::open(&[parent], "hostsjn", &format).unwrap();
+        quorum.new_epoch(Epoch::new(1), "hostsjn").unwrap();
+    }
+    let name = write_name(&root.join("name"), 671_032_140);
+
+    let mut args = vec!["--journal".into(), journal.to_str().unwrap().to_string()];
+    match kind {
+        ConfigKind::Xml => {
+            let site = root.join("nn-site.xml");
+            fs::write(
+                &site,
+                format!(
+                    "<?xml version='1.0'?><configuration>\
+                    <property><name>dfs.namenode.name.dir</name><value>{}</value></property>\
+                    <property><name>dfs.namenode.rpc-address</name><value>127.0.0.1:{nn_rpc}</value></property>\
+                    <property><name>dfs.namenode.http-address</name><value>127.0.0.1:{nn_http}</value></property>\
+                    <property><name>dfs.hosts</name><value>{}</value></property>\
+                    </configuration>",
+                    name.display(),
+                    include.display()
+                ),
+            )
+            .unwrap();
+            args.extend([
+                "--allow-xml".into(),
+                "--no-drop-in".into(),
+                "--hdfs-site".into(),
+                site.to_str().unwrap().to_string(),
+            ]);
+        }
+        ConfigKind::Json => {
+            let site = root.join("hdfs.json");
+            fs::write(
+                &site,
+                format!(
+                    "{{\
+                    \"dfs.namenode.name.dir\":\"{}\",\
+                    \"dfs.namenode.rpc-address\":\"127.0.0.1:{nn_rpc}\",\
+                    \"dfs.namenode.http-address\":\"127.0.0.1:{nn_http}\",\
+                    \"dfs.hosts\":\"{}\"\
+                    }}",
+                    name.display(),
+                    include.display()
+                ),
+            )
+            .unwrap();
+            args.extend([
+                "--no-drop-in".into(),
+                "--config".into(),
+                site.to_str().unwrap().to_string(),
+            ]);
+        }
+    }
+
+    let mut namenode = Command::new(&bin_nn)
+        .args(&args)
+        .env("HADOOP_USER_NAME", "hdfs")
+        .env("RUST_LOG", "info")
+        .stdout(fs::File::create(root.join("nn.log")).unwrap())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let _kill = KillOnDrop(&mut namenode);
+    wait_port(nn_rpc, Duration::from_secs(15));
+
+    let mut rpc = connect(nn_rpc);
+    let active = call(
+        &mut rpc,
+        1,
+        "transitionToActive",
+        &hdfs_proto::vendor::hadoop::common::TransitionToActiveRequestProto {
+            req_info: hdfs_proto::vendor::hadoop::common::HaStateChangeRequestInfoProto {
+                req_source: 0,
+            },
+        }
+        .encode_to_vec(),
+    );
+    assert!(active.0.is_none(), "transitionToActive: {}", active.1);
+    let allowed = call(
+        &mut rpc,
+        2,
+        "registerDatanode",
+        &registration("dn-allowed", "127.0.0.1", "allowed-dn", 9866),
+    );
+    assert!(allowed.0.is_none(), "allowed register: {}", allowed.1);
+
+    let denied = call(
+        &mut rpc,
+        3,
+        "registerDatanode",
+        &registration("dn-denied", "192.0.2.10", "denied-dn", 9866),
+    );
+    assert!(
+        denied
+            .0
+            .as_deref()
+            .is_some_and(|class| class.ends_with("DisallowedDatanodeException")),
+        "denied register: {:?} {}",
+        denied.0,
+        denied.1
+    );
+
+    fs::write(&include, "nobody\n").unwrap();
+    let refresh = call(
+        &mut rpc,
+        4,
+        "refreshNodes",
+        &RefreshNodesRequestProto {}.encode_to_vec(),
+    );
+    assert!(refresh.0.is_none(), "refreshNodes: {}", refresh.1);
+
+    let beat = call(
+        &mut rpc,
+        5,
+        "sendHeartbeat",
+        &heartbeat("dn-allowed", "127.0.0.1", "allowed-dn", 9866),
+    );
+    assert!(
+        beat.0
+            .as_deref()
+            .is_some_and(|class| class.ends_with("DisallowedDatanodeException")),
+        "heartbeat after removal: {:?} {}",
+        beat.0,
+        beat.1
+    );
+}
+
+fn workspace_bin(name: &str) -> PathBuf {
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        return PathBuf::from(dir).join("debug").join(name);
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug")
+        .join(name)
+}
+
+fn free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+fn wait_port(port: u16, budget: Duration) {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("port {port} did not open");
+}
+
+fn connect(port: u16) -> TcpStream {
+    let mut rpc = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    rpc.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    rpc.set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    rpc.write_all(b"hrpc").unwrap();
+    rpc.write_all(&[9, 0, 0]).unwrap();
+    rpc
+}
+
+fn call(
+    rpc: &mut TcpStream,
+    call_id: i32,
+    method: &str,
+    body: &[u8],
+) -> (Option<String>, String, Vec<u8>) {
+    let protocol = match method {
+        "registerDatanode" | "sendHeartbeat" => {
+            "org.apache.hadoop.hdfs.server.protocol.DatanodeProtocol"
+        }
+        "transitionToActive" => "org.apache.hadoop.ha.HAServiceProtocol",
+        _ => "org.apache.hadoop.hdfs.protocol.ClientProtocol",
+    };
+    let mut payload = Vec::new();
+    RpcRequestHeaderProto {
+        rpc_kind: None,
+        rpc_op: None,
+        call_id,
+        client_id: vec![1; 16],
+        retry_count: Some(0),
+        trace_info: None,
+        caller_context: None,
+        state_id: None,
+        router_federated_state: None,
+        authorization_header: None,
+    }
+    .encode_length_delimited(&mut payload)
+    .unwrap();
+    RequestHeaderProto {
+        method_name: method.into(),
+        declaring_class_protocol_name: protocol.into(),
+        client_protocol_version: 1,
+    }
+    .encode_length_delimited(&mut payload)
+    .unwrap();
+    write_delimited(&mut payload, body);
+    rpc.write_all(&(payload.len() as u32).to_be_bytes())
+        .unwrap();
+    rpc.write_all(&payload).unwrap();
+    rpc.flush().unwrap();
+
+    let mut len = [0u8; 4];
+    rpc.read_exact(&mut len).unwrap();
+    let mut reply = vec![0u8; u32::from_be_bytes(len) as usize];
+    rpc.read_exact(&mut reply).unwrap();
+    let header = RpcResponseHeaderProto::decode_length_delimited(reply.as_slice()).unwrap();
+    let failed = header.status != 0;
+    let class = if failed {
+        header
+            .exception_class_name
+            .clone()
+            .or_else(|| Some("error".into()))
+    } else {
+        header.exception_class_name.clone()
+    };
+    let message = header.error_msg.clone().unwrap_or_default();
+    let rest = if class.is_some() {
+        Vec::new()
+    } else {
+        let (header_len, header_tag) = varint(&reply);
+        let body = &reply[header_tag + header_len..];
+        let (body_len, body_tag) = varint(body);
+        body[body_tag..body_tag + body_len].to_vec()
+    };
+    (class, message, rest)
+}
+
+fn write_delimited(out: &mut Vec<u8>, bytes: &[u8]) {
+    let mut value = bytes.len();
+    loop {
+        let mut byte = u8::try_from(value & 0x7f).unwrap_or(0x7f);
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(bytes);
+}
+
+fn varint(buf: &[u8]) -> (usize, usize) {
+    let mut value = 0usize;
+    for (i, byte) in buf.iter().enumerate() {
+        value |= usize::from(byte & 0x7f) << (7 * i);
+        if byte & 0x80 == 0 {
+            return (value, i + 1);
+        }
+    }
+    (value, buf.len())
+}
+
+fn write_name(dir: &Path, namespace_id: i32) -> PathBuf {
+    let current = dir.join("current");
+    fs::create_dir_all(&current).unwrap();
+    fs::write(
+        current.join("VERSION"),
+        format!(
+            "namespaceID={namespace_id}\nclusterID=CID-hosts\ncTime=1797886878179\nlayoutVersion=-67\nblockpoolID=BP-{namespace_id}-127.0.0.1-1797886878179\nstorageType=NAME_NODE\n"
+        ),
+    )
+    .unwrap();
+    let image = current.join("fsimage_0000000000000000000");
+    let mut file = fs::File::create(&image).unwrap();
+    let namespace = Namespace::fresh(namespace_id);
+    fsimage::write_image(&namespace, &mut file).unwrap();
+    drop(file);
+    let bytes = fs::read(&image).unwrap();
+    let mut digest = Md5::new();
+    digest.update(&bytes);
+    fs::write(
+        current.join("fsimage_0000000000000000000.md5"),
+        format!("{} *fsimage_0000000000000000000\n", hex(&digest.finish())),
+    )
+    .unwrap();
+    dir.to_path_buf()
+}
+
+struct KillOnDrop<'a>(&'a mut Child);
+
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

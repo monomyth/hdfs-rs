@@ -1775,7 +1775,8 @@ mod tests {
         {
             let guard = service.read().unwrap();
             let mut nn = guard.namesystem();
-            nn.register_addr_info("dn-1", "127.0.0.1", "127.0.0.1", 9866, 9864);
+            nn.register_addr_info("dn-1", "127.0.0.1", "127.0.0.1", 9866, 9864)
+                .unwrap();
         }
 
         let send = |method: &str, target: &str| -> (String, String) {

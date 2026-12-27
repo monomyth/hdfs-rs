@@ -6,7 +6,7 @@
 //! drained when the edits catch up or the process becomes active. Active
 //! writes are applied here and the caller journals the returned edit bodies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -88,6 +88,11 @@ pub struct NameNodeProcess {
     upload_txid: Option<u64>,
     identity: crate::standby::ServedIdentity,
     exclude_file: Option<PathBuf>,
+    include_file: Option<PathBuf>,
+    includes: Vec<crate::hosts::HostEntry>,
+    /// `dfs.hosts` is set and the file could not be read. Fail closed.
+    include_unreadable: bool,
+    disallowed: BTreeSet<String>,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -167,6 +172,17 @@ pub fn set_served_exclude_file(path: PathBuf) {
         .set_exclude_file(path);
 }
 
+/// `dfs.hosts` include allowlist path. Loaded at startup and on `refreshNodes`.
+pub fn set_served_include_file(path: PathBuf) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_include_file(path);
+}
+
 /// Heartbeat recheck, interval, and pending-reconstruction timeout.
 pub fn set_served_replication_timing(recheck_ms: u64, heartbeat_sec: u64, pending_ms: u64) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
@@ -240,6 +256,10 @@ impl NameNodeProcess {
                 block_pool: "BP-0".into(),
             },
             exclude_file: None,
+            include_file: None,
+            includes: Vec::new(),
+            include_unreadable: false,
+            disallowed: BTreeSet::new(),
         };
         process.touch_clock();
         process
@@ -310,10 +330,20 @@ impl NameNodeProcess {
     }
 
     pub fn register_addr(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32) {
-        self.register_addr_info(uuid, ip, host, xfer, 9864);
+        self.register_addr_info(uuid, ip, host, xfer, 9864)
+            .expect("datanode included");
     }
 
-    pub fn register_addr_info(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32, info: u32) {
+    pub fn register_addr_info(
+        &mut self,
+        uuid: &str,
+        ip: &str,
+        host: &str,
+        xfer: u32,
+        info: u32,
+    ) -> Result<(), HdfsError> {
+        self.require_included(uuid, host, ip, xfer)?;
+        self.disallowed.remove(uuid);
         self.register(uuid);
         self.nodes.insert(
             uuid.to_string(),
@@ -324,6 +354,7 @@ impl NameNodeProcess {
                 info: if info == 0 { 9864 } else { info },
             },
         );
+        Ok(())
     }
 
     /// Apply a namespace the standby tailer published.
@@ -843,10 +874,33 @@ impl NameNodeProcess {
     }
 
     pub fn heartbeat(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        self.try_heartbeat(uuid, capacity, used, remaining)
+            .expect("datanode included");
+    }
+
+    /// `DatanodeManager.handleHeartbeat`. A disallowed or unincluded node is
+    /// marked dead and rejected with `DisallowedDatanodeException`.
+    pub fn try_heartbeat(
+        &mut self,
+        uuid: &str,
+        capacity: u64,
+        used: u64,
+        remaining: u64,
+    ) -> Result<(), HdfsError> {
         self.touch_clock();
+        if self.disallowed.contains(uuid) || !self.node_is_included(uuid) {
+            self.ns.mark_datanode_dead(uuid);
+            let (host, ip) = self
+                .nodes
+                .get(uuid)
+                .map(|addr| (addr.host.clone(), addr.ip.clone()))
+                .unwrap_or_default();
+            return Err(crate::hosts::disallowed_error(uuid, &host, &ip));
+        }
         self.ns.register_datanode(uuid, 0, 0, 0);
         self.ns.datanode_heartbeat(uuid);
         self.ns.note_storage(uuid, capacity, used, remaining);
+        Ok(())
     }
 
     /// Commands for this heartbeat. A standby or a NameNode in safe mode
@@ -1030,31 +1084,53 @@ impl NameNodeProcess {
         self.exclude_file = Some(path);
     }
 
+    pub fn set_include_file(&mut self, path: PathBuf) {
+        self.include_file = Some(path);
+        let _ = self.reload_includes();
+    }
+
     /// Re-read `dfs.hosts.exclude` the way `HostsFileReader.readFileToSet`
     /// does: split on whitespace, and a `#` token starts a comment.
     pub fn exclude_hosts(&self) -> Result<Vec<String>, HdfsError> {
         let Some(path) = &self.exclude_file else {
             return Ok(Vec::new());
         };
-        let text = std::fs::read_to_string(path)
-            .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", path.display())))?;
-        let mut hosts = Vec::new();
-        for line in text.lines() {
-            for token in line.split_whitespace() {
-                if token.starts_with('#') {
-                    break;
-                }
-                hosts.push(token.to_string());
+        crate::hosts::read_hosts_file(path)
+    }
+
+    /// Re-read `dfs.hosts`. An unset path leaves the include set empty.
+    pub fn reload_includes(&mut self) -> Result<(), HdfsError> {
+        let Some(path) = &self.include_file else {
+            self.includes.clear();
+            self.include_unreadable = false;
+            return Ok(());
+        };
+        match crate::hosts::read_hosts_file(path) {
+            Ok(tokens) => {
+                self.includes = crate::hosts::parse_entries(&tokens);
+                self.include_unreadable = false;
+                Ok(())
+            }
+            Err(err) => {
+                self.includes.clear();
+                self.include_unreadable = true;
+                Err(err)
             }
         }
-        Ok(hosts)
     }
 
     pub fn refresh_nodes(&mut self, exclude: &[String]) -> Result<(), HdfsError> {
         self.require_active("refreshNodes")?;
+        self.reload_includes()?;
         let uuids: Vec<String> = self.nodes.keys().cloned().collect();
         let mut matched = Vec::new();
+        let mut allowed = Vec::new();
         for uuid in &uuids {
+            if !self.node_is_included(uuid) {
+                self.disallowed.insert(uuid.clone());
+                continue;
+            }
+            allowed.push(uuid.clone());
             let addr = self.nodes.get(uuid);
             let listed = exclude.iter().any(|item| {
                 let host = item.split(':').next().unwrap_or(item);
@@ -1064,8 +1140,44 @@ impl NameNodeProcess {
                 matched.push(uuid.clone());
             }
         }
-        self.ns.refresh_nodes_for(&uuids, &matched);
+        self.ns.refresh_nodes_for(&allowed, &matched);
         Ok(())
+    }
+
+    fn require_included(
+        &self,
+        uuid: &str,
+        host: &str,
+        ip: &str,
+        xfer: u32,
+    ) -> Result<(), HdfsError> {
+        if self.addr_is_included(host, ip, xfer) {
+            return Ok(());
+        }
+        Err(crate::hosts::disallowed_error(uuid, host, ip))
+    }
+
+    fn node_is_included(&self, uuid: &str) -> bool {
+        if let Some(addr) = self.nodes.get(uuid) {
+            return self.addr_is_included(&addr.host, &addr.ip, addr.xfer);
+        }
+        if self.include_file.is_none() {
+            return true;
+        }
+        if self.include_unreadable {
+            return false;
+        }
+        crate::hosts::is_included(&self.includes, uuid, uuid, 0)
+    }
+
+    fn addr_is_included(&self, host: &str, ip: &str, xfer: u32) -> bool {
+        if self.include_file.is_none() {
+            return true;
+        }
+        if self.include_unreadable {
+            return false;
+        }
+        crate::hosts::is_included(&self.includes, host, ip, xfer)
     }
 
     pub fn admin_state(&self, uuid: &str) -> i32 {
