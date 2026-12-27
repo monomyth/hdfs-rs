@@ -153,6 +153,7 @@ fn unix_groups(user: &str) -> Vec<String> {
 struct RpcAccess {
     acl: AdminAcl,
     login_user: String,
+    security: hdfs_pqe::RpcSecurity,
 }
 
 impl ZkfcRpc {
@@ -170,7 +171,11 @@ impl ZkfcRpc {
             .map_err(|err| ZkfcError::msg(err.to_string()))?;
         tracing::info!(%bound, "ZKFC RPC listening");
         let (tx, rx) = mpsc::channel();
-        let access = Arc::new(RpcAccess { acl, login_user });
+        let access = Arc::new(RpcAccess {
+            acl,
+            login_user,
+            security: hdfs_pqe::current_rpc_security(),
+        });
         thread::Builder::new()
             .name("zkfc-rpc".into())
             .spawn(move || accept_loop(listener, tx, access))
@@ -231,6 +236,17 @@ fn serve_connection(
         return Err(ZkfcError::msg("zkfc rpc preamble is not hrpc version 9"));
     }
     let mut caller = None;
+    if access.security.requires_pqe() {
+        let mut wrapped = hdfs_pqe::accept_server_stream(stream, preamble[6], &access.security)
+            .map_err(|err| ZkfcError::msg(err.to_string()))?;
+        loop {
+            let frame = match read_frame(&mut wrapped) {
+                Ok(frame) => frame,
+                Err(_) => return Ok(()),
+            };
+            handle_frame(&mut wrapped, &frame, tx, access, &mut caller, &remote)?;
+        }
+    }
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,

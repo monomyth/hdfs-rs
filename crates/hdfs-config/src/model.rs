@@ -78,6 +78,17 @@ pub struct HdfsSettings {
     pub dfs_heartbeat_interval_sec: u64,
     #[serde(rename = "dfs.checksum.type", default = "defaults::dfs_checksum_type")]
     pub dfs_checksum_type: String,
+    #[serde(
+        rename = "hadoop.security.authentication",
+        default = "defaults::hadoop_security_authentication"
+    )]
+    pub hadoop_security_authentication: String,
+    #[serde(rename = "dfs.pqe.key.file", default = "defaults::empty_string")]
+    pub dfs_pqe_key_file: String,
+    #[serde(rename = "dfs.pqe.truststore.file", default = "defaults::empty_string")]
+    pub dfs_pqe_truststore_file: String,
+    #[serde(rename = "dfs.pqe.cipher", default = "defaults::dfs_pqe_cipher")]
+    pub dfs_pqe_cipher: String,
 }
 
 mod defaults {
@@ -135,6 +146,15 @@ mod defaults {
     pub fn dfs_checksum_type() -> String {
         "CRC32C".to_string()
     }
+    pub fn hadoop_security_authentication() -> String {
+        "simple".to_string()
+    }
+    pub fn empty_string() -> String {
+        String::new()
+    }
+    pub fn dfs_pqe_cipher() -> String {
+        "AES-256-GCM".to_string()
+    }
 }
 
 impl Default for HdfsSettings {
@@ -156,6 +176,10 @@ impl Default for HdfsSettings {
             dfs_journalnode_edits_dir: defaults::dfs_journalnode_edits_dir(),
             dfs_heartbeat_interval_sec: defaults::dfs_heartbeat_interval(),
             dfs_checksum_type: defaults::dfs_checksum_type(),
+            hadoop_security_authentication: defaults::hadoop_security_authentication(),
+            dfs_pqe_key_file: defaults::empty_string(),
+            dfs_pqe_truststore_file: defaults::empty_string(),
+            dfs_pqe_cipher: defaults::dfs_pqe_cipher(),
         }
     }
 }
@@ -190,6 +214,10 @@ impl HdfsSettings {
             ),
             (keys::DFS_HEARTBEAT_INTERVAL, "3"),
             (keys::DFS_CHECKSUM_TYPE, "CRC32C"),
+            (keys::HADOOP_SECURITY_AUTHENTICATION, "simple"),
+            (keys::DFS_PQE_KEY_FILE, ""),
+            (keys::DFS_PQE_TRUSTSTORE_FILE, ""),
+            (keys::DFS_PQE_CIPHER, "AES-256-GCM"),
             (keys::HADOOP_TMP_DIR, "/tmp/hadoop-${user.name}"),
         ]
     }

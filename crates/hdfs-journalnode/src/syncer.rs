@@ -738,9 +738,20 @@ fn rpc_call_stream(
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    stream
-        .write_all(&[b'h', b'r', b'p', b'c', RPC_VERSION, 0, 0])
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let security = hdfs_pqe::current_rpc_security();
+    let mut stream = if security.requires_pqe() {
+        hdfs_pqe::write_pqe_preamble(&mut stream)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        hdfs_pqe::RpcIo::Pqe(
+            hdfs_pqe::client_handshake(stream, &security)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?,
+        )
+    } else {
+        stream
+            .write_all(&[b'h', b'r', b'p', b'c', RPC_VERSION, 0, 0])
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        hdfs_pqe::RpcIo::Plain(stream)
+    };
     let client_id = [7u8; CLIENT_ID_LEN];
     let mut context = Vec::new();
     request_header(CONNECTION_CONTEXT_CALL_ID, &client_id, INVALID_RETRY_COUNT)

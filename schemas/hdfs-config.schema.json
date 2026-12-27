@@ -67,6 +67,18 @@
       "default": "",
       "type": "string"
     },
+    "dfs.pqe.cipher": {
+      "default": "AES-256-GCM",
+      "type": "string"
+    },
+    "dfs.pqe.key.file": {
+      "default": "",
+      "type": "string"
+    },
+    "dfs.pqe.truststore.file": {
+      "default": "",
+      "type": "string"
+    },
     "dfs.replication": {
       "default": 3,
       "format": "uint32",
@@ -75,6 +87,10 @@
     },
     "fs.defaultFS": {
       "default": "file:///",
+      "type": "string"
+    },
+    "hadoop.security.authentication": {
+      "default": "simple",
       "type": "string"
     }
   },

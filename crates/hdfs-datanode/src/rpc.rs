@@ -36,10 +36,55 @@ pub const MAX_RPC_FRAME: usize = 16 * 1024 * 1024;
 const PROTOCOL_BUFFER: i32 = RpcKindProto::RpcProtocolBuffer as i32;
 const FINAL_PACKET: i32 = rpc_request_header_proto::OperationProto::RpcFinalPacket as i32;
 
+enum ClientStream<S> {
+    Plain(S),
+    Pqe(hdfs_pqe::PqeStream<S>),
+}
+
+impl<S: Read + Write> Read for ClientStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Pqe(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl<S: Read + Write> Write for ClientStream<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Pqe(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Pqe(stream) => stream.flush(),
+        }
+    }
+}
+
+impl<S> ClientStream<S> {
+    fn get_mut(&mut self) -> &mut S {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Pqe(stream) => stream.get_mut(),
+        }
+    }
+
+    fn into_inner(self) -> S {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Pqe(stream) => stream.into_inner(),
+        }
+    }
+}
+
 /// One NameNode RPC over a byte stream. The stream is not opened here.
-#[derive(Debug)]
 pub struct RpcClient<S> {
-    stream: S,
+    stream: ClientStream<S>,
     client_id: [u8; CLIENT_ID_LEN],
     next_call_id: i32,
     protocol_name: String,
@@ -68,16 +113,43 @@ impl<S: Read + Write> RpcClient<S> {
     }
 
     pub fn handshake(
-        mut stream: S,
+        stream: S,
         user: &str,
         client_id: [u8; CLIENT_ID_LEN],
         protocol_name: impl Into<String>,
         protocol_version: u64,
     ) -> Result<Self, HdfsError> {
+        Self::handshake_with_security(
+            stream,
+            user,
+            client_id,
+            protocol_name,
+            protocol_version,
+            &hdfs_pqe::current_rpc_security(),
+        )
+    }
+
+    pub fn handshake_with_security(
+        mut stream: S,
+        user: &str,
+        client_id: [u8; CLIENT_ID_LEN],
+        protocol_name: impl Into<String>,
+        protocol_version: u64,
+        security: &hdfs_pqe::RpcSecurity,
+    ) -> Result<Self, HdfsError> {
         let protocol_name = protocol_name.into();
-        stream
-            .write_all(&connection_preamble(AuthMode::Simple))
-            .map_err(io_err)?;
+        let mut stream = if security.requires_pqe() {
+            hdfs_pqe::write_pqe_preamble(&mut stream)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            let wrapped = hdfs_pqe::client_handshake(stream, security)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            ClientStream::Pqe(wrapped)
+        } else {
+            stream
+                .write_all(&connection_preamble(AuthMode::Simple))
+                .map_err(io_err)?;
+            ClientStream::Plain(stream)
+        };
         let context = connection_context_frame(user, &protocol_name, &client_id)?;
         write_frame(&mut stream, &context)?;
         stream.flush().map_err(io_err)?;
@@ -115,11 +187,11 @@ impl<S: Read + Write> RpcClient<S> {
     }
 
     pub fn into_inner(self) -> S {
-        self.stream
+        self.stream.into_inner()
     }
 
     pub fn get_mut(&mut self) -> &mut S {
-        &mut self.stream
+        self.stream.get_mut()
     }
 }
 

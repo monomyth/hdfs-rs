@@ -26,6 +26,8 @@ If no XML path is passed and `HADOOP_CONF_DIR` is set, `core-site.xml` and `hdfs
 
 JSON numbers are bytes or seconds, not the suffixed strings XML allows. `dfs.blocksize` in JSON is an integer byte count. `dfs.bytes-per-checksum` is the Hadoop checksum chunk size and defaults to 512.
 
+`hadoop.security.authentication` is `simple` (default) or `pqe`. `kerberos` and every other value are rejected. `pqe` requires `dfs.pqe.key.file` and `dfs.pqe.truststore.file`. `dfs.pqe.cipher` defaults to `AES-256-GCM` and also accepts `CHACHA20-POLY1305`.
+
 ## `hdfs config convert`
 
 ```

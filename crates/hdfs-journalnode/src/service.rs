@@ -131,6 +131,7 @@ pub(crate) struct Node {
     started_ms: u64,
     started_at: Instant,
     pub(crate) metrics: crate::metrics::JournalNodeMetrics,
+    pub(crate) security: hdfs_pqe::RpcSecurity,
 }
 
 #[derive(Clone, Debug)]
@@ -227,7 +228,11 @@ pub(crate) fn run(
         "journalnode listening"
     );
     let sync = syncer::settings_from_extra(extra, &settings.dfs_journalnode_rpc_address)?;
-    let node = Arc::new(Node::with_sync(edits, nameservice_edits, http_addr, sync));
+    let mut node = Node::with_sync(edits, nameservice_edits, http_addr, sync);
+    node.security =
+        hdfs_config::rpc_security(settings).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    hdfs_pqe::install_rpc_security(node.security.clone());
+    let node = Arc::new(node);
     node.sync.attach(Arc::downgrade(&node));
     node.sync.set_rpc_port(rpc_addr.port());
     *node
@@ -260,9 +265,24 @@ pub(crate) fn serve_loopback_advertised(
     serve_loopback_inner(edits_dir, Some(advertised_host))
 }
 
+pub(crate) fn serve_loopback_with_security(
+    edits_dir: &std::path::Path,
+    security: hdfs_pqe::RpcSecurity,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    serve_loopback_inner_security(edits_dir, None, security)
+}
+
 fn serve_loopback_inner(
     edits_dir: &std::path::Path,
     advertised_host: Option<&str>,
+) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
+    serve_loopback_inner_security(edits_dir, advertised_host, hdfs_pqe::RpcSecurity::simple())
+}
+
+fn serve_loopback_inner_security(
+    edits_dir: &std::path::Path,
+    advertised_host: Option<&str>,
+    security: hdfs_pqe::RpcSecurity,
 ) -> Result<(std::net::SocketAddr, std::net::SocketAddr), HdfsError> {
     let edits = edits_dir.to_path_buf();
     let rpc_listener = bind_listener("127.0.0.1:0")?;
@@ -275,6 +295,7 @@ fn serve_loopback_inner(
         .local_addr()
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let mut node = Node::new(edits, BTreeMap::new(), http_addr);
+    node.security = security;
     if let Some(host) = advertised_host {
         node.from_url = Some(format!("http://{host}:{}", http_addr.port()));
     }
@@ -340,6 +361,7 @@ impl Node {
             started_ms: now_epoch_ms(),
             started_at: Instant::now(),
             metrics: crate::metrics::JournalNodeMetrics::new(),
+            security: hdfs_pqe::RpcSecurity::simple(),
         }
     }
 

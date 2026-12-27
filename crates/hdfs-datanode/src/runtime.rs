@@ -146,6 +146,9 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     }
     let ipc_replicas = replicas.clone();
     let ipc_identity = registration.clone();
+    let ipc_security =
+        hdfs_config::rpc_security(settings).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    hdfs_pqe::install_rpc_security(ipc_security);
     let ipc_short = short_circuit.clone();
     thread::Builder::new()
         .name("ipc".into())

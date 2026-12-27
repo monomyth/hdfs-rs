@@ -49,6 +49,22 @@ pub fn ipc_loop(
     identity: Registration,
     config: ShortCircuitConfig,
 ) {
+    ipc_loop_with_security(
+        listener,
+        replicas,
+        identity,
+        config,
+        hdfs_pqe::current_rpc_security(),
+    );
+}
+
+pub fn ipc_loop_with_security(
+    listener: TcpListener,
+    replicas: ReplicaSet,
+    identity: Registration,
+    config: ShortCircuitConfig,
+    security: hdfs_pqe::RpcSecurity,
+) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else {
             continue;
@@ -56,11 +72,12 @@ pub fn ipc_loop(
         let replicas = replicas.clone();
         let identity = identity.clone();
         let config = config.clone();
+        let security = security.clone();
         let _ = thread::Builder::new()
             .name("ipc-call".into())
             .spawn(move || {
                 if let Err(err) =
-                    serve_connection_with_config(stream, &replicas, &identity, &config)
+                    serve_connection_with_security(stream, &replicas, &identity, &config, &security)
                 {
                     debug!(%err, "ipc connection closed");
                 }
@@ -78,10 +95,26 @@ pub fn serve_connection(
 }
 
 pub fn serve_connection_with_config(
+    stream: std::net::TcpStream,
+    replicas: &ReplicaSet,
+    identity: &Registration,
+    config: &ShortCircuitConfig,
+) -> Result<(), HdfsError> {
+    serve_connection_with_security(
+        stream,
+        replicas,
+        identity,
+        config,
+        &hdfs_pqe::current_rpc_security(),
+    )
+}
+
+pub fn serve_connection_with_security(
     mut stream: std::net::TcpStream,
     replicas: &ReplicaSet,
     identity: &Registration,
     config: &ShortCircuitConfig,
+    security: &hdfs_pqe::RpcSecurity,
 ) -> Result<(), HdfsError> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -94,6 +127,18 @@ pub fn serve_connection_with_config(
         return Err(HdfsError::Protocol(
             "datanode ipc preamble is not hrpc version 9".into(),
         ));
+    }
+    if security.requires_pqe() {
+        let mut wrapped = hdfs_pqe::accept_server_stream(stream, preamble[6], security)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let mut user = process_user();
+        loop {
+            let frame = match read_frame(&mut wrapped) {
+                Ok(frame) => frame,
+                Err(_) => return Ok(()),
+            };
+            handle_frame(&mut wrapped, &frame, replicas, identity, config, &mut user)?;
+        }
     }
     if preamble[6] != AUTH_NONE && preamble[6] != AUTH_SASL {
         return Err(HdfsError::Protocol(format!(
@@ -1011,6 +1056,122 @@ mod tests {
             }
         }
         count
+    }
+
+    fn pqe_pair() -> (hdfs_pqe::RpcSecurity, hdfs_pqe::RpcSecurity) {
+        let client = hdfs_pqe::PqeIdentityKeypair::generate();
+        let server = hdfs_pqe::PqeIdentityKeypair::generate();
+        let mut client_trust = hdfs_pqe::PqeTrustStore::new();
+        client_trust.pin(server.public_key().clone());
+        let mut server_trust = hdfs_pqe::PqeTrustStore::new();
+        server_trust.pin(client.public_key().clone());
+        (
+            hdfs_pqe::RpcSecurity::pqe(client, client_trust, hdfs_pqe::PqeCipher::Aes256Gcm)
+                .unwrap(),
+            hdfs_pqe::RpcSecurity::pqe(server, server_trust, hdfs_pqe::PqeCipher::Aes256Gcm)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn pqe_ipc_returns_the_visible_length() {
+        let (client_sec, server_sec) = pqe_pair();
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-pqe-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_connection_with_security(
+                sock,
+                &replicas_bg,
+                &ident,
+                &ShortCircuitConfig::default(),
+                &server_sec,
+            )
+            .unwrap();
+        });
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut rpc = RpcClient::handshake_with_security(
+            client,
+            "hdfs",
+            [0; 16],
+            "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+            1,
+            &client_sec,
+        )
+        .unwrap();
+        let length = GetReplicaVisibleLengthResponse::decode(
+            rpc.call(
+                "getReplicaVisibleLength",
+                &GetReplicaVisibleLengthRequest {
+                    block: Some(ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: 42,
+                        generation_stamp: 1001,
+                        num_bytes: None,
+                    }),
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(length.length, Some(b"rbw-replica".len() as u64));
+        drop(rpc);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simple_ipc_is_rejected_when_pqe_is_required() {
+        let (_client_sec, server_sec) = pqe_pair();
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-pqe-deny-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let _ = serve_connection_with_security(
+                sock,
+                &replicas_bg,
+                &ident,
+                &ShortCircuitConfig::default(),
+                &server_sec,
+            );
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let handshake = RpcClient::handshake(
+            &mut client,
+            "hdfs",
+            [0; 16],
+            "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+            1,
+        );
+        assert!(
+            handshake.is_err()
+                || handshake
+                    .unwrap()
+                    .call("getReplicaVisibleLength", &[])
+                    .is_err()
+        );
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

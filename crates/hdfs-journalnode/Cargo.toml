@@ -10,6 +10,7 @@ rust-version.workspace = true
 [dependencies]
 clap = { workspace = true }
 hdfs-config = { workspace = true }
+hdfs-pqe = { workspace = true }
 hdfs-proto = { workspace = true }
 libc = "0.2"
 prost = { workspace = true }

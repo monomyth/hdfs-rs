@@ -83,6 +83,7 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         allow_xml: args.allow_xml,
     })?;
     report_warnings(&loaded.warnings);
+    install_pqe(&loaded)?;
     let shared = loaded
         .extra
         .get("dfs.namenode.shared.edits.dir")
@@ -153,6 +154,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         allow_xml: args.allow_xml,
     })?;
     report_warnings(&loaded.warnings);
+    install_pqe(&loaded)?;
     if args.standby {
         let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
         let opts = hdfs_namenode::CheckpointOptions {
@@ -415,6 +417,13 @@ fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, 
             hdfs_namenode::set_served_include_file(PathBuf::from(path.trim()));
         }
     }
+}
+
+fn install_pqe(loaded: &hdfs_config::LoadedConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let security = hdfs_config::rpc_security(&loaded.settings)?;
+    hdfs_pqe::install_rpc_security(security.clone());
+    hdfs_namenode::set_rpc_security(security);
+    Ok(())
 }
 
 fn configured_supergroup(extra: &std::collections::BTreeMap<String, String>) -> &str {
