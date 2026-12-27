@@ -27,6 +27,7 @@ use hdfs_proto::vendor::hadoop::common::{
     TransitionToObserverRequestProto, TransitionToObserverResponseProto,
     TransitionToStandbyRequestProto, TransitionToStandbyResponseProto,
 };
+use hdfs_proto::vendor::hadoop::hdfs::{HaServiceStateRequestProto, HaServiceStateResponseProto};
 use hdfs_proto::HdfsError;
 use prost::Message;
 
@@ -1889,6 +1890,25 @@ fn dispatch<C: FailoverController + Clone>(
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             Ok(out)
         }
+        "getHAServiceState" => {
+            // Hadoop 3.5.0 `NameNodeRpcServer.getHAServiceState` is
+            // `nn.getServiceStatus().getState()`. This ClientProtocol call
+            // does not wait for an in-flight promotion and does not require
+            // the superuser. Protobuf `HAServiceStateProto` has INITIALIZING,
+            // ACTIVE, STANDBY, and OBSERVER. Java `STOPPING` maps to
+            // INITIALIZING on that wire (`ClientNamenodeProtocolServerSideTranslatorPB`).
+            let _ = HaServiceStateRequestProto::decode(body);
+            let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+            note_resources(&mut guard);
+            let state = ha_service_state(&guard);
+            let mut out = Vec::new();
+            HaServiceStateResponseProto {
+                state: state as i32,
+            }
+            .encode(&mut out)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            Ok(out)
+        }
         "monitorHealth" => {
             let _ = MonitorHealthRequestProto::decode(body);
             let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
@@ -2215,6 +2235,15 @@ fn note_resources<C: FailoverController>(guard: &mut Service<C>) {
             guard.safemode = false;
         }
     }
+}
+
+/// ClientProtocol `getHAServiceState` (`NameNodeRpcServer.java` 1461-1464).
+fn ha_service_state<C: FailoverController>(guard: &Service<C>) -> HaServiceStateProto {
+    if guard.halt.load(Ordering::SeqCst) || guard.fatal.load(Ordering::SeqCst) {
+        // Java reports STOPPING; Hadoop 3.5.0 protobuf encodes that as INITIALIZING.
+        return HaServiceStateProto::Initializing;
+    }
+    service_status(guard).0
 }
 
 /// `NameNode.getServiceStatus` (`NameNode.java` 2064-2074).
@@ -3018,6 +3047,11 @@ mod tests {
         RpcRequestHeaderProto, RpcResponseHeaderProto, TransitionToActiveRequestProto,
         TransitionToStandbyRequestProto,
     };
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        CreateRequestProto, FsyncRequestProto, HaServiceStateRequestProto,
+        HaServiceStateResponseProto, MkdirsRequestProto, RollEditsRequestProto,
+        RollEditsResponseProto,
+    };
     use prost::Message;
 
     use super::*;
@@ -3132,6 +3166,175 @@ mod tests {
         // is unnecessary because the test can end the thread by dropping the listener
         // connection. Joining would block. Stop is moved into the thread.
         let _ = server.thread().id();
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn client_protocol_get_ha_service_state_and_roll_edits() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-state-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dirs: Vec<_> = (0..3)
+            .map(|index| scratch.join(format!("jn{index}")))
+            .collect();
+        {
+            let quorum =
+                Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+            quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+            quorum.start_segment(Epoch::new(1), 1).unwrap();
+            quorum
+                .journal(
+                    Epoch::new(1),
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = AtomicBool::new(false);
+        let _server = thread::spawn(move || {
+            serve_ha(
+                listener,
+                dirs,
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(7, "CID-test"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            )
+            .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+
+        let standby = client_rpc(
+            port,
+            1,
+            "getHAServiceState",
+            &HaServiceStateRequestProto {}.encode_to_vec(),
+        );
+        assert!(standby.exception_class_name.is_none(), "{standby:?}");
+        let state = HaServiceStateResponseProto::decode(
+            LAST_CLIENT_BODY
+                .with(|slot| slot.borrow().clone())
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(state.state, HaServiceStateProto::Standby as i32);
+
+        let mut ha = ha_client(port);
+        let _ = call(
+            &mut ha,
+            2,
+            "transitionToActive",
+            &TransitionToActiveRequestProto {
+                req_info: HaStateChangeRequestInfoProto {
+                    req_source: HaRequestSource::RequestByUser as i32,
+                },
+            }
+            .encode_to_vec(),
+        );
+        let active = client_rpc(
+            port,
+            3,
+            "getHAServiceState",
+            &HaServiceStateRequestProto {}.encode_to_vec(),
+        );
+        assert!(active.exception_class_name.is_none(), "{active:?}");
+        let state = HaServiceStateResponseProto::decode(
+            LAST_CLIENT_BODY
+                .with(|slot| slot.borrow().clone())
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(state.state, HaServiceStateProto::Active as i32);
+
+        let rolled = client_rpc(
+            port,
+            4,
+            "rollEdits",
+            &RollEditsRequestProto {}.encode_to_vec(),
+        );
+        assert!(rolled.exception_class_name.is_none(), "{rolled:?}");
+        let roll = RollEditsResponseProto::decode(
+            LAST_CLIENT_BODY
+                .with(|slot| slot.borrow().clone())
+                .as_slice(),
+        )
+        .unwrap();
+        assert!(roll.new_segment_tx_id > 0, "{roll:?}");
+
+        let mkdir = client_rpc(
+            port,
+            5,
+            "mkdirs",
+            &MkdirsRequestProto {
+                src: "/ha-fsync".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(mkdir.exception_class_name.is_none(), "{mkdir:?}");
+        let created = client_rpc(
+            port,
+            6,
+            "create",
+            &CreateRequestProto {
+                src: "/ha-fsync/f".into(),
+                masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+                client_name: "client".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 1024,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                storage_policy: None,
+                ec_policy_name: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(created.exception_class_name.is_none(), "{created:?}");
+        let synced = client_rpc(
+            port,
+            7,
+            "fsync",
+            &FsyncRequestProto {
+                src: "/ha-fsync/f".into(),
+                client: "client".into(),
+                last_block_length: Some(-1),
+                file_id: Some(0),
+            }
+            .encode_to_vec(),
+        );
+        assert!(synced.exception_class_name.is_none(), "{synced:?}");
+
+        let _ = call(&mut ha, 8, "transitionToStandby", &[]);
+        let _ = call(&mut ha, 9, "transitionToObserver", &[]);
+        let observer = client_rpc(
+            port,
+            10,
+            "getHAServiceState",
+            &HaServiceStateRequestProto {}.encode_to_vec(),
+        );
+        assert!(observer.exception_class_name.is_none(), "{observer:?}");
+        let state = HaServiceStateResponseProto::decode(
+            LAST_CLIENT_BODY
+                .with(|slot| slot.borrow().clone())
+                .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(state.state, HaServiceStateProto::Observer as i32);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
