@@ -122,6 +122,10 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         OP_TRUNCATE => truncate(namespace, body),
         OP_REASSIGN_LEASE => reassign_lease(namespace, body),
         OP_SET_STORAGE_POLICY => set_storage_policy(namespace, body),
+        OP_GET_DELEGATION_TOKEN => crate::token::apply_get(namespace, body),
+        OP_RENEW_DELEGATION_TOKEN => crate::token::apply_renew(namespace, body),
+        OP_CANCEL_DELEGATION_TOKEN => crate::token::apply_cancel(namespace, body),
+        OP_UPDATE_MASTER_KEY => crate::token::apply_master_key(namespace, body),
         OP_SET_QUOTA_BY_STORAGETYPE => set_quota_by_storage_type(namespace, body),
         OP_ADD_CACHE_DIRECTIVE => add_cache_directive(namespace, body),
         OP_MODIFY_CACHE_DIRECTIVE => modify_cache_directive(namespace, body),
@@ -138,13 +142,11 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         OP_INVALID => Err(HdfsError::Protocol(
             "OP_INVALID is the edit-log terminator".into(),
         )),
-        // These families are applied by Java's standby. This checkpoint does
-        // not apply them yet, so it stops and leaves the previous image.
-        OP_GET_DELEGATION_TOKEN
-        | OP_RENEW_DELEGATION_TOKEN
-        | OP_CANCEL_DELEGATION_TOKEN
-        | OP_UPDATE_MASTER_KEY
-        | OP_CREATE_SNAPSHOT
+        // Snapshot, ACL, xattr, and erasure-coding families are applied by
+        // Java's standby. This checkpoint does not apply them yet, so it
+        // stops and leaves the previous image. PQE delegation-token opcodes
+        // are applied above.
+        OP_CREATE_SNAPSHOT
         | OP_DELETE_SNAPSHOT
         | OP_RENAME_SNAPSHOT
         | OP_ALLOW_SNAPSHOT
@@ -1006,12 +1008,8 @@ mod tests {
     }
 
     #[test]
-    fn acl_xattr_snapshot_token_and_ec_edits_still_refuse() {
+    fn acl_xattr_snapshot_and_ec_edits_still_refuse() {
         let refused = [
-            (18, "OP_GET_DELEGATION_TOKEN"),
-            (19, "OP_RENEW_DELEGATION_TOKEN"),
-            (20, "OP_CANCEL_DELEGATION_TOKEN"),
-            (21, "OP_UPDATE_MASTER_KEY"),
             (26, "OP_CREATE_SNAPSHOT"),
             (27, "OP_DELETE_SNAPSHOT"),
             (28, "OP_RENAME_SNAPSHOT"),

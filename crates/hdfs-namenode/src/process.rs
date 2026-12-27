@@ -99,6 +99,8 @@ pub struct NameNodeProcess {
     /// Pending `BalancerBandwidthCommand` values, keyed by DataNode uuid.
     /// Hadoop clears the stored value after the heartbeat command is issued.
     balancer_bandwidth: BTreeMap<String, u64>,
+    /// PQE delegation-token identity, caller, and lifetimes.
+    tokens: crate::token::TokenRuntime,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -289,6 +291,7 @@ impl NameNodeProcess {
             include_unreadable: false,
             disallowed: BTreeSet::new(),
             balancer_bandwidth: BTreeMap::new(),
+            tokens: crate::token::TokenRuntime::default(),
         };
         process.touch_clock();
         process
@@ -310,6 +313,7 @@ impl NameNodeProcess {
             process.checkpoint_txid = image_tx;
             process.checkpoint_ms = mtime;
         }
+        process.tokens.service = process.block_pool.clone();
         Ok(process)
     }
 
@@ -1948,6 +1952,83 @@ impl NameNodeProcess {
     #[must_use]
     pub(crate) fn namespace(&self) -> &Namespace {
         self.ns.namespace()
+    }
+
+    /// Enable PQE delegation tokens with the NameNode ML-DSA-87 identity.
+    pub fn enable_pqe_tokens(&mut self, identity: hdfs_pqe::PqeIdentityKeypair) {
+        self.enable_pqe_tokens_shared(std::sync::Arc::new(identity));
+    }
+
+    /// Enable PQE delegation tokens from a shared NameNode identity.
+    pub fn enable_pqe_tokens_shared(
+        &mut self,
+        identity: std::sync::Arc<hdfs_pqe::PqeIdentityKeypair>,
+    ) {
+        self.tokens.identity = Some(identity);
+        self.tokens.enabled = true;
+        if self.tokens.service.is_empty() || self.tokens.service == "hdfs-namenode" {
+            self.tokens.service = self.block_pool.clone();
+        }
+    }
+
+    #[must_use]
+    pub fn pqe_tokens_enabled(&self) -> bool {
+        self.tokens.enabled
+    }
+
+    /// Install RPC caller identity for the current namesystem call.
+    pub fn set_rpc_caller(&mut self, caller: Option<String>, real_user: Option<String>) {
+        self.tokens.caller = caller;
+        self.tokens.real_user = real_user;
+    }
+
+    /// Override token clocks in tests.
+    pub fn set_token_clock(&mut self, now_ms: u64, renew_ms: u64, max_ms: u64) {
+        self.tokens.now_ms = Some(now_ms);
+        self.tokens.renew_interval_ms = renew_ms;
+        self.tokens.max_lifetime_ms = max_ms;
+    }
+
+    pub fn get_delegation_token(
+        &mut self,
+        renewer: &str,
+    ) -> Result<
+        (
+            hdfs_proto::vendor::hadoop::common::TokenProto,
+            Vec<PendingEdit>,
+        ),
+        HdfsError,
+    > {
+        self.require_active("getDelegationToken")?;
+        crate::token::issue_token(self.ns.namespace_mut(), &self.tokens, renewer)
+    }
+
+    pub fn renew_delegation_token(
+        &mut self,
+        token: &hdfs_proto::vendor::hadoop::common::TokenProto,
+    ) -> Result<(u64, Vec<PendingEdit>), HdfsError> {
+        self.require_active("renewDelegationToken")?;
+        crate::token::renew_token(self.ns.namespace_mut(), &self.tokens, token)
+    }
+
+    pub fn cancel_delegation_token(
+        &mut self,
+        token: &hdfs_proto::vendor::hadoop::common::TokenProto,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("cancelDelegationToken")?;
+        crate::token::cancel_token(self.ns.namespace_mut(), &self.tokens, token)
+    }
+
+    pub fn verify_delegation_token(
+        &mut self,
+        token: &hdfs_proto::vendor::hadoop::common::TokenProto,
+    ) -> Result<hdfs_pqe::DelegationTokenIdentifier, HdfsError> {
+        crate::token::verify_token(self.ns.namespace_mut(), &self.tokens, token)
+    }
+
+    pub fn rotate_delegation_master_key(&mut self) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("updateMasterKey")?;
+        crate::token::rotate_master_key(self.ns.namespace_mut(), &self.tokens)
     }
 
     pub fn list_statuses(

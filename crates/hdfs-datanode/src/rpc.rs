@@ -222,7 +222,7 @@ fn connection_context_frame(
     IpcConnectionContextProto {
         user_info: Some(UserInformationProto {
             effective_user: Some(user.to_string()),
-            real_user: None,
+            real_user: hdfs_pqe::current_presented_token(),
         }),
         protocol: Some(protocol.to_string()),
     }

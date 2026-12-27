@@ -8,6 +8,7 @@ mod connect;
 mod dfs;
 mod dfs_fmt;
 mod dfsadmin;
+mod fetchdt;
 mod fsck;
 mod haadmin;
 
@@ -18,8 +19,9 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use connect::{connect_peers, TcpBlocks};
 use hdfs_client::{
-    admin_text, fsck_text, ha_text, roll_edits_report, roll_edits_targets, zkfc_graceful_failover,
-    AdminAction, AuthorityDial, HaAction, Names, Peer, Rpc, CLIENT_PROTOCOL,
+    admin_text, cancel_delegation_token, fsck_text, get_delegation_token, ha_text,
+    renew_delegation_token, roll_edits_report, roll_edits_targets, zkfc_graceful_failover,
+    AdminAction, AuthorityDial, HaAction, Names, Peer, Rpc, SerializedPqeToken, CLIENT_PROTOCOL,
     CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL,
     ZKFC_PROTOCOL_VERSION,
 };
@@ -76,6 +78,11 @@ enum Command {
     },
     /// HA admin: service state, health, and manual transition.
     Haadmin {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Fetch, renew, cancel, or print a PQE delegation token.
+    Fetchdt {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
@@ -220,6 +227,7 @@ pub fn run() -> Result<(), CliError> {
         } => run_zkfc(&server, namenode_id.as_deref()),
         Command::Balancer { args } => run_balancer_command(&args),
         Command::Haadmin { args } => run_haadmin(&args),
+        Command::Fetchdt { args } => run_fetchdt(&args),
         Command::Config {
             command:
                 ConfigCommand::Convert {
@@ -275,6 +283,67 @@ fn get_balancer_bandwidth_command(args: &[String]) -> Result<(), CliError> {
         "Balancer bandwidth is {} bytes per second.\n",
         response.bandwidth
     ))
+}
+
+fn run_fetchdt(args: &[String]) -> Result<(), CliError> {
+    let op = fetchdt::parse_fetchdt(args).map_err(CliError::Usage)?;
+    match op {
+        fetchdt::FetchDtOp::Print { file, verbose } => {
+            let text = fs::read_to_string(&file)
+                .map_err(|err| CliError::Io(format!("cannot read {file}: {err}")))?;
+            let serialized = SerializedPqeToken::from_json(&text)?;
+            serialized.to_token()?;
+            print_text(&fetchdt::print_token(&serialized, verbose))
+        }
+        fetchdt::FetchDtOp::Fetch { renewer, file } => {
+            let (nameservice, endpoints) = client_config()?;
+            let user = ha_login_user();
+            let renewer = renewer.unwrap_or_else(|| user.clone());
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let token = get_delegation_token(&mut names, &renewer)?;
+            let serialized = SerializedPqeToken::from_token(&token)?;
+            fs::write(&file, serialized.to_json()?)
+                .map_err(|err| CliError::Io(format!("cannot write {file}: {err}")))?;
+            print_text(&format!(
+                "Fetched PQE delegation token ({}) for {}\n",
+                serialized.algorithm, serialized.service
+            ))
+        }
+        fetchdt::FetchDtOp::Renew { file } => {
+            let text = fs::read_to_string(&file)
+                .map_err(|err| CliError::Io(format!("cannot read {file}: {err}")))?;
+            let serialized = SerializedPqeToken::from_json(&text)?;
+            let token = serialized.to_token()?;
+            let (nameservice, endpoints) = client_config()?;
+            let user = ha_login_user();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let expiry = renew_delegation_token(&mut names, &token)?;
+            print_text(&format!("Renewed PQE delegation token until {expiry}\n"))
+        }
+        fetchdt::FetchDtOp::Cancel { file } => {
+            let text = fs::read_to_string(&file)
+                .map_err(|err| CliError::Io(format!("cannot read {file}: {err}")))?;
+            let serialized = SerializedPqeToken::from_json(&text)?;
+            let token = serialized.to_token()?;
+            let (nameservice, endpoints) = client_config()?;
+            let user = ha_login_user();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            cancel_delegation_token(&mut names, &token)?;
+            print_text("Canceled PQE delegation token\n")
+        }
+    }
 }
 
 fn run_balancer_command(args: &[String]) -> Result<(), CliError> {

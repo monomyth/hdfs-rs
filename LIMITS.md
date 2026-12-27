@@ -20,7 +20,6 @@ They are open work in this tree:
 - ACLs
 - extended attributes (xattrs)
 - snapshots
-- delegation tokens
 - erasure-coding policies
 
 The same fail-closed path also refuses storage-type quotas, cache pools,

@@ -32,6 +32,7 @@ fn help_lists_server_commands() {
     assert!(text.contains("fsck"));
     assert!(text.contains("haadmin"));
     assert!(text.contains("balancer"));
+    assert!(text.contains("fetchdt"));
     assert!(text.contains("config"));
 }
 
