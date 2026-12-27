@@ -8,7 +8,8 @@ use hdfs_client::{
     BlockLoc, Blocks, DataNode, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
 };
 use hdfs_datanode::{
-    client_read_block, client_write_block, NamenodeEndpoint, RpcClient, TransferNode,
+    client_append_block, client_read_block, client_write_block, NamenodeEndpoint, RpcClient,
+    TransferNode,
 };
 use hdfs_proto::HdfsError;
 
@@ -50,6 +51,19 @@ impl Blocks for TcpBlocks {
             &transfer_nodes(&loc.locations),
             offset,
             length,
+        )
+    }
+
+    fn append(&mut self, loc: &BlockLoc, existing: u64, data: &[u8]) -> Result<(), HdfsError> {
+        client_append_block(
+            &self.client_name,
+            &loc.pool_id,
+            loc.block_id,
+            loc.generation,
+            loc.bytes_per_checksum,
+            &transfer_nodes(&loc.locations),
+            existing,
+            data,
         )
     }
 }

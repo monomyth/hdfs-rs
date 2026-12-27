@@ -36,8 +36,8 @@ pub use block_report::BlockReports;
 pub use checksum::{checksum_bytes, ChecksumKind};
 pub use commands::{CommandEffect, CommandHandler, RecoveryRequest, TransferJob};
 pub use data_xceiver::{
-    client_read_block, client_transfer_block, client_write_block, TransferNode,
-    REPLICA_CHECKSUM_REFRESHES, REPLICA_CHECKSUM_REUSES,
+    client_append_block, client_read_block, client_transfer_block, client_write_block,
+    TransferNode, REPLICA_CHECKSUM_REFRESHES, REPLICA_CHECKSUM_REUSES,
 };
 pub use endpoints::{namenode_endpoints, registration_from_settings, NamenodeEndpoint};
 pub use heartbeat::{ActorBeat, BpOfferService, BpServiceActor};

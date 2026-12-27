@@ -26,6 +26,12 @@ pub struct BlockLoc {
 pub trait Blocks {
     fn write(&mut self, loc: &BlockLoc, data: &[u8]) -> Result<(), HdfsError>;
     fn read(&mut self, loc: &BlockLoc, offset: u64, length: u64) -> Result<Vec<u8>, HdfsError>;
+
+    /// Append `data` to a replica that already holds `existing` bytes.
+    fn append(&mut self, loc: &BlockLoc, existing: u64, data: &[u8]) -> Result<(), HdfsError> {
+        let _ = (loc, existing, data);
+        Err(HdfsError::Unimplemented("block append"))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +71,24 @@ impl Blocks for MemoryBlocks {
             )));
         }
         Ok(data[start..end].to_vec())
+    }
+
+    fn append(&mut self, loc: &BlockLoc, existing: u64, data: &[u8]) -> Result<(), HdfsError> {
+        let current = self
+            .blocks
+            .get(&loc.block_id)
+            .ok_or_else(|| HdfsError::NotFound(format!("block {}", loc.block_id)))?;
+        if u64::try_from(current.len()).unwrap_or(u64::MAX) != existing {
+            return Err(HdfsError::Protocol(format!(
+                "append expected {existing} bytes in block {}; found {}",
+                loc.block_id,
+                current.len()
+            )));
+        }
+        let mut next = current.clone();
+        next.extend_from_slice(data);
+        self.blocks.insert(loc.block_id, next);
+        Ok(())
     }
 }
 
