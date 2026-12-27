@@ -124,8 +124,8 @@ Each item below was checked against the current source on `main`.
 
 - Authentication is Hadoop `SIMPLE`. Kerberos is not implemented (`crates/hdfs-datanode/src/rpc.rs`).
 - Block tokens are off. Encrypted data transfer is off (`crates/hdfs-datanode/src/messages.rs`).
-- Short-circuit reads are off (`short_circuit_access_version` is unset).
-- Data-transfer operations other than write, read, transfer, and block checksum return "op is not implemented".
+- Short-circuit local reads use `dfs.client.read.shortcircuit` and `dfs.domain.socket.path`. The DataNode serves `getBlockLocalPathInfo` and the domain-socket ops `REQUEST_SHORT_CIRCUIT_SHM`, `REQUEST_SHORT_CIRCUIT_FDS`, and `RELEASE_SHORT_CIRCUIT_FDS`.
+- Data-transfer operations other than write, read, transfer, block checksum, and the short-circuit ops return "op is not implemented".
 - Heartbeat commands for balancer bandwidth, finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
 - There is no disk balancer or interactive volume-failure admin UI beyond `/jmx` (`DirectoryScanner` / `VolumeFailures`) and `/prom`.
 - `previous/` is left untouched. This is not Hadoop's DataNode upgrade rollback (`crates/hdfs-datanode/src/java_layout.rs`).

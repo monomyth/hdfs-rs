@@ -39,6 +39,7 @@ const MAX_NATIVE_SIDECAR: u64 = 8 * 1024 * 1024;
 pub struct ReplicaSet {
     storage: BlockStorage,
     inner: Arc<Mutex<Queues>>,
+    short_circuit: crate::short_circuit::ShortCircuitRegistry,
     #[cfg(test)]
     probe: Arc<ActorProbe>,
 }
@@ -108,6 +109,7 @@ impl ReplicaSet {
         let pending = scan_adoption_ids(&storage.root());
         Self {
             storage,
+            short_circuit: crate::short_circuit::ShortCircuitRegistry::disabled(),
             inner: Arc::new(Mutex::new(Queues {
                 by_actor: BTreeMap::new(),
                 wake: Vec::new(),
@@ -183,6 +185,17 @@ impl ReplicaSet {
     #[must_use]
     pub fn storage(&self) -> &BlockStorage {
         &self.storage
+    }
+
+    /// Shared-memory registry used by short-circuit reads.
+    #[must_use]
+    pub fn short_circuit(&self) -> &crate::short_circuit::ShortCircuitRegistry {
+        &self.short_circuit
+    }
+
+    /// Enable or replace the short-circuit registry for this volume.
+    pub fn set_short_circuit(&mut self, registry: crate::short_circuit::ShortCircuitRegistry) {
+        self.short_circuit = registry;
     }
 
     /// Locate a replica, preferring an in-flight native RBW overlay.

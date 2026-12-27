@@ -795,8 +795,12 @@ dependencies = [
 name = "hdfs-client"
 version = "0.1.0"
 dependencies = [
+ "crc32c",
+ "crc32fast",
+ "hdfs-datanode",
  "hdfs-proto",
  "prost",
+ "rustix",
 ]
 
 [[package]]
