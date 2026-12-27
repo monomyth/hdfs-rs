@@ -88,6 +88,7 @@ pub struct NameNodeProcess {
     upload_txid: Option<u64>,
     identity: crate::standby::ServedIdentity,
     exclude_file: Option<PathBuf>,
+    topology: crate::topology::TopologyResolver,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -104,6 +105,7 @@ pub struct NodeAddr {
     pub host: String,
     pub xfer: u32,
     pub info: u32,
+    pub rack: String,
 }
 
 static SERVED: Mutex<Option<Arc<RwLock<NameNodeProcess>>>> = Mutex::new(None);
@@ -142,6 +144,17 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
     }
     install_served(process);
     Ok(())
+}
+
+/// Install Hadoop topology mapping on the served process.
+pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .apply_topology(extra);
 }
 
 /// Install loaded configuration on the served process.
@@ -240,6 +253,7 @@ impl NameNodeProcess {
                 block_pool: "BP-0".into(),
             },
             exclude_file: None,
+            topology: crate::topology::TopologyResolver::unconfigured(),
         };
         process.touch_clock();
         process
@@ -315,6 +329,7 @@ impl NameNodeProcess {
 
     pub fn register_addr_info(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32, info: u32) {
         self.register(uuid);
+        let rack = self.topology.resolve_node(ip, host);
         self.nodes.insert(
             uuid.to_string(),
             NodeAddr {
@@ -322,8 +337,64 @@ impl NameNodeProcess {
                 host: host.to_string(),
                 xfer,
                 info: if info == 0 { 9864 } else { info },
+                rack: rack.clone(),
             },
         );
+        self.ns.note_place(uuid, ip, host, &rack);
+    }
+
+    /// Install Hadoop topology mapping from `net.topology.*` keys.
+    pub fn apply_topology(&mut self, extra: &std::collections::BTreeMap<String, String>) {
+        self.topology
+            .configure(crate::topology::TopologyConfig::from_extra(extra));
+        let registered: Vec<(String, String, String)> = self
+            .nodes
+            .iter()
+            .map(|(uuid, addr)| (uuid.clone(), addr.ip.clone(), addr.host.clone()))
+            .collect();
+        for (uuid, ip, host) in registered {
+            let rack = self.topology.resolve_node(&ip, &host);
+            if let Some(addr) = self.nodes.get_mut(&uuid) {
+                addr.rack = rack.clone();
+            }
+            self.ns.note_place(&uuid, &ip, &host, &rack);
+        }
+    }
+
+    #[must_use]
+    pub fn node_rack(&self, uuid: &str) -> &str {
+        self.nodes
+            .get(uuid)
+            .map(|addr| addr.rack.as_str())
+            .unwrap_or(crate::topology::DEFAULT_RACK)
+    }
+
+    #[must_use]
+    pub fn rack_count(&self) -> usize {
+        crate::topology::rack_count(self.nodes.values().map(|addr| addr.rack.as_str()))
+    }
+
+    /// Sort replica holders by network distance to `reader`.
+    pub fn sort_holders_for_reader(
+        &self,
+        holders: &mut [String],
+        reader: Option<&str>,
+        block_id: u64,
+    ) {
+        let reader_rack = reader.map(|name| self.rack_for_reader(name));
+        self.ns
+            .sort_holders_for_reader_on_rack(holders, reader, reader_rack.as_deref(), block_id);
+    }
+
+    fn rack_for_reader(&self, reader: &str) -> String {
+        if let Some(addr) = self
+            .nodes
+            .values()
+            .find(|addr| addr.ip == reader || addr.host == reader)
+        {
+            return addr.rack.clone();
+        }
+        self.topology.resolve(reader)
     }
 
     /// Apply a namespace the standby tailer published.
@@ -1402,6 +1473,28 @@ impl NameNodeProcess {
         create_parent: bool,
         block_size: u64,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.create_with_machine(
+            path,
+            client,
+            replication,
+            mode,
+            create_parent,
+            block_size,
+            "127.0.0.1",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_machine(
+        &mut self,
+        path: &str,
+        client: &str,
+        replication: u32,
+        mode: u16,
+        create_parent: bool,
+        block_size: u64,
+        machine: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.touch_clock();
         self.require_active("create")?;
         let mut edits = Vec::new();
@@ -1427,7 +1520,7 @@ impl NameNodeProcess {
             block_size
         };
         self.ns
-            .open_file(path, client, "127.0.0.1", replication, mode, false)?;
+            .open_file(path, client, machine, replication, mode, false)?;
         self.ns.set_block_size(path, block_size)?;
         let id = self.ns.inode_id(path)?;
         let stored = self

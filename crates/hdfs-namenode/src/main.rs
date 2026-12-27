@@ -105,6 +105,7 @@ async fn follow_main(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     // not bind it again: the second bind fails and the standby exits.
     hdfs_namenode::prepare_served(&name_dir, &[])?;
     hdfs_namenode::set_served_settings(&loaded.settings);
+    hdfs_namenode::set_served_topology(&loaded.extra);
     let listener = TcpListener::bind(&rpc_addr)?;
     let ha_port = listener.local_addr()?.port();
     println!("ha-rpc-port {ha_port}");
@@ -199,6 +200,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             hdfs_namenode::reachable_applied_txid(&loaded.settings.dfs_namenode_name_dir);
         hdfs_namenode::prepare_served(&name_dir, &[])?;
         hdfs_namenode::set_served_settings(&loaded.settings);
+        hdfs_namenode::set_served_topology(&loaded.extra);
         if let Some(seconds) = loaded.extra.get("dfs.namenode.lease-hard-limit-sec") {
             if let Ok(seconds) = seconds.trim().parse::<u64>() {
                 hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
@@ -273,6 +275,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let name_dir = hdfs_namenode::local_name_dir(&loaded.settings.dfs_namenode_name_dir)?;
         hdfs_namenode::prepare_served(&name_dir, &args.journal)?;
         hdfs_namenode::set_served_settings(&loaded.settings);
+        hdfs_namenode::set_served_topology(&loaded.extra);
         if let Some(seconds) = loaded.extra.get("dfs.namenode.lease-hard-limit-sec") {
             if let Ok(seconds) = seconds.trim().parse::<u64>() {
                 hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));

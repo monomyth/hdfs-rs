@@ -43,6 +43,7 @@ pub(crate) fn report(nn: &mut NameNodeProcess, path: &str) -> String {
     let path = normalize(path);
     nn.absorb_published();
     let live = nn.stats().5;
+    let racks = nn.rack_count().max(1);
     let defaults = nn.configured_defaults();
     if !nn.path_exists(&path).unwrap_or(false) {
         return format!("\n\nPath '{path}' does not exist");
@@ -75,7 +76,7 @@ pub(crate) fn report(nn: &mut NameNodeProcess, path: &str) -> String {
         "CORRUPT"
     };
     let mut out = format!(
-        "FSCK started for path {path}\n\nStatus: {status}\n Number of data-nodes:\t{live}\n Number of racks:\t\t1\n Total dirs:\t\t\t{}\n Total symlinks:\t\t{}\n\nReplicated Blocks:\n Total size:\t{} B\n Total files:\t{}\n Total blocks (validated):\t{}\n Minimally replicated blocks:\t{}\n Over-replicated blocks:\t{}\n Under-replicated blocks:\t{}\n Mis-replicated blocks:\t\t{}\n Default replication factor:\t{}\n Average block replication:\t{}\n Missing blocks:\t\t{}\n Corrupt blocks:\t\t{}\n Missing replicas:\t\t{}\n",
+        "FSCK started for path {path}\n\nStatus: {status}\n Number of data-nodes:\t{live}\n Number of racks:\t\t{racks}\n Total dirs:\t\t\t{}\n Total symlinks:\t\t{}\n\nReplicated Blocks:\n Total size:\t{} B\n Total files:\t{}\n Total blocks (validated):\t{}\n Minimally replicated blocks:\t{}\n Over-replicated blocks:\t{}\n Under-replicated blocks:\t{}\n Mis-replicated blocks:\t\t{}\n Default replication factor:\t{}\n Average block replication:\t{}\n Missing blocks:\t\t{}\n Corrupt blocks:\t\t{}\n Missing replicas:\t\t{}\n",
         counts.dirs,
         counts.symlinks,
         counts.size,
@@ -91,14 +92,14 @@ pub(crate) fn report(nn: &mut NameNodeProcess, path: &str) -> String {
         counts.corrupt_blocks,
         counts.missing_replicas,
     );
-    if live > 0 {
-        out.push_str(
-            " Mis-replicated placement: every registered DataNode is on /default-rack, so a single-rack policy is satisfied.\n",
-        );
-    } else {
-        out.push_str(
-            " Mis-replicated placement: rack topology is /default-rack for every DataNode.\n",
-        );
+    if racks <= 1 {
+        if live > 0 {
+            out.push_str(
+                " Mis-replicated placement: every registered DataNode is on one rack, so a single-rack policy is satisfied.\n",
+            );
+        } else {
+            out.push_str(" Mis-replicated placement: rack topology has a single rack.\n");
+        }
     }
     for note in notes {
         out.push_str(&note);

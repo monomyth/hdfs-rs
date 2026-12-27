@@ -41,6 +41,7 @@ mod replication_gate;
 mod roll;
 mod standby;
 mod statecheck;
+mod topology;
 mod wire;
 
 use hdfs_config::HdfsSettings;
@@ -65,7 +66,8 @@ pub use liveness::liveness_walk;
 pub use namespace::Namespace;
 pub use process::{
     install_served, peek_served, prepare_served, process_walk, set_served_exclude_file,
-    set_served_hard_limit_ms, set_served_replication_timing, set_served_settings, NameNodeProcess,
+    set_served_hard_limit_ms, set_served_replication_timing, set_served_settings,
+    set_served_topology, NameNodeProcess,
 };
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
