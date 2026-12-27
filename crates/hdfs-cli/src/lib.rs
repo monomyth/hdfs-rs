@@ -3,6 +3,7 @@
 //! `hdfs` command line. The binary name is `hdfs` so it can sit on `PATH` in
 //! place of Hadoop's command.
 
+mod balancer;
 mod connect;
 mod dfs;
 mod dfs_fmt;
@@ -27,6 +28,7 @@ use hdfs_config::{
 };
 use hdfs_datanode::{namenode_endpoints, NamenodeEndpoint};
 use hdfs_proto::HdfsError;
+use prost::Message;
 
 pub use dfs::{execute_dfs, parse_dfs, DfsOp, DfsOutput};
 
@@ -64,6 +66,11 @@ enum Command {
     },
     /// Filesystem check. Read-only. -delete and -move are refused.
     Fsck {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Balance DataNode utilization. Hadoop 3.5.0 flags.
+    Balancer {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
@@ -144,12 +151,24 @@ pub fn run() -> Result<(), CliError> {
         Command::Dfs { args } => {
             let op = parse_dfs(&args).map_err(CliError::Usage)?;
             let (nameservice, endpoints) = client_config()?;
-            let user = current_user_name();
+            let user = ha_login_user();
             let mut peers =
                 connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
+            let loaded = load_from_flags(&ConfigFlags {
+                config: None,
+                core_site: None,
+                hdfs_site: None,
+                extra_xml: Vec::new(),
+                drop_in: true,
+                allow_xml: false,
+            })?;
             let mut blocks = TcpBlocks {
                 client_name: client_name.clone(),
+                short_circuit: hdfs_client::ShortCircuitClientConfig::from_extra(
+                    &loaded.extra,
+                    client_name.clone(),
+                ),
             };
             let mut dial = authority_dial(user.clone());
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
@@ -166,12 +185,15 @@ pub fn run() -> Result<(), CliError> {
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_journalnode(&args),
         Command::Dfsadmin { args } => {
+            if args.first().map(String::as_str) == Some("-getBalancerBandwidth") {
+                return get_balancer_bandwidth_command(&args);
+            }
             let action = dfsadmin::parse_dfsadmin(&args).map_err(CliError::Usage)?;
             if matches!(action, AdminAction::RollEdits) {
                 return roll_edits_command();
             }
             let (nameservice, endpoints) = client_config()?;
-            let user = current_user_name();
+            let user = ha_login_user();
             let mut peers =
                 connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
@@ -183,7 +205,7 @@ pub fn run() -> Result<(), CliError> {
         Command::Fsck { args } => {
             let options = fsck::parse_fsck(&args).map_err(CliError::Usage)?;
             let (nameservice, endpoints) = client_config()?;
-            let user = current_user_name();
+            let user = ha_login_user();
             let mut peers =
                 connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
@@ -196,6 +218,7 @@ pub fn run() -> Result<(), CliError> {
             server,
             namenode_id,
         } => run_zkfc(&server, namenode_id.as_deref()),
+        Command::Balancer { args } => run_balancer_command(&args),
         Command::Haadmin { args } => run_haadmin(&args),
         Command::Config {
             command:
@@ -224,6 +247,60 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
     }
+}
+
+fn get_balancer_bandwidth_command(args: &[String]) -> Result<(), CliError> {
+    let Some(target) = args.get(1) else {
+        return Err(CliError::Usage(
+            "usage: hdfs dfsadmin -getBalancerBandwidth <datanode_host:ipc_port>".into(),
+        ));
+    };
+    let user = ha_login_user();
+    let mut rpc = connect::dial(
+        target,
+        &user,
+        "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+        1,
+    )?;
+    let body = hdfs_client::Rpc::call(
+        &mut rpc,
+        "getBalancerBandwidth",
+        &hdfs_proto::vendor::hadoop::hdfs::GetBalancerBandwidthRequestProto {}.encode_to_vec(),
+    )?;
+    let response = hdfs_proto::vendor::hadoop::hdfs::GetBalancerBandwidthResponseProto::decode(
+        body.as_slice(),
+    )
+    .map_err(|err| CliError::Hdfs(hdfs_proto::HdfsError::Protocol(err.to_string())))?;
+    print_text(&format!(
+        "Balancer bandwidth is {} bytes per second.\n",
+        response.bandwidth
+    ))
+}
+
+fn run_balancer_command(args: &[String]) -> Result<(), CliError> {
+    let options = balancer::parse_balancer(args).map_err(CliError::Usage)?;
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    report_warnings(&loaded.warnings);
+    let min_block_size = loaded
+        .extra
+        .get("dfs.balancer.getBlocks.min-block-size")
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(10 * 1024 * 1024);
+    let (nameservice, endpoints) = client_config()?;
+    let user = ha_login_user();
+    let mut peers = connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+    let client_name = format!("hdfs-rs-{}", std::process::id());
+    let mut dial = authority_dial(user.clone());
+    let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+    let text = balancer::run_balancer(&mut names, &options, min_block_size)?;
+    print_text(&text)
 }
 
 fn roll_edits_command() -> Result<(), CliError> {

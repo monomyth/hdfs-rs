@@ -31,8 +31,17 @@ impl CommandHandler {
             datanode_command_proto::Type::BlockCommand => self.block_command(cmd, block_count),
             datanode_command_proto::Type::RegisterCommand => CommandEffect::Reregister,
             datanode_command_proto::Type::BlockRecoveryCommand => self.recovery_command(cmd),
-            datanode_command_proto::Type::BalancerBandwidthCommand
-            | datanode_command_proto::Type::FinalizeCommand
+            datanode_command_proto::Type::BalancerBandwidthCommand => {
+                match cmd.balancer_cmd.as_ref() {
+                    Some(update) if update.bandwidth > 0 => CommandEffect::SetBalancerBandwidth {
+                        bytes_per_sec: update.bandwidth,
+                    },
+                    _ => CommandEffect::Noted {
+                        action: "BalancerBandwidthCommand",
+                    },
+                }
+            }
+            datanode_command_proto::Type::FinalizeCommand
             | datanode_command_proto::Type::KeyUpdateCommand
             | datanode_command_proto::Type::UnusedUpgradeCommand
             | datanode_command_proto::Type::NullDatanodeCommand
@@ -164,6 +173,7 @@ pub enum CommandEffect {
     Reregister,
     Shutdown,
     Recover { blocks: Vec<RecoveryRequest> },
+    SetBalancerBandwidth { bytes_per_sec: u64 },
     Noted { action: &'static str },
 }
 
@@ -183,4 +193,31 @@ pub struct RecoveryRequest {
     pub pool_id: String,
     pub generation: u64,
     pub new_generation: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdfs_proto::vendor::hadoop::hdfs::datanode::BalancerBandwidthCommandProto;
+
+    #[test]
+    fn balancer_bandwidth_command_sets_the_active_limit() {
+        let cmd = DatanodeCommandProto {
+            cmd_type: datanode_command_proto::Type::BalancerBandwidthCommand as i32,
+            balancer_cmd: Some(BalancerBandwidthCommandProto { bandwidth: 8192 }),
+            blk_cmd: None,
+            recovery_cmd: None,
+            finalize_cmd: None,
+            key_update_cmd: None,
+            register_cmd: None,
+            blk_id_cmd: None,
+            blk_ec_reconstruction_cmd: None,
+        };
+        assert_eq!(
+            CommandHandler::new().dispatch(&cmd, 0),
+            CommandEffect::SetBalancerBandwidth {
+                bytes_per_sec: 8192
+            }
+        );
+    }
 }

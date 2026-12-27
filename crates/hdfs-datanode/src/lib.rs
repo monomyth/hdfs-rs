@@ -7,10 +7,12 @@
 //! in the config. Packet bodies are streamed one packet at a time.
 
 mod auth;
+mod bandwidth;
 mod block_report;
 mod checksum;
 mod commands;
 mod data_xceiver;
+mod domain;
 mod endpoints;
 mod heartbeat;
 mod http;
@@ -23,6 +25,7 @@ mod replica;
 mod rpc;
 mod runtime;
 mod scanner;
+mod short_circuit;
 mod status;
 mod storage;
 mod transfer;
@@ -32,20 +35,33 @@ use hdfs_proto::HdfsError;
 use tracing::info;
 
 pub use auth::AuthMode;
+pub use bandwidth::{BalancerBandwidth, DEFAULT_BALANCE_BANDWIDTH};
 pub use block_report::BlockReports;
 pub use checksum::{checksum_bytes, ChecksumKind};
 pub use commands::{CommandEffect, CommandHandler, RecoveryRequest, TransferJob};
 pub use data_xceiver::{
-    client_append_block, client_read_block, client_transfer_block, client_write_block,
-    TransferNode, REPLICA_CHECKSUM_REFRESHES, REPLICA_CHECKSUM_REUSES,
+    client_append_block, client_copy_block, client_read_block, client_replace_block,
+    client_transfer_block, client_write_block, TransferNode, REPLICA_CHECKSUM_REFRESHES,
+    REPLICA_CHECKSUM_REUSES,
+};
+#[cfg(unix)]
+pub use domain::{recv_fds, send_fds, serve_domain_connection};
+pub use domain::{
+    DATA_TRANSFER_VERSION as DOMAIN_TRANSFER_VERSION, OP_RELEASE_SHORT_CIRCUIT_FDS,
+    OP_REQUEST_SHORT_CIRCUIT_FDS, OP_REQUEST_SHORT_CIRCUIT_SHM,
 };
 pub use endpoints::{namenode_endpoints, registration_from_settings, NamenodeEndpoint};
 pub use hdfs_pqe::{current_rpc_security, install_rpc_security, RpcSecurity};
 pub use heartbeat::{ActorBeat, BpOfferService, BpServiceActor};
 pub use messages::{BlockChange, BlockEvent, HaRole, Registration, StorageStats};
 pub use metrics::DnMetrics;
+pub use replica::ReplicaSet;
 pub use rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN, RPC_VERSION};
 pub use scanner::{check_volume_health, scan_once, ScanReport};
+pub use short_circuit::{
+    mark_slot_valid, ShmId, ShortCircuitConfig, ShortCircuitRegistry, SlotId,
+    CURRENT_BLOCK_FORMAT_VERSION,
+};
 pub use storage::BlockStorage;
 pub use transfer::{
     Packet, PacketReader, PacketWriter, DEFAULT_BYTES_PER_CHECKSUM, DEFAULT_PACKET_DATA,

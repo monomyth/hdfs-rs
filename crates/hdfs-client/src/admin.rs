@@ -46,6 +46,67 @@ pub enum AdminAction {
         storage_type: Option<i32>,
         paths: Vec<String>,
     },
+    SetBalancerBandwidth {
+        bandwidth: u64,
+    },
+}
+
+/// One block `NamenodeProtocol.getBlocks` returned for a DataNode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockCandidate {
+    pub block_id: u64,
+    pub generation: u64,
+    pub bytes: u64,
+    pub holders: Vec<String>,
+}
+
+/// Hadoop `StringUtils.TraditionalBinaryPrefix` subset used by dfsadmin.
+pub fn parse_bandwidth(raw: &str) -> Result<u64, String> {
+    parse_quota_value(raw)
+}
+
+pub fn set_balancer_bandwidth<R: Rpc>(
+    names: &mut Names<'_, R>,
+    bandwidth: u64,
+) -> Result<(), HdfsError> {
+    let _: hdfs_proto::vendor::hadoop::hdfs::SetBalancerBandwidthResponseProto = request(
+        names,
+        "setBalancerBandwidth",
+        &hdfs_proto::vendor::hadoop::hdfs::SetBalancerBandwidthRequestProto {
+            bandwidth: i64::try_from(bandwidth).unwrap_or(i64::MAX),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn get_blocks<R: Rpc>(
+    names: &mut Names<'_, R>,
+    datanode: &hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto,
+    size: u64,
+    min_block_size: u64,
+) -> Result<Vec<BlockCandidate>, HdfsError> {
+    let response: hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlocksResponseProto = request(
+        names,
+        "getBlocks",
+        &hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlocksRequestProto {
+            datanode: datanode.clone(),
+            size,
+            min_block_size: Some(min_block_size),
+            time_interval: Some(0),
+            storage_type: None,
+        },
+    )?;
+    Ok(response
+        .blocks
+        .blocks
+        .into_iter()
+        .map(|block| BlockCandidate {
+            block_id: block.block.block_id,
+            generation: block.block.gen_stamp,
+            bytes: block.block.num_bytes.unwrap_or(0),
+            holders: block.datanode_uuids,
+        })
+        .collect())
 }
 
 pub fn admin_text<R: Rpc>(
@@ -73,6 +134,10 @@ pub fn admin_text<R: Rpc>(
             storage_type,
             paths,
         } => set_quotas(names, &paths, QUOTA_DONT_SET, QUOTA_RESET, storage_type),
+        AdminAction::SetBalancerBandwidth { bandwidth } => {
+            set_balancer_bandwidth(names, bandwidth)?;
+            Ok(format!("Balancer bandwidth is set to {bandwidth}\n"))
+        }
     }
 }
 
@@ -157,6 +222,47 @@ fn report<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
         text.push_str(&node_line(node));
     }
     Ok(text)
+}
+
+/// Live DataNodes with the capacity figures the balancer uses.
+pub fn live_balancer_nodes<R: Rpc>(
+    names: &mut Names<'_, R>,
+) -> Result<Vec<crate::balancer::BalancerNode>, HdfsError> {
+    let live = datanodes(names, DatanodeReportTypeProto::Live)?;
+    Ok(live
+        .into_iter()
+        .map(|node| crate::balancer::BalancerNode {
+            uuid: node.id.datanode_uuid,
+            ip: node.id.ip_addr,
+            host: node.id.host_name,
+            xfer_port: node.id.xfer_port,
+            ipc_port: node.id.ipc_port,
+            rack: node.location.unwrap_or_else(|| "/default-rack".to_string()),
+            capacity: node.capacity.unwrap_or(0),
+            used: node.dfs_used.unwrap_or(0),
+        })
+        .collect())
+}
+
+/// `NamenodeProtocol.isUpgradeFinalized`.
+pub fn upgrade_finalized<R: Rpc>(names: &mut Names<'_, R>) -> Result<bool, HdfsError> {
+    let response: hdfs_proto::vendor::hadoop::hdfs::namenode::IsUpgradeFinalizedResponseProto =
+        request(
+            names,
+            "isUpgradeFinalized",
+            &hdfs_proto::vendor::hadoop::hdfs::namenode::IsUpgradeFinalizedRequestProto {},
+        )?;
+    Ok(response.is_upgrade_finalized)
+}
+
+/// Block pool id from `versionRequest`.
+pub fn block_pool_id<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
+    let response: hdfs_proto::vendor::hadoop::hdfs::VersionResponseProto = request(
+        names,
+        "versionRequest",
+        &hdfs_proto::vendor::hadoop::hdfs::VersionRequestProto {},
+    )?;
+    Ok(response.info.block_pool_id)
 }
 
 fn datanodes<R: Rpc>(

@@ -8,8 +8,14 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+crc32c = "0.6.9"
+crc32fast = "1.5.6"
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
+rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
+
+[dev-dependencies]
+hdfs-datanode = { workspace = true }
 
 [lints]
 workspace = true

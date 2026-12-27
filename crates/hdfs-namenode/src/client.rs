@@ -595,6 +595,11 @@ impl ClientNamesystem {
     }
 
     #[must_use]
+    pub fn blocks_on_node(&self, uuid: &str) -> Vec<u64> {
+        self.blocks.blocks_on_node(uuid)
+    }
+
+    #[must_use]
     pub fn block_health(&self) -> crate::blockmap::BlockHealth {
         self.blocks.block_health()
     }
