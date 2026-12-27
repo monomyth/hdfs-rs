@@ -81,13 +81,18 @@ The script checks out `~/hdfs-rs-gate/<commit>`, strips any token from that chec
 `verify/affected.sh` chooses the rows. Java and Hadoop gates are path rules.
 
 - Docs, README, and LIMITS only: no gates.
-- Harness only (`crates/hdfs-journalnode/harness/`, `crates/hdfs-journalnode/verify/`, `verify/`, `jevtest.toml`, `.github/workflows/ci.yml`): build plus crash-images, differential, and qjm. Portcheck also runs when a file under `verify/` changes.
+- Harness only (`crates/hdfs-journalnode/harness/`, `crates/hdfs-journalnode/verify/`, `verify/`): build plus crash-images, differential, and qjm. Portcheck also runs when a file under `crates/hdfs-journalnode/verify/` changes.
+- `.github/` or `jevtest.toml` only: no journal gates. `jevtest.toml` still runs the unit suite.
 - Rust in `crates/hdfs-journalnode`: build, unit, portcheck, and the three journal gates.
 - Rust in another crate: build and that crate's reached tests. Journal gates stay off. A NameNode change also runs the UI comparison.
 - `--all`: every row, and the unit filter is `all()`.
 
-Unit selection is keyless. `jevtest.toml` sets `without_jev = "reach"`. `verify/affected.sh` unsets `TYPESAFE_API_KEY` and `AI_GATEWAY_API_KEY` and passes `--no-jev`.
+GitHub CI does not pass `--all` on the first push of a branch. It diffs that push against `origin/main`, so a NameNode or DataNode branch does not start `journal-gate`. `--all` is reserved for `workflow_dispatch` with `full=true`.
 
-Crate reach is `rdeps(<changed package>)`, or the `or` of those sets. When `internal/test-map/<commit>.json` is usable, the filter is that reach set intersected with tests whose covered lines meet the diff and tests the static evidence marks must-run. The map is usable when its commit is the base or newer and an ancestor of the head. Otherwise the filter is every test in the reached crates. A workspace manifest or toolchain change uses `all()`.
+Unit selection is keyless. `jevtest.toml` sets `without_jev = "reach"`. `verify/affected.sh` unsets `TYPESAFE_API_KEY` and `AI_GATEWAY_API_KEY` and passes `--no-jev --without-jev evidence`. The `select` job installs `cargo-jevtest` and restores `internal/test-map` from the latest `test-map-` cache into `HDFS_RS_TEST_MAP_DIR`. `affected.sh` prints `selection=precise`, `reach`, `all`, `harness`, or `none` and the reason.
 
-`verify/build-test-map.sh` writes the map: one `cargo llvm-cov nextest` run per test.
+Crate reach is `rdeps(<changed package>)`, or the `or` of those sets. When `internal/test-map/<commit>.json` is usable, the filter is that reach set intersected with tests whose covered lines meet the diff and tests the static evidence marks must-run. The map is usable when its commit is the base or newer and an ancestor of the head. Otherwise the filter is every test in the reached crates. A workspace manifest or toolchain change uses `all()`. If a map is present and `cargo jevtest` fails, CI fails the `select` job instead of falling back in silence.
+
+`verify/build-test-map.sh` writes the map: one `cargo llvm-cov nextest` run per test. The `test-map` job runs that script on `main` pushes and on `workflow_dispatch`, then saves `internal/test-map`.
+
+On a normal pull request the cross matrix builds `x86_64-unknown-linux-gnu` and `armv7-unknown-linux-gnueabihf`. A push to `main`, `workflow_dispatch --full`, `selection=all`, or a `Cargo.toml` / `Cargo.lock` / toolchain change builds all four targets. `verify/run-gates.sh` still builds all four.

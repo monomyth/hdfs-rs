@@ -5,7 +5,7 @@
 #   selection=precise   coverage intersection plus jevtest static must-runs
 #   selection=reach     every test in reached crates, via rdeps(...)
 #   selection=all       every PR 16 gate and all() tests (pre-review)
-#   selection=harness   journal gates, no unit-test narrowing
+#   selection=harness   journal gates when JournalNode or verify/ changed
 #   selection=none
 # Keyless. Unsets TypeSafe and AI gateway keys before jevtest.
 set -euo pipefail
@@ -54,6 +54,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
+if [[ -z "$MAP_DIR" && -n "${HDFS_RS_TEST_MAP_DIR:-}" ]]; then
+  MAP_DIR="$HDFS_RS_TEST_MAP_DIR"
+fi
+# cargo-jevtest installs into CARGO_HOME/bin; GitHub-hosted images do not
+# put that directory on PATH until a Rust action runs.
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:${PATH}"
 export AFFECTED_REPO="$REPO"
 export AFFECTED_BASE="$BASE"
 export AFFECTED_HEAD="$HEAD"
