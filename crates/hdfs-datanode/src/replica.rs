@@ -42,6 +42,7 @@ pub struct ReplicaSet {
     inner: Arc<Mutex<Queues>>,
     short_circuit: crate::short_circuit::ShortCircuitRegistry,
     bandwidth: BalancerBandwidth,
+    security: Arc<RwLock<crate::block_tokens::DataSecurity>>,
     #[cfg(test)]
     probe: Arc<ActorProbe>,
 }
@@ -125,6 +126,7 @@ impl ReplicaSet {
                 live_rbw: BTreeMap::new(),
             })),
             bandwidth: BalancerBandwidth::default(),
+            security: Arc::new(RwLock::new(crate::block_tokens::DataSecurity::default())),
             #[cfg(test)]
             probe: {
                 let probe = Arc::new(ActorProbe::new());
@@ -199,6 +201,45 @@ impl ReplicaSet {
     /// Enable or replace the short-circuit registry for this volume.
     pub fn set_short_circuit(&mut self, registry: crate::short_circuit::ShortCircuitRegistry) {
         self.short_circuit = registry;
+    }
+
+    /// DataTransfer encryption and token policy for this DataNode.
+    #[must_use]
+    pub fn transfer_security(&self) -> hdfs_pqe::TransferSecurity {
+        self.security
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .transfer
+            .clone()
+    }
+
+    pub fn set_transfer_security(&self, security: hdfs_pqe::TransferSecurity) {
+        let mut guard = self.security.write().unwrap_or_else(|err| err.into_inner());
+        guard.tokens_enabled = guard.tokens_enabled || security.tokens_enabled;
+        guard.transfer = security;
+    }
+
+    pub fn install_block_keys(
+        &self,
+        keys: &hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto,
+    ) {
+        self.security
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+            .install_keys(keys);
+    }
+
+    pub fn check_block_token(
+        &self,
+        token: Option<&hdfs_proto::vendor::hadoop::common::TokenProto>,
+        pool_id: &str,
+        block_id: u64,
+        mode: hdfs_pqe::AccessMode,
+    ) -> Result<(), String> {
+        self.security
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .check_token(token, pool_id, block_id, mode)
     }
 
     /// Active `dfs.datanode.balance.bandwidthPerSec` for this DataNode.

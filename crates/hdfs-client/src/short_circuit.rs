@@ -334,11 +334,13 @@ fn request_fds(
                 generation_stamp: loc.generation,
                 num_bytes: Some(loc.length),
             },
-            token: Some(TokenProto {
-                identifier: Vec::new(),
-                password: Vec::new(),
-                kind: String::new(),
-                service: String::new(),
+            token: loc.token.clone().or_else(|| {
+                Some(TokenProto {
+                    identifier: Vec::new(),
+                    password: Vec::new(),
+                    kind: String::new(),
+                    service: String::new(),
+                })
             }),
             trace_info: None,
         },

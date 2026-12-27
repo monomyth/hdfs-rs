@@ -5,7 +5,7 @@
 //! Active and Observer; Standby throws the same exception so a client can
 //! fail over (`StandbyState.checkOperation`).
 
-use hdfs_proto::vendor::hadoop::common::{HaServiceStateProto, TokenProto};
+use hdfs_proto::vendor::hadoop::common::HaServiceStateProto;
 use hdfs_proto::vendor::hadoop::hdfs::datanode::{
     block_command_proto, datanode_command_proto, received_deleted_block_info_proto,
     BlockCommandProto, BlockReceivedAndDeletedRequestProto, BlockReceivedAndDeletedResponseProto,
@@ -91,6 +91,8 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "fsync"
             | "getHAServiceState"
             | "getBlocks"
+            | "getBlockKeys"
+            | "getDataEncryptionKey"
             | "setBalancerBandwidth"
             | "isUpgradeFinalized"
             | "isRollingUpgrade"
@@ -114,6 +116,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "versionRequest"
             | "getDatanodeReport"
             | "getBlocks"
+            | "getBlockKeys"
+            | "getDataEncryptionKey"
             | "isUpgradeFinalized"
             | "isRollingUpgrade"
     )
@@ -139,7 +143,7 @@ pub fn dispatch_readonly(
                     write_packet_size: 64 * 1024,
                     replication: defaults.replication,
                     file_buffer_size: 4096,
-                    encrypt_data_transfer: Some(false),
+                    encrypt_data_transfer: Some(crate::block_tokens::encrypt_enabled()),
                     trash_interval: Some(0),
                     checksum_type: Some(checksum_type_proto(&defaults.checksum_type)),
                     key_provider_uri: None,
@@ -181,7 +185,12 @@ pub fn dispatch_readonly(
                             .map(|uuid| datanode(uuid, process.node(uuid)))
                             .collect(),
                         corrupt: process.block_corrupt(block.id),
-                        block_token: empty_token(),
+                        block_token: crate::block_tokens::block_token(
+                            process.block_pool(),
+                            block.id,
+                            hdfs_pqe::AccessMode::READ,
+                            "",
+                        ),
                         is_cached: Vec::new(),
                         storage_types: storage_types(holders.len()),
                         storage_i_ds: storage_ids(process, &holders),
@@ -315,6 +324,32 @@ pub fn dispatch_readonly(
             let mut out = Vec::new();
             ListCorruptFileBlocksResponseProto {
                 corrupt: CorruptFileBlocksProto { files, cookie },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getDataEncryptionKey" => {
+            process.require_readable("getDataEncryptionKey")?;
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::GetDataEncryptionKeyRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::GetDataEncryptionKeyResponseProto {
+                data_encryption_key: crate::block_tokens::data_encryption_key(
+                    process.block_pool(),
+                )?,
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getBlockKeys" => {
+            process.require_readable("getBlockKeys")?;
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysResponseProto {
+                keys: Some(crate::block_tokens::exported_keys()),
             }
             .encode(&mut out)
             .map_err(proto)?;
@@ -662,7 +697,12 @@ pub fn dispatch(
                         .map(|uuid| datanode(uuid, process.node(uuid)))
                         .collect(),
                     corrupt: false,
-                    block_token: empty_token(),
+                    block_token: crate::block_tokens::block_token(
+                        process.block_pool(),
+                        block.id,
+                        hdfs_pqe::AccessMode::WRITE.union(hdfs_pqe::AccessMode::READ),
+                        "",
+                    ),
                     is_cached: Vec::new(),
                     storage_types: storage_types(targets.len()),
                     storage_i_ds: storage_ids(process, &targets),
@@ -833,12 +873,12 @@ pub fn dispatch(
                 id.xfer_port,
                 id.info_port,
             )?;
+            let mut registration = request.registration;
+            registration.keys = crate::block_tokens::exported_keys();
             let mut out = Vec::new();
-            RegisterDatanodeResponseProto {
-                registration: request.registration,
-            }
-            .encode(&mut out)
-            .map_err(proto)?;
+            RegisterDatanodeResponseProto { registration }
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, Vec::new()))
         }
         "sendHeartbeat" => {
@@ -925,7 +965,12 @@ pub fn dispatch(
                                         .map(|location| datanode(location, process.node(location)))
                                         .collect(),
                                     corrupt: false,
-                                    block_token: empty_token(),
+                                    block_token: crate::block_tokens::block_token(
+                                        process.block_pool(),
+                                        recovery.block_id,
+                                        hdfs_pqe::AccessMode::ALL,
+                                        "",
+                                    ),
                                     is_cached: Vec::new(),
                                     storage_types: storage_types(recovery.locations.len()),
                                     storage_i_ds: storage_ids(process, &recovery.locations),
@@ -946,6 +991,23 @@ pub fn dispatch(
                 }]
             };
             cmds.extend(block_commands(process, &work));
+            if crate::block_tokens::tokens_enabled() {
+                cmds.push(DatanodeCommandProto {
+                    cmd_type: datanode_command_proto::Type::KeyUpdateCommand as i32,
+                    balancer_cmd: None,
+                    blk_cmd: None,
+                    recovery_cmd: None,
+                    finalize_cmd: None,
+                    key_update_cmd: Some(
+                        hdfs_proto::vendor::hadoop::hdfs::datanode::KeyUpdateCommandProto {
+                            keys: crate::block_tokens::exported_keys(),
+                        },
+                    ),
+                    register_cmd: None,
+                    blk_id_cmd: None,
+                    blk_ec_reconstruction_cmd: None,
+                });
+            }
             if let Some(bandwidth) = process.take_balancer_bandwidth(&uuid) {
                 cmds.push(DatanodeCommandProto {
                     cmd_type: datanode_command_proto::Type::BalancerBandwidthCommand as i32,
@@ -1199,7 +1261,12 @@ fn located_block(
             .map(|uuid| datanode(uuid, process.node(uuid)))
             .collect(),
         corrupt: process.block_corrupt(block.id),
-        block_token: empty_token(),
+        block_token: crate::block_tokens::block_token(
+            process.block_pool(),
+            block.id,
+            hdfs_pqe::AccessMode::ALL,
+            "",
+        ),
         is_cached: Vec::new(),
         storage_types: storage_types(holders.len()),
         storage_i_ds: storage_ids(process, holders),
@@ -1509,15 +1576,6 @@ fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfo
         last_block_report_monotonic: Some(0),
         num_blocks: Some(0),
         software_version: None,
-    }
-}
-
-fn empty_token() -> TokenProto {
-    TokenProto {
-        identifier: Vec::new(),
-        password: Vec::new(),
-        kind: String::new(),
-        service: String::new(),
     }
 }
 
@@ -3741,5 +3799,86 @@ mod tests {
         .unwrap();
         assert!(response.cmds.iter().all(|cmd| cmd.balancer_cmd.is_none()));
         assert!(is_namesystem_method("setBalancerBandwidth"));
+    }
+
+    #[test]
+    fn get_block_keys_and_data_encryption_key_follow_pqe_policy() {
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
+        let mut nn = active_with_dn();
+        let (bytes, _) = rpc(
+            "getBlockKeys",
+            &hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysRequestProto {}
+                .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let keys = hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap()
+        .keys
+        .unwrap();
+        assert!(!keys.is_block_token_enabled);
+
+        let (bytes, _) = rpc(
+            "getDataEncryptionKey",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDataEncryptionKeyRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let dek = hdfs_proto::vendor::hadoop::hdfs::GetDataEncryptionKeyResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap();
+        assert!(dek.data_encryption_key.is_none());
+
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy {
+            tokens_enabled: true,
+            encrypt: true,
+            cipher: "AES-256-GCM".into(),
+            key_update_interval_ms: 600_000,
+            token_lifetime_ms: 600_000,
+            identity: None,
+        });
+        let (bytes, _) = rpc(
+            "getBlockKeys",
+            &hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysRequestProto {}
+                .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let keys = hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap()
+        .keys
+        .unwrap();
+        assert!(keys.is_block_token_enabled);
+        assert!(keys.current_key.key_bytes.as_ref().unwrap().len() >= 64);
+
+        let (bytes, _) = rpc(
+            "getDataEncryptionKey",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDataEncryptionKeyRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let dek = hdfs_proto::vendor::hadoop::hdfs::GetDataEncryptionKeyResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap()
+        .data_encryption_key
+        .unwrap();
+        assert_eq!(dek.encryption_algorithm.as_deref(), Some("AES-256-GCM"));
+        assert_eq!(dek.encryption_key.len(), 32);
+
+        let (reg, _) = rpc(
+            "registerDatanode",
+            &registration_request("dn-keys", "127.0.0.1", "localhost"),
+            &mut nn,
+        )
+        .unwrap();
+        let registered = RegisterDatanodeResponseProto::decode(reg.as_slice()).unwrap();
+        assert!(registered.registration.keys.is_block_token_enabled);
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
     }
 }

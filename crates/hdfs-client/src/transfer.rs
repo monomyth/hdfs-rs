@@ -58,7 +58,7 @@ fn tcp_read_one(
                     generation_stamp: loc.generation,
                     num_bytes: Some(loc.length),
                 },
-                token: None,
+                token: loc.token.clone(),
                 trace_info: None,
             },
             client_name: client_name.to_string(),
@@ -110,7 +110,7 @@ fn connect_dn(node: &DataNode) -> Result<TcpStream, HdfsError> {
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    Ok(stream)
+    hdfs_pqe::maybe_encrypt_client(stream).map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
 fn read_packets(

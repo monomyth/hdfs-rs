@@ -6,6 +6,7 @@
 //! ML-DSA-87, AES-256-GCM or ChaCha20-Poly1305, SHA-384, SHA-512,
 //! HKDF-SHA-512, and HMAC-SHA-512. Classical and weak names are rejected.
 
+mod block_token;
 mod channel;
 mod error;
 mod handshake;
@@ -15,8 +16,13 @@ mod policy;
 mod rpc;
 mod security;
 mod stream;
+mod transfer;
 mod trust;
 
+pub use block_token::{
+    derive_block_key, issue_block_token, verify_block_token, AccessMode, BlockKey, BlockTokenId,
+    BLOCK_TOKEN_KIND,
+};
 pub use channel::{PqeChannel, PqeReceiver, PqeSender, SessionKeys};
 pub use error::PqeError;
 pub use handshake::{mechanism_name, ClientHelloState, HandshakeResult, PqeSessionHandshake};
@@ -34,4 +40,10 @@ pub use security::{
     current_rpc_security, install_rpc_security, validate_security_config, RpcSecurity,
 };
 pub use stream::{PqeRead, PqeStream, PqeWrite, RpcIo};
+pub use transfer::{
+    client_transfer_handshake, current_transfer_security, install_transfer_security,
+    maybe_encrypt_client, maybe_encrypt_client_with, maybe_encrypt_server,
+    maybe_encrypt_server_with, parse_cipher_suites, reject_transfer_cipher,
+    server_transfer_handshake, set_client_transfer_security, wrap_encrypted_tcp, TransferSecurity,
+};
 pub use trust::PqeTrustStore;

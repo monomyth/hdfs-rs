@@ -76,6 +76,7 @@ fn start_fixture(payload: &[u8]) -> ShortCircuitFixture {
             info_port: 0,
             ipc_port: 0,
         }],
+        token: None,
     };
     let config = ShortCircuitClientConfig {
         enabled: true,

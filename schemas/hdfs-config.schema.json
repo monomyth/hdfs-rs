@@ -5,6 +5,22 @@
   },
   "description": "Typed view of the Hadoop properties this process understands.\n\nJSON objects use these property names. Missing keys keep their defaults when a file is decoded on its own; layered loads apply only the keys that are present. See `docs/CONFIG.md`.",
   "properties": {
+    "dfs.block.access.key.update.interval": {
+      "default": 600,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "dfs.block.access.token.enable": {
+      "default": false,
+      "type": "boolean"
+    },
+    "dfs.block.access.token.lifetime": {
+      "default": 600,
+      "format": "uint64",
+      "minimum": 0.0,
+      "type": "integer"
+    },
     "dfs.blocksize": {
       "default": 134217728,
       "format": "uint64",
@@ -39,6 +55,14 @@
     },
     "dfs.datanode.ipc.address": {
       "default": "0.0.0.0:9867",
+      "type": "string"
+    },
+    "dfs.encrypt.data.transfer": {
+      "default": false,
+      "type": "boolean"
+    },
+    "dfs.encrypt.data.transfer.cipher.suites": {
+      "default": "AES-256-GCM",
       "type": "string"
     },
     "dfs.heartbeat.interval": {

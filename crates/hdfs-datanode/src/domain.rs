@@ -259,6 +259,14 @@ fn request_fds(
         );
     }
     let block = &request.header.block;
+    if let Err(err) = crate::block_tokens::check_token(
+        request.header.token.as_ref(),
+        &block.pool_id,
+        block.block_id,
+        hdfs_pqe::AccessMode::READ,
+    ) {
+        return write_block_response(stream, Status::ErrorAccessToken, None, Some(&err));
+    }
     let Some(replica) = locate_for_short_circuit(
         replicas,
         &block.pool_id,

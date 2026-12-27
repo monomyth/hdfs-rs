@@ -28,6 +28,8 @@ JSON numbers are bytes or seconds, not the suffixed strings XML allows. `dfs.blo
 
 `hadoop.security.authentication` is `simple` (default) or `pqe`. `kerberos` and every other value are rejected. `pqe` requires `dfs.pqe.key.file` and `dfs.pqe.truststore.file`. `dfs.pqe.cipher` defaults to `AES-256-GCM` and also accepts `CHACHA20-POLY1305`.
 
+`dfs.block.access.token.enable` defaults to `false`. `dfs.encrypt.data.transfer` defaults to `false`. `dfs.encrypt.data.transfer.cipher.suites` accepts only `AES-256-GCM` or `CHACHA20-POLY1305`. `AES/CTR/NoPadding`, `AES-128`, `3DES`, `RC4`, and other classical suites are rejected. `dfs.block.access.key.update.interval` and `dfs.block.access.token.lifetime` default to 600 minutes.
+
 ## `hdfs config convert`
 
 ```

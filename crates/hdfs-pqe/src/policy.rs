@@ -203,6 +203,10 @@ fn is_weak(normalized: &str) -> bool {
         "hmac-md5",
         "hmac-sha1",
         "hmac-sha-1",
+        "aes/ctr",
+        "aes-ctr",
+        "nopadding",
+        "sm4",
     ];
     WEAK.iter().any(|weak| {
         normalized == *weak
