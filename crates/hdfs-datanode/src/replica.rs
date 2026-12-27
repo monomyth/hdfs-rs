@@ -229,6 +229,19 @@ impl ReplicaSet {
             .install_keys(keys);
     }
 
+    #[must_use]
+    pub fn issue_block_token(
+        &self,
+        pool_id: &str,
+        block_id: u64,
+        mode: hdfs_pqe::AccessMode,
+    ) -> Option<hdfs_proto::vendor::hadoop::common::TokenProto> {
+        self.security
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .issue_token(pool_id, block_id, mode)
+    }
+
     pub fn check_block_token(
         &self,
         token: Option<&hdfs_proto::vendor::hadoop::common::TokenProto>,

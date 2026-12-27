@@ -211,6 +211,12 @@ fn block_key_proto(key: &BlockKey) -> BlockKeyProto {
     }
 }
 
+/// Empty export used when the caller is not allowed to see secret block keys.
+#[must_use]
+pub fn disabled_exported_keys() -> ExportedBlockKeysProto {
+    disabled_keys()
+}
+
 fn disabled_keys() -> ExportedBlockKeysProto {
     ExportedBlockKeysProto {
         is_block_token_enabled: false,

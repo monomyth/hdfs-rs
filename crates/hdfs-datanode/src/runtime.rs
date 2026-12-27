@@ -564,6 +564,11 @@ fn transfer_one(
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(512);
     for target in &job.targets {
+        crate::data_xceiver::set_transfer_token(replicas.issue_block_token(
+            pool,
+            job.block_id,
+            hdfs_pqe::AccessMode::WRITE.union(hdfs_pqe::AccessMode::COPY),
+        ));
         crate::data_xceiver::client_write_block(
             "DN_TRANSFER",
             pool,
@@ -573,6 +578,7 @@ fn transfer_one(
             std::slice::from_ref(target),
             &bytes,
         )?;
+        crate::data_xceiver::set_transfer_token(None);
         info!(
             block_id = job.block_id,
             target = %target.uuid,

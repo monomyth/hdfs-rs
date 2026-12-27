@@ -35,6 +35,34 @@ impl DataSecurity {
             .collect();
     }
 
+    #[must_use]
+    pub fn issue_token(
+        &self,
+        pool_id: &str,
+        block_id: u64,
+        mode: AccessMode,
+    ) -> Option<TokenProto> {
+        if !self.tokens_enabled && !self.transfer.tokens_enabled {
+            return None;
+        }
+        let key = self.keys.last()?;
+        let lifetime = self
+            .exported
+            .as_ref()
+            .map(|keys| keys.token_life_time)
+            .unwrap_or(600_000)
+            .max(1);
+        let id = hdfs_pqe::BlockTokenId {
+            expiry_ms: now_ms().saturating_add(lifetime),
+            key_id: key.key_id,
+            user: "datanode".into(),
+            pool_id: pool_id.to_string(),
+            block_id,
+            modes: mode,
+        };
+        hdfs_pqe::issue_block_token(key, &id, None).ok()
+    }
+
     pub fn check_token(
         &self,
         token: Option<&TokenProto>,

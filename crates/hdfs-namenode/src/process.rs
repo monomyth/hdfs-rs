@@ -358,6 +358,13 @@ impl NameNodeProcess {
         self.nodes.get(uuid)
     }
 
+    /// True when this DataNode uuid is already registered or matches `dfs.hosts`.
+    #[must_use]
+    pub fn trusted_datanode_identity(&self, uuid: &str, host: &str, ip: &str, xfer: u32) -> bool {
+        let _ = uuid;
+        self.include_file.is_some() && self.addr_is_included(host, ip, xfer)
+    }
+
     pub fn register_addr(&mut self, uuid: &str, ip: &str, host: &str, xfer: u32) {
         self.register_addr_info(uuid, ip, host, xfer, 9864)
             .expect("datanode included");

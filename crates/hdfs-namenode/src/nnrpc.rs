@@ -116,7 +116,6 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "versionRequest"
             | "getDatanodeReport"
             | "getBlocks"
-            | "getBlockKeys"
             | "getDataEncryptionKey"
             | "isUpgradeFinalized"
             | "isRollingUpgrade"
@@ -1160,6 +1159,18 @@ pub fn dispatch(
                 });
             }
             Ok((Vec::new(), Vec::new()))
+        }
+        "getBlockKeys" => {
+            process.require_readable("getBlockKeys")?;
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysRequestProto::decode(body);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::namenode::GetBlockKeysResponseProto {
+                keys: Some(crate::block_tokens::exported_keys()),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok((out, Vec::new()))
         }
         other => Err(HdfsError::Protocol(format!("no such method {other}"))),
     }
@@ -3706,6 +3717,7 @@ mod tests {
             vec!["dn-a".to_string()]
         );
         assert!(is_readonly_method("getBlocks"));
+        assert!(!is_readonly_method("getBlockKeys"));
     }
 
     #[test]

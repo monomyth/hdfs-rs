@@ -58,8 +58,8 @@ pub use active::{
     transition_to_active, ActiveWriter, FailoverController, Recovery,
 };
 pub use block_tokens::{
-    block_token, data_encryption_key, encrypt_enabled, exported_keys, install_policy,
-    tokens_enabled, TokenPolicy,
+    block_token, data_encryption_key, disabled_exported_keys, encrypt_enabled, exported_keys,
+    install_policy, tokens_enabled, TokenPolicy,
 };
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;

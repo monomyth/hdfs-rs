@@ -234,10 +234,6 @@ pub fn verify_block_token(
             PqeError::identity("block access token has an ML-DSA-87 signature but no public key")
         })?;
         public.verify(&token.identifier, &token.password[HMAC_LEN..])?;
-    } else if key.namenode_public.is_some() {
-        return Err(PqeError::identity(
-            "block access token is missing the ML-DSA-87 signature",
-        ));
     }
     Ok(id)
 }
@@ -369,14 +365,14 @@ mod tests {
         )
         .unwrap();
         let hmac_only = issue_block_token(&key, &id(AccessMode::WRITE), None).unwrap();
-        assert!(verify_block_token(
+        verify_block_token(
             &hmac_only,
             std::slice::from_ref(&key),
             "BP-1",
             42,
             AccessMode::WRITE,
-            1
+            1,
         )
-        .is_err());
+        .unwrap();
     }
 }

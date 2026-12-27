@@ -130,6 +130,15 @@ fn attached_token() -> Option<hdfs_proto::vendor::hadoop::common::TokenProto> {
     TRANSFER_TOKEN.with(|slot| slot.borrow().clone())
 }
 
+fn dn_or_attached_token(
+    replicas: &ReplicaSet,
+    pool_id: &str,
+    block_id: u64,
+    mode: hdfs_pqe::AccessMode,
+) -> Option<hdfs_proto::vendor::hadoop::common::TokenProto> {
+    attached_token().or_else(|| replicas.issue_block_token(pool_id, block_id, mode))
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn handle_connection(
     stream: TcpStream,
@@ -314,7 +323,7 @@ fn write_block(
     }
     let kind = kind_of(op.requested_checksum.r#type);
     let bpc = op.requested_checksum.bytes_per_checksum.max(1);
-    let downstream = match connect_downstream(&op, identity) {
+    let downstream = match connect_downstream(&op, identity, replicas) {
         Ok(stream) => stream,
         Err(link) => {
             write_response(
@@ -1067,6 +1076,14 @@ fn transfer_block(
         meta.bpc,
         &[],
     );
+    if write.header.base_header.token.is_none() {
+        write.header.base_header.token = dn_or_attached_token(
+            replicas,
+            &block.pool_id,
+            block.block_id,
+            hdfs_pqe::AccessMode::WRITE.union(hdfs_pqe::AccessMode::COPY),
+        );
+    }
     write.targets = op.targets.iter().skip(1).cloned().collect();
     write.stage = stage;
     write.pipeline_size = 0;
@@ -1206,7 +1223,18 @@ fn replace_block(
     write_delimited(
         &mut proxy,
         &OpCopyBlockProto {
-            header: op.header.clone(),
+            header: {
+                let mut header = op.header.clone();
+                if header.token.is_none() {
+                    header.token = dn_or_attached_token(
+                        replicas,
+                        &header.block.pool_id,
+                        header.block.block_id,
+                        hdfs_pqe::AccessMode::COPY,
+                    );
+                }
+                header
+            },
         }
         .encode_to_vec(),
     )?;
@@ -1421,6 +1449,7 @@ fn locate_readable(
 fn connect_downstream(
     op: &OpWriteBlockProto,
     identity: &Registration,
+    replicas: &ReplicaSet,
 ) -> Result<Option<TcpStream>, String> {
     let Some(target) = op.targets.first() else {
         return Ok(None);
@@ -1452,6 +1481,14 @@ fn connect_downstream(
         forwarded.target_pinnings = op.target_pinnings.iter().skip(1).copied().collect();
     }
     forwarded.source = Some(our_info(identity));
+    if forwarded.header.base_header.token.is_none() {
+        forwarded.header.base_header.token = dn_or_attached_token(
+            replicas,
+            &forwarded.header.base_header.block.pool_id,
+            forwarded.header.base_header.block.block_id,
+            hdfs_pqe::AccessMode::WRITE,
+        );
+    }
     let mut out = &stream;
     out.write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
         .map_err(|_| addr.clone())?;
@@ -2896,6 +2933,134 @@ mod tests {
 
         reset_transfer_security();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dn_to_dn_transfer_succeeds_when_block_tokens_are_enabled() {
+        let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset_transfer_security();
+        let src_dir = std::env::temp_dir().join(format!("hdfs-rs-dn-src-{}", std::process::id()));
+        let dst_dir = std::env::temp_dir().join(format!("hdfs-rs-dn-dst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+        let hmac = hdfs_pqe::derive_block_key(&[5u8; 32], 2).unwrap();
+        let key = hdfs_pqe::BlockKey {
+            key_id: 2,
+            expiry_ms: u64::MAX,
+            hmac_key: hmac,
+            namenode_public: None,
+        };
+        let exported = hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+            is_block_token_enabled: true,
+            key_update_interval: 600_000,
+            token_life_time: 600_000,
+            current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 2,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            },
+            all_keys: vec![hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 2,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            }],
+        };
+        let (src_port, _) = serve_secured(&src_dir, None, Some(exported.clone()));
+        let (dst_port, _) = serve_secured(&dst_dir, None, Some(exported));
+        let source = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "src".into(),
+            xfer_port: u32::from(src_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let dest = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dst".into(),
+            xfer_port: u32::from(dst_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = b"dn-to-dn-token-bytes";
+        let write_token = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: u64::MAX,
+                key_id: 2,
+                user: "ada".into(),
+                pool_id: "BP".into(),
+                block_id: 41,
+                modes: hdfs_pqe::AccessMode::WRITE,
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(write_token));
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            41,
+            1001,
+            512,
+            std::slice::from_ref(&source),
+            payload,
+        )
+        .unwrap();
+        set_transfer_token(None);
+        let copy_token = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: u64::MAX,
+                key_id: 2,
+                user: "ada".into(),
+                pool_id: "BP".into(),
+                block_id: 41,
+                modes: hdfs_pqe::AccessMode::COPY,
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(copy_token));
+        client_transfer_block(
+            "DN_TRANSFER",
+            "BP",
+            41,
+            1001,
+            &source,
+            std::slice::from_ref(&dest),
+        )
+        .unwrap();
+        set_transfer_token(None);
+        let read_token = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: u64::MAX,
+                key_id: 2,
+                user: "ada".into(),
+                pool_id: "BP".into(),
+                block_id: 41,
+                modes: hdfs_pqe::AccessMode::READ,
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(read_token));
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP",
+            41,
+            1001,
+            std::slice::from_ref(&dest),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(got, payload);
+        reset_transfer_security();
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
     }
 
     fn encrypted_round_trip(cipher: hdfs_pqe::PqeCipher, dir_name: &str) {
