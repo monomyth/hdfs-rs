@@ -113,7 +113,7 @@ pub fn dispatch_readonly(
     method: &str,
     body: &[u8],
     process: &NameNodeProcess,
-    _peer_ip: Option<&str>,
+    peer_ip: Option<&str>,
 ) -> Result<Vec<u8>, HdfsError> {
     match method {
         "getServerDefaults" => {
@@ -150,12 +150,13 @@ pub fn dispatch_readonly(
                 .enumerate()
                 .map(|(index, (block, holders))| {
                     let offset = blocks[..index].iter().map(|(item, _)| item.num_bytes).sum();
-                    // Every registered DataNode is on `/default-rack`, so the
-                    // live holders are equal-distance. Rotate them by block id
-                    // so `locs[0]` is not pinned to the BTreeMap UUID order,
-                    // while the same block keeps the same first replica.
+                    // Sort by network distance to the reader: local node,
+                    // then same rack, then remote rack. Equal-distance
+                    // holders rotate by block id so `locs[0]` is not pinned
+                    // to UUID order, while the same block keeps the same
+                    // first replica.
                     let mut holders = holders.clone();
-                    rotate_equal_holders(&mut holders, block.id);
+                    process.sort_holders_for_reader(&mut holders, peer_ip, block.id);
                     LocatedBlockProto {
                         b: ExtendedBlockProto {
                             pool_id: process.block_pool().to_string(),
@@ -325,7 +326,8 @@ pub fn dispatch_readonly(
                         }
                     })
                     .map(|(uuid, ip, host, xfer)| {
-                        let mut info = datanode_with(&uuid, &ip, &host, xfer);
+                        let mut info =
+                            datanode_with(&uuid, &ip, &host, xfer, process.node_rack(&uuid));
                         let (capacity, used, remaining) = process.node_storage(&uuid);
                         info.capacity = Some(capacity);
                         info.dfs_used = Some(used);
@@ -490,13 +492,15 @@ pub fn dispatch(
         "create" => {
             let request = CreateRequestProto::decode(body).map_err(proto)?;
             let mode = request.masked.perm as u16;
-            let edits = process.create(
+            let machine = peer_ip.unwrap_or("127.0.0.1");
+            let edits = process.create_with_machine(
                 &request.src,
                 &request.client_name,
                 request.replication,
                 mode,
                 request.create_parent,
                 request.block_size,
+                machine,
             )?;
             let info = process
                 .get_file_info(&request.src)?
@@ -1265,7 +1269,7 @@ fn status(info: &crate::client::FileInfo, listing: bool) -> HdfsFileStatusProto 
     }
 }
 
-fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoProto {
+fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32, rack: &str) -> DatanodeInfoProto {
     DatanodeInfoProto {
         id: DatanodeIdProto {
             ip_addr: ip.to_string(),
@@ -1282,7 +1286,7 @@ fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoPro
         block_pool_used: Some(0),
         last_update: Some(0),
         xceiver_count: Some(0),
-        location: Some("/default-rack".into()),
+        location: Some(rack.to_string()),
         non_dfs_used: Some(0),
         admin_state: Some(0),
         cache_capacity: Some(0),
@@ -1294,22 +1298,6 @@ fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32) -> DatanodeInfoPro
         num_blocks: Some(0),
         software_version: None,
     }
-}
-
-/// Rotate equal-distance replica holders by block id so distinct blocks
-/// spread `locs[0]` across DataNodes, while repeated `getBlockLocations`
-/// calls for the same block return the same first replica (warm reads keep
-/// hitting the replica the earlier read cached).
-///
-/// `holders` comes from `readable_holders`, which walks a
-/// `BTreeMap<String, Replica>`, so the input is already in UUID order and
-/// the result depends only on the block id and the holder set.
-fn rotate_equal_holders(holders: &mut [String], block_id: u64) {
-    if holders.len() < 2 {
-        return;
-    }
-    let start = (block_id % holders.len() as u64) as usize;
-    holders.rotate_left(start);
 }
 
 /// `StorageType.DISK`. Hadoop 3.5.0 `LocatedBlock` requires one storage id
@@ -1326,9 +1314,19 @@ fn storage_ids(process: &crate::process::NameNodeProcess, holders: &[String]) ->
 }
 
 fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfoProto {
-    let (ip, host, xfer) = match addr {
-        Some(addr) => (addr.ip.clone(), addr.host.clone(), addr.xfer),
-        None => ("0.0.0.0".into(), uuid.to_string(), 0),
+    let (ip, host, xfer, rack) = match addr {
+        Some(addr) => (
+            addr.ip.clone(),
+            addr.host.clone(),
+            addr.xfer,
+            addr.rack.clone(),
+        ),
+        None => (
+            "0.0.0.0".into(),
+            uuid.to_string(),
+            0,
+            crate::topology::DEFAULT_RACK.to_string(),
+        ),
     };
     DatanodeInfoProto {
         id: DatanodeIdProto {
@@ -1346,7 +1344,7 @@ fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfo
         block_pool_used: Some(0),
         last_update: Some(0),
         xceiver_count: Some(0),
-        location: Some("/default-rack".into()),
+        location: Some(rack),
         non_dfs_used: Some(0),
         admin_state: Some(0),
         cache_capacity: Some(0),
@@ -2996,5 +2994,283 @@ mod tests {
             li_ns,
             li_bytes.len()
         );
+    }
+
+    fn topology_scratch(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-nn-topology-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn report_locations(nn: &mut NameNodeProcess) -> Vec<(String, String)> {
+        let (bytes, _) = rpc(
+            "getDatanodeReport",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto {
+                r#type: DatanodeReportTypeProto::Live as i32,
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .di
+            .into_iter()
+            .map(|info| (info.id.datanode_uuid, info.location.unwrap_or_default()))
+            .collect()
+    }
+
+    #[test]
+    fn table_mapping_assigns_racks_on_registration_and_report() {
+        let dir = topology_scratch("table");
+        let table = dir.join("topology.map");
+        std::fs::write(&table, "10.0.0.1 /rack1\n10.0.0.2 /rack2\n").unwrap();
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(
+            "net.topology.node.switch.mapping.impl".into(),
+            "org.apache.hadoop.net.TableMapping".into(),
+        );
+        extra.insert(
+            "net.topology.table.file.name".into(),
+            table.to_string_lossy().into_owned(),
+        );
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.apply_topology(&extra);
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-1", "10.0.0.1", "dn1"),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-2", "10.0.0.2", "dn2"),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-3", "10.0.0.9", "dn3"),
+            &mut nn,
+        )
+        .unwrap();
+        nn.heartbeat("dn-1", 1_000, 0, 1_000);
+        nn.heartbeat("dn-2", 1_000, 0, 1_000);
+        nn.heartbeat("dn-3", 1_000, 0, 1_000);
+        let mut locations = report_locations(&mut nn);
+        locations.sort();
+        assert_eq!(
+            locations,
+            vec![
+                ("dn-1".into(), "/rack1".into()),
+                ("dn-2".into(), "/rack2".into()),
+                ("dn-3".into(), "/default-rack".into()),
+            ]
+        );
+        assert_eq!(nn.rack_count(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn script_mapping_assigns_racks_and_unconfigured_falls_back() {
+        let dir = topology_scratch("script");
+        let script = dir.join("rack.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nfor host in \"$@\"; do\n  case \"$host\" in\n    10.0.1.1) echo /rack-a ;;\n    10.0.1.2) echo /rack-b ;;\n    *) echo /default-rack ;;\n  esac\ndone\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(
+            "net.topology.script.file.name".into(),
+            script.to_string_lossy().into_owned(),
+        );
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.apply_topology(&extra);
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-a", "10.0.1.1", "dna"),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-b", "10.0.1.2", "dnb"),
+            &mut nn,
+        )
+        .unwrap();
+        nn.heartbeat("dn-a", 1_000, 0, 1_000);
+        nn.heartbeat("dn-b", 1_000, 0, 1_000);
+        let mut locations = report_locations(&mut nn);
+        locations.sort();
+        assert_eq!(
+            locations,
+            vec![
+                ("dn-a".into(), "/rack-a".into()),
+                ("dn-b".into(), "/rack-b".into()),
+            ]
+        );
+
+        let mut fallback = NameNodeProcess::new();
+        fallback.become_active_logged().unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-z", "10.0.1.9", "dnz"),
+            &mut fallback,
+        )
+        .unwrap();
+        fallback.heartbeat("dn-z", 1_000, 0, 1_000);
+        assert_eq!(
+            report_locations(&mut fallback),
+            vec![("dn-z".into(), "/default-rack".into())]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn multi_rack_add_block_places_replicas_across_racks() {
+        let dir = topology_scratch("place");
+        let table = dir.join("topology.map");
+        std::fs::write(
+            &table,
+            "10.0.2.1 /rack1\n10.0.2.2 /rack1\n10.0.2.3 /rack2\n10.0.2.4 /rack2\n",
+        )
+        .unwrap();
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(
+            "net.topology.table.file.name".into(),
+            table.to_string_lossy().into_owned(),
+        );
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.apply_topology(&extra);
+        for (uuid, ip) in [
+            ("dn-1", "10.0.2.1"),
+            ("dn-2", "10.0.2.2"),
+            ("dn-3", "10.0.2.3"),
+            ("dn-4", "10.0.2.4"),
+        ] {
+            rpc(
+                "registerDatanode",
+                &registration_request(uuid, ip, uuid),
+                &mut nn,
+            )
+            .unwrap();
+            nn.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+        }
+        nn.mkdirs("/racked", 0o755).unwrap();
+        nn.create_with_machine("/racked/f", "client", 3, 0o644, true, 1024, "10.0.2.1")
+            .unwrap();
+        let (_block, chosen, _) = nn.add_block("/racked/f", "client", None).unwrap();
+        assert_eq!(chosen.len(), 3, "{chosen:?}");
+        assert_eq!(chosen[0], "dn-1", "writer DataNode holds the first replica");
+        let racks: Vec<&str> = chosen.iter().map(|uuid| nn.node_rack(uuid)).collect();
+        assert_ne!(racks[0], racks[1]);
+        assert_eq!(racks[1], racks[2]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_rack_add_block_falls_back_to_distinct_nodes() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for uuid in ["dn-a", "dn-b", "dn-c"] {
+            nn.register_addr(uuid, "127.0.0.1", uuid, 9866);
+            nn.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+        }
+        nn.mkdirs("/one", 0o755).unwrap();
+        nn.create("/one/f", "client", 3, 0o644, true, 1024).unwrap();
+        let (_block, targets, _) = nn.add_block("/one/f", "client", None).unwrap();
+        assert_eq!(targets.len(), 3);
+        let unique: std::collections::BTreeSet<_> = targets.iter().cloned().collect();
+        assert_eq!(unique.len(), 3);
+        for uuid in &targets {
+            assert_eq!(nn.node_rack(uuid), "/default-rack");
+        }
+    }
+
+    #[test]
+    fn get_block_locations_sorts_by_reader_distance() {
+        let dir = topology_scratch("locality");
+        let table = dir.join("topology.map");
+        std::fs::write(
+            &table,
+            "10.0.3.1 /rack1\n10.0.3.2 /rack1\n10.0.3.3 /rack2\n",
+        )
+        .unwrap();
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert(
+            "net.topology.table.file.name".into(),
+            table.to_string_lossy().into_owned(),
+        );
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.apply_topology(&extra);
+        for (uuid, ip) in [
+            ("dn-a", "10.0.3.1"),
+            ("dn-b", "10.0.3.2"),
+            ("dn-c", "10.0.3.3"),
+        ] {
+            rpc(
+                "registerDatanode",
+                &registration_request(uuid, ip, uuid),
+                &mut nn,
+            )
+            .unwrap();
+            nn.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+        }
+        nn.mkdirs("/read", 0o755).unwrap();
+        nn.create("/read/f", "client", 3, 0o644, true, 1024)
+            .unwrap();
+        let (block, targets, _) = nn.add_block("/read/f", "client", None).unwrap();
+        for uuid in &targets {
+            nn.received(uuid, "s1", block.id, 8, block.gen_stamp)
+                .unwrap();
+        }
+        nn.complete("/read/f", "client", Some(8)).unwrap();
+        let (bytes, _) = dispatch(
+            "getBlockLocations",
+            &GetBlockLocationsRequestProto {
+                src: "/read/f".into(),
+                offset: 0,
+                length: i64::MAX as u64,
+            }
+            .encode_to_vec(),
+            &mut nn,
+            Some("10.0.3.1"),
+        )
+        .unwrap();
+        let located = GetBlockLocationsResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .locations
+            .unwrap();
+        let order: Vec<String> = located.blocks[0]
+            .locs
+            .iter()
+            .map(|loc| loc.id.datanode_uuid.clone())
+            .collect();
+        assert_eq!(order[0], "dn-a", "{order:?}");
+        assert_eq!(nn.node_rack(&order[1]), "/rack1", "{order:?}");
+        assert_eq!(nn.node_rack(&order[2]), "/rack2", "{order:?}");
+        for loc in &located.blocks[0].locs {
+            assert_eq!(
+                loc.location.as_deref(),
+                Some(nn.node_rack(&loc.id.datanode_uuid))
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

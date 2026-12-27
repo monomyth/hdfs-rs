@@ -199,6 +199,8 @@ pub struct ClientNamesystem {
     /// Round-robin start into `in_service_nodes` so `choose_targets` does
     /// not pin every replica set on the lexicographically first UUID.
     target_cursor: usize,
+    /// Resolved rack and address for each registered DataNode.
+    places: BTreeMap<String, crate::topology::NodePlace>,
 }
 
 impl ClientNamesystem {
@@ -232,7 +234,87 @@ impl ClientNamesystem {
             recovery_timeout_ms: 3_000 * 30,
             recover_queue: BTreeMap::new(),
             target_cursor: 0,
+            places: BTreeMap::new(),
         }
+    }
+
+    /// Record a DataNode's address and resolved rack path.
+    pub fn note_place(&mut self, uuid: &str, ip: &str, host: &str, rack: &str) {
+        self.places.insert(
+            uuid.to_string(),
+            crate::topology::NodePlace {
+                uuid: uuid.to_string(),
+                ip: ip.to_string(),
+                host: host.to_string(),
+                rack: crate::topology::normalize_rack(rack),
+            },
+        );
+    }
+
+    /// Sort replica holders by network distance to `reader`.
+    pub fn sort_holders_for_reader(
+        &self,
+        holders: &mut [String],
+        reader: Option<&str>,
+        block_id: u64,
+    ) {
+        let reader_rack = reader.map(|name| self.rack_for_reader(name));
+        self.sort_holders_for_reader_on_rack(holders, reader, reader_rack.as_deref(), block_id);
+    }
+
+    /// Sort replica holders using a resolved reader rack.
+    pub fn sort_holders_for_reader_on_rack(
+        &self,
+        holders: &mut [String],
+        reader: Option<&str>,
+        reader_rack: Option<&str>,
+        block_id: u64,
+    ) {
+        let reader_rack = reader_rack.unwrap_or(crate::topology::DEFAULT_RACK);
+        crate::topology::sort_holders_by_distance(
+            holders,
+            &self.places,
+            reader,
+            reader_rack,
+            block_id,
+        );
+    }
+
+    fn rack_for_reader(&self, reader: &str) -> String {
+        if let Some(place) = self
+            .places
+            .values()
+            .find(|place| place.ip == reader || place.host == reader || place.uuid == reader)
+        {
+            return place.rack.clone();
+        }
+        crate::topology::DEFAULT_RACK.to_string()
+    }
+
+    fn live_places(&self) -> Vec<crate::topology::NodePlace> {
+        self.blocks
+            .in_service_nodes()
+            .into_iter()
+            .map(|uuid| {
+                self.places
+                    .get(&uuid)
+                    .cloned()
+                    .unwrap_or(crate::topology::NodePlace {
+                        uuid: uuid.clone(),
+                        ip: uuid.clone(),
+                        host: uuid.clone(),
+                        rack: crate::topology::DEFAULT_RACK.to_string(),
+                    })
+            })
+            .collect()
+    }
+
+    fn file_writer(&self, path: &str) -> Option<String> {
+        let id = self.namespace.file_id_of(path).ok()?;
+        self.namespace
+            .node(id)
+            .ok()
+            .and_then(|node| node.client_machine.clone())
     }
 
     /// `BlockManager.setBlockRecoveryTimeout`. Tests use a short interval.
@@ -678,7 +760,8 @@ impl ClientNamesystem {
         self.write_allowed(path)?;
         self.require_holder(path, client)?;
         let replication = self.file_replication(path)?;
-        let targets = self.choose_targets(replication)?;
+        let writer = self.file_writer(path);
+        let targets = self.choose_targets(replication, writer.as_deref())?;
         // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
         let penultimate = self.commit_previous(path, previous)?;
@@ -1051,9 +1134,21 @@ impl ClientNamesystem {
         let mut blocked = existings.to_vec();
         blocked.extend(excludes.iter().cloned());
         let mut chosen = existings.to_vec();
-        let live = self.blocks.in_service_nodes();
-        for uuid in live {
-            if chosen.len() >= existings.len().saturating_add(num_additional as usize) {
+        let live = self.live_places();
+        let writer = self.file_writer(path);
+        let needed = existings.len().saturating_add(num_additional as usize);
+        let extra = crate::topology::choose_targets(
+            &live,
+            writer.as_deref(),
+            writer
+                .as_deref()
+                .map(|name| self.rack_for_reader(name))
+                .as_deref(),
+            needed.max(live.len()),
+            self.target_cursor,
+        );
+        for uuid in extra {
+            if chosen.len() >= needed {
                 break;
             }
             if blocked.iter().any(|known| known == &uuid) {
@@ -1063,6 +1158,20 @@ impl ClientNamesystem {
                 continue;
             }
             chosen.push(uuid);
+        }
+        if chosen.len() < needed {
+            for node in live {
+                if chosen.len() >= needed {
+                    break;
+                }
+                if blocked.iter().any(|known| known == &node.uuid) {
+                    continue;
+                }
+                if chosen.iter().any(|known| known == &node.uuid) {
+                    continue;
+                }
+                chosen.push(node.uuid);
+            }
         }
         Ok((last.clone(), chosen))
     }
@@ -2302,18 +2411,27 @@ impl ClientNamesystem {
         Ok(self.namespace.node(id)?.replication)
     }
 
-    fn choose_targets(&mut self, replication: u32) -> Result<Vec<String>, HdfsError> {
-        let live = self.blocks.in_service_nodes();
+    fn choose_targets(
+        &mut self,
+        replication: u32,
+        writer: Option<&str>,
+    ) -> Result<Vec<String>, HdfsError> {
+        let live = self.live_places();
         if live.is_empty() {
             return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
         }
-        let count = (replication as usize).min(live.len());
-        let start = self.target_cursor % live.len();
-        let mut chosen = Vec::with_capacity(count);
-        for offset in 0..count {
-            chosen.push(live[(start + offset) % live.len()].clone());
-        }
+        let writer_rack = writer.map(|name| self.rack_for_reader(name));
+        let chosen = crate::topology::choose_targets(
+            &live,
+            writer,
+            writer_rack.as_deref(),
+            replication as usize,
+            self.target_cursor,
+        );
         self.target_cursor = self.target_cursor.wrapping_add(1);
+        if chosen.is_empty() {
+            return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
+        }
         Ok(chosen)
     }
 }

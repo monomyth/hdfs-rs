@@ -450,6 +450,9 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
     for (uuid, ip, host, xfer) in nn.datanode_report() {
         let addr = nn.node(&uuid);
         let info = addr.map(|node| node.info).unwrap_or(9864);
+        let rack = addr
+            .map(|node| node.rack.as_str())
+            .unwrap_or(crate::topology::DEFAULT_RACK);
         let (cap, used, rem) = nn.node_storage(&uuid);
         let last = nn.node_last(&uuid);
         let contact = now.saturating_sub(last) / 1000;
@@ -464,11 +467,12 @@ fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {
         let key = format!("{host}:{xfer}");
         let info_addr = format!("{host}:{info}");
         let row = format!(
-            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"/default-rack\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":{},\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":{},\"lastVolumeFailureDate\":{},\"estimatedCapacityLostTotal\":{},\"failedStorageIDs\":{}}}",
+            "\"{}\":{{\"infoAddr\":\"{}\",\"infoSecureAddr\":\"\",\"xferaddr\":\"{}:{}\",\"location\":\"{}\",\"lastContact\":{},\"lastBlockReport\":0,\"usedSpace\":{},\"capacity\":{},\"nonDfsUsedSpace\":0,\"remaining\":{},\"blockPoolUsed\":{},\"blockPoolUsedPercent\":{},\"numBlocks\":{},\"adminState\":\"In Service\",\"version\":\"3.5.0\",\"used\":{},\"volfails\":{},\"lastVolumeFailureDate\":{},\"estimatedCapacityLostTotal\":{},\"failedStorageIDs\":{}}}",
             json_escape(&key),
             json_escape(&info_addr),
             json_escape(&ip),
             xfer,
+            json_escape(rack),
             contact,
             used,
             cap,
@@ -1076,13 +1080,15 @@ fn page(title: &str, body: &str) -> String {
 
 fn topology<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
     let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let nodes = guard.namesystem().datanode_report();
+    let nn = guard.namesystem();
+    let nodes = nn.datanode_report();
     if nodes.is_empty() {
         return "No DataNodes".to_string();
     }
     let mut out = String::new();
-    for (_, ip, host, xfer) in nodes {
-        out.push_str(&format!("/default-rack/{host}:{xfer} ({ip})\n"));
+    for (uuid, ip, host, xfer) in nodes {
+        let rack = nn.node_rack(&uuid);
+        out.push_str(&format!("{rack}/{host}:{xfer} ({ip})\n"));
     }
     out
 }
