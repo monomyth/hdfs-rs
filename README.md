@@ -43,7 +43,7 @@ The HA HTTP address (`dfs.namenode.http-address`, default port 9870) serves:
 - `/logLevel` — read-only
 - `/webhdfs/v1` — read operations (`GETFILESTATUS`, `LISTSTATUS`, `GETCONTENTSUMMARY`, `GETBLOCKLOCATIONS`, `OPEN`, `GETFILECHECKSUM`) and write operations (`MKDIRS`, `RENAME`, `DELETE`, `SETREPLICATION`, `SETPERMISSION`, `SETOWNER`, and `CREATE` redirect)
 
-Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setReplication`, `setPermission`, `setOwner`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `append`, `truncate` (block-boundary), `concat`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `fsync`, `renewLease`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `refreshNodes`, `setSafeMode`, `saveNamespace`, `rollEdits`, `rollEditLog`, and `getHAServiceState`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
+Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setReplication`, `setPermission`, `setOwner`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `append`, `truncate` (block-boundary), `concat`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `fsync`, `renewLease`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `refreshNodes`, `setSafeMode`, `saveNamespace`, `rollEdits`, `rollEditLog`, `getHAServiceState`, `setQuota`, and `getQuotaUsage`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
 
 The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applies the common namespace edits, including permissions, owner, quotas, storage-type quotas, cache pools, cache directives, concat, append, truncate, and storage policy. Images that already contain access-control lists, extended attributes, snapshots, or delegation-token records can be loaded and written back. See [What is not implemented](#what-is-not-implemented-inside-the-converted-hdfs-components) for the edits and image sections that still stop a checkpoint.
 
@@ -73,7 +73,7 @@ The Rust `hdfs` command accepts:
 
 - `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`
 - `hdfs dfs -ls [-R] [-h]`, `-put`, `-get`, `-mkdir [-p]`, `-rm [-r|-R] [-f]`, `-cat`, `-setrep [-w] [-R]`, `-mv`, `-cp [-f]`, `-chmod [-R]`, `-chown [-R]`, `-chgrp [-R]`, `-du [-s] [-h] [-v]`, `-count [-q] [-h] [-v]`, `-stat`, `-test -[edfsz]`, `-touchz`, `-touch [-c]`, `-rmdir`, `-tail`, `-head`, `-appendToFile [-n]`
-- `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`
+- `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
 - `hdfs fsck` with `-files`, `-blocks`, `-locations`
 - `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
 - `hdfs config convert` from Hadoop XML to JSON

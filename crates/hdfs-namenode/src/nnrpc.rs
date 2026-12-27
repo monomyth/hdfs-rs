@@ -24,14 +24,16 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     FsyncResponseProto, GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
     GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
-    GetFsStatusRequestProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+    GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
     HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
     ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto, LocatedBlockProto,
     LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto, NnhaStatusHeartbeatProto,
-    RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
+    QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
     RefreshNodesRequestProto, RefreshNodesResponseProto, RenewLeaseRequestProto,
     RenewLeaseResponseProto, SetOwnerRequestProto, SetOwnerResponseProto,
-    SetPermissionRequestProto, SetPermissionResponseProto, SetReplicationRequestProto,
+    SetPermissionRequestProto, SetPermissionResponseProto, SetQuotaRequestProto,
+    SetQuotaResponseProto, SetReplicationRequestProto,
     SetReplicationResponseProto, TruncateRequestProto, TruncateResponseProto,
     UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
@@ -54,7 +56,9 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getBlockLocations"
             | "getFsStats"
             | "getContentSummary"
+            | "getQuotaUsage"
             | "listCorruptFileBlocks"
+            | "setQuota"
             | "setReplication"
             | "setPermission"
             | "setOwner"
@@ -102,6 +106,7 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getBlockLocations"
             | "getFsStats"
             | "getContentSummary"
+            | "getQuotaUsage"
             | "listCorruptFileBlocks"
             | "versionRequest"
             | "getDatanodeReport"
@@ -278,6 +283,24 @@ pub fn dispatch_readonly(
             .map_err(proto)?;
             Ok(out)
         }
+        "getQuotaUsage" => {
+            process.require_readable("getQuotaUsage")?;
+            let request = GetQuotaUsageRequestProto::decode(body).map_err(proto)?;
+            let usage = process.get_quota_usage(&request.path)?;
+            let mut out = Vec::new();
+            GetQuotaUsageResponseProto {
+                usage: QuotaUsageProto {
+                    file_and_directory_count: usage.file_and_directory_count,
+                    quota: usage.quota as u64,
+                    space_consumed: usage.space_consumed,
+                    space_quota: usage.space_quota as u64,
+                    type_quota_infos: None,
+                },
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
         "listCorruptFileBlocks" => {
             process.require_readable("listCorruptFileBlocks")?;
             let request = ListCorruptFileBlocksRequestProto::decode(body).map_err(proto)?;
@@ -361,6 +384,19 @@ pub fn dispatch(
         return Ok((bytes, Vec::new()));
     }
     match method {
+        "setQuota" => {
+            let request = SetQuotaRequestProto::decode(body).map_err(proto)?;
+            let ns_quota = crate::quota::quota_from_wire(request.namespace_quota);
+            let ss_quota = crate::quota::quota_from_wire(request.storagespace_quota);
+            let storage_type = request
+                .storage_type
+                .map(crate::quota::storage_type_ordinal)
+                .transpose()?;
+            let edits = process.set_quota(&request.path, ns_quota, ss_quota, storage_type)?;
+            let mut out = Vec::new();
+            SetQuotaResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
         "setReplication" => {
             let request = SetReplicationRequestProto::decode(body).map_err(proto)?;
             let (changed, edits) = process.set_replication(&request.src, request.replication)?;
@@ -2441,6 +2477,10 @@ mod tests {
                 GetContentSummaryRequestProto { path: "/".into() }.encode_to_vec(),
             ),
             (
+                "getQuotaUsage",
+                GetQuotaUsageRequestProto { path: "/".into() }.encode_to_vec(),
+            ),
+            (
                 "listCorruptFileBlocks",
                 ListCorruptFileBlocksRequestProto {
                     path: "/".into(),
@@ -2996,6 +3036,7 @@ mod tests {
         );
     }
 
+
     fn topology_scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3272,5 +3313,174 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn quota_rpc(
+        nn: &mut NameNodeProcess,
+        path: &str,
+        ns_quota: u64,
+        ss_quota: u64,
+    ) -> Vec<PendingEdit> {
+        let (_, edits) = rpc(
+            "setQuota",
+            &SetQuotaRequestProto {
+                path: path.into(),
+                namespace_quota: ns_quota,
+                storagespace_quota: ss_quota,
+                storage_type: None,
+            }
+            .encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        edits
+    }
+
+    fn usage_of(nn: &mut NameNodeProcess, path: &str) -> QuotaUsageProto {
+        let (bytes, edits) = rpc(
+            "getQuotaUsage",
+            &GetQuotaUsageRequestProto { path: path.into() }.encode_to_vec(),
+            nn,
+        )
+        .unwrap();
+        assert!(edits.is_empty());
+        GetQuotaUsageResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .usage
+    }
+
+    #[test]
+    fn set_quota_and_get_quota_usage_round_trip_and_replay() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        let mkdir_edits = nn.mkdirs("/q", 0o755).unwrap();
+        let edits = quota_rpc(&mut nn, "/q", 3, 1_000);
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].code, 14);
+        let usage = usage_of(&mut nn, "/q");
+        assert_eq!(usage.quota, 3);
+        assert_eq!(usage.space_quota, 1_000);
+        assert_eq!(usage.file_and_directory_count, 1);
+
+        let mut standby_ns = crate::namespace::Namespace::new();
+        for edit in mkdir_edits.iter().chain(edits.iter()) {
+            crate::edits::apply(&mut standby_ns, edit.code, &edit.body).unwrap();
+        }
+        let replayed_dir = standby_ns
+            .node(standby_ns.lookup("/q").unwrap().unwrap())
+            .unwrap();
+        assert_eq!(replayed_dir.ns_quota, 3);
+        assert_eq!(replayed_dir.ds_quota, 1_000);
+
+        let cleared = quota_rpc(&mut nn, "/q", u64::MAX, i64::MAX as u64);
+        assert_eq!(cleared.len(), 1);
+        crate::edits::apply(&mut standby_ns, cleared[0].code, &cleared[0].body).unwrap();
+        let cleared_dir = standby_ns
+            .node(standby_ns.lookup("/q").unwrap().unwrap())
+            .unwrap();
+        assert_eq!(cleared_dir.ns_quota, -1);
+        assert_eq!(cleared_dir.ds_quota, 1_000);
+        let after = usage_of(&mut nn, "/q");
+        assert_eq!(after.quota, u64::MAX);
+        assert!(is_namesystem_method("setQuota"));
+        assert!(is_readonly_method("getQuotaUsage"));
+    }
+
+    #[test]
+    fn namespace_and_space_quotas_are_enforced_on_mutating_ops() {
+        let mut nn = active_with_dn();
+        nn.mkdirs("/quota", 0o755).unwrap();
+        quota_rpc(&mut nn, "/quota", 2, i64::MAX as u64);
+        nn.mkdirs("/quota/a", 0o755).unwrap();
+        let ns_err = nn.mkdirs("/quota/b", 0o755).unwrap_err();
+        match ns_err {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("NSQuotaExceededException"), "{class}");
+                assert!(message.contains("/quota"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+        nn.delete("/quota/a", true).unwrap();
+        nn.create("/quota/f", "client", 1, 0o644, true, 16).unwrap();
+        quota_rpc(&mut nn, "/quota", i64::MAX as u64, 8);
+        let block_err = nn.add_block("/quota/f", "client", None).unwrap_err();
+        match block_err {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("DSQuotaExceededException"), "{class}");
+                assert!(message.contains("/quota"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+
+        let mut nested = active_with_dn();
+        nested.mkdirs("/outer/inner", 0o755).unwrap();
+        quota_rpc(&mut nested, "/outer", 4, i64::MAX as u64);
+        quota_rpc(&mut nested, "/outer/inner", 2, i64::MAX as u64);
+        nested.mkdirs("/outer/inner/x", 0o755).unwrap();
+        let nested_err = nested.mkdirs("/outer/inner/y", 0o755).unwrap_err();
+        assert!(
+            matches!(nested_err, HdfsError::Remote { ref class, .. } if class.ends_with("NSQuotaExceededException")),
+            "{nested_err}"
+        );
+        nested.mkdirs("/outer/z", 0o755).unwrap();
+        let outer_err = nested
+            .create("/outer/w", "client", 1, 0o644, true, 16)
+            .unwrap_err();
+        assert!(
+            matches!(outer_err, HdfsError::Remote { ref class, .. } if class.ends_with("NSQuotaExceededException")),
+            "{outer_err}"
+        );
+
+        let mut moving = active_with_dn();
+        moving.mkdirs("/src", 0o755).unwrap();
+        moving.mkdirs("/dst", 0o755).unwrap();
+        moving
+            .create("/src/f", "client", 1, 0o644, true, 16)
+            .unwrap();
+        quota_rpc(&mut moving, "/dst", 1, i64::MAX as u64);
+        let rename_err = moving.rename("/src/f", "/dst/f", false, true).unwrap_err();
+        assert!(
+            matches!(rename_err, HdfsError::Remote { ref class, .. } if class.ends_with("NSQuotaExceededException")),
+            "{rename_err}"
+        );
+        moving.delete("/src/f", false).unwrap();
+        assert!(usage_of(&mut moving, "/src").file_and_directory_count >= 1);
+
+        let mut repl = active_with_dn();
+        repl.mkdirs("/r", 0o755).unwrap();
+        repl.create("/r/f", "client", 1, 0o644, true, 16).unwrap();
+        let (block, _, _) = repl.add_block("/r/f", "client", None).unwrap();
+        repl.received("dn-a", "s1", block.id, 8, block.gen_stamp)
+            .unwrap();
+        repl.complete("/r/f", "client", Some(8)).unwrap();
+        quota_rpc(&mut repl, "/r", i64::MAX as u64, 16);
+        let usage = usage_of(&mut repl, "/r");
+        assert_eq!(usage.space_consumed, 8);
+        let repl_err = repl.set_replication("/r/f", 3).unwrap_err();
+        assert!(
+            matches!(repl_err, HdfsError::Remote { ref class, .. } if class.ends_with("DSQuotaExceededException")),
+            "{repl_err}"
+        );
+        repl.truncate("/r/f", 0, "client", "127.0.0.1").unwrap();
+        assert_eq!(usage_of(&mut repl, "/r").space_consumed, 0);
+
+        let mut appending = active_with_dn();
+        appending.mkdirs("/a", 0o755).unwrap();
+        appending
+            .create("/a/f", "client", 1, 0o644, true, 16)
+            .unwrap();
+        let (block, _, _) = appending.add_block("/a/f", "client", None).unwrap();
+        appending
+            .received("dn-a", "s1", block.id, 16, block.gen_stamp)
+            .unwrap();
+        appending.complete("/a/f", "client", Some(16)).unwrap();
+        quota_rpc(&mut appending, "/a", i64::MAX as u64, 16);
+        let append_err = appending
+            .append("/a/f", "client", "127.0.0.1", false)
+            .unwrap_err();
+        assert!(
+            matches!(append_err, HdfsError::Remote { ref class, .. } if class.ends_with("DSQuotaExceededException")),
+            "{append_err}"
+        );
     }
 }

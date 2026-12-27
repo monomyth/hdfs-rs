@@ -5,7 +5,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, DatanodeReportTypeProto, GetDatanodeReportRequestProto,
     GetDatanodeReportResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
     HaServiceStateRequestProto, HaServiceStateResponseProto, RollEditsRequestProto,
-    RollEditsResponseProto, SafeModeActionProto, SetSafeModeRequestProto, SetSafeModeResponseProto,
+    RollEditsResponseProto, SafeModeActionProto, SetQuotaRequestProto, SetQuotaResponseProto,
+    SetSafeModeRequestProto, SetSafeModeResponseProto, StorageTypeProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -19,11 +20,32 @@ pub enum SafeMode {
     Leave,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// `HdfsConstants.QUOTA_DONT_SET`.
+pub const QUOTA_DONT_SET: u64 = i64::MAX as u64;
+/// `HdfsConstants.QUOTA_RESET` as protobuf `uint64` bits.
+pub const QUOTA_RESET: u64 = u64::MAX;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminAction {
     Report,
     Safemode(SafeMode),
     RollEdits,
+    SetQuota {
+        quota: u64,
+        paths: Vec<String>,
+    },
+    ClrQuota {
+        paths: Vec<String>,
+    },
+    SetSpaceQuota {
+        quota: u64,
+        storage_type: Option<i32>,
+        paths: Vec<String>,
+    },
+    ClrSpaceQuota {
+        storage_type: Option<i32>,
+        paths: Vec<String>,
+    },
 }
 
 pub fn admin_text<R: Rpc>(
@@ -36,7 +58,81 @@ pub fn admin_text<R: Rpc>(
         AdminAction::RollEdits => roll_edits_report(names)
             .map(|report| report.text)
             .map_err(|failure| failure.error),
+        AdminAction::SetQuota { quota, paths } => {
+            set_quotas(names, &paths, quota, QUOTA_DONT_SET, None)
+        }
+        AdminAction::ClrQuota { paths } => {
+            set_quotas(names, &paths, QUOTA_RESET, QUOTA_DONT_SET, None)
+        }
+        AdminAction::SetSpaceQuota {
+            quota,
+            storage_type,
+            paths,
+        } => set_quotas(names, &paths, QUOTA_DONT_SET, quota, storage_type),
+        AdminAction::ClrSpaceQuota {
+            storage_type,
+            paths,
+        } => set_quotas(names, &paths, QUOTA_DONT_SET, QUOTA_RESET, storage_type),
     }
+}
+
+fn set_quotas<R: Rpc>(
+    names: &mut Names<'_, R>,
+    paths: &[String],
+    ns_quota: u64,
+    ss_quota: u64,
+    storage_type: Option<i32>,
+) -> Result<String, HdfsError> {
+    for path in paths {
+        let _: SetQuotaResponseProto = request(
+            names,
+            "setQuota",
+            &SetQuotaRequestProto {
+                path: path.clone(),
+                namespace_quota: ns_quota,
+                storagespace_quota: ss_quota,
+                storage_type,
+            },
+        )?;
+    }
+    Ok(String::new())
+}
+
+/// Parse a Hadoop storage type name used by `dfsadmin -storageType`.
+pub fn parse_storage_type(name: &str) -> Result<i32, String> {
+    match name.to_ascii_uppercase().as_str() {
+        "DISK" => Ok(StorageTypeProto::Disk as i32),
+        "SSD" => Ok(StorageTypeProto::Ssd as i32),
+        "ARCHIVE" => Ok(StorageTypeProto::Archive as i32),
+        "PROVIDED" => Ok(StorageTypeProto::Provided as i32),
+        "NVDIMM" => Ok(StorageTypeProto::Nvdimm as i32),
+        other => Err(format!(
+            "Storage type {other} is not available. Available storage types are [DISK, SSD, ARCHIVE, PROVIDED, NVDIMM]"
+        )),
+    }
+}
+
+/// Hadoop `TraditionalBinaryPrefix.string2long`.
+pub fn parse_quota_value(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!("\"{text}\" is not a valid value for a quota."));
+    }
+    let (digits, shift) = match trimmed.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 10u32),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 20),
+        Some(b'g' | b'G') => (&trimmed[..trimmed.len() - 1], 30),
+        Some(b't' | b'T') => (&trimmed[..trimmed.len() - 1], 40),
+        Some(b'p' | b'P') => (&trimmed[..trimmed.len() - 1], 50),
+        Some(b'e' | b'E') => (&trimmed[..trimmed.len() - 1], 60),
+        _ => (trimmed, 0),
+    };
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("\"{text}\" is not a valid value for a quota."))?;
+    value
+        .checked_shl(shift)
+        .ok_or_else(|| format!("\"{text}\" is not a valid value for a quota."))
 }
 
 fn report<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {

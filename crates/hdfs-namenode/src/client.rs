@@ -14,6 +14,7 @@ use hdfs_proto::HdfsError;
 use crate::blockmap::BlockManager;
 use crate::lease::LeaseManager;
 use crate::namespace::{BlockMeta, Kind, Namespace, NewFile};
+use crate::quota::{self, QuotaCounts};
 
 /// `HdfsServerConstants.NAMENODE_LEASE_HOLDER`. The hard-limit monitor
 /// reassigns the open file to this holder before block recovery.
@@ -130,6 +131,15 @@ pub struct ContentSummary {
     pub length: u64,
     pub file_count: u64,
     pub directory_count: u64,
+    pub quota: i64,
+    pub space_consumed: u64,
+    pub space_quota: i64,
+}
+
+/// Counts `FSDirStatAndListingOp.getQuotaUsage` returns for `getQuotaUsage`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaUsage {
+    pub file_and_directory_count: u64,
     pub quota: i64,
     pub space_consumed: u64,
     pub space_quota: i64,
@@ -661,6 +671,11 @@ impl ClientNamesystem {
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
+        if self.namespace.lookup(path)?.is_none() {
+            let parent = self.namespace.parent_path_id(path)?;
+            self.namespace
+                .verify_quota(parent, QuotaCounts { ns: 1, ss: 0 }, None)?;
+        }
         let id = self.namespace.alloc_inode();
         self.namespace.mkdir(id, path, self.now, OWNER, GROUP, mode)
     }
@@ -700,6 +715,11 @@ impl ClientNamesystem {
         } else {
             Vec::new()
         };
+        if self.namespace.lookup(path)?.is_none() {
+            let parent = self.namespace.parent_path_id(path)?;
+            self.namespace
+                .verify_quota(parent, QuotaCounts { ns: 1, ss: 0 }, None)?;
+        }
         if let Some(info) = self.get_file_info(path)? {
             if info.kind == "dir" {
                 return Err(HdfsError::AlreadyExists(path.to_string()));
@@ -765,6 +785,7 @@ impl ClientNamesystem {
         // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
         let penultimate = self.commit_previous(path, previous)?;
+        self.verify_add_block_quota(path, penultimate.as_ref(), replication)?;
         let block = self.namespace.alloc_block();
         self.namespace
             .add_block(path, penultimate.clone(), block.clone())?;
@@ -856,6 +877,25 @@ impl ClientNamesystem {
         // Hadoop `commitOrCompleteLastBlock` is a no-op when `last` is null
         // (`BlockManager.java` 1209-1210). Keep an already-committed length.
         if let Some(len) = len {
+            let old_len = blocks.last().map(|block| block.num_bytes).unwrap_or(0);
+            if len > old_len {
+                let replication = self.namespace.node(id)?.replication;
+                let delta = len
+                    .saturating_sub(old_len)
+                    .saturating_mul(u64::from(replication));
+                let parent = self
+                    .namespace
+                    .parent_id(id)?
+                    .ok_or_else(|| HdfsError::Protocol(format!("{path} has no parent")))?;
+                self.namespace.verify_quota(
+                    parent,
+                    QuotaCounts {
+                        ns: 0,
+                        ss: i64::try_from(delta).unwrap_or(i64::MAX),
+                    },
+                    None,
+                )?;
+            }
             let node = self.namespace.node_mut_of(id)?;
             if let Some(block) = node.blocks.last_mut() {
                 block.num_bytes = len;
@@ -1249,6 +1289,7 @@ impl ClientNamesystem {
             Vec::new()
         };
         let holder = self.leases.holder(src).map(str::to_string);
+        self.verify_rename_quota(src, dst, overwrite)?;
         self.namespace.rename(src, dst, self.now, overwrite)?;
         self.blocks.forget_blocks(&overwritten);
         if let Some(holder) = holder {
@@ -1833,6 +1874,29 @@ impl ClientNamesystem {
         if info.kind != "file" {
             return Ok(false);
         }
+        if replication > info.replication {
+            let id = self.namespace.file_id_of(path)?;
+            let length: u64 = self
+                .namespace
+                .node(id)?
+                .blocks
+                .iter()
+                .map(|block| block.num_bytes)
+                .sum();
+            let extra = length.saturating_mul(u64::from(replication - info.replication));
+            let parent = self
+                .namespace
+                .parent_id(id)?
+                .ok_or_else(|| HdfsError::Protocol(format!("{path} has no parent")))?;
+            self.namespace.verify_quota(
+                parent,
+                QuotaCounts {
+                    ns: 0,
+                    ss: i64::try_from(extra).unwrap_or(i64::MAX),
+                },
+                None,
+            )?;
+        }
         self.namespace.set_replication(path, replication)?;
         let id = self.namespace.file_id_of(path)?;
         let blocks = self.namespace.node(id)?.blocks.clone();
@@ -1997,6 +2061,26 @@ impl ClientNamesystem {
         }
         let block_size = node.block_size;
         let blocks = node.blocks.clone();
+        if new_block
+            || blocks
+                .last()
+                .is_some_and(|last| last.num_bytes >= block_size)
+        {
+            let replication = node.replication;
+            let reserved = block_size.saturating_mul(u64::from(replication));
+            let parent = self
+                .namespace
+                .parent_id(id)?
+                .ok_or_else(|| HdfsError::Protocol(format!("{path} has no parent")))?;
+            self.namespace.verify_quota(
+                parent,
+                QuotaCounts {
+                    ns: 0,
+                    ss: i64::try_from(reserved).unwrap_or(i64::MAX),
+                },
+                None,
+            )?;
+        }
         self.namespace.append(path, client, machine)?;
         self.leases.grant(client, path, self.now)?;
         let located = if let Some(last) = blocks.last().cloned() {
@@ -2154,6 +2238,28 @@ impl ClientNamesystem {
             if snode.replication != target_repl {
                 moved_blocks.extend(snode.blocks.iter().map(|b| b.id));
             }
+        }
+        let mut extra_ss = 0i64;
+        for src in sources {
+            let sid = self.namespace.file_id_of(src)?;
+            let snode = self.namespace.node(sid)?;
+            if snode.replication < target_repl {
+                let length: u64 = snode.blocks.iter().map(|block| block.num_bytes).sum();
+                let extra = length.saturating_mul(u64::from(target_repl - snode.replication));
+                extra_ss = extra_ss.saturating_add(i64::try_from(extra).unwrap_or(i64::MAX));
+            }
+        }
+        if extra_ss > 0 {
+            let parent = target_parent
+                .ok_or_else(|| HdfsError::Protocol(format!("{target} has no parent")))?;
+            self.namespace.verify_quota(
+                parent,
+                QuotaCounts {
+                    ns: 0,
+                    ss: extra_ss,
+                },
+                None,
+            )?;
         }
         let mtime = self.now;
         self.namespace.concat(target, sources, mtime)?;
@@ -2385,6 +2491,178 @@ impl ClientNamesystem {
         let gone: Vec<u64> = before.into_iter().filter(|id| !keep.contains(id)).collect();
         self.blocks.forget_blocks(&gone);
         Ok(())
+    }
+
+    fn verify_add_block_quota(
+        &self,
+        path: &str,
+        previous: Option<&BlockMeta>,
+        replication: u32,
+    ) -> Result<(), HdfsError> {
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        let block_size = node.block_size;
+        let committed = previous.map(|block| block.num_bytes).unwrap_or(0);
+        let last = node.blocks.last().map(|block| block.num_bytes).unwrap_or(0);
+        let grown = committed.saturating_sub(last);
+        // Hadoop reserves `preferredBlockSize * replication` for the new block
+        // (`FSDirWriteFileOp.allocateNewBlock`).
+        let reserved = block_size.saturating_add(grown);
+        let delta = reserved.saturating_mul(u64::from(replication));
+        let parent = self
+            .namespace
+            .parent_id(id)?
+            .ok_or_else(|| HdfsError::Protocol(format!("{path} has no parent")))?;
+        self.namespace.verify_quota(
+            parent,
+            QuotaCounts {
+                ns: 0,
+                ss: i64::try_from(delta).unwrap_or(i64::MAX),
+            },
+            None,
+        )
+    }
+
+    fn verify_rename_quota(&self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
+        let src_id = self
+            .namespace
+            .lookup(src)?
+            .ok_or_else(|| HdfsError::NotFound(src.to_string()))?;
+        let src_counts = self.namespace.quota_counts(src_id)?;
+        let dest_counts = if overwrite {
+            match self.namespace.lookup(dst)? {
+                Some(dest) => self.namespace.quota_counts(dest)?,
+                None => QuotaCounts::default(),
+            }
+        } else {
+            QuotaCounts::default()
+        };
+        let delta = src_counts.saturating_sub(dest_counts);
+        let dest_parent = if let Some(dest) = self.namespace.lookup(dst)? {
+            self.namespace
+                .parent_id(dest)?
+                .ok_or_else(|| HdfsError::Protocol(format!("{dst} has no parent")))?
+        } else {
+            self.namespace.parent_path_id(dst)?
+        };
+        let common = self.namespace.common_ancestor(src_id, dest_parent)?;
+        self.namespace
+            .verify_quota(dest_parent, delta, Some(common))
+    }
+
+    /// Hadoop 3.5.0 `FSNamesystem.setQuota`. Returns the merged quotas to log,
+    /// or `None` when nothing changed.
+    pub fn set_quota(
+        &mut self,
+        path: &str,
+        ns_quota: i64,
+        ss_quota: i64,
+        storage_type: Option<u32>,
+    ) -> Result<Option<(i64, i64)>, HdfsError> {
+        self.write_allowed(path)?;
+        if !quota::valid_quota_value(ns_quota) || !quota::valid_quota_value(ss_quota) {
+            return Err(quota::illegal_quota(ns_quota, ss_quota));
+        }
+        if let Some(kind) = storage_type {
+            if ns_quota != quota::QUOTA_DONT_SET {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ipc.RemoteException".into(),
+                    message: format!(
+                        "Failed to set quota by storage type because nsQuota value is illegal {ns_quota}"
+                    ),
+                });
+            }
+            let id = self
+                .namespace
+                .directory_id_of(path)
+                .map_err(|err| match err {
+                    HdfsError::NotADirectory(_) => HdfsError::Remote {
+                        class: "org.apache.hadoop.fs.PathIsNotDirectoryException".into(),
+                        message: format!("Path is not a directory: {path}"),
+                    },
+                    HdfsError::NotFound(_) => HdfsError::Remote {
+                        class: "java.io.FileNotFoundException".into(),
+                        message: format!("File does not exist: {path}"),
+                    },
+                    other => other,
+                })?;
+            let old = self
+                .namespace
+                .node(id)?
+                .type_quotas
+                .iter()
+                .find(|(kind_id, _)| *kind_id == kind)
+                .map(|(_, quota)| *quota)
+                .unwrap_or(quota::QUOTA_RESET);
+            let next = if ss_quota == quota::QUOTA_DONT_SET {
+                old
+            } else {
+                ss_quota
+            };
+            if next == old {
+                return Ok(None);
+            }
+            self.namespace.set_quota_by_storage_type(path, kind, next)?;
+            return Ok(Some((quota::QUOTA_DONT_SET, next)));
+        }
+        let id = self
+            .namespace
+            .directory_id_of(path)
+            .map_err(|err| match err {
+                HdfsError::NotADirectory(_) => HdfsError::Remote {
+                    class: "org.apache.hadoop.fs.PathIsNotDirectoryException".into(),
+                    message: format!("Path is not a directory: {path}"),
+                },
+                HdfsError::NotFound(_) => HdfsError::Remote {
+                    class: "java.io.FileNotFoundException".into(),
+                    message: format!("File does not exist: {path}"),
+                },
+                other => other,
+            })?;
+        let node = self.namespace.node(id)?;
+        let mut ns = ns_quota;
+        let mut ss = ss_quota;
+        if path == "/" && ns == quota::QUOTA_RESET {
+            ns = quota::QUOTA_DONT_SET;
+        } else if ns == quota::QUOTA_DONT_SET {
+            ns = node.ns_quota;
+        }
+        if ss == quota::QUOTA_DONT_SET {
+            ss = node.ds_quota;
+        }
+        if ns == node.ns_quota && ss == node.ds_quota {
+            return Ok(None);
+        }
+        self.namespace.set_quota(path, ns, ss)?;
+        Ok(Some((ns, ss)))
+    }
+
+    /// Hadoop 3.5.0 `FSDirStatAndListingOp.getQuotaUsage`.
+    pub fn get_quota_usage(&self, path: &str) -> Result<QuotaUsage, HdfsError> {
+        let id = self
+            .namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("File/Directory does not exist: {path}"),
+            })?;
+        if self.namespace.quota_is_set(id)? {
+            let counts = self.namespace.quota_counts(id)?;
+            let node = self.namespace.node(id)?;
+            return Ok(QuotaUsage {
+                file_and_directory_count: counts.ns.max(0) as u64,
+                quota: node.ns_quota,
+                space_consumed: counts.ss.max(0) as u64,
+                space_quota: node.ds_quota,
+            });
+        }
+        let summary = self.content_summary(path)?;
+        Ok(QuotaUsage {
+            file_and_directory_count: summary.file_count.saturating_add(summary.directory_count),
+            quota: summary.quota,
+            space_consumed: summary.space_consumed,
+            space_quota: summary.space_quota,
+        })
     }
 
     fn write_allowed(&self, path: &str) -> Result<(), HdfsError> {

@@ -57,7 +57,7 @@ enum Command {
     Datanode(ServerArgs),
     /// Initialize a JournalNode and return. Does not accept journal writes.
     Journalnode(ServerArgs),
-    /// Administrator commands: -report, -safemode, -rollEdits.
+    /// Administrator commands: -report, -safemode, -rollEdits, and quota commands.
     Dfsadmin {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
