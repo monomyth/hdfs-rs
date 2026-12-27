@@ -1,4 +1,4 @@
-use hdfs_client::{parse_quota_value, parse_storage_type, AdminAction};
+use hdfs_client::{parse_bandwidth, parse_quota_value, parse_storage_type, AdminAction};
 
 pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
     match args {
@@ -20,6 +20,11 @@ pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
         }),
         [cmd, rest @ ..] if cmd == "-setSpaceQuota" => parse_space_quota(rest, false),
         [cmd, rest @ ..] if cmd == "-clrSpaceQuota" => parse_space_quota(rest, true),
+        [cmd, bandwidth] if cmd == "-setBalancerBandwidth" => {
+            Ok(AdminAction::SetBalancerBandwidth {
+                bandwidth: parse_bandwidth(bandwidth)?,
+            })
+        }
         [cmd] if cmd == "-help" || cmd == "help" => Err(usage()),
         [] => Err(usage()),
         [cmd, ..] => Err(format!("unknown dfsadmin command {cmd}; {}", usage())),
@@ -76,7 +81,7 @@ fn parse_mode(mode: &str) -> Result<hdfs_client::SafeMode, String> {
 }
 
 fn usage() -> String {
-    "usage: hdfs dfsadmin -report | -safemode get|enter|leave | -rollEdits | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>...".into()
+    "usage: hdfs dfsadmin -report | -safemode get|enter|leave | -rollEdits | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode>".into()
 }
 
 #[cfg(test)]
@@ -169,5 +174,21 @@ mod tests {
             }
         );
         assert!(parse_dfsadmin(&args(&["-setQuota", "0", "/data"])).is_err());
+    }
+
+    #[test]
+    fn parses_set_balancer_bandwidth() {
+        assert_eq!(
+            parse_dfsadmin(&args(&["-setBalancerBandwidth", "1048576"])).unwrap(),
+            AdminAction::SetBalancerBandwidth {
+                bandwidth: 1_048_576
+            }
+        );
+        assert_eq!(
+            parse_dfsadmin(&args(&["-setBalancerBandwidth", "1m"])).unwrap(),
+            AdminAction::SetBalancerBandwidth {
+                bandwidth: 1024 * 1024
+            }
+        );
     }
 }

@@ -66,4 +66,42 @@ mod bundle_tests {
             crate::vendor::hadoop::hdfs::PacketHeaderProto::decode(bytes.as_slice()).unwrap();
         assert_eq!(decoded, header);
     }
+
+    #[test]
+    fn get_balancer_bandwidth_matches_hadoop_3_5_0_wire() {
+        let request = crate::vendor::hadoop::hdfs::GetBalancerBandwidthRequestProto {};
+        assert!(request.encode_to_vec().is_empty());
+        let response = crate::vendor::hadoop::hdfs::GetBalancerBandwidthResponseProto {
+            bandwidth: 1_048_576,
+        };
+        let bytes = response.encode_to_vec();
+        // Field 1 is required uint64. Tag 1, wire type 0.
+        assert_eq!(bytes[0], 0x08);
+        let decoded = crate::vendor::hadoop::hdfs::GetBalancerBandwidthResponseProto::decode(
+            bytes.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded, response);
+        let blocks = crate::vendor::hadoop::hdfs::namenode::GetBlocksRequestProto {
+            datanode: crate::vendor::hadoop::hdfs::DatanodeIdProto {
+                ip_addr: "127.0.0.1".into(),
+                host_name: "dn".into(),
+                datanode_uuid: "dn-1".into(),
+                xfer_port: 9866,
+                info_port: 9864,
+                ipc_port: 9867,
+                info_secure_port: None,
+            },
+            size: 1024,
+            min_block_size: Some(0),
+            time_interval: Some(0),
+            storage_type: None,
+        };
+        let decoded = crate::vendor::hadoop::hdfs::namenode::GetBlocksRequestProto::decode(
+            blocks.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded.size, 1024);
+        assert_eq!(decoded.min_block_size, Some(0));
+    }
 }

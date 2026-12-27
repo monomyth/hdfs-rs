@@ -76,6 +76,8 @@ The Rust `hdfs` command accepts:
 - `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
 - `hdfs fsck` with `-files`, `-blocks`, `-locations`
 - `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
+- `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
+- `hdfs balancer`
 - `hdfs config convert` from Hadoop XML to JSON
 
 Hadoop 3.5.0 Java clients can also talk to these servers. The parity gate runs that Java client against the Rust NameNode.
@@ -95,7 +97,7 @@ These pieces stay outside this repository. A cluster that uses hdfs-rs still nee
 | HttpFS | Not in this repository. The NameNode HTTP server exposes a WebHDFS subset. That is not the HttpFS gateway. |
 | NFS Gateway | Not in this repository. |
 | KMS | Not in this repository. |
-| Balancer and Mover | Not in this repository. |
+| Mover | Not in this repository. |
 | Secondary NameNode | Not in this repository. Checkpointing here is the HA standby path. |
 | Hadoop `hdfs` command | The full Hadoop 3.5.0 client is still Java. Operators can keep using that client against hdfs-rs. The Rust `hdfs` command covers only the subset listed above. |
 
@@ -126,7 +128,7 @@ Each item below was checked against the current source on `main`.
 - Block tokens are off. Encrypted data transfer is off (`crates/hdfs-datanode/src/messages.rs`).
 - Short-circuit reads are off (`short_circuit_access_version` is unset).
 - Data-transfer operations other than write, read, transfer, and block checksum return "op is not implemented".
-- Heartbeat commands for balancer bandwidth, finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
+- Heartbeat commands for finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
 - There is no disk balancer or interactive volume-failure admin UI beyond `/jmx` (`DirectoryScanner` / `VolumeFailures`) and `/prom`.
 - `previous/` is left untouched. This is not Hadoop's DataNode upgrade rollback (`crates/hdfs-datanode/src/java_layout.rs`).
 - `JvmMetrics.MemHeapUsedM` is resident memory in megabytes. `GcCount` and `GcTimeMillis` are 0.

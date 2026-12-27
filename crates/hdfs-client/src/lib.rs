@@ -7,6 +7,7 @@
 //! not open sockets.
 
 mod admin;
+mod balancer;
 mod blocks;
 mod dfs;
 mod fsck;
@@ -17,8 +18,14 @@ mod rpc;
 use hdfs_proto::{FileStatus, INodeKind};
 
 pub use admin::{
-    admin_text, parse_quota_value, parse_storage_type, roll_edits_report, roll_edits_targets,
-    AdminAction, RollFailure, RollReport, RollTarget, SafeMode, QUOTA_DONT_SET, QUOTA_RESET,
+    admin_text, block_pool_id, get_blocks, live_balancer_nodes, parse_bandwidth, parse_quota_value,
+    parse_storage_type, roll_edits_report, roll_edits_targets, set_balancer_bandwidth,
+    upgrade_finalized, AdminAction, BlockCandidate, RollFailure, RollReport, RollTarget, SafeMode,
+    QUOTA_DONT_SET, QUOTA_RESET,
+};
+pub use balancer::{
+    bytes_to_shed, choose_target, nodes_by_uuid, plan_utilization, BalancerNode, BalancerOptions,
+    BalancerPolicy, UtilizationPlan,
 };
 pub use blocks::{BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
