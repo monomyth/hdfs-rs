@@ -1,0 +1,461 @@
+use std::io::{Read, Write};
+
+use hdfs_proto::vendor::hadoop::hdfs::{
+    AppendRequestProto, AppendResponseProto, CreateRequestProto, CreateResponseProto,
+    GetContentSummaryRequestProto, GetContentSummaryResponseProto, Rename2RequestProto,
+    Rename2ResponseProto, RenameRequestProto, RenameResponseProto, SetOwnerRequestProto,
+    SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
+};
+use hdfs_proto::{HdfsError, INodeKind};
+
+use crate::blocks::{fit, BlockLoc, Blocks};
+use crate::dfs::{
+    add_block, block_loc, complete, entry_at, file_info, locations_at, perm, prepare,
+    server_defaults, Entry, CREATE_FLAG, FILE_PERM, NEW_BLOCK_FLAG, OVERWRITE_FLAG,
+};
+use crate::rpc::{request, Names, Rpc};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentSummary {
+    pub length: u64,
+    pub file_count: u64,
+    pub directory_count: u64,
+    pub quota: u64,
+    pub space_consumed: u64,
+    pub space_quota: u64,
+    pub snapshot_length: u64,
+    pub snapshot_space_consumed: u64,
+}
+
+pub fn file_stat<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<Entry, HdfsError> {
+    let path = prepare(names, raw)?;
+    let status = file_info(names, &path)?;
+    entry_at(&path, &status)
+}
+
+pub fn rename<R: Rpc>(
+    names: &mut Names<'_, R>,
+    src: &str,
+    dst: &str,
+    overwrite: bool,
+) -> Result<(), HdfsError> {
+    let src = prepare(names, src)?;
+    let dst = prepare(names, dst)?;
+    if overwrite {
+        let _: Rename2ResponseProto = request(
+            names,
+            "rename2",
+            &Rename2RequestProto {
+                src,
+                dst,
+                overwrite_dest: true,
+                move_to_trash: Some(false),
+            },
+        )?;
+        return Ok(());
+    }
+    let response: RenameResponseProto = request(
+        names,
+        "rename",
+        &RenameRequestProto {
+            src: src.clone(),
+            dst: dst.clone(),
+        },
+    )?;
+    if response.result {
+        Ok(())
+    } else {
+        Err(HdfsError::Protocol(format!("rename {src} to {dst} failed")))
+    }
+}
+
+pub fn set_permission<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    mode: u32,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: SetPermissionResponseProto = request(
+        names,
+        "setPermission",
+        &SetPermissionRequestProto {
+            src: path,
+            permission: perm(mode),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn set_owner<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    owner: Option<&str>,
+    group: Option<&str>,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: SetOwnerResponseProto = request(
+        names,
+        "setOwner",
+        &SetOwnerRequestProto {
+            src: path,
+            username: owner.map(ToOwned::to_owned),
+            groupname: group.map(ToOwned::to_owned),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn content_summary<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+) -> Result<ContentSummary, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: GetContentSummaryResponseProto = request(
+        names,
+        "getContentSummary",
+        &GetContentSummaryRequestProto { path },
+    )?;
+    let summary = response.summary;
+    Ok(ContentSummary {
+        length: summary.length,
+        file_count: summary.file_count,
+        directory_count: summary.directory_count,
+        quota: summary.quota,
+        space_consumed: summary.space_consumed,
+        space_quota: summary.space_quota,
+        snapshot_length: summary.snapshot_length.unwrap_or(0),
+        snapshot_space_consumed: summary.snapshot_space_consumed.unwrap_or(0),
+    })
+}
+
+pub fn create_empty<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let defaults = server_defaults(names)?;
+    let created: CreateResponseProto = request(
+        names,
+        "create",
+        &CreateRequestProto {
+            src: path.clone(),
+            masked: perm(FILE_PERM),
+            client_name: names.client_name.to_string(),
+            create_flag: CREATE_FLAG,
+            create_parent: false,
+            replication: defaults.replication,
+            block_size: defaults.block_size,
+            crypto_protocol_version: Vec::new(),
+            unmasked: None,
+            ec_policy_name: None,
+            storage_policy: None,
+        },
+    )?;
+    let file_id = created.fs.as_ref().and_then(|status| status.file_id);
+    complete(names, &path, file_id, None)
+}
+
+pub fn put_bytes<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+    data: &[u8],
+    overwrite: bool,
+) -> Result<(), HdfsError> {
+    let remote = prepare(names, remote)?;
+    let defaults = server_defaults(names)?;
+    let flags = if overwrite {
+        CREATE_FLAG | OVERWRITE_FLAG
+    } else {
+        CREATE_FLAG
+    };
+    let created: CreateResponseProto = request(
+        names,
+        "create",
+        &CreateRequestProto {
+            src: remote.clone(),
+            masked: perm(FILE_PERM),
+            client_name: names.client_name.to_string(),
+            create_flag: flags,
+            create_parent: false,
+            replication: defaults.replication,
+            block_size: defaults.block_size,
+            crypto_protocol_version: Vec::new(),
+            unmasked: None,
+            ec_policy_name: None,
+            storage_policy: None,
+        },
+    )?;
+    let file_id = created.fs.as_ref().and_then(|status| status.file_id);
+    write_new_file(names, blocks, &remote, file_id, data, &defaults)
+}
+
+pub fn append_bytes<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+    data: &[u8],
+    new_block: bool,
+) -> Result<(), HdfsError> {
+    let remote = prepare(names, remote)?;
+    match file_stat_prepared(names, &remote) {
+        Err(HdfsError::NotFound(_)) => {
+            if data.is_empty() {
+                return create_empty(names, &remote);
+            }
+            return put_bytes(names, blocks, &remote, data, false);
+        }
+        Err(err) => return Err(err),
+        Ok(status) if status.kind != INodeKind::File => {
+            return Err(HdfsError::NotAFile(remote));
+        }
+        Ok(_) => {}
+    }
+    let defaults = server_defaults(names)?;
+    let response: AppendResponseProto = request(
+        names,
+        "append",
+        &AppendRequestProto {
+            src: remote.clone(),
+            client_name: names.client_name.to_string(),
+            flag: if new_block {
+                Some(NEW_BLOCK_FLAG)
+            } else {
+                None
+            },
+        },
+    )?;
+    let file_id = response.stat.as_ref().and_then(|status| status.file_id);
+    let mut written = 0usize;
+    let mut previous = None;
+    if let Some(block) = response.block.as_ref() {
+        let mut loc = block_loc(block, defaults.bytes_per_checksum)?;
+        if !new_block && loc.length < defaults.block_size && written < data.len() {
+            let room = defaults.block_size - loc.length;
+            let take = room.min((data.len() - written) as u64);
+            let take_usize = fit(take)?;
+            let chunk = &data[written..written + take_usize];
+            blocks.append(&loc, loc.length, chunk)?;
+            loc.length = loc
+                .length
+                .checked_add(take)
+                .ok_or_else(|| HdfsError::Protocol("append length overflow".into()))?;
+            written += take_usize;
+        }
+        previous = Some(hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+            pool_id: loc.pool_id,
+            block_id: loc.block_id,
+            generation_stamp: loc.generation,
+            num_bytes: Some(loc.length),
+        });
+    }
+    while written < data.len() {
+        let added = add_block(names, &remote, previous.clone(), file_id)?;
+        let mut loc = block_loc(&added.block, defaults.bytes_per_checksum)?;
+        let remain = (data.len() - written) as u64;
+        let chunk_len = defaults.block_size.min(remain);
+        let chunk_usize = fit(chunk_len)?;
+        loc.length = chunk_len;
+        blocks.write(&loc, &data[written..written + chunk_usize])?;
+        previous = Some(hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+            pool_id: loc.pool_id,
+            block_id: loc.block_id,
+            generation_stamp: loc.generation,
+            num_bytes: Some(chunk_len),
+        });
+        written += chunk_usize;
+    }
+    complete(names, &remote, file_id, previous)
+}
+
+pub fn read_range<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+    offset: u64,
+    length: u64,
+) -> Result<Vec<u8>, HdfsError> {
+    let remote = prepare(names, remote)?;
+    let status = file_info(names, &remote)?;
+    let entry = entry_at(&remote, &status)?;
+    if entry.kind != INodeKind::File {
+        return Err(HdfsError::NotAFile(remote));
+    }
+    if offset >= entry.length || length == 0 {
+        return Ok(Vec::new());
+    }
+    let want = length.min(entry.length - offset);
+    let end = offset
+        .checked_add(want)
+        .ok_or_else(|| HdfsError::Protocol("read range overflow".into()))?;
+    let mut out = Vec::new();
+    for loc in locations_at(names, &remote, entry.length)? {
+        let loc_end = loc
+            .offset
+            .checked_add(loc.length)
+            .ok_or_else(|| HdfsError::Protocol("block range overflow".into()))?;
+        if loc_end <= offset || loc.offset >= end {
+            continue;
+        }
+        let start = offset.max(loc.offset);
+        let stop = end.min(loc_end);
+        let local = start - loc.offset;
+        out.extend(blocks.read(&loc, local, stop - start)?);
+    }
+    Ok(out)
+}
+
+fn file_stat_prepared<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<Entry, HdfsError> {
+    let status = file_info(names, path)?;
+    entry_at(path, &status)
+}
+
+fn write_new_file<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+    file_id: Option<u64>,
+    data: &[u8],
+    defaults: &crate::dfs::Defaults,
+) -> Result<(), HdfsError> {
+    if data.is_empty() {
+        return complete(names, remote, file_id, None);
+    }
+    let mut written = 0usize;
+    let mut previous = None;
+    while written < data.len() {
+        let added = add_block(names, remote, previous.clone(), file_id)?;
+        let mut loc: BlockLoc = block_loc(&added.block, defaults.bytes_per_checksum)?;
+        let remain = (data.len() - written) as u64;
+        let chunk_len = defaults.block_size.min(remain);
+        let chunk_usize = fit(chunk_len)?;
+        loc.length = chunk_len;
+        blocks.write(&loc, &data[written..written + chunk_usize])?;
+        previous = Some(hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+            pool_id: loc.pool_id,
+            block_id: loc.block_id,
+            generation_stamp: loc.generation,
+            num_bytes: Some(chunk_len),
+        });
+        written += chunk_usize;
+    }
+    complete(names, remote, file_id, previous)
+}
+
+/// Read a local file or stdin (`-`) into memory.
+pub fn read_local(path: &str) -> Result<Vec<u8>, HdfsError> {
+    if path == "-" {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut buf)
+            .map_err(|err| HdfsError::Protocol(format!("cannot read stdin: {err}")))?;
+        return Ok(buf);
+    }
+    let mut file = std::fs::File::open(path)
+        .map_err(|err| HdfsError::Protocol(format!("cannot read {path}: {err}")))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|err| HdfsError::Protocol(format!("cannot read {path}: {err}")))?;
+    Ok(buf)
+}
+
+/// Write bytes to a local path.
+pub fn write_local(path: &str, data: &[u8]) -> Result<(), HdfsError> {
+    let mut file = std::fs::File::create(path)
+        .map_err(|err| HdfsError::Protocol(format!("cannot write {path}: {err}")))?;
+    file.write_all(data)
+        .map_err(|err| HdfsError::Protocol(format!("cannot write {path}: {err}")))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rpc::{Names, Peer, Seq};
+    use prost::Message;
+
+    fn names<'a>(peers: &'a mut [Peer<&'a mut Seq>]) -> Names<'a, &'a mut Seq> {
+        Names {
+            client_name: "hdfs-rs",
+            user: "alice",
+            nameservice: "ns1",
+            open_authority: None,
+            direct: None,
+            peers,
+        }
+    }
+
+    #[test]
+    fn rename_and_chmod_call_the_supported_namenode_rpcs() {
+        let mut seq = Seq::new(|method, request| match method {
+            "rename" => {
+                let req = RenameRequestProto::decode(request).unwrap();
+                assert_eq!(req.src, "/a");
+                assert_eq!(req.dst, "/b");
+                Ok(RenameResponseProto { result: true }.encode_to_vec())
+            }
+            "setPermission" => {
+                let req = SetPermissionRequestProto::decode(request).unwrap();
+                assert_eq!(req.src, "/b");
+                assert_eq!(req.permission.perm, 0o600);
+                Ok(SetPermissionResponseProto {}.encode_to_vec())
+            }
+            other => Err(HdfsError::Protocol(other.into())),
+        });
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            nameservice: String::new(),
+            rpc: &mut seq,
+        }];
+        {
+            let mut client = names(&mut peers);
+            rename(&mut client, "/a", "/b", false).unwrap();
+            set_permission(&mut client, "/b", 0o600).unwrap();
+        }
+        assert_eq!(
+            seq.calls,
+            vec!["rename".to_string(), "setPermission".to_string()]
+        );
+    }
+
+    #[test]
+    fn content_summary_and_owner_use_client_protocol() {
+        let mut seq = Seq::new(|method, request| match method {
+            "getContentSummary" => {
+                let req = GetContentSummaryRequestProto::decode(request).unwrap();
+                assert_eq!(req.path, "/data");
+                Ok(GetContentSummaryResponseProto {
+                    summary: hdfs_proto::vendor::hadoop::hdfs::ContentSummaryProto {
+                        length: 9,
+                        file_count: 1,
+                        directory_count: 1,
+                        quota: u64::MAX,
+                        space_consumed: 27,
+                        space_quota: u64::MAX,
+                        type_quota_infos: None,
+                        snapshot_length: Some(0),
+                        snapshot_file_count: Some(0),
+                        snapshot_directory_count: Some(0),
+                        snapshot_space_consumed: Some(0),
+                        erasure_coding_policy: None,
+                    },
+                }
+                .encode_to_vec())
+            }
+            "setOwner" => {
+                let req = SetOwnerRequestProto::decode(request).unwrap();
+                assert_eq!(req.src, "/data");
+                assert_eq!(req.username.as_deref(), Some("alice"));
+                assert_eq!(req.groupname.as_deref(), Some("staff"));
+                Ok(SetOwnerResponseProto {}.encode_to_vec())
+            }
+            other => Err(HdfsError::Protocol(other.into())),
+        });
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            nameservice: String::new(),
+            rpc: &mut seq,
+        }];
+        let mut client = names(&mut peers);
+        let summary = content_summary(&mut client, "/data").unwrap();
+        assert_eq!(summary.length, 9);
+        set_owner(&mut client, "/data", Some("alice"), Some("staff")).unwrap();
+    }
+}

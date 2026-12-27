@@ -1623,6 +1623,72 @@ pub fn client_write_block(
     expect_success(&mut acks, block_id)
 }
 
+/// Append `data` to a replica that already holds `existing` bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn client_append_block(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    bytes_per_checksum: u32,
+    nodes: &[TransferNode],
+    existing: u64,
+    data: &[u8],
+) -> Result<(), HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    if bytes_per_checksum == 0 {
+        return Err(HdfsError::InvalidArgument(
+            "bytes per checksum must be non-zero".into(),
+        ));
+    }
+    let extra = u64::try_from(data.len())
+        .map_err(|_| HdfsError::Protocol("write length does not fit u64".into()))?;
+    let num_bytes = existing
+        .checked_add(extra)
+        .ok_or_else(|| HdfsError::Protocol("append length overflow".into()))?;
+    let mut op = write_request(
+        client_name,
+        pool_id,
+        block_id,
+        generation,
+        num_bytes,
+        bytes_per_checksum,
+        nodes,
+    );
+    op.stage = STAGE_APPEND;
+    op.min_bytes_rcvd = existing;
+    op.max_bytes_rcvd = num_bytes;
+    let mut stream = connect_transfer(&nodes[0])?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_WRITE_BLOCK]).map_err(transfer_io)?;
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let status = read_response_status(&mut stream).map_err(transfer_io)?;
+    if status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "append block {block_id} status {status}"
+        )));
+    }
+    let mut acks = stream.try_clone().map_err(transfer_io)?;
+    let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
+        .map_err(transfer_io)?;
+    writer.set_offset(existing);
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
+        writer
+            .write_from(&mut io::Cursor::new(&data[offset..end]))
+            .map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        offset = end;
+    }
+    writer.finish(false).map_err(transfer_io)?;
+    expect_success(&mut acks, block_id)
+}
+
 /// Ask `source` to copy its replica of `block_id` to `targets`.
 pub fn client_transfer_block(
     client_name: &str,

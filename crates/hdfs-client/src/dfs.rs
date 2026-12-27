@@ -22,8 +22,10 @@ use hdfs_proto::{HdfsError, INodeKind};
 use crate::blocks::{fit, BlockLoc, Blocks, DataNode};
 use crate::rpc::{bind_authority, request, resolve_path, Names, Rpc};
 
-const CREATE_FLAG: u32 = 0x01;
-const FILE_PERM: u32 = 0o644;
+pub(crate) const CREATE_FLAG: u32 = 0x01;
+pub(crate) const OVERWRITE_FLAG: u32 = 0x02;
+pub(crate) const NEW_BLOCK_FLAG: u32 = 0x20;
+pub(crate) const FILE_PERM: u32 = 0o644;
 const DIR_PERM: u32 = 0o755;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub struct Entry {
     pub group: String,
     pub permission: u32,
     pub mtime_ms: u64,
+    pub atime_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,10 +48,10 @@ pub struct Listing {
     pub entries: Vec<Entry>,
 }
 
-struct Defaults {
-    block_size: u64,
-    replication: u32,
-    bytes_per_checksum: u32,
+pub(crate) struct Defaults {
+    pub block_size: u64,
+    pub replication: u32,
+    pub bytes_per_checksum: u32,
 }
 
 pub fn list_status<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<Listing, HdfsError> {
@@ -295,7 +298,7 @@ pub fn read_locations<R: Rpc>(
     locations_at(names, &path, length)
 }
 
-fn locations_at<R: Rpc>(
+pub(crate) fn locations_at<R: Rpc>(
     names: &mut Names<'_, R>,
     path: &str,
     length: u64,
@@ -337,7 +340,7 @@ fn read_file<R: Rpc, B: Blocks>(
     Ok(out)
 }
 
-fn server_defaults<R: Rpc>(names: &mut Names<'_, R>) -> Result<Defaults, HdfsError> {
+pub(crate) fn server_defaults<R: Rpc>(names: &mut Names<'_, R>) -> Result<Defaults, HdfsError> {
     let response: GetServerDefaultsResponseProto = request(
         names,
         "getServerDefaults",
@@ -369,13 +372,13 @@ fn server_defaults<R: Rpc>(names: &mut Names<'_, R>) -> Result<Defaults, HdfsErr
     })
 }
 
-fn prepare<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<String, HdfsError> {
+pub(crate) fn prepare<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<String, HdfsError> {
     let resolved = resolve_path(names.user, raw)?;
     bind_authority(names, resolved.authority.as_deref())?;
     Ok(resolved.path)
 }
 
-fn add_block<R: Rpc>(
+pub(crate) fn add_block<R: Rpc>(
     names: &mut Names<'_, R>,
     src: &str,
     previous: Option<ExtendedBlockProto>,
@@ -412,7 +415,7 @@ fn not_replicated_yet(err: &HdfsError) -> bool {
     matches!(err, HdfsError::Remote { class, .. } if class.ends_with("NotReplicatedYetException"))
 }
 
-fn complete<R: Rpc>(
+pub(crate) fn complete<R: Rpc>(
     names: &mut Names<'_, R>,
     src: &str,
     file_id: Option<u64>,
@@ -444,7 +447,7 @@ fn complete<R: Rpc>(
     }
 }
 
-fn file_info<R: Rpc>(
+pub(crate) fn file_info<R: Rpc>(
     names: &mut Names<'_, R>,
     path: &str,
 ) -> Result<HdfsFileStatusProto, HdfsError> {
@@ -471,7 +474,7 @@ fn child_entry(parent: &str, status: &HdfsFileStatusProto) -> Result<Entry, Hdfs
     entry_at(&path, status)
 }
 
-fn entry_at(path: &str, status: &HdfsFileStatusProto) -> Result<Entry, HdfsError> {
+pub(crate) fn entry_at(path: &str, status: &HdfsFileStatusProto) -> Result<Entry, HdfsError> {
     Ok(Entry {
         path: path.to_string(),
         kind: inode_kind(status.file_type)?,
@@ -482,6 +485,7 @@ fn entry_at(path: &str, status: &HdfsFileStatusProto) -> Result<Entry, HdfsError
         group: status.group.clone(),
         permission: status.permission.perm,
         mtime_ms: status.modification_time,
+        atime_ms: status.access_time,
     })
 }
 
@@ -520,7 +524,7 @@ pub(crate) fn block_loc(
     })
 }
 
-fn perm(bits: u32) -> FsPermissionProto {
+pub(crate) fn perm(bits: u32) -> FsPermissionProto {
     FsPermissionProto { perm: bits }
 }
 

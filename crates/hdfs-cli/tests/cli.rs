@@ -255,6 +255,21 @@ fn roll_edits_prints_the_standby_when_the_roll_fails() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn run_ok(conf: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let output = hdfs()
+        .env("HADOOP_CONF_DIR", conf)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
 fn conf_dir(name: &str, nn1: &str, nn2: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("hdfs-rs-roll-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -817,6 +832,82 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     let fsck_text = String::from_utf8_lossy(&fsck_out.stdout);
     assert!(fsck_text.contains("Total files:	1"), "{fsck_text}");
     assert!(fsck_text.contains("Status: HEALTHY"), "{fsck_text}");
+
+    run_ok(&conf_dir_path, &["dfs", "-mkdir", "-p", "/tier1/sub"]);
+    run_ok(&conf_dir_path, &["dfs", "-touchz", "/tier1/empty"]);
+    run_ok(&conf_dir_path, &["dfs", "-chmod", "600", "/hello.txt"]);
+    run_ok(&conf_dir_path, &["dfs", "-chgrp", "staff", "/hello.txt"]);
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-chown", "-R", "cliuser:staff", "/tier1"],
+    );
+    let stat = run_ok(
+        &conf_dir_path,
+        &["dfs", "-stat", "%F %n %b %a %g", "/hello.txt"],
+    );
+    assert!(
+        String::from_utf8_lossy(&stat.stdout).contains("regular file hello.txt"),
+        "{}",
+        String::from_utf8_lossy(&stat.stdout)
+    );
+    assert!(
+        run_ok(&conf_dir_path, &["dfs", "-test", "-e", "/hello.txt"])
+            .status
+            .success()
+    );
+    let missing = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfs", "-test", "-e", "/no-such"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    let du = run_ok(&conf_dir_path, &["dfs", "-du", "-s", "/hello.txt"]);
+    assert!(
+        String::from_utf8_lossy(&du.stdout).contains("/hello.txt"),
+        "{}",
+        String::from_utf8_lossy(&du.stdout)
+    );
+    let count = run_ok(&conf_dir_path, &["dfs", "-count", "-q", "-v", "/tier1"]);
+    let count_text = String::from_utf8_lossy(&count.stdout);
+    assert!(count_text.contains("DIR_COUNT"), "{count_text}");
+    assert!(count_text.contains("/tier1"), "{count_text}");
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-cp", "/hello.txt", "/tier1/copy.txt"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-mv", "/tier1/copy.txt", "/tier1/moved.txt"],
+    );
+    let cat_moved = run_ok(&conf_dir_path, &["dfs", "-cat", "/tier1/moved.txt"]);
+    assert_eq!(cat_moved.stdout, b"hello from rust cli put!\n");
+    let extra = base.join("more.txt");
+    std::fs::write(&extra, b" more").unwrap();
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-appendToFile",
+            extra.to_str().unwrap(),
+            "/hello.txt",
+        ],
+    );
+    let cat_appended = run_ok(&conf_dir_path, &["dfs", "-cat", "/hello.txt"]);
+    assert_eq!(cat_appended.stdout, b"hello from rust cli put!\n more");
+    let head = run_ok(&conf_dir_path, &["dfs", "-head", "/hello.txt"]);
+    assert_eq!(head.stdout, b"hello from rust cli put!\n more");
+    let tail = run_ok(&conf_dir_path, &["dfs", "-tail", "/hello.txt"]);
+    assert_eq!(tail.stdout, b"hello from rust cli put!\n more");
+    let listing = run_ok(&conf_dir_path, &["dfs", "-ls", "-R", "-h", "/tier1"]);
+    let listing_text = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing_text.contains("/tier1/moved.txt"), "{listing_text}");
+    run_ok(&conf_dir_path, &["dfs", "-rmdir", "/tier1/sub"]);
+    run_ok(&conf_dir_path, &["dfs", "-rm", "-r", "-f", "/tier1"]);
+    run_ok(&conf_dir_path, &["dfs", "-touch", "/touched"]);
+    assert!(run_ok(&conf_dir_path, &["dfs", "-test", "-z", "/touched"])
+        .status
+        .success());
 
     let _ = dn_child.kill();
     let _ = dn_child.wait();

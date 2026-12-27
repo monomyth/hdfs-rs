@@ -10,6 +10,7 @@ mod admin;
 mod blocks;
 mod dfs;
 mod fsck;
+mod fsops;
 mod ha;
 mod rpc;
 
@@ -25,6 +26,10 @@ pub use dfs::{
     Entry, Listing,
 };
 pub use fsck::{fsck_text, FsckOptions};
+pub use fsops::{
+    append_bytes, content_summary, create_empty, file_stat, put_bytes, read_local, read_range,
+    rename, set_owner, set_permission, write_local, ContentSummary,
+};
 pub use ha::{ha_text, zkfc_graceful_failover, HaAction};
 pub use rpc::{
     call_active, AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,

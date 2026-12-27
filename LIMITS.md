@@ -61,8 +61,11 @@ not implemented.
 
 ## Client
 
-`hdfs dfs` implements `-ls`, `-put`, `-get`, `-mkdir`, `-rm`, and `-cat`.
-`-setrep` is refused. This client does not change the replication factor.
+`hdfs dfs` implements `-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`,
+`-setrep`, `-mv`, `-cp`, `-chmod`, `-chown`, `-chgrp`, `-du`, `-count`,
+`-stat`, `-test`, `-touchz`, `-touch`, `-rmdir`, `-tail`, `-head`, and
+`-appendToFile`. `-touch` cannot update timestamps because the NameNode
+does not serve `setTimes`.
 
 `hdfs fsck` is read-only. `-delete` and `-move` are refused.
 

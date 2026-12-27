@@ -5,6 +5,7 @@
 
 mod connect;
 mod dfs;
+mod dfs_fmt;
 mod dfsadmin;
 mod fsck;
 mod haadmin;
@@ -27,7 +28,7 @@ use hdfs_config::{
 use hdfs_datanode::{namenode_endpoints, NamenodeEndpoint};
 use hdfs_proto::HdfsError;
 
-pub use dfs::{execute_dfs, parse_dfs, DfsOp};
+pub use dfs::{execute_dfs, parse_dfs, DfsOp, DfsOutput};
 
 #[derive(Parser)]
 #[command(
@@ -42,7 +43,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Filesystem commands: -ls, -put, -get, -mkdir, -rm, -cat, -setrep.
+    /// Filesystem commands: -ls, -put, -get, -mkdir, -rm, -cat, -setrep, and the other Hadoop 3.5.0 verbs this client implements.
     Dfs {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 1..)]
         args: Vec<String>,
@@ -133,6 +134,8 @@ pub enum CliError {
     Zkfc(#[from] hdfs_zkfc::ZkfcError),
     #[error("{0}")]
     Io(String),
+    #[error("test failed")]
+    TestFailed,
 }
 
 pub fn run() -> Result<(), CliError> {
@@ -150,10 +153,13 @@ pub fn run() -> Result<(), CliError> {
             };
             let mut dial = authority_dial(user.clone());
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
-            let bytes = execute_dfs(&op, &mut names, &mut blocks)?;
+            let output = execute_dfs(&op, &mut names, &mut blocks)?;
             io::stdout()
-                .write_all(&bytes)
+                .write_all(&output.stdout)
                 .map_err(|err| CliError::Io(err.to_string()))?;
+            if output.code != 0 {
+                return Err(CliError::TestFailed);
+            }
             Ok(())
         }
         Command::Namenode { args } => run_namenode_command(&args),
