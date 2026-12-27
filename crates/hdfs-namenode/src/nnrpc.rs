@@ -25,17 +25,16 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
     GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
     GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
-    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
-    HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
-    ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto, LocatedBlockProto,
-    LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto, NnhaStatusHeartbeatProto,
-    QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
-    RefreshNodesRequestProto, RefreshNodesResponseProto, RenewLeaseRequestProto,
-    RenewLeaseResponseProto, SetOwnerRequestProto, SetOwnerResponseProto,
-    SetPermissionRequestProto, SetPermissionResponseProto, SetQuotaRequestProto,
-    SetQuotaResponseProto, SetReplicationRequestProto,
-    SetReplicationResponseProto, TruncateRequestProto, TruncateResponseProto,
-    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, HaServiceStateRequestProto,
+    HaServiceStateResponseProto, HdfsFileStatusProto, ListCorruptFileBlocksRequestProto,
+    ListCorruptFileBlocksResponseProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
+    MkdirsResponseProto, NnhaStatusHeartbeatProto, QuotaUsageProto, RecoverLeaseRequestProto,
+    RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
+    RefreshNodesResponseProto, RenewLeaseRequestProto, RenewLeaseResponseProto,
+    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
+    SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
+    SetReplicationRequestProto, SetReplicationResponseProto, TruncateRequestProto,
+    TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -3046,7 +3045,6 @@ mod tests {
             li_bytes.len()
         );
     }
-
 
     fn topology_scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
