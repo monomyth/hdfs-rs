@@ -33,6 +33,7 @@ pub struct TcpBlocks {
 
 impl Blocks for TcpBlocks {
     fn write(&mut self, loc: &BlockLoc, data: &[u8]) -> Result<(), HdfsError> {
+        hdfs_datanode::set_transfer_token(loc.token.clone());
         client_write_block(
             &self.client_name,
             &loc.pool_id,
@@ -45,9 +46,11 @@ impl Blocks for TcpBlocks {
     }
 
     fn read(&mut self, loc: &BlockLoc, offset: u64, length: u64) -> Result<Vec<u8>, HdfsError> {
+        hdfs_datanode::set_transfer_token(loc.token.clone());
         if self.short_circuit.enabled {
             return read_prefer_short_circuit(&self.short_circuit, loc, offset, length);
         }
+        hdfs_datanode::set_transfer_token(loc.token.clone());
         client_read_block(
             &self.client_name,
             &loc.pool_id,
@@ -60,6 +63,7 @@ impl Blocks for TcpBlocks {
     }
 
     fn append(&mut self, loc: &BlockLoc, existing: u64, data: &[u8]) -> Result<(), HdfsError> {
+        hdfs_datanode::set_transfer_token(loc.token.clone());
         client_append_block(
             &self.client_name,
             &loc.pool_id,

@@ -422,7 +422,26 @@ fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, 
 fn install_pqe(loaded: &hdfs_config::LoadedConfig) -> Result<(), Box<dyn std::error::Error>> {
     let security = hdfs_config::rpc_security(&loaded.settings)?;
     hdfs_pqe::install_rpc_security(security.clone());
-    hdfs_namenode::set_rpc_security(security);
+    hdfs_namenode::set_rpc_security(security.clone());
+    let transfer = hdfs_config::transfer_security(&loaded.settings)?;
+    hdfs_pqe::install_transfer_security(transfer);
+    hdfs_namenode::install_policy(hdfs_namenode::TokenPolicy {
+        tokens_enabled: loaded.settings.dfs_block_access_token_enable,
+        encrypt: loaded.settings.dfs_encrypt_data_transfer,
+        cipher: loaded
+            .settings
+            .dfs_encrypt_data_transfer_cipher_suites
+            .clone(),
+        key_update_interval_ms: loaded
+            .settings
+            .dfs_block_access_key_update_interval_min
+            .saturating_mul(60_000),
+        token_lifetime_ms: loaded
+            .settings
+            .dfs_block_access_token_lifetime_min
+            .saturating_mul(60_000),
+        identity: security.identity.clone(),
+    });
     Ok(())
 }
 

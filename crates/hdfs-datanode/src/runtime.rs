@@ -74,6 +74,10 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         replicas.set_short_circuit(crate::short_circuit::ShortCircuitRegistry::enabled());
     }
     replicas.configure_balancer_bandwidth(&loaded.extra);
+    let transfer = hdfs_config::transfer_security(settings)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    replicas.set_transfer_security(transfer.clone());
+    hdfs_pqe::install_transfer_security(transfer);
     let reserved = reserved_bytes(&loaded.extra);
     status.set_identity(&registration, storage.data_dir(), reserved);
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
@@ -206,6 +210,9 @@ fn actor_loop(
                 }
                 match actor.startup_reporting(Some(&replicas)) {
                     Ok(beat) => {
+                        if let Some(keys) = crate::block_tokens::current_exported_keys() {
+                            replicas.install_block_keys(&keys);
+                        }
                         apply_balancer_bandwidth(&replicas, &beat.effects);
                         for effect in &beat.effects {
                             if let CommandEffect::Invalidate { block_ids } = effect {
@@ -299,6 +306,9 @@ fn run_actor_session<C: NamenodeRpc>(
             replicas.note_heartbeat();
             match actor.heartbeat(&stats, &[]) {
                 Ok(beat) => {
+                    if let Some(keys) = crate::block_tokens::current_exported_keys() {
+                        replicas.install_block_keys(&keys);
+                    }
                     #[cfg(test)]
                     replicas.note_adoption_check();
                     if replicas.needs_adoption() && replicas.try_begin_adoption() {
@@ -554,6 +564,11 @@ fn transfer_one(
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(512);
     for target in &job.targets {
+        crate::data_xceiver::set_transfer_token(replicas.issue_block_token(
+            pool,
+            job.block_id,
+            hdfs_pqe::AccessMode::WRITE.union(hdfs_pqe::AccessMode::COPY),
+        ));
         crate::data_xceiver::client_write_block(
             "DN_TRANSFER",
             pool,
@@ -563,6 +578,7 @@ fn transfer_one(
             std::slice::from_ref(target),
             &bytes,
         )?;
+        crate::data_xceiver::set_transfer_token(None);
         info!(
             block_id = job.block_id,
             target = %target.uuid,

@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use hdfs_proto::vendor::hadoop::common::TokenProto;
 use hdfs_proto::HdfsError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,7 +13,7 @@ pub struct DataNode {
     pub ipc_port: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BlockLoc {
     pub pool_id: String,
     pub block_id: u64,
@@ -21,6 +22,7 @@ pub struct BlockLoc {
     pub length: u64,
     pub bytes_per_checksum: u32,
     pub locations: Vec<DataNode>,
+    pub token: Option<TokenProto>,
 }
 
 pub trait Blocks {

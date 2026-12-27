@@ -9,6 +9,7 @@
 //! PQE delegation-token edits are applied. Java classical tokens are rejected.
 
 mod active;
+mod block_tokens;
 mod blockmap;
 mod client;
 mod duration;
@@ -56,6 +57,10 @@ use tracing::info;
 pub use active::{
     abort_quorum_write, applied_txid, reachable_applied_txid, recover_unclosed_streams,
     transition_to_active, ActiveWriter, FailoverController, Recovery,
+};
+pub use block_tokens::{
+    block_token, data_encryption_key, disabled_exported_keys, encrypt_enabled, exported_keys,
+    install_policy, tokens_enabled, TokenPolicy,
 };
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;

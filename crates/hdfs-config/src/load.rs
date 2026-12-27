@@ -277,6 +277,9 @@ fn json_to_raw(key: &str, item: &Value) -> Result<String, ConfigError> {
         };
         return Ok(number.to_string());
     }
+    if let Some(flag) = item.as_bool() {
+        return Ok(if flag { "true" } else { "false" }.to_string());
+    }
     item.as_str()
         .map(ToOwned::to_owned)
         .ok_or_else(|| ConfigError::InvalidValue {
@@ -430,6 +433,27 @@ fn parse_loaded(
         dfs_pqe_key_file: require(&expanded, keys::DFS_PQE_KEY_FILE, true)?,
         dfs_pqe_truststore_file: require(&expanded, keys::DFS_PQE_TRUSTSTORE_FILE, true)?,
         dfs_pqe_cipher: parse_pqe_cipher(&require(&expanded, keys::DFS_PQE_CIPHER, false)?)?,
+        dfs_block_access_token_enable: parse_bool(
+            keys::DFS_BLOCK_ACCESS_TOKEN_ENABLE,
+            &require(&expanded, keys::DFS_BLOCK_ACCESS_TOKEN_ENABLE, false)?,
+        )?,
+        dfs_encrypt_data_transfer: parse_bool(
+            keys::DFS_ENCRYPT_DATA_TRANSFER,
+            &require(&expanded, keys::DFS_ENCRYPT_DATA_TRANSFER, false)?,
+        )?,
+        dfs_encrypt_data_transfer_cipher_suites: parse_transfer_cipher_suites(&require(
+            &expanded,
+            keys::DFS_ENCRYPT_DATA_TRANSFER_CIPHER_SUITES,
+            true,
+        )?)?,
+        dfs_block_access_key_update_interval_min: parse_minutes(
+            keys::DFS_BLOCK_ACCESS_KEY_UPDATE_INTERVAL,
+            &require(&expanded, keys::DFS_BLOCK_ACCESS_KEY_UPDATE_INTERVAL, false)?,
+        )?,
+        dfs_block_access_token_lifetime_min: parse_minutes(
+            keys::DFS_BLOCK_ACCESS_TOKEN_LIFETIME,
+            &require(&expanded, keys::DFS_BLOCK_ACCESS_TOKEN_LIFETIME, false)?,
+        )?,
     };
     let extra = expanded
         .into_iter()
@@ -601,6 +625,39 @@ fn parse_pqe_cipher(raw: &str) -> Result<String, ConfigError> {
     Ok(cipher.as_str().to_string())
 }
 
+fn parse_bool(key: &str, raw: &str) -> Result<bool, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            message: format!("expected true or false, got {raw}"),
+        }),
+    }
+}
+
+fn parse_minutes(key: &str, raw: &str) -> Result<u64, ConfigError> {
+    let value: u64 = raw.trim().parse().map_err(|_| ConfigError::InvalidValue {
+        key: key.to_string(),
+        message: format!("expected minutes, got {raw}"),
+    })?;
+    if value == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: key.to_string(),
+            message: "must be at least 1 minute".into(),
+        });
+    }
+    Ok(value)
+}
+
+fn parse_transfer_cipher_suites(raw: &str) -> Result<String, ConfigError> {
+    let cipher = hdfs_pqe::parse_cipher_suites(raw).map_err(|err| ConfigError::InvalidValue {
+        key: keys::DFS_ENCRYPT_DATA_TRANSFER_CIPHER_SUITES.to_string(),
+        message: err.to_string(),
+    })?;
+    Ok(cipher.as_str().to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,5 +812,42 @@ mod tests {
         let loaded = load(&[], Some(&pqe), &LoadOptions::for_user("ada")).unwrap();
         assert_eq!(loaded.settings.hadoop_security_authentication, "pqe");
         assert_eq!(loaded.settings.dfs_pqe_cipher, "CHACHA20-POLY1305");
+    }
+
+    #[test]
+    fn block_tokens_and_transfer_encryption_default_off_and_reject_weak_suites() {
+        let loaded = load(&[], None, &LoadOptions::for_user("ada")).unwrap();
+        assert!(!loaded.settings.dfs_block_access_token_enable);
+        assert!(!loaded.settings.dfs_encrypt_data_transfer);
+        assert_eq!(
+            loaded.settings.dfs_encrypt_data_transfer_cipher_suites,
+            "AES-256-GCM"
+        );
+        assert_eq!(
+            loaded.settings.dfs_block_access_key_update_interval_min,
+            600
+        );
+        assert_eq!(loaded.settings.dfs_block_access_token_lifetime_min, 600);
+        for suite in ["AES/CTR/NoPadding", "AES-128-GCM", "3DES", "RC4", "AES-128"] {
+            let bad = JsonSource {
+                source: "hdfs.json".into(),
+                text: format!(r#"{{"dfs.encrypt.data.transfer.cipher.suites": "{suite}"}}"#),
+            };
+            assert!(
+                load(&[], Some(&bad), &LoadOptions::for_user("ada")).is_err(),
+                "{suite} must be rejected"
+            );
+        }
+        let ok = JsonSource {
+            source: "hdfs.json".into(),
+            text: r#"{"dfs.block.access.token.enable": true, "dfs.encrypt.data.transfer": true, "dfs.encrypt.data.transfer.cipher.suites": "CHACHA20-POLY1305"}"#.into(),
+        };
+        let loaded = load(&[], Some(&ok), &LoadOptions::for_user("ada")).unwrap();
+        assert!(loaded.settings.dfs_block_access_token_enable);
+        assert!(loaded.settings.dfs_encrypt_data_transfer);
+        assert_eq!(
+            loaded.settings.dfs_encrypt_data_transfer_cipher_suites,
+            "CHACHA20-POLY1305"
+        );
     }
 }

@@ -8,6 +8,7 @@
 //! `blk_<id>` and `blk_<id>_<generation>.meta` instead, and does not rewrite
 //! a block file that was already there.
 
+use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -115,6 +116,29 @@ const OP_COPY_BLOCK: u8 = 84;
 const OP_BLOCK_CHECKSUM: u8 = 85;
 const OP_TRANSFER_BLOCK: u8 = 86;
 
+thread_local! {
+    static TRANSFER_TOKEN: RefCell<Option<hdfs_proto::vendor::hadoop::common::TokenProto>> =
+        const { RefCell::new(None) };
+}
+
+/// Attach a block token to the next client DataTransfer ops on this thread.
+pub fn set_transfer_token(token: Option<hdfs_proto::vendor::hadoop::common::TokenProto>) {
+    TRANSFER_TOKEN.with(|slot| *slot.borrow_mut() = token);
+}
+
+fn attached_token() -> Option<hdfs_proto::vendor::hadoop::common::TokenProto> {
+    TRANSFER_TOKEN.with(|slot| slot.borrow().clone())
+}
+
+fn dn_or_attached_token(
+    replicas: &ReplicaSet,
+    pool_id: &str,
+    block_id: u64,
+    mode: hdfs_pqe::AccessMode,
+) -> Option<hdfs_proto::vendor::hadoop::common::TokenProto> {
+    attached_token().or_else(|| replicas.issue_block_token(pool_id, block_id, mode))
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn handle_connection(
     stream: TcpStream,
@@ -134,7 +158,7 @@ pub fn handle_connection(
 }
 
 pub fn handle_connection_with_config(
-    mut stream: TcpStream,
+    stream: TcpStream,
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
     identity: &Registration,
@@ -144,6 +168,14 @@ pub fn handle_connection_with_config(
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let mut stream =
+        match hdfs_pqe::maybe_encrypt_server_with(stream, &replicas.transfer_security()) {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::debug!(%err, "data transfer encryption handshake failed");
+                return;
+            }
+        };
     let Ok(read_stream) = stream.try_clone() else {
         return;
     };
@@ -207,6 +239,10 @@ fn dispatch(
             Err(err) => return Err(err),
         }
         let body = read_delimited(reader)?;
+        if let Err(err) = verify_op_token(op[0], &body, replicas) {
+            write_response(stream, Status::ErrorAccessToken, None, None, Some(&err))?;
+            continue;
+        }
         match op[0] {
             OP_WRITE_BLOCK => write_block(
                 stream, reader, &body, replicas, metrics, identity, block_size, config,
@@ -287,7 +323,7 @@ fn write_block(
     }
     let kind = kind_of(op.requested_checksum.r#type);
     let bpc = op.requested_checksum.bytes_per_checksum.max(1);
-    let downstream = match connect_downstream(&op, identity) {
+    let downstream = match connect_downstream(&op, identity, replicas) {
         Ok(stream) => stream,
         Err(link) => {
             write_response(
@@ -1025,10 +1061,12 @@ fn transfer_block(
         .map_err(|err| io::Error::other(format!("{addr}: {err}")))?
         .next()
         .ok_or_else(|| io::Error::other(addr.clone()))?;
-    let mut dest = TcpStream::connect_timeout(&socket, Duration::from_secs(10))?;
+    let dest = TcpStream::connect_timeout(&socket, Duration::from_secs(10))?;
     dest.set_nodelay(true).ok();
     let _ = dest.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = dest.set_write_timeout(Some(Duration::from_secs(60)));
+    let mut dest =
+        hdfs_pqe::maybe_encrypt_client(dest).map_err(|err| io::Error::other(err.to_string()))?;
     let mut write = write_request(
         &op.header.client_name,
         &block.pool_id,
@@ -1038,6 +1076,14 @@ fn transfer_block(
         meta.bpc,
         &[],
     );
+    if write.header.base_header.token.is_none() {
+        write.header.base_header.token = dn_or_attached_token(
+            replicas,
+            &block.pool_id,
+            block.block_id,
+            hdfs_pqe::AccessMode::WRITE.union(hdfs_pqe::AccessMode::COPY),
+        );
+    }
     write.targets = op.targets.iter().skip(1).cloned().collect();
     write.stage = stage;
     write.pipeline_size = 0;
@@ -1177,7 +1223,18 @@ fn replace_block(
     write_delimited(
         &mut proxy,
         &OpCopyBlockProto {
-            header: op.header.clone(),
+            header: {
+                let mut header = op.header.clone();
+                if header.token.is_none() {
+                    header.token = dn_or_attached_token(
+                        replicas,
+                        &header.block.pool_id,
+                        header.block.block_id,
+                        hdfs_pqe::AccessMode::COPY,
+                    );
+                }
+                header
+            },
         }
         .encode_to_vec(),
     )?;
@@ -1392,6 +1449,7 @@ fn locate_readable(
 fn connect_downstream(
     op: &OpWriteBlockProto,
     identity: &Registration,
+    replicas: &ReplicaSet,
 ) -> Result<Option<TcpStream>, String> {
     let Some(target) = op.targets.first() else {
         return Ok(None);
@@ -1407,6 +1465,7 @@ fn connect_downstream(
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let stream = hdfs_pqe::maybe_encrypt_client(stream).map_err(|err| err.to_string())?;
     let mut forwarded = op.clone();
     forwarded.targets = op.targets.iter().skip(1).cloned().collect();
     if let Some(kind) = op.target_storage_types.first().copied() {
@@ -1422,6 +1481,14 @@ fn connect_downstream(
         forwarded.target_pinnings = op.target_pinnings.iter().skip(1).copied().collect();
     }
     forwarded.source = Some(our_info(identity));
+    if forwarded.header.base_header.token.is_none() {
+        forwarded.header.base_header.token = dn_or_attached_token(
+            replicas,
+            &forwarded.header.base_header.block.pool_id,
+            forwarded.header.base_header.block.block_id,
+            hdfs_pqe::AccessMode::WRITE,
+        );
+    }
     let mut out = &stream;
     out.write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
         .map_err(|_| addr.clone())?;
@@ -1898,7 +1965,7 @@ pub fn client_copy_block(
                 generation_stamp: generation,
                 num_bytes: None,
             },
-            token: None,
+            token: attached_token(),
             trace_info: None,
         },
     };
@@ -1954,7 +2021,7 @@ pub fn client_replace_block(
                 generation_stamp: generation,
                 num_bytes: None,
             },
-            token: None,
+            token: attached_token(),
             trace_info: None,
         },
         del_hint: del_hint.to_string(),
@@ -1997,7 +2064,7 @@ pub fn client_transfer_block(
                     generation_stamp: generation,
                     num_bytes: None,
                 },
-                token: None,
+                token: attached_token(),
                 trace_info: None,
             },
             client_name: client_name.to_string(),
@@ -2175,7 +2242,7 @@ fn read_block_op(
                     generation_stamp: generation,
                     num_bytes: Some(length),
                 },
-                token: None,
+                token: attached_token(),
                 trace_info: None,
             },
             client_name: client_name.to_string(),
@@ -2271,7 +2338,7 @@ pub(crate) fn write_request(
                     generation_stamp: generation,
                     num_bytes: Some(num_bytes),
                 },
-                token: None,
+                token: attached_token(),
                 trace_info: None,
             },
             client_name: client_name.to_string(),
@@ -2341,7 +2408,73 @@ fn connect_transfer(node: &TransferNode) -> Result<TcpStream, HdfsError> {
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    Ok(stream)
+    hdfs_pqe::maybe_encrypt_client(stream).map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+fn verify_op_token(op: u8, body: &[u8], replicas: &ReplicaSet) -> Result<(), String> {
+    use hdfs_pqe::AccessMode;
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        OpBlockChecksumProto, OpCopyBlockProto, OpReadBlockProto, OpReplaceBlockProto,
+        OpTransferBlockProto, OpWriteBlockProto,
+    };
+    let (token, pool, block, mode) = match op {
+        OP_WRITE_BLOCK => {
+            let parsed = OpWriteBlockProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.base_header.token,
+                parsed.header.base_header.block.pool_id,
+                parsed.header.base_header.block.block_id,
+                AccessMode::WRITE,
+            )
+        }
+        OP_READ_BLOCK => {
+            let parsed = OpReadBlockProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.base_header.token,
+                parsed.header.base_header.block.pool_id,
+                parsed.header.base_header.block.block_id,
+                AccessMode::READ,
+            )
+        }
+        OP_COPY_BLOCK => {
+            let parsed = OpCopyBlockProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.token,
+                parsed.header.block.pool_id,
+                parsed.header.block.block_id,
+                AccessMode::COPY,
+            )
+        }
+        OP_REPLACE_BLOCK => {
+            let parsed = OpReplaceBlockProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.token,
+                parsed.header.block.pool_id,
+                parsed.header.block.block_id,
+                AccessMode::REPLACE,
+            )
+        }
+        OP_TRANSFER_BLOCK => {
+            let parsed = OpTransferBlockProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.base_header.token,
+                parsed.header.base_header.block.pool_id,
+                parsed.header.base_header.block.block_id,
+                AccessMode::COPY,
+            )
+        }
+        OP_BLOCK_CHECKSUM => {
+            let parsed = OpBlockChecksumProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.token,
+                parsed.header.block.pool_id,
+                parsed.header.block.block_id,
+                AccessMode::READ,
+            )
+        }
+        _ => return Ok(()),
+    };
+    replicas.check_block_token(token.as_ref(), &pool, block, mode)
 }
 
 fn transfer_io(err: io::Error) -> HdfsError {
@@ -2604,6 +2737,414 @@ mod tests {
         client_write_block("hdfs-rs", "BP", 9, 1001, 512, &nodes, &payload).unwrap();
         let got = client_read_block("hdfs-rs", "BP", 9, 1001, &nodes, 0, 70_000).unwrap();
         assert_eq!(got, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    static SECURITY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn reset_transfer_security() {
+        hdfs_pqe::install_transfer_security(hdfs_pqe::TransferSecurity::default());
+        crate::block_tokens::install_exported_keys(
+            &hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+                is_block_token_enabled: false,
+                key_update_interval: 0,
+                token_life_time: 0,
+                current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                    key_id: 0,
+                    expiry_date: 0,
+                    key_bytes: None,
+                },
+                all_keys: Vec::new(),
+            },
+        );
+        set_transfer_token(None);
+    }
+
+    fn pqe_security(cipher: hdfs_pqe::PqeCipher) -> hdfs_pqe::TransferSecurity {
+        let identity = hdfs_pqe::PqeIdentityKeypair::generate();
+        let mut trust = hdfs_pqe::PqeTrustStore::new();
+        trust.pin(identity.public_key().clone());
+        hdfs_pqe::TransferSecurity::from_rpc(
+            false,
+            true,
+            cipher,
+            &hdfs_pqe::RpcSecurity::pqe(identity, trust, cipher).unwrap(),
+        )
+    }
+
+    #[test]
+    fn pqe_tokens_accept_valid_reads_and_writes_and_reject_bad_tokens() {
+        let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset_transfer_security();
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let hmac = hdfs_pqe::derive_block_key(&[3u8; 32], 1).unwrap();
+        let key = hdfs_pqe::BlockKey {
+            key_id: 1,
+            expiry_ms: u64::MAX,
+            hmac_key: hmac,
+            namenode_public: None,
+        };
+        let exported = hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+            is_block_token_enabled: true,
+            key_update_interval: 1,
+            token_life_time: 1,
+            current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 1,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            },
+            all_keys: vec![hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 1,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            }],
+        };
+        let port = serve_secured(&dir, None, Some(exported)).0;
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = b"token-bytes";
+        set_transfer_token(None);
+        assert!(client_write_block(
+            "hdfs-rs",
+            "BP",
+            21,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload
+        )
+        .is_err());
+
+        let write_id = hdfs_pqe::BlockTokenId {
+            expiry_ms: u64::MAX,
+            key_id: 1,
+            user: "ada".into(),
+            pool_id: "BP".into(),
+            block_id: 21,
+            modes: hdfs_pqe::AccessMode::WRITE,
+        };
+        let write_token = hdfs_pqe::issue_block_token(&key, &write_id, None).unwrap();
+        set_transfer_token(Some(write_token.clone()));
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            21,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload,
+        )
+        .unwrap();
+
+        let read_id = hdfs_pqe::BlockTokenId {
+            modes: hdfs_pqe::AccessMode::READ,
+            ..write_id.clone()
+        };
+        let read_token = hdfs_pqe::issue_block_token(&key, &read_id, None).unwrap();
+        set_transfer_token(Some(read_token));
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP",
+            21,
+            1001,
+            std::slice::from_ref(&node),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(got, payload);
+
+        set_transfer_token(Some(write_token.clone()));
+        assert!(client_read_block(
+            "hdfs-rs",
+            "BP",
+            21,
+            1001,
+            std::slice::from_ref(&node),
+            0,
+            payload.len() as u64
+        )
+        .is_err());
+
+        let mut forged = write_token;
+        forged.password[0] ^= 0xff;
+        set_transfer_token(Some(forged));
+        assert!(client_write_block(
+            "hdfs-rs",
+            "BP",
+            22,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload
+        )
+        .is_err());
+
+        let wrong_block = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                block_id: 99,
+                modes: hdfs_pqe::AccessMode::WRITE,
+                ..write_id.clone()
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(wrong_block));
+        assert!(client_write_block(
+            "hdfs-rs",
+            "BP",
+            23,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload
+        )
+        .is_err());
+
+        let expired = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: 1,
+                modes: hdfs_pqe::AccessMode::WRITE,
+                ..write_id
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(expired));
+        assert!(client_write_block(
+            "hdfs-rs",
+            "BP",
+            24,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload
+        )
+        .is_err());
+
+        reset_transfer_security();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dn_to_dn_transfer_succeeds_when_block_tokens_are_enabled() {
+        let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset_transfer_security();
+        let src_dir = std::env::temp_dir().join(format!("hdfs-rs-dn-src-{}", std::process::id()));
+        let dst_dir = std::env::temp_dir().join(format!("hdfs-rs-dn-dst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+        let hmac = hdfs_pqe::derive_block_key(&[5u8; 32], 2).unwrap();
+        let key = hdfs_pqe::BlockKey {
+            key_id: 2,
+            expiry_ms: u64::MAX,
+            hmac_key: hmac,
+            namenode_public: None,
+        };
+        let exported = hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+            is_block_token_enabled: true,
+            key_update_interval: 600_000,
+            token_life_time: 600_000,
+            current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 2,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            },
+            all_keys: vec![hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 2,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            }],
+        };
+        let (src_port, _) = serve_secured(&src_dir, None, Some(exported.clone()));
+        let (dst_port, _) = serve_secured(&dst_dir, None, Some(exported));
+        let source = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "src".into(),
+            xfer_port: u32::from(src_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let dest = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dst".into(),
+            xfer_port: u32::from(dst_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = b"dn-to-dn-token-bytes";
+        let write_token = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: u64::MAX,
+                key_id: 2,
+                user: "ada".into(),
+                pool_id: "BP".into(),
+                block_id: 41,
+                modes: hdfs_pqe::AccessMode::WRITE,
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(write_token));
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            41,
+            1001,
+            512,
+            std::slice::from_ref(&source),
+            payload,
+        )
+        .unwrap();
+        set_transfer_token(None);
+        let copy_token = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: u64::MAX,
+                key_id: 2,
+                user: "ada".into(),
+                pool_id: "BP".into(),
+                block_id: 41,
+                modes: hdfs_pqe::AccessMode::COPY,
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(copy_token));
+        client_transfer_block(
+            "DN_TRANSFER",
+            "BP",
+            41,
+            1001,
+            &source,
+            std::slice::from_ref(&dest),
+        )
+        .unwrap();
+        set_transfer_token(None);
+        let read_token = hdfs_pqe::issue_block_token(
+            &key,
+            &hdfs_pqe::BlockTokenId {
+                expiry_ms: u64::MAX,
+                key_id: 2,
+                user: "ada".into(),
+                pool_id: "BP".into(),
+                block_id: 41,
+                modes: hdfs_pqe::AccessMode::READ,
+            },
+            None,
+        )
+        .unwrap();
+        set_transfer_token(Some(read_token));
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP",
+            41,
+            1001,
+            std::slice::from_ref(&dest),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(got, payload);
+        reset_transfer_security();
+        let _ = fs::remove_dir_all(&src_dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    fn encrypted_round_trip(cipher: hdfs_pqe::PqeCipher, dir_name: &str) {
+        let security = pqe_security(cipher);
+        hdfs_pqe::set_client_transfer_security(Some(security.clone()));
+        let dir = std::env::temp_dir().join(format!("{dir_name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_secured(&dir, Some(security), None).0;
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = b"encrypted-bytes";
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            31,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            payload,
+        )
+        .unwrap();
+        let got = client_read_block(
+            "hdfs-rs",
+            "BP",
+            31,
+            1001,
+            std::slice::from_ref(&node),
+            0,
+            payload.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(got, payload);
+        hdfs_pqe::set_client_transfer_security(None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_datatransfer_aes_and_chacha() {
+        let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset_transfer_security();
+        encrypted_round_trip(hdfs_pqe::PqeCipher::Aes256Gcm, "hdfs-rs-enc-aes");
+        encrypted_round_trip(hdfs_pqe::PqeCipher::ChaCha20Poly1305, "hdfs-rs-enc-chacha");
+        reset_transfer_security();
+    }
+
+    #[test]
+    fn encrypted_datatransfer_rejects_plaintext_and_weak_ciphers() {
+        let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset_transfer_security();
+        let security = pqe_security(hdfs_pqe::PqeCipher::Aes256Gcm);
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-enc-deny-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_secured(&dir, Some(security), None).0;
+        let mut plain = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        plain
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        plain.write_all(&[OP_READ_BLOCK]).unwrap();
+        let mut buf = [0u8; 8];
+        let read = plain.read(&mut buf);
+        assert!(read.is_err() || read.unwrap() == 0);
+
+        for name in [
+            "AES-128",
+            "3DES",
+            "RC4",
+            "SHA-1",
+            "MD5",
+            "AES/CTR/NoPadding",
+        ] {
+            assert!(
+                hdfs_pqe::AlgorithmValidator::reject_weak(name).is_err()
+                    || hdfs_pqe::reject_transfer_cipher(name).is_err(),
+                "{name}"
+            );
+            assert!(hdfs_pqe::reject_transfer_cipher(name).is_err(), "{name}");
+        }
+        reset_transfer_security();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3539,18 +4080,33 @@ mod tests {
     }
 
     fn serve_concurrent(dir: &std::path::Path) -> u16 {
+        serve_secured(dir, None, None).0
+    }
+
+    fn serve_secured(
+        dir: &std::path::Path,
+        transfer: Option<hdfs_pqe::TransferSecurity>,
+        keys: Option<hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto>,
+    ) -> (u16, ReplicaSet) {
         let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
         let replicas = ReplicaSet::new(storage);
+        if let Some(transfer) = transfer {
+            replicas.set_transfer_security(transfer);
+        }
+        if let Some(keys) = keys {
+            replicas.install_block_keys(&keys);
+        }
         let metrics = DnMetrics::new();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let ident = identity();
+        let serving = replicas.clone();
         thread::spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(sock) = incoming else {
                     continue;
                 };
-                let replicas = replicas.clone();
+                let replicas = serving.clone();
                 let metrics = metrics.clone();
                 let ident = ident.clone();
                 thread::spawn(move || {
@@ -3558,7 +4114,7 @@ mod tests {
                 });
             }
         });
-        port
+        (port, replicas)
     }
 
     fn serve_n(dir: &std::path::Path, n: usize) -> u16 {

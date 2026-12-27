@@ -41,8 +41,15 @@ impl CommandHandler {
                     },
                 }
             }
+            datanode_command_proto::Type::KeyUpdateCommand => {
+                if let Some(update) = cmd.key_update_cmd.as_ref() {
+                    crate::block_tokens::install_exported_keys(&update.keys);
+                }
+                CommandEffect::Noted {
+                    action: "KeyUpdateCommand",
+                }
+            }
             datanode_command_proto::Type::FinalizeCommand
-            | datanode_command_proto::Type::KeyUpdateCommand
             | datanode_command_proto::Type::UnusedUpgradeCommand
             | datanode_command_proto::Type::NullDatanodeCommand
             | datanode_command_proto::Type::BlockIdCommand

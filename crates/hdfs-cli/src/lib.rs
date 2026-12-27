@@ -455,6 +455,8 @@ fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
     report_warnings(&loaded.warnings);
     let security = hdfs_config::rpc_security(&loaded.settings)?;
     hdfs_datanode::install_rpc_security(security);
+    let transfer = hdfs_config::transfer_security(&loaded.settings)?;
+    hdfs_pqe::install_transfer_security(transfer);
     let endpoints = namenode_endpoints(&loaded.settings, &loaded.extra);
     if endpoints.is_empty() {
         return Err(CliError::Usage("no namenode address".into()));

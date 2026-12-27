@@ -32,6 +32,38 @@ pub fn rpc_security(settings: &HdfsSettings) -> Result<hdfs_pqe::RpcSecurity, Co
     })
 }
 
+/// Load DataTransfer token and encryption policy. Encryption loads PQE keys
+/// even when RPC authentication stays SIMPLE.
+pub fn transfer_security(
+    settings: &HdfsSettings,
+) -> Result<hdfs_pqe::TransferSecurity, ConfigError> {
+    let cipher = hdfs_pqe::parse_cipher_suites(&settings.dfs_encrypt_data_transfer_cipher_suites)
+        .map_err(|err| ConfigError::InvalidValue {
+        key: keys::DFS_ENCRYPT_DATA_TRANSFER_CIPHER_SUITES.to_string(),
+        message: err.to_string(),
+    })?;
+    let rpc = if settings.dfs_encrypt_data_transfer {
+        hdfs_pqe::RpcSecurity::from_files(
+            "pqe",
+            cipher.as_str(),
+            &settings.dfs_pqe_key_file,
+            &settings.dfs_pqe_truststore_file,
+        )
+        .map_err(|err| ConfigError::InvalidValue {
+            key: keys::DFS_ENCRYPT_DATA_TRANSFER.to_string(),
+            message: err.to_string(),
+        })?
+    } else {
+        rpc_security(settings)?
+    };
+    Ok(hdfs_pqe::TransferSecurity::from_rpc(
+        settings.dfs_block_access_token_enable,
+        settings.dfs_encrypt_data_transfer,
+        cipher,
+        &rpc,
+    ))
+}
+
 pub fn init_tracing() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));

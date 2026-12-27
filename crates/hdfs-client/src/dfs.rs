@@ -521,6 +521,11 @@ pub(crate) fn block_loc(
         length: block.b.num_bytes.unwrap_or(0),
         bytes_per_checksum,
         locations,
+        token: if block.block_token.identifier.is_empty() {
+            None
+        } else {
+            Some(block.block_token.clone())
+        },
     })
 }
 

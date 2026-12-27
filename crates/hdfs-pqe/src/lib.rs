@@ -7,6 +7,7 @@
 //! HKDF-SHA-512, and HMAC-SHA-512. Classical and weak names are rejected.
 //! Delegation tokens are sealed with ML-DSA-87 and HMAC-SHA-512 only.
 
+mod block_token;
 mod channel;
 mod delegation;
 mod error;
@@ -17,8 +18,13 @@ mod policy;
 mod rpc;
 mod security;
 mod stream;
+mod transfer;
 mod trust;
 
+pub use block_token::{
+    derive_block_key, issue_block_token, verify_block_token, AccessMode, BlockKey, BlockTokenId,
+    BLOCK_TOKEN_KIND,
+};
 pub use channel::{PqeChannel, PqeReceiver, PqeSender, SessionKeys};
 pub use delegation::{
     parse_presented_token, present_token, reject_classical_kind, reject_presented_token,
@@ -44,4 +50,10 @@ pub use security::{
     validate_security_config, RpcSecurity,
 };
 pub use stream::{PqeRead, PqeStream, PqeWrite, RpcIo};
+pub use transfer::{
+    client_transfer_handshake, current_transfer_security, install_transfer_security,
+    maybe_encrypt_client, maybe_encrypt_client_with, maybe_encrypt_server,
+    maybe_encrypt_server_with, parse_cipher_suites, reject_transfer_cipher,
+    server_transfer_handshake, set_client_transfer_security, wrap_encrypted_tcp, TransferSecurity,
+};
 pub use trust::PqeTrustStore;

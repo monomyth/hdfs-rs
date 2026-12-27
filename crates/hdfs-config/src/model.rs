@@ -89,6 +89,31 @@ pub struct HdfsSettings {
     pub dfs_pqe_truststore_file: String,
     #[serde(rename = "dfs.pqe.cipher", default = "defaults::dfs_pqe_cipher")]
     pub dfs_pqe_cipher: String,
+    #[serde(
+        rename = "dfs.block.access.token.enable",
+        default = "defaults::dfs_block_access_token_enable"
+    )]
+    pub dfs_block_access_token_enable: bool,
+    #[serde(
+        rename = "dfs.encrypt.data.transfer",
+        default = "defaults::dfs_encrypt_data_transfer"
+    )]
+    pub dfs_encrypt_data_transfer: bool,
+    #[serde(
+        rename = "dfs.encrypt.data.transfer.cipher.suites",
+        default = "defaults::dfs_encrypt_data_transfer_cipher_suites"
+    )]
+    pub dfs_encrypt_data_transfer_cipher_suites: String,
+    #[serde(
+        rename = "dfs.block.access.key.update.interval",
+        default = "defaults::dfs_block_access_key_update_interval"
+    )]
+    pub dfs_block_access_key_update_interval_min: u64,
+    #[serde(
+        rename = "dfs.block.access.token.lifetime",
+        default = "defaults::dfs_block_access_token_lifetime"
+    )]
+    pub dfs_block_access_token_lifetime_min: u64,
 }
 
 mod defaults {
@@ -155,6 +180,21 @@ mod defaults {
     pub fn dfs_pqe_cipher() -> String {
         "AES-256-GCM".to_string()
     }
+    pub fn dfs_block_access_token_enable() -> bool {
+        false
+    }
+    pub fn dfs_encrypt_data_transfer() -> bool {
+        false
+    }
+    pub fn dfs_encrypt_data_transfer_cipher_suites() -> String {
+        "AES-256-GCM".to_string()
+    }
+    pub fn dfs_block_access_key_update_interval() -> u64 {
+        600
+    }
+    pub fn dfs_block_access_token_lifetime() -> u64 {
+        600
+    }
 }
 
 impl Default for HdfsSettings {
@@ -180,6 +220,13 @@ impl Default for HdfsSettings {
             dfs_pqe_key_file: defaults::empty_string(),
             dfs_pqe_truststore_file: defaults::empty_string(),
             dfs_pqe_cipher: defaults::dfs_pqe_cipher(),
+            dfs_block_access_token_enable: defaults::dfs_block_access_token_enable(),
+            dfs_encrypt_data_transfer: defaults::dfs_encrypt_data_transfer(),
+            dfs_encrypt_data_transfer_cipher_suites:
+                defaults::dfs_encrypt_data_transfer_cipher_suites(),
+            dfs_block_access_key_update_interval_min:
+                defaults::dfs_block_access_key_update_interval(),
+            dfs_block_access_token_lifetime_min: defaults::dfs_block_access_token_lifetime(),
         }
     }
 }
@@ -218,6 +265,11 @@ impl HdfsSettings {
             (keys::DFS_PQE_KEY_FILE, ""),
             (keys::DFS_PQE_TRUSTSTORE_FILE, ""),
             (keys::DFS_PQE_CIPHER, "AES-256-GCM"),
+            (keys::DFS_BLOCK_ACCESS_TOKEN_ENABLE, "false"),
+            (keys::DFS_ENCRYPT_DATA_TRANSFER, "false"),
+            (keys::DFS_ENCRYPT_DATA_TRANSFER_CIPHER_SUITES, "AES-256-GCM"),
+            (keys::DFS_BLOCK_ACCESS_KEY_UPDATE_INTERVAL, "600"),
+            (keys::DFS_BLOCK_ACCESS_TOKEN_LIFETIME, "600"),
             (keys::HADOOP_TMP_DIR, "/tmp/hadoop-${user.name}"),
         ]
     }

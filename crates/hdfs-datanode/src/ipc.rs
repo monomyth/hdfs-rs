@@ -329,6 +329,17 @@ fn block_local_path(
     }
     let request = GetBlockLocalPathInfoRequestProto::decode(body)
         .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+    if let Err(err) = crate::block_tokens::check_token(
+        Some(&request.token),
+        &request.block.pool_id,
+        request.block.block_id,
+        hdfs_pqe::AccessMode::READ,
+    ) {
+        return Err(IpcFailure::application(
+            "org.apache.hadoop.security.AccessControlException",
+            err,
+        ));
+    }
     let Some(replica) = locate_for_short_circuit(
         replicas,
         &request.block.pool_id,

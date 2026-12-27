@@ -96,6 +96,7 @@ pub fn apply_namespace(reg: &mut Registration, info: &NamespaceInfoProto) {
 }
 
 pub fn apply_register_response(reg: &mut Registration, response: &RegisterDatanodeResponseProto) {
+    crate::block_tokens::install_exported_keys(&response.registration.keys);
     let id = &response.registration.datanode_id;
     if !id.datanode_uuid.is_empty() {
         reg.uuid.clone_from(&id.datanode_uuid);
