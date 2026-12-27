@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 
 use hdfs_proto::vendor::hadoop::common::TokenProto;
 use hdfs_proto::vendor::hadoop::hdfs::{
@@ -20,7 +20,7 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::blocks::{BlockLoc, DataNode};
-use crate::checksum::{parse_meta, verify_range};
+use crate::checksum::{parse_meta, verify_range, ChecksumKind};
 use crate::transfer::{read_delimited, tcp_read_block, write_delimited};
 
 const DATA_TRANSFER_VERSION: u16 = 28;
@@ -96,18 +96,15 @@ pub fn read_prefer_short_circuit(
 }
 
 fn is_local_datanode(node: &DataNode) -> bool {
-    if node.ip == "127.0.0.1" || node.ip == "::1" || node.ip == "0.0.0.0" {
-        return true;
-    }
-    if node.host.eq_ignore_ascii_case("localhost") {
+    if address_is_local(&node.ip) || address_is_local(&node.host) {
         return true;
     }
     if let Ok(hostname) = hostname() {
-        if node.host.eq_ignore_ascii_case(&hostname) || node.ip == hostname {
+        if node.host.eq_ignore_ascii_case(&hostname) || node.ip.eq_ignore_ascii_case(&hostname) {
             return true;
         }
     }
-    local_ips().iter().any(|ip| ip == &node.ip)
+    false
 }
 
 fn hostname() -> Result<String, HdfsError> {
@@ -117,11 +114,109 @@ fn hostname() -> Result<String, HdfsError> {
         .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
-fn local_ips() -> Vec<String> {
-    let mut ips = vec!["127.0.0.1".into(), "::1".into()];
+fn address_is_local(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip_is_assigned(ip);
+    }
+    if let Some(ip) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .and_then(|inner| inner.parse::<IpAddr>().ok())
+    {
+        return ip_is_assigned(ip);
+    }
+    (trimmed, 0)
+        .to_socket_addrs()
+        .ok()
+        .into_iter()
+        .flatten()
+        .any(|addr| ip_is_assigned(addr.ip()))
+}
+
+fn ip_is_assigned(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if local_interface_ips().iter().any(|local| local == &ip) {
+        return true;
+    }
+    UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
+fn local_interface_ips() -> Vec<IpAddr> {
+    let mut ips = vec![
+        IpAddr::from([127, 0, 0, 1]),
+        IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+    ];
     if let Ok(addrs) = ("localhost", 0).to_socket_addrs() {
-        for addr in addrs {
-            ips.push(addr.ip().to_string());
+        ips.extend(addrs.map(|addr| addr.ip()));
+    }
+    ips.extend(linux_local_ipv4());
+    ips.extend(linux_local_ipv6());
+    ips
+}
+
+fn linux_local_ipv4() -> Vec<IpAddr> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/fib_trie") else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    let mut candidate = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("|-- ")
+            .or_else(|| trimmed.strip_prefix("+-- "))
+        {
+            candidate = rest.split_whitespace().next().map(str::to_string);
+            continue;
+        }
+        if trimmed.contains("/32 host LOCAL") {
+            if let Some(raw) = candidate.as_deref() {
+                if let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() {
+                    ips.push(IpAddr::V4(ip));
+                }
+            }
+        }
+    }
+    ips
+}
+
+fn linux_local_ipv6() -> Vec<IpAddr> {
+    let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") else {
+        return Vec::new();
+    };
+    let mut ips = Vec::new();
+    for line in text.lines() {
+        let Some(hex) = line.split_whitespace().next() else {
+            continue;
+        };
+        if hex.len() != 32 {
+            continue;
+        }
+        let mut octets = [0u8; 16];
+        let mut ok = true;
+        for (index, chunk) in hex.as_bytes().chunks(2).enumerate() {
+            match std::str::from_utf8(chunk)
+                .ok()
+                .and_then(|part| u8::from_str_radix(part, 16).ok())
+            {
+                Some(byte) => octets[index] = byte,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            ips.push(IpAddr::from(octets));
         }
     }
     ips
@@ -282,28 +377,56 @@ fn read_and_verify(
     meta.read_to_end(&mut meta_bytes)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let parsed = parse_meta(&meta_bytes).map_err(HdfsError::Protocol)?;
-    data.seek(SeekFrom::Start(offset))
+    let file_len = data
+        .metadata()
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?
+        .len();
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| HdfsError::Protocol("read range overflow".into()))?;
+    if end > file_len {
+        return Err(HdfsError::Protocol(format!(
+            "short-circuit read {offset}+{length} past block length {file_len}"
+        )));
+    }
+    // Hadoop BlockReaderLocal seeks back to the chunk boundary and reads
+    // through the end of the last covered chunk, or EOF for a final partial
+    // chunk, then slices the requested range out of that verified window.
+    let chunk = u64::from(parsed.bytes_per_checksum.max(1));
+    let aligned = if parsed.kind == ChecksumKind::Null {
+        offset
+    } else {
+        offset - (offset % chunk)
+    };
+    let aligned_end = if parsed.kind == ChecksumKind::Null {
+        end
+    } else {
+        end.div_ceil(chunk).saturating_mul(chunk).min(file_len)
+    };
+    data.seek(SeekFrom::Start(aligned))
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let window_len = usize::try_from(aligned_end.saturating_sub(aligned))
+        .map_err(|_| HdfsError::Protocol("checksum window does not fit this platform".into()))?;
+    let mut window = vec![0u8; window_len];
+    data.read_exact(&mut window)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    verify_range(&parsed, &window, aligned, file_len).map_err(HdfsError::Protocol)?;
+    let start = usize::try_from(offset.saturating_sub(aligned))
+        .map_err(|_| HdfsError::Protocol("read offset does not fit this platform".into()))?;
     let take = usize::try_from(length)
         .map_err(|_| HdfsError::Protocol("read length does not fit this platform".into()))?;
-    let mut buf = vec![0u8; take];
-    data.read_exact(&mut buf)
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    // Verify checksums against the chunk-aligned window that covers the read.
-    let chunk = u64::from(parsed.bytes_per_checksum.max(1));
-    let aligned = offset - (offset % chunk);
-    let mut window_file = data;
-    window_file
-        .seek(SeekFrom::Start(aligned))
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    let window_len = offset.saturating_add(length).saturating_sub(aligned);
-    let mut window = vec![0u8; usize::try_from(window_len).unwrap_or(0)];
-    if window_file.read_exact(&mut window).is_ok() {
-        verify_range(&parsed, &window, aligned).map_err(HdfsError::Protocol)?;
-    } else {
-        verify_range(&parsed, &buf, offset).map_err(HdfsError::Protocol)?;
-    }
-    Ok(buf)
+    let stop = start
+        .checked_add(take)
+        .ok_or_else(|| HdfsError::Protocol("read range overflow".into()))?;
+    window
+        .get(start..stop)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            HdfsError::Protocol("checksum window does not cover the requested range".into())
+        })
 }
 
 #[cfg(unix)]
@@ -398,4 +521,44 @@ pub fn short_circuit_read_block(
         .first()
         .ok_or_else(|| HdfsError::InvalidArgument("block has no datanode".into()))?;
     short_circuit_read(config, loc, node, offset, length)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blocks::DataNode;
+
+    fn node(ip: &str, host: &str) -> DataNode {
+        DataNode {
+            ip: ip.into(),
+            host: host.into(),
+            uuid: "dn".into(),
+            xfer_port: 9866,
+            info_port: 0,
+            ipc_port: 0,
+        }
+    }
+
+    fn first_lan_ipv4() -> Option<String> {
+        linux_local_ipv4().into_iter().find_map(|ip| match ip {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_broadcast() => {
+                Some(v4.to_string())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn local_datanode_detects_loopback_hostname_and_lan_ip() {
+        assert!(is_local_datanode(&node("127.0.0.1", "localhost")));
+        assert!(is_local_datanode(&node("::1", "localhost")));
+        let lan = first_lan_ipv4().expect("this host should advertise a LAN IPv4 address");
+        assert!(
+            is_local_datanode(&node(&lan, "not-the-local-hostname")),
+            "DataNode advertised by LAN IP {lan} should be treated as local"
+        );
+        assert!(!is_local_datanode(&node("192.0.2.10", "remote.example")));
+        assert!(!ip_is_assigned("192.0.2.10".parse().unwrap()));
+        assert!(ip_is_assigned(lan.parse().unwrap()));
+    }
 }

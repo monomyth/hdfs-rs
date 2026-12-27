@@ -14,7 +14,7 @@ use prost::Message;
 
 use crate::replica::{self, ReplicaSet};
 use crate::short_circuit::{
-    locate_for_short_circuit, ShortCircuitRegistry, SlotId, CURRENT_BLOCK_FORMAT_VERSION,
+    locate_for_short_circuit, ShmId, ShortCircuitRegistry, SlotId, CURRENT_BLOCK_FORMAT_VERSION,
 };
 
 /// Hadoop `Op` codes.
@@ -90,6 +90,16 @@ pub fn serve_domain_connection(
     mut stream: std::os::unix::net::UnixStream,
     replicas: &ReplicaSet,
 ) -> io::Result<()> {
+    let mut owned = OwnedShm::new(replicas.short_circuit().clone());
+    serve_domain_connection_inner(&mut stream, replicas, &mut owned)
+}
+
+#[cfg(unix)]
+fn serve_domain_connection_inner(
+    stream: &mut std::os::unix::net::UnixStream,
+    replicas: &ReplicaSet,
+    owned: &mut OwnedShm,
+) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(60)));
     let mut version = [0u8; 2];
@@ -107,28 +117,58 @@ pub fn serve_domain_connection(
             Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
             Err(err) => return Err(err),
         }
-        let body = read_delimited(&mut stream)?;
+        let body = read_delimited(stream)?;
         match op[0] {
             OP_REQUEST_SHORT_CIRCUIT_FDS => {
-                request_fds(&mut stream, &body, replicas)?;
+                request_fds(stream, &body, replicas)?;
             }
             OP_RELEASE_SHORT_CIRCUIT_FDS => {
-                release_fds(&mut stream, &body, replicas.short_circuit())?;
+                release_fds(stream, &body, replicas.short_circuit())?;
             }
             OP_REQUEST_SHORT_CIRCUIT_SHM => {
-                request_shm(&mut stream, &body, replicas.short_circuit())?;
+                request_shm(stream, &body, replicas.short_circuit(), owned)?;
                 // Hadoop hands this socket to the watcher after SHM setup.
-                wait_until_closed(&mut stream);
+                wait_until_closed(stream);
                 return Ok(());
             }
             _ => {
                 write_block_response(
-                    &mut stream,
+                    stream,
                     Status::ErrorUnsupported,
                     None,
                     Some("op is not implemented on the domain socket"),
                 )?;
             }
+        }
+    }
+}
+
+/// Shared-memory segments allocated for one domain-socket connection.
+#[cfg(unix)]
+struct OwnedShm {
+    registry: ShortCircuitRegistry,
+    ids: Vec<ShmId>,
+}
+
+#[cfg(unix)]
+impl OwnedShm {
+    fn new(registry: ShortCircuitRegistry) -> Self {
+        Self {
+            registry,
+            ids: Vec::new(),
+        }
+    }
+
+    fn track(&mut self, shm_id: ShmId) {
+        self.ids.push(shm_id);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedShm {
+    fn drop(&mut self) {
+        for shm_id in self.ids.drain(..) {
+            self.registry.drop_segment(shm_id);
         }
     }
 }
@@ -149,6 +189,7 @@ fn request_shm(
     stream: &mut std::os::unix::net::UnixStream,
     body: &[u8],
     registry: &ShortCircuitRegistry,
+    owned: &mut OwnedShm,
 ) -> io::Result<()> {
     let _request = ShortCircuitShmRequestProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
@@ -162,6 +203,7 @@ fn request_shm(
     }
     match registry.create_segment() {
         Ok((id, file)) => {
+            owned.track(id);
             write_shm_response(
                 stream,
                 Status::Success,
@@ -631,6 +673,119 @@ mod tests {
         .unwrap();
         assert_eq!(released.status, Status::Success as i32);
         drop(shm_stream);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    fn wait_for_segment_count(registry: &ShortCircuitRegistry, expect: usize) {
+        for _ in 0..100 {
+            if registry.segment_count() == expect {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(registry.segment_count(), expect);
+    }
+
+    fn request_shm_on(path: &str) -> UnixStream {
+        let mut stream = connect(path);
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        stream.write_all(&[OP_REQUEST_SHORT_CIRCUIT_SHM]).unwrap();
+        write_delimited(
+            &mut stream,
+            &ShortCircuitShmRequestProto {
+                client_name: "leak-test".into(),
+                trace_info: None,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let shm_resp =
+            ShortCircuitShmResponseProto::decode(read_delimited(&mut stream).unwrap().as_slice())
+                .unwrap();
+        assert_eq!(shm_resp.status, Status::Success as i32);
+        let mut payload = [0u8; 1];
+        let shm_fds = recv_fds(&stream, 1, &mut payload).unwrap();
+        assert_eq!(shm_fds.len(), 1);
+        stream
+    }
+
+    #[test]
+    fn repeated_short_circuit_connections_do_not_leak_segments() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-domain-leak-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let mut replicas = ReplicaSet::new(storage);
+        replicas.set_short_circuit(ShortCircuitRegistry::enabled());
+        let path = format!(
+            "/tmp/hdfs-rs-dn-leak-{}-{}.sock",
+            std::process::id(),
+            sample.existing_id
+        );
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let replicas_bg = replicas.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(stream) = conn else {
+                    continue;
+                };
+                let replicas = replicas_bg.clone();
+                thread::spawn(move || {
+                    let _ = serve_domain_connection(stream, &replicas);
+                });
+            }
+        });
+
+        for _ in 0..12 {
+            let stream = request_shm_on(&path);
+            assert_eq!(replicas.short_circuit().segment_count(), 1);
+            drop(stream);
+            wait_for_segment_count(replicas.short_circuit(), 0);
+        }
+
+        // Error/EOF before a clean SHM handshake must not leave a segment.
+        let mut truncated = connect(&path);
+        truncated
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        drop(truncated);
+        wait_for_segment_count(replicas.short_circuit(), 0);
+
+        // Allocate a segment, then close without reading the FD payload.
+        let mut early = connect(&path);
+        early
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        early.write_all(&[OP_REQUEST_SHORT_CIRCUIT_SHM]).unwrap();
+        write_delimited(
+            &mut early,
+            &ShortCircuitShmRequestProto {
+                client_name: "early-close".into(),
+                trace_info: None,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let shm_resp =
+            ShortCircuitShmResponseProto::decode(read_delimited(&mut early).unwrap().as_slice())
+                .unwrap();
+        assert_eq!(shm_resp.status, Status::Success as i32);
+        drop(early);
+        wait_for_segment_count(replicas.short_circuit(), 0);
+
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&sample.root);
     }
