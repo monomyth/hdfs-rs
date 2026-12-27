@@ -3,16 +3,21 @@
 //! Hadoop 3.5.0 client for `hdfs dfs`, `dfsadmin`, `fsck`, and `haadmin`.
 //!
 //! Filesystem and admin calls use `ClientProtocol`. HA calls use
-//! `HAServiceProtocol`. Block bytes go through [`Blocks`]. This crate does
-//! not open sockets.
+//! `HAServiceProtocol`. Block bytes go through [`Blocks`]. Short-circuit
+//! reads open a local Unix domain socket when it is configured.
 
 mod admin;
 mod blocks;
+mod checksum;
 mod dfs;
 mod fsck;
 mod fsops;
 mod ha;
 mod rpc;
+mod short_circuit;
+#[cfg(test)]
+mod short_circuit_tests;
+mod transfer;
 
 use hdfs_proto::{FileStatus, INodeKind};
 
@@ -35,6 +40,10 @@ pub use rpc::{
     call_active, AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
     HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL, ZKFC_PROTOCOL_VERSION,
 };
+pub use short_circuit::{
+    read_prefer_short_circuit, short_circuit_read_block, ShortCircuitClientConfig,
+};
+pub use transfer::tcp_read_block;
 
 #[must_use]
 pub fn format_status_line(status: &FileStatus) -> String {

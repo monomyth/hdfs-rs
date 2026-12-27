@@ -66,4 +66,38 @@ mod bundle_tests {
             crate::vendor::hadoop::hdfs::PacketHeaderProto::decode(bytes.as_slice()).unwrap();
         assert_eq!(decoded, header);
     }
+
+    #[test]
+    fn get_block_local_path_info_roundtrips() {
+        let request = crate::vendor::hadoop::hdfs::GetBlockLocalPathInfoRequestProto {
+            block: crate::vendor::hadoop::hdfs::ExtendedBlockProto {
+                pool_id: "BP-1".into(),
+                block_id: 7,
+                generation_stamp: 1001,
+                num_bytes: Some(9),
+            },
+            token: crate::vendor::hadoop::common::TokenProto {
+                identifier: Vec::new(),
+                password: Vec::new(),
+                kind: String::new(),
+                service: String::new(),
+            },
+        };
+        let decoded = crate::vendor::hadoop::hdfs::GetBlockLocalPathInfoRequestProto::decode(
+            request.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded, request);
+        let response = crate::vendor::hadoop::hdfs::GetBlockLocalPathInfoResponseProto {
+            block: request.block.clone(),
+            local_path: "/data/blk_7".into(),
+            local_meta_path: "/data/blk_7_1001.meta".into(),
+        };
+        let decoded = crate::vendor::hadoop::hdfs::GetBlockLocalPathInfoResponseProto::decode(
+            response.encode_to_vec().as_slice(),
+        )
+        .unwrap();
+        assert_eq!(decoded.local_path, "/data/blk_7");
+        assert_eq!(decoded.local_meta_path, "/data/blk_7_1001.meta");
+    }
 }

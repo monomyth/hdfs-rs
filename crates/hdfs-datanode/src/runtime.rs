@@ -68,7 +68,11 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         registration_from_settings(settings, &dn_uuid, &storage_uuid, namenode_rpc.as_deref())?;
     let metrics = DnMetrics::new();
     let status = DnStatus::new();
-    let replicas = ReplicaSet::new(storage.clone());
+    let short_circuit = crate::short_circuit::ShortCircuitConfig::from_extra(&loaded.extra);
+    let mut replicas = ReplicaSet::new(storage.clone());
+    if short_circuit.enabled {
+        replicas.set_short_circuit(crate::short_circuit::ShortCircuitRegistry::enabled());
+    }
     let reserved = reserved_bytes(&loaded.extra);
     status.set_identity(&registration, storage.data_dir(), reserved);
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
@@ -141,10 +145,21 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     }
     let ipc_replicas = replicas.clone();
     let ipc_identity = registration.clone();
+    let ipc_short = short_circuit.clone();
     thread::Builder::new()
         .name("ipc".into())
-        .spawn(move || ipc_loop(ipc_listener, ipc_replicas, ipc_identity))
+        .spawn(move || ipc_loop(ipc_listener, ipc_replicas, ipc_identity, ipc_short))
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if short_circuit.enabled {
+        let port = u16::try_from(registration.xfer_port).unwrap_or(9866);
+        if let Some(path) = short_circuit.effective_socket_path(port) {
+            let domain_replicas = replicas.clone();
+            thread::Builder::new()
+                .name("domain".into())
+                .spawn(move || crate::domain::domain_loop(path, domain_replicas))
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        }
+    }
     info!(%data_addr, %http_addr, %ipc_addr, "datanode listening");
     data_loop(
         data_listener,

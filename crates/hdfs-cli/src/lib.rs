@@ -148,8 +148,20 @@ pub fn run() -> Result<(), CliError> {
             let mut peers =
                 connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
+            let loaded = load_from_flags(&ConfigFlags {
+                config: None,
+                core_site: None,
+                hdfs_site: None,
+                extra_xml: Vec::new(),
+                drop_in: true,
+                allow_xml: false,
+            })?;
             let mut blocks = TcpBlocks {
                 client_name: client_name.clone(),
+                short_circuit: hdfs_client::ShortCircuitClientConfig::from_extra(
+                    &loaded.extra,
+                    client_name.clone(),
+                ),
             };
             let mut dial = authority_dial(user.clone());
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);

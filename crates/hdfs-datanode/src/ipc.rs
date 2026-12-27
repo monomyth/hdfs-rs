@@ -1,7 +1,8 @@
 //! Hadoop RPC v9 server on `dfs.datanode.ipc.address`.
 //!
 //! A reader of an open file calls `getReplicaVisibleLength`. Lease recovery
-//! calls `initReplicaRecovery` and `updateReplicaUnderRecovery`. Both use
+//! calls `initReplicaRecovery` and `updateReplicaUnderRecovery`. Local
+//! short-circuit clients call `getBlockLocalPathInfo`. Both use
 //! `ClientDatanodeProtocol` and `InterDatanodeProtocol` on this one port.
 //! The connection header is `hrpc` version 9. Auth byte 0 is SIMPLE with no
 //! SASL. Auth byte -33 is the SASL header a stock client sends when its
@@ -14,11 +15,12 @@ use std::thread;
 use std::time::Duration;
 
 use hdfs_proto::vendor::hadoop::common::{
-    rpc_response_header_proto, rpc_sasl_proto, RequestHeaderProto, RpcRequestHeaderProto,
-    RpcResponseHeaderProto, RpcSaslProto,
+    rpc_response_header_proto, rpc_sasl_proto, IpcConnectionContextProto, RequestHeaderProto,
+    RpcRequestHeaderProto, RpcResponseHeaderProto, RpcSaslProto,
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
-    BlockProto, ExtendedBlockProto, RecoveringBlockProto, ReplicaStateProto,
+    BlockProto, ExtendedBlockProto, GetBlockLocalPathInfoRequestProto,
+    GetBlockLocalPathInfoResponseProto, RecoveringBlockProto, ReplicaStateProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -31,6 +33,7 @@ use crate::rpc::{
     read_frame, split_delimited, write_delimited_bytes, write_frame, CONNECTION_CONTEXT_CALL_ID,
     PING_CALL_ID, RPC_VERSION,
 };
+use crate::short_circuit::{locate_for_short_circuit, ShortCircuitConfig};
 
 const REPLICA_NOT_FOUND: &str = "org.apache.hadoop.hdfs.server.datanode.ReplicaNotFoundException";
 /// `AuthProtocol.NONE`.
@@ -40,27 +43,45 @@ const AUTH_SASL: u8 = -33i8 as u8;
 /// `AuthProtocol.SASL.callId`. The SASL round trip uses this call id.
 const SASL_CALL_ID: i32 = -33;
 
-pub fn ipc_loop(listener: TcpListener, replicas: ReplicaSet, identity: Registration) {
+pub fn ipc_loop(
+    listener: TcpListener,
+    replicas: ReplicaSet,
+    identity: Registration,
+    config: ShortCircuitConfig,
+) {
     for conn in listener.incoming() {
         let Ok(stream) = conn else {
             continue;
         };
         let replicas = replicas.clone();
         let identity = identity.clone();
+        let config = config.clone();
         let _ = thread::Builder::new()
             .name("ipc-call".into())
             .spawn(move || {
-                if let Err(err) = serve_connection(stream, &replicas, &identity) {
+                if let Err(err) =
+                    serve_connection_with_config(stream, &replicas, &identity, &config)
+                {
                     debug!(%err, "ipc connection closed");
                 }
             });
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn serve_connection(
+    stream: std::net::TcpStream,
+    replicas: &ReplicaSet,
+    identity: &Registration,
+) -> Result<(), HdfsError> {
+    serve_connection_with_config(stream, replicas, identity, &ShortCircuitConfig::default())
+}
+
+pub fn serve_connection_with_config(
     mut stream: std::net::TcpStream,
     replicas: &ReplicaSet,
     identity: &Registration,
+    config: &ShortCircuitConfig,
 ) -> Result<(), HdfsError> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
@@ -80,13 +101,20 @@ pub fn serve_connection(
             preamble[6] as i8
         )));
     }
+    let mut user = process_user();
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, replicas, identity)?;
+        handle_frame(&mut stream, &frame, replicas, identity, config, &mut user)?;
     }
+}
+
+fn process_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "hdfs".into())
 }
 
 fn handle_frame(
@@ -94,6 +122,8 @@ fn handle_frame(
     frame: &[u8],
     replicas: &ReplicaSet,
     identity: &Registration,
+    config: &ShortCircuitConfig,
+    user: &mut String,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes.as_slice())
@@ -106,7 +136,13 @@ fn handle_frame(
         write_success(stream, header.call_id, &[])?;
         return Ok(());
     }
-    if header.call_id < 0 || header.call_id == CONNECTION_CONTEXT_CALL_ID {
+    if header.call_id == CONNECTION_CONTEXT_CALL_ID {
+        if let Some(parsed) = connection_user(frame.get(header_end..).unwrap_or_default()) {
+            *user = parsed;
+        }
+        return Ok(());
+    }
+    if header.call_id < 0 {
         return Ok(());
     }
     let rest = frame.get(header_end..).unwrap_or_default();
@@ -115,10 +151,26 @@ fn handle_frame(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body_buf = rest.get(request_end..).unwrap_or_default();
     let (body, _) = split_delimited(body_buf)?;
-    match dispatch(&request.method_name, &body, replicas, identity) {
+    match dispatch(
+        &request.method_name,
+        &body,
+        replicas,
+        identity,
+        config,
+        user,
+    ) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
         Err(failure) => write_failure(stream, header.call_id, failure),
     }
+}
+
+fn connection_user(buf: &[u8]) -> Option<String> {
+    let (bytes, _) = split_delimited(buf).ok()?;
+    let context = IpcConnectionContextProto::decode(bytes.as_slice()).ok()?;
+    context
+        .user_info
+        .and_then(|info| info.effective_user)
+        .filter(|name| !name.is_empty())
 }
 
 /// Simple-only SASL. `NEGOTIATE` is answered with `SUCCESS`, which is how a
@@ -194,13 +246,67 @@ fn dispatch(
     body: &[u8],
     replicas: &ReplicaSet,
     identity: &Registration,
+    config: &ShortCircuitConfig,
+    user: &str,
 ) -> Result<Vec<u8>, IpcFailure> {
     match method {
         "getReplicaVisibleLength" => visible_length(body, replicas),
         "initReplicaRecovery" => init_recovery(body, replicas),
         "updateReplicaUnderRecovery" => update_recovery(body, replicas, identity),
+        "getBlockLocalPathInfo" => block_local_path(body, replicas, config, user),
         _ => Err(IpcFailure::NoSuchMethod),
     }
+}
+
+fn block_local_path(
+    body: &[u8],
+    replicas: &ReplicaSet,
+    config: &ShortCircuitConfig,
+    user: &str,
+) -> Result<Vec<u8>, IpcFailure> {
+    if !config.allows_local_path(user) {
+        return Err(IpcFailure::application(
+            "org.apache.hadoop.security.AccessControlException",
+            format!(
+                "Can't continue with getBlockLocalPathInfo() authorization. The user {user} is not configured in dfs.block.local-path-access.user"
+            ),
+        ));
+    }
+    let request = GetBlockLocalPathInfoRequestProto::decode(body)
+        .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+    let Some(replica) = locate_for_short_circuit(
+        replicas,
+        &request.block.pool_id,
+        request.block.block_id,
+        request.block.generation_stamp,
+    ) else {
+        return Err(IpcFailure::application(
+            REPLICA_NOT_FOUND,
+            format!("replica {} is not on this datanode", request.block.block_id),
+        ));
+    };
+    let mut block = request.block;
+    if replica.generation > block.generation_stamp {
+        block.generation_stamp = replica.generation;
+    }
+    let local_path = replica
+        .data
+        .canonicalize()
+        .unwrap_or(replica.data)
+        .display()
+        .to_string();
+    let local_meta_path = replica
+        .meta
+        .canonicalize()
+        .unwrap_or(replica.meta)
+        .display()
+        .to_string();
+    Ok(GetBlockLocalPathInfoResponseProto {
+        block,
+        local_path,
+        local_meta_path,
+    }
+    .encode_to_vec())
 }
 
 fn visible_length(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailure> {
@@ -881,5 +987,128 @@ mod tests {
             }
         }
         count
+    }
+
+    #[test]
+    fn get_block_local_path_info_returns_exact_replica_paths() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-local-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let config = crate::short_circuit::ShortCircuitConfig {
+            enabled: true,
+            domain_socket_path: String::new(),
+            local_path_users: vec!["hdfs".into()],
+            legacy_block_reader: false,
+        };
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_connection_with_config(sock, &replicas_bg, &ident, &config).unwrap();
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut rpc = RpcClient::handshake(
+            &mut client,
+            "hdfs",
+            [0; 16],
+            "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+            1,
+        )
+        .unwrap();
+        let response = GetBlockLocalPathInfoResponseProto::decode(
+            rpc.call(
+                "getBlockLocalPathInfo",
+                &GetBlockLocalPathInfoRequestProto {
+                    block: ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: sample.existing_id,
+                        generation_stamp: sample.existing_generation,
+                        num_bytes: Some(sample.existing_bytes.len() as u64),
+                    },
+                    token: TokenProto {
+                        identifier: Vec::new(),
+                        password: Vec::new(),
+                        kind: String::new(),
+                        service: String::new(),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&response.local_path).unwrap(),
+            std::fs::canonicalize(&sample.existing_data).unwrap()
+        );
+        assert_eq!(
+            std::fs::canonicalize(&response.local_meta_path).unwrap(),
+            std::fs::canonicalize(&sample.existing_meta).unwrap()
+        );
+        drop(rpc);
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    #[test]
+    fn get_block_local_path_info_refuses_when_short_circuit_is_off() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-local-path-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            serve_connection(sock, &replicas_bg, &ident).unwrap();
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut rpc = RpcClient::handshake(
+            &mut client,
+            "hdfs",
+            [0; 16],
+            "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+            1,
+        )
+        .unwrap();
+        let err = rpc
+            .call(
+                "getBlockLocalPathInfo",
+                &GetBlockLocalPathInfoRequestProto {
+                    block: ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: sample.existing_id,
+                        generation_stamp: sample.existing_generation,
+                        num_bytes: None,
+                    },
+                    token: TokenProto {
+                        identifier: Vec::new(),
+                        password: Vec::new(),
+                        kind: String::new(),
+                        service: String::new(),
+                    },
+                }
+                .encode_to_vec(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("getBlockLocalPathInfo"), "{err}");
+        drop(rpc);
+        drop(client);
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&sample.root);
     }
 }

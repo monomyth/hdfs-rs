@@ -5,7 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hdfs_client::{
-    BlockLoc, Blocks, DataNode, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
+    read_prefer_short_circuit, BlockLoc, Blocks, DataNode, Peer, Rpc, ShortCircuitClientConfig,
+    CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
 };
 use hdfs_datanode::{
     client_append_block, client_read_block, client_write_block, NamenodeEndpoint, RpcClient,
@@ -27,6 +28,7 @@ impl<S: Read + Write> Rpc for Wire<S> {
 
 pub struct TcpBlocks {
     pub client_name: String,
+    pub short_circuit: ShortCircuitClientConfig,
 }
 
 impl Blocks for TcpBlocks {
@@ -43,6 +45,9 @@ impl Blocks for TcpBlocks {
     }
 
     fn read(&mut self, loc: &BlockLoc, offset: u64, length: u64) -> Result<Vec<u8>, HdfsError> {
+        if self.short_circuit.enabled {
+            return read_prefer_short_circuit(&self.short_circuit, loc, offset, length);
+        }
         client_read_block(
             &self.client_name,
             &loc.pool_id,

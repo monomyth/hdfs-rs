@@ -212,6 +212,19 @@ fn dispatch(
             OP_READ_BLOCK => read_block(stream, &body, replicas, metrics, config)?,
             OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas)?,
             OP_TRANSFER_BLOCK => transfer_block(stream, &body, replicas, identity)?,
+            crate::domain::OP_REQUEST_SHORT_CIRCUIT_FDS
+            | crate::domain::OP_REQUEST_SHORT_CIRCUIT_SHM => {
+                write_response(
+                    stream,
+                    Status::ErrorInvalid,
+                    None,
+                    None,
+                    Some("short-circuit file descriptors require a UNIX domain socket"),
+                )?;
+            }
+            crate::domain::OP_RELEASE_SHORT_CIRCUIT_FDS => {
+                crate::domain::release_on_tcp(stream, &body, replicas.short_circuit())?;
+            }
             _ => {
                 write_response(
                     stream,
