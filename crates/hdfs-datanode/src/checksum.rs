@@ -352,6 +352,18 @@ impl ChunkChecksum {
         }
     }
 
+    /// Reserve space for checksums covering `data_len` bytes.
+    pub fn reserve_data_len(&mut self, data_len: u64) {
+        if self.kind == ChecksumKind::Null {
+            return;
+        }
+        let chunk = u64::from(self.bytes_per_checksum.max(1));
+        let crc_bytes = usize::try_from(data_len.div_ceil(chunk).saturating_mul(4)).unwrap_or(0);
+        self.crcs.reserve(crc_bytes);
+        self.partial
+            .reserve(usize::try_from(chunk).unwrap_or(usize::MAX));
+    }
+
     /// Epoch of the last truncation, rewrite, or reset.
     #[must_use]
     pub fn reset_epoch(&self) -> u64 {
