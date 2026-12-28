@@ -110,6 +110,7 @@ impl CommandRunner for ProcessRunner {
         }
         let mut child = command.spawn()?;
         let started = Instant::now();
+        let mut sleep_ms = 1u64;
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(status.code().unwrap_or(1));
@@ -122,7 +123,8 @@ impl CommandRunner for ProcessRunner {
                     "fence command timed out",
                 ));
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(sleep_ms));
+            sleep_ms = (sleep_ms * 2).min(20);
         }
     }
 }

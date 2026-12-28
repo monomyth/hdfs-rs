@@ -115,6 +115,17 @@ impl RpcNn {
         self.active
     }
 
+    /// Borrow the cached local NameNode TCP socket fd so the main loop can
+    /// wake immediately on EOF/RST if the local NameNode crashes (`kill -9`).
+    #[cfg(unix)]
+    #[must_use]
+    pub fn stream_fd(&self) -> Option<std::os::unix::io::BorrowedFd<'_>> {
+        use std::os::unix::io::AsFd;
+        self.client
+            .as_ref()
+            .map(|client| client.inner_stream().as_fd())
+    }
+
     fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, ZkfcError> {
         let reused = self.client.is_some();
         if self.client.is_none() {

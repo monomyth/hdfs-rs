@@ -782,6 +782,11 @@ impl<R: Read> PacketReader<R> {
         Ok(Some(packet))
     }
 
+    /// Borrow the underlying reader (e.g. to check for buffered or readable bytes).
+    pub fn inner(&self) -> &R {
+        &self.inner
+    }
+
     /// Check packet checksums against the payload. Call after forwarding.
     pub fn verify_packet(&self, packet: &Packet) -> io::Result<()> {
         if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
@@ -812,11 +817,10 @@ impl<R: Read> PacketReader<R> {
     }
 
     fn read_one(&mut self) -> io::Result<Packet> {
-        self.wire.clear();
-        self.wire.resize(6, 0);
-        self.inner.read_exact(&mut self.wire)?;
-        let payload_len = u32::from_be_bytes(self.wire[0..4].try_into().unwrap());
-        let header_len = u16::from_be_bytes(self.wire[4..6].try_into().unwrap());
+        let mut prefix = [0u8; 6];
+        self.inner.read_exact(&mut prefix)?;
+        let payload_len = u32::from_be_bytes(prefix[0..4].try_into().unwrap());
+        let header_len = u16::from_be_bytes(prefix[4..6].try_into().unwrap());
         if payload_len < 4 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -833,8 +837,13 @@ impl<R: Read> PacketReader<R> {
         }
         let rest_len = usize::from(header_len) + data_and_checksum;
         let wire_len = 6usize.saturating_add(rest_len);
-        self.wire.resize(wire_len, 0);
-        self.inner.read_exact(&mut self.wire[6..])?;
+        if self.wire.len() < wire_len {
+            self.wire.resize(wire_len, 0);
+        } else if self.wire.len() > wire_len {
+            self.wire.truncate(wire_len);
+        }
+        self.wire[..6].copy_from_slice(&prefix);
+        self.inner.read_exact(&mut self.wire[6..wire_len])?;
         let header_end = 6usize.saturating_add(usize::from(header_len));
         let header = PacketHeaderProto::decode(&self.wire[6..header_end]).map_err(|err| {
             io::Error::new(io::ErrorKind::InvalidData, format!("packet header: {err}"))

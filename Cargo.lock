@@ -1123,6 +1123,7 @@ dependencies = [
  "hdfs-pqe",
  "hdfs-proto",
  "prost",
+ "rustix",
  "thiserror 2.0.21",
  "tokio",
  "tracing",

@@ -19,6 +19,9 @@ tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "sy
 tracing = { workspace = true }
 zookeeper-client = { version = "0.10", features = ["tokio"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["event", "pipe", "std"] }
+
 [dev-dependencies]
 hdfs-journalnode = { workspace = true }
 

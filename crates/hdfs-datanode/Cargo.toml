@@ -15,7 +15,7 @@ hdfs-config = { workspace = true }
 hdfs-pqe = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
-rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
+rustix = { version = "1", default-features = false, features = ["event", "fs", "net", "std"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

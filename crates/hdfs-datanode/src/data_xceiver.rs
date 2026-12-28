@@ -375,11 +375,15 @@ fn write_block(
         }
     };
     let (file, mut on_disk) = opened;
-    let mut sums = match checksums_on_disk(replicas, block_id, kind, bpc) {
-        Ok(sums) => sums,
-        Err(err) => {
-            write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
-            return Err(err);
+    let mut sums = if on_disk == 0 {
+        ChunkChecksum::new(kind, bpc)
+    } else {
+        match checksums_on_disk(replicas, block_id, kind, bpc) {
+            Ok(sums) => sums,
+            Err(err) => {
+                write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
+                return Err(err);
+            }
         }
     };
     let crc_cap = crc_bytes_for_len(block_size, bpc);
@@ -478,8 +482,9 @@ fn write_block(
     let mut reuse_meta = create && on_disk == 0 && !recovery;
     let mut write_buf =
         SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
-    let mut tail_ack_buf = Vec::with_capacity(32);
+    let mut tail_ack_buf = Vec::with_capacity(128);
     let mut tail_ack = PipelineAckProto::default();
+    let mut pending_tail_acks: Vec<i64> = Vec::with_capacity(8);
     let mut published_len = on_disk;
     let loop_result = (|| -> io::Result<()> {
         while let Some(packet) = reader.read_unverified()? {
@@ -519,21 +524,55 @@ fn write_block(
                 if !packet.data().is_empty() && starts_mid_chunk {
                     reuse_meta = false;
                 }
+                // Hadoop DFSOutputStream's default 64 KiB packet carries 127 x 512 B
+                // chunks = 65,024 data bytes (less than 65,536 after header + CRCs).
+                // Treat >= 63 KiB chunk-aligned packets as full so SeqWriteBuf actually
+                // coalesces contiguous non-tail pwrites.
+                const FULL_PACKET_DATA_FLOOR: usize = 63 * 1024;
                 short_packet = !packet.data().is_empty()
-                    && (packet.data().len() < DEFAULT_PACKET_DATA
+                    && (packet.data().len() < FULL_PACKET_DATA_FLOOR
                         || starts_mid_chunk
                         || end % chunk.max(1) != 0);
                 let skip = usize::try_from(on_disk - packet.offset_in_block).unwrap_or(usize::MAX);
                 if skip > 0 && !write_buf.is_empty() {
                     write_buf.flush_to(&file)?;
+                    if !pending_tail_acks.is_empty() {
+                        if on_disk != published_len {
+                            if let Some(live) = live_rbw.as_ref() {
+                                publish_live_rbw(live, generation, on_disk, &sums);
+                            }
+                            published_len = on_disk;
+                        }
+                        flush_tail_acks(
+                            upstream,
+                            &mut pending_tail_acks,
+                            &mut tail_ack_buf,
+                            &mut tail_ack,
+                        )?;
+                    }
                 }
                 let new_bytes = packet.data().get(skip..).unwrap_or(&[]);
+                let batch_tail = !early_ack && ack_pipe.is_none() && !transfer;
                 if !new_bytes.is_empty() {
-                    if !early_ack && write_buf.is_empty() {
+                    if !early_ack && !batch_tail && write_buf.is_empty() {
                         write_buf.write_direct(&file, new_bytes, on_disk)?;
                     } else {
                         if !write_buf.is_empty() && write_buf.end() != on_disk {
                             write_buf.flush_to(&file)?;
+                            if !pending_tail_acks.is_empty() {
+                                if on_disk != published_len {
+                                    if let Some(live) = live_rbw.as_ref() {
+                                        publish_live_rbw(live, generation, on_disk, &sums);
+                                    }
+                                    published_len = on_disk;
+                                }
+                                flush_tail_acks(
+                                    upstream,
+                                    &mut pending_tail_acks,
+                                    &mut tail_ack_buf,
+                                    &mut tail_ack,
+                                )?;
+                            }
                         }
                         write_buf.append(new_bytes, on_disk)?;
                     }
@@ -629,10 +668,10 @@ fn write_block(
                 if let Some(pipe) = ack_pipe.as_ref() {
                     pipe.release_last()?;
                 } else if !transfer {
-                    write_ack_reused(
+                    pending_tail_acks.push(packet.seqno);
+                    flush_tail_acks(
                         upstream,
-                        packet.seqno,
-                        &[Status::Success as i32],
+                        &mut pending_tail_acks,
                         &mut tail_ack_buf,
                         &mut tail_ack,
                     )?;
@@ -641,25 +680,37 @@ fn write_block(
                 break;
             }
             if !early_ack {
-                // Verifying, sync, and single-DN packets ACK only after the
-                // bytes are on disk so hflush/hsync readers can see them.
-                write_buf.flush_to(&file)?;
-                if on_disk != published_len {
-                    if let Some(live) = live_rbw.as_ref() {
-                        publish_live_rbw(live, generation, on_disk, &sums);
+                let defer_tail_ack = ack_pipe.is_none()
+                    && !transfer
+                    && !heartbeat
+                    && !packet.sync_block
+                    && !short_packet
+                    && !write_buf.is_empty()
+                    && write_buf.len() < WRITE_BUFFER_BYTES
+                    && has_more_packet_bytes(reader.inner());
+                if defer_tail_ack {
+                    pending_tail_acks.push(packet.seqno);
+                } else {
+                    // Verifying, sync, and single-DN packets ACK only after the
+                    // bytes are on disk so hflush/hsync readers can see them.
+                    write_buf.flush_to(&file)?;
+                    if on_disk != published_len {
+                        if let Some(live) = live_rbw.as_ref() {
+                            publish_live_rbw(live, generation, on_disk, &sums);
+                        }
+                        published_len = on_disk;
                     }
-                    published_len = on_disk;
-                }
-                if let Some(pipe) = ack_pipe.as_ref() {
-                    pipe.expect_ack(packet.seqno)?;
-                } else if !transfer {
-                    write_ack_reused(
-                        upstream,
-                        packet.seqno,
-                        &[Status::Success as i32],
-                        &mut tail_ack_buf,
-                        &mut tail_ack,
-                    )?;
+                    if let Some(pipe) = ack_pipe.as_ref() {
+                        pipe.expect_ack(packet.seqno)?;
+                    } else if !transfer {
+                        pending_tail_acks.push(packet.seqno);
+                        flush_tail_acks(
+                            upstream,
+                            &mut pending_tail_acks,
+                            &mut tail_ack_buf,
+                            &mut tail_ack,
+                        )?;
+                    }
                 }
             }
             reader.recycle(packet);
@@ -798,6 +849,53 @@ fn preallocate_range(file: &File, offset: u64, len: u64) {
     {
         let _ = (file, offset, len);
     }
+}
+
+/// Returns true when the reader already has buffered bytes or the underlying
+/// TCP socket is immediately readable without blocking.
+fn has_more_packet_bytes(reader: &BufReader<TcpStream>) -> bool {
+    if !reader.buffer().is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [PollFd::new(reader.get_ref(), PollFlags::IN)];
+        poll(&mut fds, Some(&zero)).is_ok_and(|n| n > 0)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn flush_tail_acks(
+    stream: &mut impl Write,
+    pending: &mut Vec<i64>,
+    buf: &mut Vec<u8>,
+    ack: &mut PipelineAckProto,
+) -> io::Result<()> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    buf.clear();
+    let replies = [Status::Success as i32];
+    for &seqno in pending.iter() {
+        ack.clear();
+        ack.seqno = seqno;
+        ack.reply.extend_from_slice(&replies);
+        ack.downstream_ack_time_nanos = Some(0);
+        append_varint(buf, ack.encoded_len());
+        ack.encode(&mut *buf)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    }
+    pending.clear();
+    stream.write_all(buf)?;
+    stream.flush()
 }
 
 fn open_replica(
