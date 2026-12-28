@@ -19,11 +19,11 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 use connect::{connect_peers, TcpBlocks};
 use hdfs_client::{
-    admin_text, cancel_delegation_token, fsck_text, get_delegation_token, ha_text,
-    renew_delegation_token, roll_edits_report, roll_edits_targets, zkfc_graceful_failover,
-    AdminAction, AuthorityDial, HaAction, Names, Peer, Rpc, SerializedPqeToken, CLIENT_PROTOCOL,
-    CLIENT_PROTOCOL_VERSION, HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL,
-    ZKFC_PROTOCOL_VERSION,
+    admin_text, cancel_delegation_token, fsck_exit_code, fsck_http, fsck_text,
+    get_delegation_token, ha_text, namenode_http_is_active, renew_delegation_token,
+    roll_edits_report, roll_edits_targets, zkfc_graceful_failover, AdminAction, AuthorityDial,
+    HaAction, Names, Peer, Rpc, SerializedPqeToken, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
+    HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL, ZKFC_PROTOCOL_VERSION,
 };
 use hdfs_config::{
     current_user_name, init_tracing, load_from_flags, report_warnings, to_json_pretty, ConfigFlags,
@@ -66,7 +66,7 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Filesystem check. Read-only. -delete and -move are refused.
+    /// Filesystem check against the active NameNode HTTP `/fsck` endpoint.
     Fsck {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
@@ -150,6 +150,8 @@ pub enum CliError {
     Io(String),
     #[error("test failed")]
     TestFailed,
+    #[error("fsck found a corrupt filesystem")]
+    FsckCorrupt,
 }
 
 pub fn run() -> Result<(), CliError> {
@@ -209,18 +211,7 @@ pub fn run() -> Result<(), CliError> {
             let text = admin_text(&mut names, action)?;
             print_text(&text)
         }
-        Command::Fsck { args } => {
-            let options = fsck::parse_fsck(&args).map_err(CliError::Usage)?;
-            let (nameservice, endpoints) = client_config()?;
-            let user = ha_login_user();
-            let mut peers =
-                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
-            let client_name = format!("hdfs-rs-{}", std::process::id());
-            let mut dial = authority_dial(user.clone());
-            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
-            let text = fsck_text(&mut names, &options)?;
-            print_text(&text)
-        }
+        Command::Fsck { args } => run_fsck(&args),
         Command::Zkfc {
             server,
             namenode_id,
@@ -254,6 +245,58 @@ pub fn run() -> Result<(), CliError> {
                 .map_err(|err| CliError::Io(format!("cannot write {}: {err}", out.display())))?;
             Ok(())
         }
+    }
+}
+
+fn run_fsck(args: &[String]) -> Result<(), CliError> {
+    let options = fsck::parse_fsck(args).map_err(CliError::Usage)?;
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    report_warnings(&loaded.warnings);
+    let (nameservice, endpoints) = client_config()?;
+    let user = ha_login_user();
+    let default_http = loaded.extra.get("dfs.namenode.http-address").cloned();
+    let targets = fsck::namenode_http_targets(&endpoints, &loaded.extra, default_http.as_deref());
+    let mut http_error = None;
+    for addr in &targets {
+        if !namenode_http_is_active(addr) && targets.len() > 1 {
+            continue;
+        }
+        match fsck_http(addr, &options, &user) {
+            Ok(text) => {
+                eprintln!("Connecting to namenode via http://{addr}/fsck");
+                print_text(&text)?;
+                return match fsck_exit_code(&text, options.list_corrupt) {
+                    0 => Ok(()),
+                    _ => Err(CliError::FsckCorrupt),
+                };
+            }
+            Err(err) => http_error = Some(err),
+        }
+    }
+    if options.delete || options.move_lost || options.list_corrupt || options.block_id.is_some() {
+        let detail = http_error
+            .map(|err| err.to_string())
+            .unwrap_or_else(|| "no NameNode HTTP address responded".into());
+        return Err(CliError::Hdfs(hdfs_proto::HdfsError::Protocol(format!(
+            "hdfs fsck needs the active NameNode HTTP /fsck endpoint ({detail})"
+        ))));
+    }
+    let mut peers = connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+    let client_name = format!("hdfs-rs-{}", std::process::id());
+    let mut dial = authority_dial(user.clone());
+    let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+    let text = fsck_text(&mut names, &options)?;
+    print_text(&text)?;
+    match fsck_exit_code(&text, false) {
+        0 => Ok(()),
+        _ => Err(CliError::FsckCorrupt),
     }
 }
 

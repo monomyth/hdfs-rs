@@ -74,7 +74,7 @@ The Rust `hdfs` command accepts:
 - `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`
 - `hdfs dfs -ls [-R] [-h]`, `-put`, `-get`, `-mkdir [-p]`, `-rm [-r|-R] [-f]`, `-cat`, `-setrep [-w] [-R]`, `-mv`, `-cp [-f]`, `-chmod [-R]`, `-chown [-R]`, `-chgrp [-R]`, `-du [-s] [-h] [-v]`, `-count [-q] [-h] [-v]`, `-stat`, `-test -[edfsz]`, `-touchz`, `-touch [-c]`, `-rmdir`, `-tail`, `-head`, `-appendToFile [-n]`
 - `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
-- `hdfs fsck` with `-files`, `-blocks`, `-locations`
+- `hdfs fsck` with `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-openforwrite`, `-list-corruptfileblocks`, `-blockId`, `-showprogress`, `-delete`, and `-move`
 - `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
@@ -150,7 +150,7 @@ Each item below was checked against the current source on `main`.
 
 ### Rust `hdfs` command
 
-- `hdfs fsck -delete` and `hdfs fsck -move` are refused.
+- `hdfs fsck -includeSnapshots`, `-storagepolicies`, `-maintenance`, `-ec`, `-upgradedomains`, and `-replicate` are refused until those NameNode features exist.
 - Hadoop `dfs` verbs that need RPCs this NameNode does not serve, such as snapshots, ACLs, xattrs, and `-touch` timestamp updates (`setTimes`), are not accepted. `-touch` creates a missing file and leaves an existing file unchanged.
 - `dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config. With no address they exit non-zero and do not open a socket.
 

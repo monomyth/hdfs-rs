@@ -2388,6 +2388,16 @@ impl ClientNamesystem {
     }
 
     #[must_use]
+    pub fn replica_corrupt(&self, block: u64, uuid: &str) -> bool {
+        self.blocks.replica_corrupt(block, uuid)
+    }
+
+    #[must_use]
+    pub fn replica_excess(&self, block: u64, uuid: &str) -> bool {
+        self.blocks.replica_excess(block, uuid)
+    }
+
+    #[must_use]
     pub fn block_corrupt(&self, block: u64) -> bool {
         self.blocks.block_corrupt(block)
     }

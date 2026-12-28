@@ -66,7 +66,7 @@ not implemented.
 `-appendToFile`. `-touch` cannot update timestamps because the NameNode
 does not serve `setTimes`.
 
-`hdfs fsck` is read-only. `-delete` and `-move` are refused.
+`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-delete` removes only closed corrupt files. `-move` relocates those files under `/lost+found`. Snapshot, storage-policy, maintenance, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
 
 `hdfs dfsadmin` implements `-report`, `-safemode`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
 
