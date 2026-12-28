@@ -1375,7 +1375,9 @@ impl RbwMeta {
     /// Reserve staging space for a block's checksum trailer.
     pub fn reserve_checksums(&mut self, crc_bytes: usize) {
         self.pending_crcs.reserve(crc_bytes);
-        self.hex_buf.reserve(crc_bytes.saturating_mul(2));
+        if !self.java {
+            self.hex_buf.reserve(crc_bytes.saturating_mul(2));
+        }
     }
 
     /// Write staged checksums. Call before acknowledging `hsync`, the last

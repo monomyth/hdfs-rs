@@ -99,7 +99,7 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
         );
     }
     let version = crate::epoch::read_name_version(&config.name_dirs)?;
-    let session = ZkSession::connect(config)?;
+    let mut session = ZkSession::connect(config)?;
     if !session
         .parent_exists()
         .map_err(|err| ZkfcError::msg(err.to_string()))?
@@ -109,6 +109,21 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
             config.working_dir
         )));
     }
+    #[cfg(unix)]
+    let (wake_read, wake_cb) = {
+        let (r, w) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
+        )
+        .map_err(|err| ZkfcError::msg(format!("zkfc wake pipe: {err}")))?;
+        let w = std::sync::Arc::new(w);
+        let cb: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+            let _ = rustix::io::write(&*w, &[1u8]);
+        });
+        session.set_wake_callback(std::sync::Arc::clone(&cb));
+        (r, Some(cb))
+    };
+    #[cfg(not(unix))]
+    let wake_cb: Option<std::sync::Arc<dyn Fn() + Send + Sync>> = None;
     let nn = Rc::new(RefCell::new(RpcNn::new(
         config.rpc_address.clone(),
         config.user.clone(),
@@ -129,11 +144,12 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
     elector.set_epoch_fence(move || {
         crate::epoch::fence_streams(&streams, &nameservice, &version, &user, timeout)
     });
-    let rpc = ZkfcRpc::start(
+    let rpc = ZkfcRpc::start_with_wake(
         &config.zkfc_bind,
         config.zkfc_port,
         crate::zkfc_rpc::AdminAcl::parse(&config.admin_acl),
         config.user.clone(),
+        wake_cb,
     )?;
     let mut monitor = HealthMonitor::new();
     let mut delay_until: Option<Instant> = None;
@@ -159,9 +175,13 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
         if elector.role() == Role::Active {
             last_attempt = Some((Instant::now(), true, "active".into()));
         }
-        // Block on the RPC channel so `cedeActive` / `gracefulFailover` wake
-        // immediately. A timeout still preserves the health-check cadence.
-        if let Some(call) = wait_for_rpc(&rpc, pause) {
+        // Block until the next health-check deadline, an incoming ZKFC RPC,
+        // a ZooKeeper lock watch event, or EOF/RST on the local NameNode socket.
+        #[cfg(unix)]
+        let maybe_call = wait_for_event(&rpc, &wake_read, &nn, pause);
+        #[cfg(not(unix))]
+        let maybe_call = wait_for_rpc(&rpc, pause);
+        if let Some(call) = maybe_call {
             handle_rpc(
                 call,
                 config,
@@ -176,8 +196,46 @@ pub fn serve(config: &ZkfcConfig) -> Result<(), ZkfcError> {
 }
 
 /// Wait up to `pause` for the next ZKFC RPC.
+#[cfg(any(not(unix), test))]
 fn wait_for_rpc(rpc: &ZkfcRpc, pause: Duration) -> Option<ZkfcCall> {
     rpc.recv_timeout(pause)
+}
+
+/// Wait up to `pause` for a ZKFC RPC, ZooKeeper lock watch, or local NameNode
+/// socket EOF/RST (which fires within <1 ms on `kill -9`).
+#[cfg(unix)]
+fn wait_for_event(
+    rpc: &ZkfcRpc,
+    wake_read: &std::os::unix::io::OwnedFd,
+    nn: &Rc<RefCell<RpcNn>>,
+    pause: Duration,
+) -> Option<ZkfcCall> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+
+    if let Some(call) = rpc.try_recv() {
+        return Some(call);
+    }
+    let nn_ref = nn.borrow();
+    let timeout = Timespec {
+        tv_sec: i64::try_from(pause.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(pause.subsec_nanos()),
+    };
+    let nn_fd = nn_ref.stream_fd();
+    let mut fds = [
+        PollFd::new(wake_read, PollFlags::IN),
+        PollFd::new(wake_read, PollFlags::empty()),
+    ];
+    let slice = if let Some(ref fd) = nn_fd {
+        fds[1] = PollFd::new(fd, PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+        &mut fds[..2]
+    } else {
+        &mut fds[..1]
+    };
+    let _ = poll(slice, Some(&timeout));
+    drop(nn_ref);
+    let mut buf = [0u8; 64];
+    while rustix::io::read(wake_read, &mut buf).is_ok_and(|n| n > 0) {}
+    rpc.try_recv()
 }
 
 pub(crate) enum Drive {
@@ -706,6 +764,34 @@ mod tests {
             "this namenode stayed active after the session dropped mid-call"
         );
         assert_ne!(elector.role(), Role::Active);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_for_event_wakes_immediately_on_wake_pipe() {
+        let (wake_r, wake_w) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
+        )
+        .unwrap();
+        let rpc = ZkfcRpc::start("127.0.0.1", 0, AdminAcl::parse("*"), "hdfs".into()).unwrap();
+        let nn = Rc::new(RefCell::new(RpcNn::new(
+            "127.0.0.1:1",
+            "hdfs",
+            Duration::from_millis(50),
+        )));
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let _ = rustix::io::write(&wake_w, &[1u8]);
+        });
+        let started = Instant::now();
+        let got = wait_for_event(&rpc, &wake_r, &nn, Duration::from_secs(5));
+        writer.join().unwrap();
+        assert!(got.is_none());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "wait_for_event did not wake on wake pipe: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

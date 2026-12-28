@@ -27,6 +27,8 @@ pub struct ZkSession {
     session_timeout: Duration,
     auth: Option<ZkAuth>,
     acl: AclMode,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    lock_watch_armed: Arc<AtomicBool>,
 }
 
 enum AclMode {
@@ -61,6 +63,8 @@ impl ZkSession {
                 auth: auth.auth.clone(),
             }),
             acl,
+            wake: None,
+            lock_watch_armed: Arc::new(AtomicBool::new(false)),
         };
         session.reconnect()?;
         tracing::info!(
@@ -70,6 +74,34 @@ impl ZkSession {
             "connected to ZooKeeper"
         );
         Ok(session)
+    }
+
+    /// Register a callback invoked when the active lock znode changes or
+    /// the ZooKeeper session terminates, so standby failover wakes immediately.
+    pub fn set_wake_callback(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.wake = Some(wake);
+    }
+
+    fn arm_lock_watch(&self) {
+        let Some(wake) = self.wake.as_ref() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if self.lock_watch_armed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let path = self.lock_path.clone();
+        let armed = Arc::clone(&self.lock_watch_armed);
+        let wake = Arc::clone(wake);
+        self.rt.spawn(async move {
+            if let Ok((Some(_), watcher)) = client.check_and_watch_stat(&path).await {
+                let _ = watcher.changed().await;
+            }
+            armed.store(false, Ordering::Release);
+            wake();
+        });
     }
 
     fn reconnect(&mut self) -> Result<(), ZkfcError> {
@@ -96,6 +128,7 @@ impl ZkSession {
             .map_err(|err| ZkfcError::msg(format!("ZooKeeper connect failed: {err}")))?;
         self.session = client.session_id().0;
         self.loss_noted = Arc::new(AtomicBool::new(false));
+        self.lock_watch_armed.store(false, Ordering::Release);
         self.watch_session_loss(&client);
         self.client = Some(client);
         Ok(())
@@ -106,11 +139,15 @@ impl ZkSession {
         let mut watcher = client.state_watcher();
         let generation = Arc::clone(&self.generation);
         let noted = Arc::clone(&self.loss_noted);
+        let wake = self.wake.clone();
         self.rt.spawn(async move {
             loop {
                 let state = watcher.changed().await;
                 if state.is_terminated() {
                     note_session_loss(&generation, &noted);
+                    if let Some(wake) = wake {
+                        wake();
+                    }
                     break;
                 }
             }
@@ -194,6 +231,9 @@ impl Coordination for ZkSession {
                 if stat.ephemeral_owner == 0 {
                     Ok(None)
                 } else {
+                    if stat.ephemeral_owner != self.session {
+                        self.arm_lock_watch();
+                    }
                     Ok(Some(stat.ephemeral_owner))
                 }
             }

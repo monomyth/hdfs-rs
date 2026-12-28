@@ -158,11 +158,22 @@ struct RpcAccess {
 
 impl ZkfcRpc {
     /// Bind `dfs.ha.zkfc.port` and serve until the process exits.
+    #[cfg(test)]
     pub fn start(
         bind: &str,
         port: u16,
         acl: AdminAcl,
         login_user: String,
+    ) -> Result<Self, ZkfcError> {
+        Self::start_with_wake(bind, port, acl, login_user, None)
+    }
+
+    pub fn start_with_wake(
+        bind: &str,
+        port: u16,
+        acl: AdminAcl,
+        login_user: String,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, ZkfcError> {
         let listener = TcpListener::bind((bind, port))
             .map_err(|err| ZkfcError::msg(format!("zkfc rpc bind {bind}:{port}: {err}")))?;
@@ -178,7 +189,7 @@ impl ZkfcRpc {
         });
         thread::Builder::new()
             .name("zkfc-rpc".into())
-            .spawn(move || accept_loop(listener, tx, access))
+            .spawn(move || accept_loop(listener, tx, access, wake))
             .map_err(|err| ZkfcError::msg(err.to_string()))?;
         Ok(Self { rx })
     }
@@ -189,6 +200,7 @@ impl ZkfcRpc {
 
     /// Wait up to `timeout` for the next RPC. Returns as soon as a call arrives
     /// so `cedeActive` is not delayed by the health-check interval.
+    #[cfg(any(not(unix), test))]
     pub fn recv_timeout(&self, timeout: Duration) -> Option<ZkfcCall> {
         match self.rx.recv_timeout(timeout) {
             Ok(call) => Some(call),
@@ -201,7 +213,12 @@ impl ZkfcRpc {
     }
 }
 
-fn accept_loop(listener: TcpListener, tx: Sender<ZkfcCall>, access: Arc<RpcAccess>) {
+fn accept_loop(
+    listener: TcpListener,
+    tx: Sender<ZkfcCall>,
+    access: Arc<RpcAccess>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
     let tx = Arc::new(Mutex::new(tx));
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
@@ -209,10 +226,11 @@ fn accept_loop(listener: TcpListener, tx: Sender<ZkfcCall>, access: Arc<RpcAcces
         };
         let tx = Arc::clone(&tx);
         let access = Arc::clone(&access);
+        let wake = wake.clone();
         let _ = thread::Builder::new()
             .name("zkfc-rpc-conn".into())
             .spawn(move || {
-                let _ = serve_connection(stream, &tx, &access);
+                let _ = serve_connection(stream, &tx, &access, wake.as_deref());
             });
     }
 }
@@ -221,6 +239,7 @@ fn serve_connection(
     mut stream: TcpStream,
     tx: &Mutex<Sender<ZkfcCall>>,
     access: &RpcAccess,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ZkfcError> {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
@@ -244,7 +263,7 @@ fn serve_connection(
                 Ok(frame) => frame,
                 Err(_) => return Ok(()),
             };
-            handle_frame(&mut wrapped, &frame, tx, access, &mut caller, &remote)?;
+            handle_frame(&mut wrapped, &frame, tx, access, &mut caller, &remote, wake)?;
         }
     }
     loop {
@@ -252,7 +271,7 @@ fn serve_connection(
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, tx, access, &mut caller, &remote)?;
+        handle_frame(&mut stream, &frame, tx, access, &mut caller, &remote, wake)?;
     }
 }
 
@@ -263,6 +282,7 @@ fn handle_frame(
     access: &RpcAccess,
     caller: &mut Option<String>,
     remote: &str,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ZkfcError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
@@ -300,7 +320,7 @@ fn handle_frame(
             );
         }
     }
-    match dispatch(&request.method_name, &body, tx) {
+    match dispatch(&request.method_name, &body, tx, wake) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
         Err(err) => write_failure(
             stream,
@@ -319,7 +339,12 @@ fn connection_user(frame: &[u8]) -> Option<String> {
     context.user_info.and_then(|info| info.effective_user)
 }
 
-fn dispatch(method: &str, body: &[u8], tx: &Mutex<Sender<ZkfcCall>>) -> Result<Vec<u8>, String> {
+fn dispatch(
+    method: &str,
+    body: &[u8],
+    tx: &Mutex<Sender<ZkfcCall>>,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+) -> Result<Vec<u8>, String> {
     match method {
         "cedeActive" => {
             let millis = decode_cede_millis(body)?;
@@ -328,6 +353,9 @@ fn dispatch(method: &str, body: &[u8], tx: &Mutex<Sender<ZkfcCall>>) -> Result<V
                 .unwrap_or_else(|err| err.into_inner())
                 .send(ZkfcCall::CedeActive { millis, reply })
                 .map_err(|_| "zkfc is stopping".to_string())?;
+            if let Some(wake) = wake {
+                wake();
+            }
             wait.recv()
                 .map_err(|_| "zkfc did not answer cedeActive".to_string())??;
             Ok(Vec::new())
@@ -338,6 +366,9 @@ fn dispatch(method: &str, body: &[u8], tx: &Mutex<Sender<ZkfcCall>>) -> Result<V
                 .unwrap_or_else(|err| err.into_inner())
                 .send(ZkfcCall::GracefulFailover { reply })
                 .map_err(|_| "zkfc is stopping".to_string())?;
+            if let Some(wake) = wake {
+                wake();
+            }
             wait.recv()
                 .map_err(|_| "zkfc did not answer gracefulFailover".to_string())??;
             Ok(Vec::new())

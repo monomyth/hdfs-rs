@@ -67,6 +67,13 @@ impl<S: Read + Write> Write for ClientStream<S> {
 }
 
 impl<S> ClientStream<S> {
+    fn get_ref(&self) -> &S {
+        match self {
+            Self::Plain(stream) => stream,
+            Self::Pqe(stream) => stream.get_ref(),
+        }
+    }
+
     fn get_mut(&mut self) -> &mut S {
         match self {
             Self::Plain(stream) => stream,
@@ -89,6 +96,14 @@ pub struct RpcClient<S> {
     next_call_id: i32,
     protocol_name: String,
     protocol_version: u64,
+}
+
+impl<S> RpcClient<S> {
+    /// Borrow the underlying transport stream (e.g. for poll(2) EOF detection).
+    #[must_use]
+    pub fn inner_stream(&self) -> &S {
+        self.stream.get_ref()
+    }
 }
 
 impl<S: Read + Write> RpcClient<S> {

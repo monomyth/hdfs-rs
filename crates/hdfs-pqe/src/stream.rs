@@ -77,6 +77,10 @@ impl<S> PqeStream<S> {
         (self.inner, self.channel)
     }
 
+    pub fn get_ref(&self) -> &S {
+        &self.inner
+    }
+
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.inner
     }
