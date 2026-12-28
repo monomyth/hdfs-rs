@@ -169,10 +169,7 @@ fn route<C: FailoverController>(
             write_text(stream, "text/plain; charset=utf-8", &body, head_only)
         }
         "/fsck" => {
-            let body = fsck(
-                service,
-                query_param(query, "path").as_deref().unwrap_or("/"),
-            );
+            let body = fsck(service, query);
             write_text(stream, "text/plain; charset=utf-8", &body, head_only)
         }
         "/stacks" => write_html(
@@ -1093,10 +1090,21 @@ fn topology<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
     out
 }
 
-fn fsck<C: FailoverController>(service: &RwLock<Service<C>>, path: &str) -> String {
-    let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let mut nn = guard.namesystem();
-    nn.fsck_report(path)
+fn fsck<C: FailoverController>(service: &RwLock<Service<C>>, query: &str) -> String {
+    let parsed = crate::fsck::FsckQuery::parse(query);
+    if parsed.mutating() {
+        match crate::ha::run_write_op(service, |nn| {
+            let (body, edits) = nn.fsck_run(&parsed);
+            Ok((body, edits))
+        }) {
+            Ok(body) => body,
+            Err(err) => format!("Fsck on path '{}' FAILED\n{err}\n", parsed.path),
+        }
+    } else {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        let mut nn = guard.namesystem();
+        nn.fsck_run(&parsed).0
+    }
 }
 
 fn thread_dump() -> String {
@@ -1958,5 +1966,120 @@ mod tests {
         assert!(jmx.contains("\"RpcProcessingTimeNumOps\" : 1"));
         assert!(jmx.contains("\"RpcErrors\" : 1"));
         assert!(jmx.contains("\"StandbyException\":1"));
+    }
+
+    #[test]
+    fn fsck_http_honors_path_scope_and_query_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-fsck-http-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ha::test_active_service(&dir);
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            nn.register("dn-a");
+            nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+            nn.mkdirs("/data", 0o755).unwrap();
+            nn.mkdirs("/other", 0o755).unwrap();
+            nn.create("/data/ok", "client", 1, 0o644, true, 134_217_728)
+                .unwrap();
+            let (block, _, _) = nn.add_block("/data/ok", "client", None).unwrap();
+            nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
+                .unwrap();
+            nn.complete("/data/ok", "client", Some(10)).unwrap();
+            nn.create("/other/big", "client", 1, 0o644, true, 134_217_728)
+                .unwrap();
+            let (other, _, _) = nn.add_block("/other/big", "client", None).unwrap();
+            nn.received("dn-a", "s1", other.id, 40, other.gen_stamp)
+                .unwrap();
+            nn.complete("/other/big", "client", Some(40)).unwrap();
+        }
+
+        let send = |target: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let req =
+                format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let client_handle = thread::spawn(move || {
+                let mut client = TcpStream::connect(addr).unwrap();
+                client.write_all(req.as_bytes()).unwrap();
+                let mut resp = String::new();
+                client.read_to_string(&mut resp).unwrap();
+                resp
+            });
+            let (mut server, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = server.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            handle_ui(&mut server, &service, &head, &[]).unwrap();
+            drop(server);
+            let raw = client_handle.join().unwrap();
+            raw.split_once("\r\n\r\n")
+                .map(|(_, body)| body.to_string())
+                .unwrap_or(raw)
+        };
+
+        let scoped = send("/fsck?path=/data");
+        assert!(scoped.contains("Total files:\t1"), "{scoped}");
+        assert!(scoped.contains("Total size:\t10 B"), "{scoped}");
+        assert!(
+            scoped.contains("The filesystem under path '/data' is HEALTHY"),
+            "{scoped}"
+        );
+        assert!(!scoped.contains("Total size:\t50 B"), "{scoped}");
+
+        let listed = send("/fsck?path=/data&files=1&blocks=1&locations=1&racks=1&replicadetails=1");
+        assert!(listed.contains("/data/ok 10 bytes"), "{listed}");
+        assert!(listed.contains("Live_repl=1"), "{listed}");
+        assert!(listed.contains("(LIVE)"), "{listed}");
+
+        let missing = send("/fsck?path=/no/such");
+        assert!(
+            missing.contains("Path '/no/such' does not exist"),
+            "{missing}"
+        );
+
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            nn.create("/data/bad", "client", 1, 0o644, true, 134_217_728)
+                .unwrap();
+            let (bad, _, _) = nn.add_block("/data/bad", "client", None).unwrap();
+            nn.received("dn-a", "s1", bad.id, 10, bad.gen_stamp)
+                .unwrap();
+            nn.complete("/data/bad", "client", Some(10)).unwrap();
+            nn.received("dn-a", "s1", bad.id, 9, bad.gen_stamp).unwrap();
+        }
+        let moved = send("/fsck?path=/data&move=1");
+        assert!(
+            moved.contains("The filesystem under path '/data' is CORRUPT"),
+            "{moved}"
+        );
+        {
+            let guard = service.read().unwrap();
+            let nn = guard.namesystem();
+            assert!(nn.path_exists("/data/ok").unwrap());
+            assert!(!nn.path_exists("/data/bad").unwrap());
+            assert!(nn.path_exists("/lost+found/data/bad").unwrap());
+        }
+        let deleted = send("/fsck?path=/lost%2Bfound&delete=1");
+        assert!(
+            deleted.contains("CORRUPT") || deleted.contains("FAILED"),
+            "{deleted}"
+        );
+        {
+            let guard = service.read().unwrap();
+            let nn = guard.namesystem();
+            assert!(nn.path_exists("/data/ok").unwrap());
+            assert!(!nn.path_exists("/lost+found/data/bad").unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

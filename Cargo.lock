@@ -998,6 +998,7 @@ dependencies = [
  "hdfs-proto",
  "hdfs-zkfc",
  "prost",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

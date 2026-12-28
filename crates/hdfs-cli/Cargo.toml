@@ -24,6 +24,7 @@ hdfs-proto = { workspace = true }
 hdfs-zkfc = { workspace = true }
 prost = { workspace = true }
 flate2 = "1"
+serde_json = { workspace = true }
 
 [dev-dependencies]
 prost = { workspace = true }

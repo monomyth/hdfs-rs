@@ -1033,6 +1033,23 @@ impl BlockManager {
             .unwrap_or_default()
     }
 
+    /// True when this DataNode's stored copy disagrees in length or stamp.
+    #[must_use]
+    pub fn replica_corrupt(&self, block: u64, uuid: &str) -> bool {
+        self.blocks
+            .get(&block)
+            .and_then(|tracked| tracked.replicas.get(uuid))
+            .is_some_and(|replica| replica.corrupt)
+    }
+
+    /// True when this replica is marked excess for the block.
+    #[must_use]
+    pub fn replica_excess(&self, block: u64, uuid: &str) -> bool {
+        self.blocks
+            .get(&block)
+            .is_some_and(|tracked| tracked.excess.contains(uuid))
+    }
+
     #[must_use]
     /// Uuids of registered nodes that are still alive, in order.
     pub fn live_nodes(&self) -> Vec<String> {
