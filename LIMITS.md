@@ -60,11 +60,30 @@ not implemented.
 
 ## Client
 
-`hdfs dfs` implements `-ls`, `-put`, `-get`, `-mkdir`, `-rm`, `-cat`,
-`-setrep`, `-mv`, `-cp`, `-chmod`, `-chown`, `-chgrp`, `-du`, `-count`,
-`-stat`, `-test`, `-touchz`, `-touch`, `-rmdir`, `-tail`, `-head`, and
-`-appendToFile`. `-touch` cannot update timestamps because the NameNode
-does not serve `setTimes`.
+`hdfs dfs` implements the Hadoop 3.5.0 verbs and flags that current
+ClientProtocol and DataTransfer RPCs can serve, including path globbing,
+`-df`, `-getmerge`, `-find`, `-text` for plain and gzip files, `-checksum`
+via DataNode `OP_BLOCK_CHECKSUM`, `-truncate`, and `-concat`.
+
+Still not implemented, because the NameNode or DataNode does not serve the
+needed RPC or feature:
+
+- `-touch -a`, `-touch -m`, `-touch -t`: NameNode `setTimes`
+- `-setrep` wait already works; snapshot-aware `-du -x` / `-count -x` are accepted as no-ops
+- `-expunge`: trash is not enabled (`dfs.namenode.trash` / trash interval)
+- `-createSnapshot`, `-deleteSnapshot`, `-renameSnapshot`, `-lsSnapshottableDir`: snapshot RPCs
+- `-getfacl`, `-setfacl`: ACL RPCs
+- `-getfattr`, `-setfattr`: xattr RPCs
+- `-setStoragePolicy`, `-getStoragePolicy`, `-unsetStoragePolicy`: storage-policy RPCs
+- `-ls -e`, `-count -e`, erasure-coding policy listing: EC policy RPCs
+- `-count -t` storage-type quotas: type quota infos
+- `-count -s` snapshot counts
+- `-find -L` / `-H` symlink follow, and other find expressions (`-print`, `-name`, `-iname`, `-print0` are implemented)
+- `-text` SequenceFile and Avro decoding
+- `-put -l` lazy persist
+- `-cp -p` timestamps (permission and owner are preserved; `setTimes` is missing)
+- `-appendToFile` of a directory source
+- `-moveToLocal` is implemented as get plus remote delete; Java 3.5.0 itself still prints "Not implemented yet"
 
 `hdfs fsck` is read-only. `-delete` and `-move` are refused.
 

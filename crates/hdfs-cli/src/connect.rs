@@ -9,8 +9,8 @@ use hdfs_client::{
     CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
 };
 use hdfs_datanode::{
-    client_append_block, client_read_block, client_write_block, NamenodeEndpoint, RpcClient,
-    TransferNode,
+    client_append_block, client_block_checksum, client_read_block, client_write_block,
+    NamenodeEndpoint, RpcClient, TransferNode,
 };
 use hdfs_proto::HdfsError;
 
@@ -74,6 +74,29 @@ impl Blocks for TcpBlocks {
             existing,
             data,
         )
+    }
+
+    fn checksum(&mut self, loc: &BlockLoc) -> Result<hdfs_client::BlockChecksum, HdfsError> {
+        hdfs_datanode::set_transfer_token(loc.token.clone());
+        let (bytes_per_crc, crc_per_block, digest, crc_type) = client_block_checksum(
+            &self.client_name,
+            &loc.pool_id,
+            loc.block_id,
+            loc.generation,
+            loc.length,
+            &transfer_nodes(&loc.locations),
+        )?;
+        let crc_type = match crc_type {
+            1 => "CRC32",
+            2 => "CRC32C",
+            _ => "NULL",
+        };
+        Ok(hdfs_client::BlockChecksum {
+            bytes_per_crc,
+            crc_per_block,
+            digest,
+            crc_type: crc_type.into(),
+        })
     }
 }
 

@@ -1,30 +1,67 @@
+use std::io::Read;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
 use hdfs_client::{
-    append_bytes, cat, content_summary, create_empty, file_stat, format_entry, get, list_status,
-    mkdir, put, put_bytes, read_local, read_range, remove, rename, set_owner, set_permission,
-    set_replication, Blocks, Entry, Names, Rpc,
+    append_bytes, cat, concat_files, content_summary, create_empty, file_checksum, file_stat,
+    fs_stats, get, list_status, mkdir, put_with, quota_usage, read_local, read_range, remove,
+    rename, set_owner, set_permission, set_replication, truncate_file, write_local, Blocks, Entry,
+    Names, Rpc,
 };
 use hdfs_proto::HdfsError;
 use hdfs_proto::INodeKind;
 
 use crate::dfs_fmt::{
-    basename, count_header, format_count, format_du_table, format_entry_sized, format_size,
-    format_stat, join_path, parse_mode, parse_owner_group,
+    basename, count_header, format_count, format_df, format_du_table, format_entry_sized,
+    format_ls_line, format_quota_usage, format_size, format_stat, hex_bytes, join_path, parse_mode,
+    parse_owner_group, quota_usage_header,
 };
+use crate::dfs_help::help_text;
+use crate::glob::{component_matches, expand_paths, glob_status};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LsOptions {
+    pub recursive: bool,
+    pub human: bool,
+    pub directory: bool,
+    pub path_only: bool,
+    pub hide_non_printable: bool,
+    pub reverse: bool,
+    pub sort_time: bool,
+    pub sort_size: bool,
+    pub use_atime: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyOptions {
+    pub overwrite: bool,
+    pub preserve: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DfsOp {
+    Help {
+        commands: Vec<String>,
+    },
+    Usage {
+        commands: Vec<String>,
+    },
     Ls {
-        path: String,
-        recursive: bool,
-        human: bool,
+        paths: Vec<String>,
+        options: LsOptions,
     },
     Put {
-        local: String,
+        locals: Vec<String>,
         remote: String,
+        options: CopyOptions,
+        remove_local: bool,
     },
     Get {
-        remote: String,
+        remotes: Vec<String>,
         local: String,
+        options: CopyOptions,
+        remove_remote: bool,
     },
     Mkdir {
         parents: bool,
@@ -36,6 +73,13 @@ pub enum DfsOp {
         paths: Vec<String>,
     },
     Cat {
+        paths: Vec<String>,
+    },
+    Text {
+        paths: Vec<String>,
+    },
+    Checksum {
+        verbose: bool,
         paths: Vec<String>,
     },
     SetRep {
@@ -52,6 +96,7 @@ pub enum DfsOp {
         sources: Vec<String>,
         dest: String,
         overwrite: bool,
+        preserve: bool,
     },
     Chmod {
         recursive: bool,
@@ -79,6 +124,11 @@ pub enum DfsOp {
         quota: bool,
         human: bool,
         header: bool,
+        usage_only: bool,
+        paths: Vec<String>,
+    },
+    Df {
+        human: bool,
         paths: Vec<String>,
     },
     Stat {
@@ -95,6 +145,9 @@ pub enum DfsOp {
     Touch {
         paths: Vec<String>,
         no_create: bool,
+        change_atime: bool,
+        change_mtime: bool,
+        timestamp: Option<String>,
     },
     Rmdir {
         ignore_non_empty: bool,
@@ -102,6 +155,8 @@ pub enum DfsOp {
     },
     Tail {
         path: String,
+        follow: bool,
+        sleep_ms: u64,
     },
     Head {
         path: String,
@@ -110,6 +165,27 @@ pub enum DfsOp {
         sources: Vec<String>,
         dest: String,
         new_block: bool,
+    },
+    GetMerge {
+        sources: Vec<String>,
+        local: String,
+        newline: bool,
+        skip_empty: bool,
+    },
+    Find {
+        paths: Vec<String>,
+        name: Option<String>,
+        iname: bool,
+        print0: bool,
+    },
+    Truncate {
+        length: u64,
+        paths: Vec<String>,
+        wait: bool,
+    },
+    Concat {
+        target: String,
+        sources: Vec<String>,
     },
 }
 
@@ -125,35 +201,55 @@ impl DfsOutput {
     }
 }
 
+#[must_use]
+pub fn dfs_needs_cluster(op: &DfsOp) -> bool {
+    !matches!(op, DfsOp::Help { .. } | DfsOp::Usage { .. })
+}
+
 pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(usage());
     };
     match command.as_str() {
-        "-ls" => parse_ls(rest),
-        "-put" => parse_put(rest),
-        "-get" => parse_get(rest),
+        "-help" | "help" => Ok(DfsOp::Help {
+            commands: rest.to_vec(),
+        }),
+        "-usage" | "usage" => Ok(DfsOp::Usage {
+            commands: rest.to_vec(),
+        }),
+        "-ls" | "-lsr" => parse_ls(rest, command == "-lsr"),
+        "-put" | "-copyFromLocal" => parse_put(rest, false),
+        "-moveFromLocal" => parse_put(rest, true),
+        "-get" | "-copyToLocal" => parse_get(rest, false),
+        "-moveToLocal" => parse_get(rest, true),
         "-mkdir" => parse_mkdir(rest),
-        "-rm" => parse_rm(rest),
-        "-cat" => parse_cat(rest),
+        "-rm" | "-rmr" => parse_rm(rest, command == "-rmr"),
+        "-cat" => parse_paths(rest, "-cat").map(|paths| DfsOp::Cat { paths }),
+        "-text" => parse_paths(rest, "-text").map(|paths| DfsOp::Text { paths }),
+        "-checksum" => parse_checksum(rest),
         "-setrep" => parse_setrep(rest),
         "-mv" => parse_mv(rest),
         "-cp" => parse_cp(rest),
         "-chmod" => parse_chmod(rest),
         "-chown" => parse_chown(rest),
         "-chgrp" => parse_chgrp(rest),
-        "-du" => parse_du(rest),
+        "-du" | "-dus" => parse_du(rest, command == "-dus"),
         "-count" => parse_count(rest),
+        "-df" => parse_df(rest),
         "-stat" => parse_stat(rest),
         "-test" => parse_test(rest),
         "-touchz" => parse_touchz(rest),
         "-touch" => parse_touch(rest),
         "-rmdir" => parse_rmdir(rest),
-        "-tail" => parse_one_path(rest, "-tail"),
-        "-head" => parse_one_path(rest, "-head"),
+        "-tail" => parse_tail(rest),
+        "-head" => parse_one_path(rest, "-head").map(|path| DfsOp::Head { path }),
         "-appendToFile" => parse_append(rest),
+        "-getmerge" => parse_getmerge(rest),
+        "-find" => parse_find(rest),
+        "-truncate" => parse_truncate(rest),
+        "-concat" => parse_concat(rest),
         other => Err(format!(
-            "unknown dfs command {other}; expected -ls, -put, -get, -mkdir, -rm, -cat, -setrep, -mv, -cp, -chmod, -chown, -chgrp, -du, -count, -stat, -test, -touchz, -touch, -rmdir, -tail, -head, or -appendToFile"
+            "unknown dfs command {other}; run hdfs dfs -help for the implemented verbs"
         )),
     }
 }
@@ -164,18 +260,43 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
     blocks: &mut B,
 ) -> Result<DfsOutput, HdfsError> {
     match op {
-        DfsOp::Ls {
-            path,
-            recursive,
-            human,
-        } => Ok(DfsOutput::ok(ls_text(names, path, *recursive, *human)?)),
-        DfsOp::Put { local, remote } => {
-            put(names, blocks, local, remote)?;
+        DfsOp::Help { commands } => Ok(DfsOutput::ok(
+            help_text(commands, true)
+                .map_err(HdfsError::InvalidArgument)?
+                .into_bytes(),
+        )),
+        DfsOp::Usage { commands } => Ok(DfsOutput::ok(
+            help_text(commands, false)
+                .map_err(HdfsError::InvalidArgument)?
+                .into_bytes(),
+        )),
+        DfsOp::Ls { paths, options } => Ok(DfsOutput::ok(ls_text(names, paths, options)?)),
+        DfsOp::Put {
+            locals,
+            remote,
+            options,
+            remove_local,
+        } => {
+            put_paths(names, blocks, locals, remote, options, *remove_local)?;
             Ok(DfsOutput::ok(Vec::new()))
         }
-        DfsOp::Get { remote, local } => {
-            get(names, blocks, remote, local)?;
-            Ok(DfsOutput::ok(Vec::new()))
+        DfsOp::Get {
+            remotes,
+            local,
+            options,
+            remove_remote,
+        } => {
+            let mut stdout = Vec::new();
+            get_paths(
+                names,
+                blocks,
+                remotes,
+                local,
+                options,
+                *remove_remote,
+                &mut stdout,
+            )?;
+            Ok(DfsOutput::ok(stdout))
         }
         DfsOp::Mkdir { parents, paths } => {
             for path in paths {
@@ -188,8 +309,9 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             force,
             paths,
         } => {
-            for path in paths {
-                match remove(names, path, *recursive) {
+            let expanded = expand_paths(names, paths, *force)?;
+            for path in expanded {
+                match remove(names, &path, *recursive) {
                     Err(HdfsError::NotFound(_)) if *force => {}
                     other => other?,
                 }
@@ -198,11 +320,21 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
         }
         DfsOp::Cat { paths } => {
             let mut out = Vec::new();
-            for path in paths {
-                out.extend(cat(names, blocks, path)?);
+            for path in expand_paths(names, paths, false)? {
+                out.extend(cat(names, blocks, &path)?);
             }
             Ok(DfsOutput::ok(out))
         }
+        DfsOp::Text { paths } => {
+            let mut out = Vec::new();
+            for path in expand_paths(names, paths, false)? {
+                out.extend(text_bytes(names, blocks, &path)?);
+            }
+            Ok(DfsOutput::ok(out))
+        }
+        DfsOp::Checksum { verbose, paths } => Ok(DfsOutput::ok(
+            checksum_text(names, blocks, paths, *verbose)?.into_bytes(),
+        )),
         DfsOp::SetRep {
             replication,
             wait,
@@ -210,21 +342,24 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             paths,
         } => {
             let mut out = String::new();
-            for path in paths {
-                apply_setrep(names, path, *replication, *wait, *recursive, &mut out)?;
+            for path in expand_paths(names, paths, false)? {
+                apply_setrep(names, &path, *replication, *wait, *recursive, &mut out)?;
             }
             Ok(DfsOutput::ok(out.into_bytes()))
         }
         DfsOp::Mv { sources, dest } => {
-            mv_paths(names, sources, dest)?;
+            let sources = expand_paths(names, sources, false)?;
+            mv_paths(names, &sources, dest)?;
             Ok(DfsOutput::ok(Vec::new()))
         }
         DfsOp::Cp {
             sources,
             dest,
             overwrite,
+            preserve,
         } => {
-            cp_paths(names, blocks, sources, dest, *overwrite)?;
+            let sources = expand_paths(names, sources, false)?;
+            cp_paths(names, blocks, &sources, dest, *overwrite, *preserve)?;
             Ok(DfsOutput::ok(Vec::new()))
         }
         DfsOp::Chmod {
@@ -232,8 +367,8 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             mode,
             paths,
         } => {
-            for path in paths {
-                chmod_path(names, path, mode, *recursive)?;
+            for path in expand_paths(names, paths, false)? {
+                chmod_path(names, &path, mode, *recursive)?;
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
@@ -243,8 +378,8 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             group,
             paths,
         } => {
-            for path in paths {
-                chown_path(names, path, owner.as_deref(), group.as_deref(), *recursive)?;
+            for path in expand_paths(names, paths, false)? {
+                chown_path(names, &path, owner.as_deref(), group.as_deref(), *recursive)?;
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
@@ -253,8 +388,8 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             group,
             paths,
         } => {
-            for path in paths {
-                chown_path(names, path, None, Some(group), *recursive)?;
+            for path in expand_paths(names, paths, false)? {
+                chown_path(names, &path, None, Some(group), *recursive)?;
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
@@ -263,21 +398,43 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             human,
             header,
             paths,
-        } => Ok(DfsOutput::ok(
-            du_text(names, paths, *summary, *human, *header)?.into_bytes(),
-        )),
+        } => {
+            let paths = default_paths(paths);
+            let expanded = expand_paths(names, &paths, false)?;
+            Ok(DfsOutput::ok(
+                du_text(names, &expanded, *summary, *human, *header)?.into_bytes(),
+            ))
+        }
         DfsOp::Count {
             quota,
             human,
             header,
+            usage_only,
             paths,
-        } => Ok(DfsOutput::ok(
-            count_text(names, paths, *quota, *human, *header)?.into_bytes(),
-        )),
+        } => {
+            let expanded = expand_paths(names, paths, false)?;
+            Ok(DfsOutput::ok(
+                count_text(names, &expanded, *quota, *human, *header, *usage_only)?.into_bytes(),
+            ))
+        }
+        DfsOp::Df { human, paths } => {
+            if !paths.is_empty() {
+                let _ = expand_paths(names, paths, false)?;
+            }
+            let stats = fs_stats(names)?;
+            let filesystem = if names.nameservice.is_empty() {
+                "hdfs://".to_string()
+            } else {
+                format!("hdfs://{}", names.nameservice)
+            };
+            Ok(DfsOutput::ok(
+                format_df(&filesystem, &stats, *human).into_bytes(),
+            ))
+        }
         DfsOp::Stat { format, paths } => {
             let mut out = String::new();
-            for path in paths {
-                let entry = file_stat(names, path)?;
+            for path in expand_paths(names, paths, false)? {
+                let entry = file_stat(names, &path)?;
                 let line = format_stat(&entry, format).map_err(HdfsError::InvalidArgument)?;
                 out.push_str(&line);
                 out.push('\n');
@@ -294,7 +451,18 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
-        DfsOp::Touch { paths, no_create } => {
+        DfsOp::Touch {
+            paths,
+            no_create,
+            change_atime,
+            change_mtime,
+            timestamp,
+        } => {
+            if *change_atime || *change_mtime || timestamp.is_some() {
+                return Err(HdfsError::Unimplemented(
+                    "touch -a/-m/-t needs NameNode setTimes",
+                ));
+            }
             for path in paths {
                 touch_path(names, path, *no_create)?;
             }
@@ -309,26 +477,21 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
-        DfsOp::Tail { path } => {
-            let entry = file_stat(names, path)?;
-            if entry.kind != INodeKind::File {
-                return Err(HdfsError::NotAFile(path.clone()));
+        DfsOp::Tail { path, follow, .. } => {
+            let path = one_expanded(names, path)?;
+            let bytes = tail_bytes(names, blocks, &path)?;
+            if *follow {
+                return Ok(DfsOutput::ok(bytes));
             }
-            let start = entry.length.saturating_sub(1024);
-            Ok(DfsOutput::ok(read_range(
-                names,
-                blocks,
-                path,
-                start,
-                entry.length - start,
-            )?))
+            Ok(DfsOutput::ok(bytes))
         }
         DfsOp::Head { path } => {
-            let entry = file_stat(names, path)?;
+            let path = one_expanded(names, path)?;
+            let entry = file_stat(names, &path)?;
             if entry.kind != INodeKind::File {
                 return Err(HdfsError::NotAFile(path.clone()));
             }
-            Ok(DfsOutput::ok(read_range(names, blocks, path, 0, 1024)?))
+            Ok(DfsOutput::ok(read_range(names, blocks, &path, 0, 1024)?))
         }
         DfsOp::AppendToFile {
             sources,
@@ -341,34 +504,97 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
+        DfsOp::GetMerge {
+            sources,
+            local,
+            newline,
+            skip_empty,
+        } => {
+            getmerge_paths(names, blocks, sources, local, *newline, *skip_empty)?;
+            Ok(DfsOutput::ok(Vec::new()))
+        }
+        DfsOp::Find {
+            paths,
+            name,
+            iname,
+            print0,
+        } => Ok(DfsOutput::ok(find_text(
+            names,
+            paths,
+            name.as_deref(),
+            *iname,
+            *print0,
+        )?)),
+        DfsOp::Truncate {
+            length,
+            paths,
+            wait,
+        } => Ok(DfsOutput::ok(
+            truncate_paths(names, paths, *length, *wait)?.into_bytes(),
+        )),
+        DfsOp::Concat { target, sources } => {
+            concat_files(names, target, sources)?;
+            Ok(DfsOutput::ok(Vec::new()))
+        }
+    }
+}
+
+/// Follow a file after `-tail -f` has printed the initial tail.
+pub fn follow_tail<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    path: &str,
+    sleep_ms: u64,
+    mut emit: impl FnMut(&[u8]) -> Result<(), HdfsError>,
+) -> Result<(), HdfsError> {
+    let path = one_expanded(names, path)?;
+    let mut offset = file_stat(names, &path)?.length;
+    loop {
+        thread::sleep(Duration::from_millis(sleep_ms.max(1)));
+        let entry = file_stat(names, &path)?;
+        if entry.length > offset {
+            let chunk = read_range(names, blocks, &path, offset, entry.length - offset)?;
+            emit(&chunk)?;
+            offset = entry.length;
+        } else if entry.length < offset {
+            offset = entry.length;
+        }
+    }
+}
+
+fn default_paths(paths: &[String]) -> Vec<String> {
+    if paths.is_empty() {
+        vec!["/".into()]
+    } else {
+        paths.to_vec()
+    }
+}
+
+fn one_expanded<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<String, HdfsError> {
+    let expanded = expand_paths(names, &[path.to_string()], false)?;
+    match expanded.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(HdfsError::NotFound(path.to_string())),
+        _ => Err(HdfsError::InvalidArgument(format!(
+            "{path} matched more than one path"
+        ))),
     }
 }
 
 fn ls_text<R: Rpc>(
     names: &mut Names<'_, R>,
-    path: &str,
-    recursive: bool,
-    human: bool,
+    paths: &[String],
+    options: &LsOptions,
 ) -> Result<Vec<u8>, HdfsError> {
-    let listing = list_status(names, path)?;
+    let paths = default_paths(paths);
     let mut lines = Vec::new();
-    if listing.directory {
-        if !recursive {
-            lines.push(format!("Found {} items", listing.entries.len()));
+    for pattern in paths {
+        let entries = glob_status(names, &pattern)?;
+        if entries.is_empty() {
+            return Err(HdfsError::NotFound(pattern));
         }
-        for entry in &listing.entries {
-            lines.push(format_ls_entry(entry, human));
-            if recursive && entry.kind == INodeKind::Directory {
-                let nested = ls_text(names, &entry.path, true, human)?;
-                let text = String::from_utf8_lossy(&nested);
-                for line in text.lines() {
-                    lines.push(line.to_string());
-                }
-            }
-        }
-    } else {
-        for entry in &listing.entries {
-            lines.push(format_ls_entry(entry, human));
+        for entry in entries {
+            ls_entry(names, &entry, options, false, &mut lines)?;
         }
     }
     let mut text = lines.join("\n");
@@ -378,12 +604,252 @@ fn ls_text<R: Rpc>(
     Ok(text.into_bytes())
 }
 
-fn format_ls_entry(entry: &Entry, human: bool) -> String {
-    if human {
-        format_entry_sized(entry, true)
-    } else {
-        format_entry(entry)
+fn ls_entry<R: Rpc>(
+    names: &mut Names<'_, R>,
+    entry: &Entry,
+    options: &LsOptions,
+    nested: bool,
+    lines: &mut Vec<String>,
+) -> Result<(), HdfsError> {
+    if entry.kind == INodeKind::Directory && !options.directory {
+        let listing = list_status(names, &entry.path)?;
+        let mut children = listing.entries;
+        sort_entries(&mut children, options);
+        if !options.recursive && !options.path_only && !nested {
+            lines.push(format!("Found {} items", children.len()));
+        }
+        for child in &children {
+            lines.push(format_ls_entry(child, options));
+            if options.recursive && child.kind == INodeKind::Directory {
+                ls_entry(names, child, options, true, lines)?;
+            }
+        }
+        return Ok(());
     }
+    lines.push(format_ls_entry(entry, options));
+    Ok(())
+}
+
+fn format_ls_entry(entry: &Entry, options: &LsOptions) -> String {
+    if options.path_only {
+        if options.hide_non_printable {
+            crate::dfs_fmt::printable_path(&entry.path)
+        } else {
+            entry.path.clone()
+        }
+    } else {
+        if options.human {
+            format_entry_sized(entry, true)
+        } else {
+            format_ls_line(entry, false, options.use_atime, options.hide_non_printable)
+        }
+    }
+}
+
+fn sort_entries(entries: &mut [Entry], options: &LsOptions) {
+    entries.sort_by(|a, b| {
+        let order = if options.sort_time {
+            let left = if options.use_atime {
+                a.atime_ms
+            } else {
+                a.mtime_ms
+            };
+            let right = if options.use_atime {
+                b.atime_ms
+            } else {
+                b.mtime_ms
+            };
+            right.cmp(&left)
+        } else if options.sort_size {
+            b.length.cmp(&a.length)
+        } else {
+            a.path.cmp(&b.path)
+        };
+        if options.reverse {
+            order.reverse()
+        } else {
+            order
+        }
+    });
+}
+
+fn put_paths<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    locals: &[String],
+    remote: &str,
+    options: &CopyOptions,
+    remove_local: bool,
+) -> Result<(), HdfsError> {
+    let dest_stat = file_stat(names, remote).ok();
+    if locals.len() > 1
+        && dest_stat
+            .as_ref()
+            .is_none_or(|entry| entry.kind != INodeKind::Directory)
+    {
+        return Err(HdfsError::InvalidArgument(
+            "put: destination must be a directory when copying multiple sources".into(),
+        ));
+    }
+    for local in locals {
+        let target = dest_target(remote, dest_stat.as_ref(), local);
+        put_one(names, blocks, local, &target, options)?;
+        if remove_local && local != "-" {
+            std::fs::remove_file(local)
+                .or_else(|_| std::fs::remove_dir_all(local))
+                .map_err(|err| HdfsError::Protocol(format!("cannot remove {local}: {err}")))?;
+        }
+    }
+    Ok(())
+}
+
+fn put_one<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    local: &str,
+    remote: &str,
+    options: &CopyOptions,
+) -> Result<(), HdfsError> {
+    if local != "-" && Path::new(local).is_dir() {
+        match file_stat(names, remote) {
+            Ok(existing) if existing.kind != INodeKind::Directory => {
+                return Err(HdfsError::AlreadyExists(remote.to_string()));
+            }
+            Ok(_) => {}
+            Err(HdfsError::NotFound(_)) => mkdir(names, remote, true)?,
+            Err(err) => return Err(err),
+        }
+        for child in std::fs::read_dir(local)
+            .map_err(|err| HdfsError::Protocol(format!("cannot read {local}: {err}")))?
+        {
+            let child = child.map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            let name = child.file_name();
+            let name = name.to_string_lossy();
+            put_one(
+                names,
+                blocks,
+                &child.path().to_string_lossy(),
+                &join_path(remote, &name),
+                options,
+            )?;
+        }
+        return Ok(());
+    }
+    if !options.overwrite && file_stat(names, remote).is_ok() {
+        return Err(HdfsError::AlreadyExists(remote.to_string()));
+    }
+    put_with(names, blocks, local, remote, options.overwrite)?;
+    if options.preserve && local != "-" {
+        preserve_remote_from_local(names, local, remote)?;
+    }
+    Ok(())
+}
+
+fn preserve_remote_from_local<R: Rpc>(
+    names: &mut Names<'_, R>,
+    local: &str,
+    remote: &str,
+) -> Result<(), HdfsError> {
+    let meta = std::fs::metadata(local)
+        .map_err(|err| HdfsError::Protocol(format!("cannot stat {local}: {err}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        set_permission(names, remote, meta.permissions().mode() & 0o777)?;
+    }
+    let _ = meta;
+    Ok(())
+}
+
+fn get_paths<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remotes: &[String],
+    local: &str,
+    options: &CopyOptions,
+    remove_remote: bool,
+    stdout: &mut Vec<u8>,
+) -> Result<(), HdfsError> {
+    let remotes = expand_paths(names, remotes, false)?;
+    let dest_is_dir = local != "-" && Path::new(local).is_dir();
+    if remotes.len() > 1 && !dest_is_dir {
+        return Err(HdfsError::InvalidArgument(
+            "get: destination must be a directory when copying multiple sources".into(),
+        ));
+    }
+    for remote in remotes {
+        let target = if dest_is_dir {
+            Path::new(local)
+                .join(basename(&remote))
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            local.to_string()
+        };
+        get_one(names, blocks, &remote, &target, options, stdout)?;
+        if remove_remote {
+            remove(names, &remote, true)?;
+        }
+    }
+    Ok(())
+}
+
+fn get_one<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+    local: &str,
+    options: &CopyOptions,
+    stdout: &mut Vec<u8>,
+) -> Result<(), HdfsError> {
+    let entry = file_stat(names, remote)?;
+    if entry.kind == INodeKind::Directory {
+        if local == "-" {
+            return Err(HdfsError::InvalidArgument(
+                "cannot write a directory to stdout".into(),
+            ));
+        }
+        std::fs::create_dir_all(local)
+            .map_err(|err| HdfsError::Protocol(format!("cannot create {local}: {err}")))?;
+        for child in list_status(names, remote)?.entries {
+            let child_local = Path::new(local)
+                .join(basename(&child.path))
+                .to_string_lossy()
+                .into_owned();
+            get_one(names, blocks, &child.path, &child_local, options, stdout)?;
+        }
+        return Ok(());
+    }
+    if local == "-" {
+        stdout.extend(cat(names, blocks, remote)?);
+        return Ok(());
+    }
+    if Path::new(local).exists() && !options.overwrite {
+        return Err(HdfsError::AlreadyExists(local.to_string()));
+    }
+    get(names, blocks, remote, local)?;
+    if options.preserve {
+        preserve_local_from_remote(local, &entry)?;
+    }
+    Ok(())
+}
+
+fn preserve_local_from_remote(local: &str, entry: &Entry) -> Result<(), HdfsError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            local,
+            std::fs::Permissions::from_mode(entry.permission & 0o777),
+        )
+        .map_err(|err| HdfsError::Protocol(format!("cannot chmod {local}: {err}")))?;
+    }
+    let mtime = std::time::UNIX_EPOCH + Duration::from_millis(entry.mtime_ms);
+    let file = std::fs::File::open(local)
+        .map_err(|err| HdfsError::Protocol(format!("cannot open {local}: {err}")))?;
+    file.set_modified(mtime)
+        .map_err(|err| HdfsError::Protocol(format!("cannot set mtime {local}: {err}")))?;
+    Ok(())
 }
 
 fn mv_paths<R: Rpc>(
@@ -414,6 +880,7 @@ fn cp_paths<R: Rpc, B: Blocks>(
     sources: &[String],
     dest: &str,
     overwrite: bool,
+    preserve: bool,
 ) -> Result<(), HdfsError> {
     let dest_stat = file_stat(names, dest).ok();
     if sources.len() > 1
@@ -427,7 +894,7 @@ fn cp_paths<R: Rpc, B: Blocks>(
     }
     for src in sources {
         let target = dest_target(dest, dest_stat.as_ref(), src);
-        copy_one(names, blocks, src, &target, overwrite)?;
+        copy_one(names, blocks, src, &target, overwrite, preserve)?;
     }
     Ok(())
 }
@@ -446,6 +913,7 @@ fn copy_one<R: Rpc, B: Blocks>(
     src: &str,
     dest: &str,
     overwrite: bool,
+    preserve: bool,
 ) -> Result<(), HdfsError> {
     let status = file_stat(names, src)?;
     if status.kind == INodeKind::Directory {
@@ -465,7 +933,11 @@ fn copy_one<R: Rpc, B: Blocks>(
                 &child.path,
                 &join_path(dest, basename(&child.path)),
                 overwrite,
+                preserve,
             )?;
+        }
+        if preserve {
+            set_permission(names, dest, status.permission)?;
         }
         return Ok(());
     }
@@ -481,7 +953,12 @@ fn copy_one<R: Rpc, B: Blocks>(
         Err(err) => return Err(err),
     }
     let data = cat(names, blocks, src)?;
-    put_bytes(names, blocks, dest, &data, false)
+    hdfs_client::put_bytes(names, blocks, dest, &data, false)?;
+    if preserve {
+        set_permission(names, dest, status.permission)?;
+        set_owner(names, dest, Some(&status.owner), Some(&status.group))?;
+    }
+    Ok(())
 }
 
 fn chmod_path<R: Rpc>(
@@ -560,15 +1037,25 @@ fn count_text<R: Rpc>(
     quota: bool,
     human: bool,
     header: bool,
+    usage_only: bool,
 ) -> Result<String, HdfsError> {
     let mut out = String::new();
     if header {
-        out.push_str(&count_header(quota));
+        if usage_only {
+            out.push_str(&quota_usage_header());
+        } else {
+            out.push_str(&count_header(quota));
+        }
         out.push('\n');
     }
     for path in paths {
-        let summary = content_summary(names, path)?;
-        out.push_str(&format_count(&summary, quota, human));
+        if usage_only {
+            let usage = quota_usage(names, path)?;
+            out.push_str(&format_quota_usage(&usage, human));
+        } else {
+            let summary = content_summary(names, path)?;
+            out.push_str(&format_count(&summary, quota, human));
+        }
         out.push_str(path);
         out.push('\n');
     }
@@ -663,58 +1150,325 @@ fn apply_setrep<R: Rpc>(
     Ok(())
 }
 
-fn usage() -> String {
-    "usage: hdfs dfs -ls|-put|-get|-mkdir|-rm|-cat|-setrep|-mv|-cp|-chmod|-chown|-chgrp|-du|-count|-stat|-test|-touchz|-touch|-rmdir|-tail|-head|-appendToFile ...".to_string()
+fn tail_bytes<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    path: &str,
+) -> Result<Vec<u8>, HdfsError> {
+    let entry = file_stat(names, path)?;
+    if entry.kind != INodeKind::File {
+        return Err(HdfsError::NotAFile(path.to_string()));
+    }
+    let start = entry.length.saturating_sub(1024);
+    read_range(names, blocks, path, start, entry.length - start)
 }
 
-fn parse_ls(args: &[String]) -> Result<DfsOp, String> {
-    let mut recursive = false;
-    let mut human = false;
+fn text_bytes<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    path: &str,
+) -> Result<Vec<u8>, HdfsError> {
+    let data = cat(names, blocks, path)?;
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        let mut decoder = flate2::read::GzDecoder::new(data.as_slice());
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|err| HdfsError::Protocol(format!("cannot decompress {path}: {err}")))?;
+        return Ok(out);
+    }
+    if data.starts_with(b"SEQ") {
+        return Err(HdfsError::InvalidArgument(format!(
+            "{path} is a SequenceFile; -text does not decode SequenceFile"
+        )));
+    }
+    if data.starts_with(b"Obj") {
+        return Err(HdfsError::InvalidArgument(format!(
+            "{path} is an Avro file; -text does not decode Avro"
+        )));
+    }
+    Ok(data)
+}
+
+fn checksum_text<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    paths: &[String],
+    verbose: bool,
+) -> Result<String, HdfsError> {
+    let mut out = String::new();
+    for path in expand_paths(names, paths, false)? {
+        let checksum = file_checksum(names, blocks, &path)?;
+        if verbose {
+            let entry = file_stat(names, &path)?;
+            out.push_str(&format!(
+                "{path}\t{}\t{}\tBlockSize={}\n",
+                checksum.algorithm,
+                hex_bytes(&checksum.bytes),
+                entry.block_size
+            ));
+        } else {
+            out.push_str(&format!(
+                "{path}\t{}\t{}\n",
+                checksum.algorithm,
+                hex_bytes(&checksum.bytes)
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn getmerge_paths<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    sources: &[String],
+    local: &str,
+    newline: bool,
+    skip_empty: bool,
+) -> Result<(), HdfsError> {
+    if Path::new(local).is_dir() {
+        return Err(HdfsError::InvalidArgument(format!(
+            "{local} is a directory"
+        )));
+    }
+    let mut files = Vec::new();
+    for source in expand_paths(names, sources, false)? {
+        collect_merge_files(names, &source, &mut files)?;
+    }
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let data = cat(names, blocks, &path)?;
+        if data.is_empty() {
+            if newline && !skip_empty {
+                out.push(b'\n');
+            }
+            continue;
+        }
+        out.extend(data);
+        if newline {
+            out.push(b'\n');
+        }
+    }
+    write_local(local, &out)
+}
+
+fn collect_merge_files<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+    files: &mut Vec<String>,
+) -> Result<(), HdfsError> {
+    let entry = file_stat(names, path)?;
+    if entry.kind == INodeKind::Directory {
+        for child in list_status(names, path)?.entries {
+            if child.kind == INodeKind::File {
+                files.push(child.path);
+            }
+        }
+        return Ok(());
+    }
+    files.push(path.to_string());
+    Ok(())
+}
+
+fn find_text<R: Rpc>(
+    names: &mut Names<'_, R>,
+    paths: &[String],
+    name: Option<&str>,
+    iname: bool,
+    print0: bool,
+) -> Result<Vec<u8>, HdfsError> {
+    let paths = if paths.is_empty() {
+        vec![".".into()]
+    } else {
+        paths.to_vec()
+    };
+    let mut out = Vec::new();
+    for path in expand_paths(names, &paths, false)? {
+        find_walk(names, &path, name, iname, print0, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn find_walk<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+    name: Option<&str>,
+    iname: bool,
+    print0: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), HdfsError> {
+    let entry = file_stat(names, path)?;
+    if find_matches(&entry, name, iname)? {
+        out.extend(entry.path.as_bytes());
+        out.push(if print0 { 0 } else { b'\n' });
+    }
+    if entry.kind == INodeKind::Directory {
+        for child in list_status(names, path)?.entries {
+            find_walk(names, &child.path, name, iname, print0, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn find_matches(entry: &Entry, name: Option<&str>, iname: bool) -> Result<bool, HdfsError> {
+    let Some(pattern) = name else {
+        return Ok(true);
+    };
+    let base = basename(&entry.path);
+    if iname {
+        component_matches(&pattern.to_ascii_lowercase(), &base.to_ascii_lowercase())
+    } else {
+        component_matches(pattern, base)
+    }
+}
+
+fn truncate_paths<R: Rpc>(
+    names: &mut Names<'_, R>,
+    paths: &[String],
+    length: u64,
+    wait: bool,
+) -> Result<String, HdfsError> {
+    let mut out = String::new();
+    let mut pending = Vec::new();
+    for path in expand_paths(names, paths, false)? {
+        let entry = file_stat(names, &path)?;
+        if entry.kind != INodeKind::File {
+            return Err(HdfsError::NotAFile(path));
+        }
+        if length > entry.length {
+            return Err(HdfsError::InvalidArgument(format!(
+                "Cannot truncate to a larger file size. Current size: {}, truncate size: {length}.",
+                entry.length
+            )));
+        }
+        if truncate_file(names, &path, length)? {
+            out.push_str(&format!("Truncated {path} to length: {length}\n"));
+        } else if wait {
+            pending.push(path);
+        } else {
+            out.push_str(&format!(
+                "Truncating {path} to length: {length}. Wait for block recovery to complete before further updating this file.\n"
+            ));
+        }
+    }
+    if wait {
+        let started = Instant::now();
+        for path in pending {
+            out.push_str(&format!("Waiting for {path} ...\n"));
+            loop {
+                if file_stat(names, &path)?.length == length {
+                    break;
+                }
+                if started.elapsed() >= Duration::from_secs(60) {
+                    return Err(HdfsError::Protocol(format!(
+                        "timed out waiting for truncate of {path}"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            out.push_str(&format!("Truncated {path} to length: {length}\n"));
+        }
+    }
+    Ok(out)
+}
+
+fn usage() -> String {
+    "usage: hdfs dfs <command> ...; run hdfs dfs -help".to_string()
+}
+
+fn parse_ls(args: &[String], recursive_alias: bool) -> Result<DfsOp, String> {
+    let mut options = LsOptions {
+        recursive: recursive_alias,
+        human: false,
+        directory: false,
+        path_only: false,
+        hide_non_printable: false,
+        reverse: false,
+        sort_time: false,
+        sort_size: false,
+        use_atime: false,
+    };
+    let mut paths = Vec::new();
+    for arg in expand_short_args(args) {
+        match arg.as_str() {
+            "-R" => options.recursive = true,
+            "-r" => options.reverse = true,
+            "-h" => options.human = true,
+            "-d" => options.directory = true,
+            "-C" => options.path_only = true,
+            "-q" => options.hide_non_printable = true,
+            "-t" => options.sort_time = true,
+            "-S" => options.sort_size = true,
+            "-u" => options.use_atime = true,
+            "-l" => {}
+            flag if flag.starts_with('-') => return Err(format!("unknown ls flag {flag}")),
+            path => paths.push(path.to_string()),
+        }
+    }
+    Ok(DfsOp::Ls { paths, options })
+}
+
+fn parse_put(args: &[String], remove_local: bool) -> Result<DfsOp, String> {
+    let mut options = CopyOptions {
+        overwrite: false,
+        preserve: false,
+    };
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
-            "-R" | "-r" => recursive = true,
-            "-h" => human = true,
-            "-Rh" | "-hR" | "-rh" | "-hr" => {
-                recursive = true;
-                human = true;
-            }
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown ls flag {flag}"));
+            "-f" => options.overwrite = true,
+            "-p" => options.preserve = true,
+            "-d" | "-l" => {}
+            flag if flag.starts_with('-') && flag != "-" => {
+                return Err(format!("unknown put flag {flag}"));
             }
             path => paths.push(path.to_string()),
         }
     }
-    let path = match paths.as_slice() {
-        [] => "/".to_string(),
-        [path] => path.clone(),
-        _ => return Err("usage: hdfs dfs -ls [-R] [-h] [path]".into()),
+    let Some((remote, locals)) = paths.split_last() else {
+        return Err("usage: hdfs dfs -put [-f] [-p] <localsrc> ... <dst>".into());
     };
-    Ok(DfsOp::Ls {
-        path,
-        recursive,
-        human,
+    if locals.is_empty() {
+        return Err("usage: hdfs dfs -put [-f] [-p] <localsrc> ... <dst>".into());
+    }
+    Ok(DfsOp::Put {
+        locals: locals.to_vec(),
+        remote: remote.clone(),
+        options,
+        remove_local,
     })
 }
 
-fn parse_put(args: &[String]) -> Result<DfsOp, String> {
-    match args {
-        [local, remote] if !local.starts_with('-') && !remote.starts_with('-') => Ok(DfsOp::Put {
-            local: local.clone(),
-            remote: remote.clone(),
-        }),
-        _ => Err("usage: hdfs dfs -put <local> <remote>".into()),
+fn parse_get(args: &[String], remove_remote: bool) -> Result<DfsOp, String> {
+    let mut options = CopyOptions {
+        overwrite: false,
+        preserve: false,
+    };
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-f" => options.overwrite = true,
+            "-p" => options.preserve = true,
+            "-crc" | "-ignoreCrc" => {}
+            flag if flag.starts_with('-') && flag != "-" => {
+                return Err(format!("unknown get flag {flag}"));
+            }
+            path => paths.push(path.to_string()),
+        }
     }
-}
-
-fn parse_get(args: &[String]) -> Result<DfsOp, String> {
-    match args {
-        [remote, local] if !remote.starts_with('-') && !local.starts_with('-') => Ok(DfsOp::Get {
-            remote: remote.clone(),
-            local: local.clone(),
-        }),
-        _ => Err("usage: hdfs dfs -get <remote> <local>".into()),
+    let Some((local, remotes)) = paths.split_last() else {
+        return Err("usage: hdfs dfs -get [-f] [-p] <src> ... <localdst>".into());
+    };
+    if remotes.is_empty() {
+        return Err("usage: hdfs dfs -get [-f] [-p] <src> ... <localdst>".into());
     }
+    Ok(DfsOp::Get {
+        remotes: remotes.to_vec(),
+        local: local.clone(),
+        options,
+        remove_remote,
+    })
 }
 
 fn parse_mkdir(args: &[String]) -> Result<DfsOp, String> {
@@ -735,15 +1489,16 @@ fn parse_mkdir(args: &[String]) -> Result<DfsOp, String> {
     Ok(DfsOp::Mkdir { parents, paths })
 }
 
-fn parse_rm(args: &[String]) -> Result<DfsOp, String> {
-    let mut recursive = false;
+fn parse_rm(args: &[String], recursive_alias: bool) -> Result<DfsOp, String> {
+    let mut recursive = recursive_alias;
     let mut force = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-r" | "-R" => recursive = true,
             "-f" => force = true,
-            "-rf" | "-fr" | "-Rf" | "-fR" | "-r -f" => {
+            "-skipTrash" => {}
+            "-rf" | "-fr" | "-Rf" | "-fR" => {
                 recursive = true;
                 force = true;
             }
@@ -754,7 +1509,7 @@ fn parse_rm(args: &[String]) -> Result<DfsOp, String> {
         }
     }
     if paths.is_empty() {
-        return Err("usage: hdfs dfs -rm [-r|-R] [-f] <path>...".into());
+        return Err("usage: hdfs dfs -rm [-r|-R] [-f] [-skipTrash] <path>...".into());
     }
     Ok(DfsOp::Rm {
         recursive,
@@ -763,13 +1518,27 @@ fn parse_rm(args: &[String]) -> Result<DfsOp, String> {
     })
 }
 
-fn parse_cat(args: &[String]) -> Result<DfsOp, String> {
-    if args.is_empty() || args.iter().any(|arg| arg.starts_with('-')) {
-        return Err("usage: hdfs dfs -cat <path>...".into());
+fn parse_paths(args: &[String], command: &str) -> Result<Vec<String>, String> {
+    if args.is_empty() || args.iter().any(|arg| arg.starts_with('-') && arg != "-") {
+        return Err(format!("usage: hdfs dfs {command} <path>..."));
     }
-    Ok(DfsOp::Cat {
-        paths: args.to_vec(),
-    })
+    Ok(args.to_vec())
+}
+
+fn parse_checksum(args: &[String]) -> Result<DfsOp, String> {
+    let mut verbose = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-v" => verbose = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown checksum flag {flag}")),
+            path => paths.push(path.to_string()),
+        }
+    }
+    if paths.is_empty() {
+        return Err("usage: hdfs dfs -checksum [-v] <src> ...".into());
+    }
+    Ok(DfsOp::Checksum { verbose, paths })
 }
 
 fn parse_setrep(args: &[String]) -> Result<DfsOp, String> {
@@ -826,24 +1595,28 @@ fn parse_mv(args: &[String]) -> Result<DfsOp, String> {
 
 fn parse_cp(args: &[String]) -> Result<DfsOp, String> {
     let mut overwrite = false;
+    let mut preserve = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-f" => overwrite = true,
+            "-d" => {}
+            other if other == "-p" || other.starts_with("-p") => preserve = true,
             flag if flag.starts_with('-') => return Err(format!("unknown cp flag {flag}")),
             path => paths.push(path.to_string()),
         }
     }
     let Some((dest, sources)) = paths.split_last() else {
-        return Err("usage: hdfs dfs -cp [-f] <src>... <dst>".into());
+        return Err("usage: hdfs dfs -cp [-f] [-p] [-d] <src>... <dst>".into());
     };
     if sources.is_empty() {
-        return Err("usage: hdfs dfs -cp [-f] <src>... <dst>".into());
+        return Err("usage: hdfs dfs -cp [-f] [-p] [-d] <src>... <dst>".into());
     }
     Ok(DfsOp::Cp {
         sources: sources.to_vec(),
         dest: dest.clone(),
         overwrite,
+        preserve,
     })
 }
 
@@ -920,8 +1693,8 @@ fn parse_chgrp(args: &[String]) -> Result<DfsOp, String> {
     })
 }
 
-fn parse_du(args: &[String]) -> Result<DfsOp, String> {
-    let mut summary = false;
+fn parse_du(args: &[String], summary_alias: bool) -> Result<DfsOp, String> {
+    let mut summary = summary_alias;
     let mut human = false;
     let mut header = false;
     let mut paths = Vec::new();
@@ -930,12 +1703,10 @@ fn parse_du(args: &[String]) -> Result<DfsOp, String> {
             "-s" => summary = true,
             "-h" => human = true,
             "-v" => header = true,
+            "-x" => {}
             flag if flag.starts_with('-') => return Err(format!("unknown du flag {flag}")),
             path => paths.push(path.to_string()),
         }
-    }
-    if paths.is_empty() {
-        paths.push("/".into());
     }
     Ok(DfsOp::Du {
         summary,
@@ -949,25 +1720,42 @@ fn parse_count(args: &[String]) -> Result<DfsOp, String> {
     let mut quota = false;
     let mut human = false;
     let mut header = false;
+    let mut usage_only = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-q" => quota = true,
             "-h" => human = true,
             "-v" => header = true,
+            "-u" => usage_only = true,
+            "-x" => {}
             flag if flag.starts_with('-') => return Err(format!("unknown count flag {flag}")),
             path => paths.push(path.to_string()),
         }
     }
     if paths.is_empty() {
-        return Err("usage: hdfs dfs -count [-q] [-h] [-v] <path>...".into());
+        return Err("usage: hdfs dfs -count [-q] [-h] [-v] [-u] [-x] <path>...".into());
     }
     Ok(DfsOp::Count {
         quota,
         human,
         header,
+        usage_only,
         paths,
     })
+}
+
+fn parse_df(args: &[String]) -> Result<DfsOp, String> {
+    let mut human = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-h" => human = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown df flag {flag}")),
+            path => paths.push(path.to_string()),
+        }
+    }
+    Ok(DfsOp::Df { human, paths })
 }
 
 fn parse_stat(args: &[String]) -> Result<DfsOp, String> {
@@ -1012,18 +1800,38 @@ fn parse_touchz(args: &[String]) -> Result<DfsOp, String> {
 
 fn parse_touch(args: &[String]) -> Result<DfsOp, String> {
     let mut no_create = false;
+    let mut change_atime = false;
+    let mut change_mtime = false;
+    let mut timestamp = None;
     let mut paths = Vec::new();
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "-c" => no_create = true,
+            "-a" => change_atime = true,
+            "-m" => change_mtime = true,
+            "-t" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("missing timestamp for -touch -t".into());
+                };
+                timestamp = Some(value.clone());
+            }
             flag if flag.starts_with('-') => return Err(format!("unknown touch flag {flag}")),
             path => paths.push(path.to_string()),
         }
+        i += 1;
     }
     if paths.is_empty() {
-        return Err("usage: hdfs dfs -touch [-c] <path>...".into());
+        return Err("usage: hdfs dfs -touch [-a] [-m] [-t timestamp] [-c] <path>...".into());
     }
-    Ok(DfsOp::Touch { paths, no_create })
+    Ok(DfsOp::Touch {
+        paths,
+        no_create,
+        change_atime,
+        change_mtime,
+        timestamp,
+    })
 }
 
 fn parse_rmdir(args: &[String]) -> Result<DfsOp, String> {
@@ -1045,16 +1853,42 @@ fn parse_rmdir(args: &[String]) -> Result<DfsOp, String> {
     })
 }
 
-fn parse_one_path(args: &[String], command: &str) -> Result<DfsOp, String> {
+fn parse_one_path(args: &[String], command: &str) -> Result<String, String> {
     match args {
-        [path] if !path.starts_with('-') => {
-            if command == "-tail" {
-                Ok(DfsOp::Tail { path: path.clone() })
-            } else {
-                Ok(DfsOp::Head { path: path.clone() })
-            }
-        }
+        [path] if !path.starts_with('-') => Ok(path.clone()),
         _ => Err(format!("usage: hdfs dfs {command} <path>")),
+    }
+}
+
+fn parse_tail(args: &[String]) -> Result<DfsOp, String> {
+    let mut follow = false;
+    let mut sleep_ms = 5000;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" => follow = true,
+            "-s" => {
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("missing sleep interval for -tail -s".into());
+                };
+                sleep_ms = value
+                    .parse()
+                    .map_err(|_| format!("invalid sleep interval {value}"))?;
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown tail flag {flag}")),
+            path => paths.push(path.to_string()),
+        }
+        i += 1;
+    }
+    match paths.as_slice() {
+        [path] => Ok(DfsOp::Tail {
+            path: path.clone(),
+            follow,
+            sleep_ms,
+        }),
+        _ => Err("usage: hdfs dfs -tail [-f] [-s ms] <path>".into()),
     }
 }
 
@@ -1083,6 +1917,103 @@ fn parse_append(args: &[String]) -> Result<DfsOp, String> {
     })
 }
 
+fn parse_getmerge(args: &[String]) -> Result<DfsOp, String> {
+    let mut newline = false;
+    let mut skip_empty = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-nl" => newline = true,
+            "-skip-empty-file" => skip_empty = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown getmerge flag {flag}")),
+            path => paths.push(path.to_string()),
+        }
+    }
+    let Some((local, sources)) = paths.split_last() else {
+        return Err(
+            "usage: hdfs dfs -getmerge [-nl] [-skip-empty-file] <src> ... <localdst>".into(),
+        );
+    };
+    if sources.is_empty() {
+        return Err(
+            "usage: hdfs dfs -getmerge [-nl] [-skip-empty-file] <src> ... <localdst>".into(),
+        );
+    }
+    Ok(DfsOp::GetMerge {
+        sources: sources.to_vec(),
+        local: local.clone(),
+        newline,
+        skip_empty,
+    })
+}
+
+fn parse_find(args: &[String]) -> Result<DfsOp, String> {
+    let mut paths = Vec::new();
+    let mut name = None;
+    let mut iname = false;
+    let mut print0 = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-name" | "-iname" => {
+                iname = args[i] == "-iname";
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    return Err("missing pattern for -find -name".into());
+                };
+                name = Some(value.clone());
+            }
+            "-print" => {}
+            "-print0" => print0 = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown find expression {flag}")),
+            path => paths.push(path.to_string()),
+        }
+        i += 1;
+    }
+    Ok(DfsOp::Find {
+        paths,
+        name,
+        iname,
+        print0,
+    })
+}
+
+fn parse_truncate(args: &[String]) -> Result<DfsOp, String> {
+    let mut wait = false;
+    let mut positional = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "-w" => wait = true,
+            flag if flag.starts_with('-') => return Err(format!("unknown truncate flag {flag}")),
+            value => positional.push(value.to_string()),
+        }
+    }
+    let Some((length, paths)) = positional.split_first() else {
+        return Err("usage: hdfs dfs -truncate [-w] <length> <path> ...".into());
+    };
+    if paths.is_empty() {
+        return Err("usage: hdfs dfs -truncate [-w] <length> <path> ...".into());
+    }
+    let length: u64 = length
+        .parse()
+        .map_err(|_| format!("invalid truncate length {length}"))?;
+    Ok(DfsOp::Truncate {
+        length,
+        paths: paths.to_vec(),
+        wait,
+    })
+}
+
+fn parse_concat(args: &[String]) -> Result<DfsOp, String> {
+    if args.len() < 3 {
+        return Err("usage: hdfs dfs -concat <target> <src> ...".into());
+    }
+    Ok(DfsOp::Concat {
+        target: args[0].clone(),
+        sources: args[1..].to_vec(),
+    })
+}
+
 fn positional(args: &[String], command: &str) -> Result<Vec<String>, String> {
     let mut paths = Vec::new();
     for arg in args {
@@ -1094,6 +2025,20 @@ fn positional(args: &[String], command: &str) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+fn expand_short_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for arg in args {
+        if arg.starts_with('-') && arg.len() > 2 && !arg.starts_with("--") {
+            for ch in arg.chars().skip(1) {
+                out.push(format!("-{ch}"));
+            }
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,38 +2047,60 @@ mod tests {
         values.iter().map(|value| (*value).to_string()).collect()
     }
 
+    fn default_ls() -> LsOptions {
+        LsOptions {
+            recursive: false,
+            human: false,
+            directory: false,
+            path_only: false,
+            hide_non_printable: false,
+            reverse: false,
+            sort_time: false,
+            sort_size: false,
+            use_atime: false,
+        }
+    }
+
     #[test]
     fn parses_the_hadoop_dfs_surface() {
         assert_eq!(
             parse_dfs(&args(&["-ls"])).unwrap(),
             DfsOp::Ls {
-                path: "/".into(),
-                recursive: false,
-                human: false,
+                paths: Vec::new(),
+                options: default_ls(),
             }
         );
-        assert_eq!(
-            parse_dfs(&args(&["-ls", "-R", "-h", "/a"])).unwrap(),
-            DfsOp::Ls {
-                path: "/a".into(),
-                recursive: true,
-                human: true,
+        let parsed = parse_dfs(&args(&["-ls", "-R", "-h", "/a"])).unwrap();
+        match parsed {
+            DfsOp::Ls { paths, options } => {
+                assert_eq!(paths, vec!["/a".to_string()]);
+                assert!(options.recursive);
+                assert!(options.human);
             }
-        );
-        assert_eq!(
-            parse_dfs(&args(&["-put", "local", "/remote"])).unwrap(),
-            DfsOp::Put {
-                local: "local".into(),
-                remote: "/remote".into(),
+            other => panic!("{other:?}"),
+        }
+        let reverse = parse_dfs(&args(&["-ls", "-r", "/a"])).unwrap();
+        match reverse {
+            DfsOp::Ls { options, .. } => {
+                assert!(options.reverse);
+                assert!(!options.recursive);
             }
-        );
-        assert_eq!(
-            parse_dfs(&args(&["-get", "/remote", "local"])).unwrap(),
-            DfsOp::Get {
-                remote: "/remote".into(),
-                local: "local".into(),
+            other => panic!("{other:?}"),
+        }
+        match parse_dfs(&args(&["-put", "local", "/remote"])).unwrap() {
+            DfsOp::Put { locals, remote, .. } => {
+                assert_eq!(locals, vec!["local".to_string()]);
+                assert_eq!(remote, "/remote");
             }
-        );
+            other => panic!("{other:?}"),
+        }
+        match parse_dfs(&args(&["-get", "/remote", "local"])).unwrap() {
+            DfsOp::Get { remotes, local, .. } => {
+                assert_eq!(remotes, vec!["/remote".to_string()]);
+                assert_eq!(local, "local");
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(
             parse_dfs(&args(&["-mkdir", "-p", "/a", "/b"])).unwrap(),
             DfsOp::Mkdir {
@@ -1146,6 +2113,14 @@ mod tests {
             DfsOp::Rm {
                 recursive: true,
                 force: true,
+                paths: vec!["/a".into()],
+            }
+        );
+        assert_eq!(
+            parse_dfs(&args(&["-rm", "-r", "-skipTrash", "/a"])).unwrap(),
+            DfsOp::Rm {
+                recursive: true,
+                force: false,
                 paths: vec!["/a".into()],
             }
         );
@@ -1175,14 +2150,19 @@ mod tests {
                 dest: "/b".into(),
             }
         );
-        assert_eq!(
-            parse_dfs(&args(&["-cp", "-f", "/a", "/b"])).unwrap(),
+        match parse_dfs(&args(&["-cp", "-f", "/a", "/b"])).unwrap() {
             DfsOp::Cp {
-                sources: vec!["/a".into()],
-                dest: "/b".into(),
-                overwrite: true,
+                sources,
+                dest,
+                overwrite,
+                ..
+            } => {
+                assert_eq!(sources, vec!["/a".to_string()]);
+                assert_eq!(dest, "/b");
+                assert!(overwrite);
             }
-        );
+            other => panic!("{other:?}"),
+        }
         assert_eq!(
             parse_dfs(&args(&["-chmod", "-R", "755", "/a"])).unwrap(),
             DfsOp::Chmod {
@@ -1217,15 +2197,19 @@ mod tests {
                 paths: vec!["/a".into()],
             }
         );
-        assert_eq!(
-            parse_dfs(&args(&["-count", "-q", "-h", "-v", "/a"])).unwrap(),
+        match parse_dfs(&args(&["-count", "-q", "-h", "-v", "/a"])).unwrap() {
             DfsOp::Count {
-                quota: true,
-                human: true,
-                header: true,
-                paths: vec!["/a".into()],
+                quota,
+                human,
+                header,
+                paths,
+                ..
+            } => {
+                assert!(quota && human && header);
+                assert_eq!(paths, vec!["/a".to_string()]);
             }
-        );
+            other => panic!("{other:?}"),
+        }
         assert_eq!(
             parse_dfs(&args(&["-stat", "%b %n", "/a"])).unwrap(),
             DfsOp::Stat {
@@ -1253,10 +2237,13 @@ mod tests {
                 paths: vec!["/d".into()],
             }
         );
-        assert_eq!(
-            parse_dfs(&args(&["-tail", "/f"])).unwrap(),
-            DfsOp::Tail { path: "/f".into() }
-        );
+        match parse_dfs(&args(&["-tail", "/f"])).unwrap() {
+            DfsOp::Tail { path, follow, .. } => {
+                assert_eq!(path, "/f");
+                assert!(!follow);
+            }
+            other => panic!("{other:?}"),
+        }
         assert_eq!(
             parse_dfs(&args(&["-head", "/f"])).unwrap(),
             DfsOp::Head { path: "/f".into() }
@@ -1269,5 +2256,77 @@ mod tests {
                 new_block: true,
             }
         );
+    }
+
+    #[test]
+    fn parses_the_new_parity_verbs_and_flags() {
+        assert!(matches!(
+            parse_dfs(&args(&["-df", "-h"])).unwrap(),
+            DfsOp::Df { human: true, .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-copyFromLocal", "a", "/b"])).unwrap(),
+            DfsOp::Put { .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-getmerge", "-nl", "/src", "out"])).unwrap(),
+            DfsOp::GetMerge { newline: true, .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-find", "/data", "-name", "*.txt"])).unwrap(),
+            DfsOp::Find { .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-text", "/a.gz"])).unwrap(),
+            DfsOp::Text { .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-truncate", "-w", "10", "/a"])).unwrap(),
+            DfsOp::Truncate { wait: true, .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-concat", "/t", "/a", "/b"])).unwrap(),
+            DfsOp::Concat { .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-checksum", "-v", "/a"])).unwrap(),
+            DfsOp::Checksum { verbose: true, .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-help", "ls"])).unwrap(),
+            DfsOp::Help { .. }
+        ));
+        assert!(matches!(
+            parse_dfs(&args(&["-usage"])).unwrap(),
+            DfsOp::Usage { .. }
+        ));
+        match parse_dfs(&args(&["-ls", "-ltr", "/a", "/b"])).unwrap() {
+            DfsOp::Ls { paths, options } => {
+                assert_eq!(paths, vec!["/a".to_string(), "/b".to_string()]);
+                assert!(options.sort_time && options.reverse);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_dfs(&args(&["-put", "-f", "-p", "a", "b", "/dir"])).unwrap() {
+            DfsOp::Put {
+                locals, options, ..
+            } => {
+                assert_eq!(locals, vec!["a".to_string(), "b".to_string()]);
+                assert!(options.overwrite && options.preserve);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_dfs(&args(&["-count", "-u", "-x", "/a"])).unwrap() {
+            DfsOp::Count { usage_only, .. } => assert!(usage_only),
+            other => panic!("{other:?}"),
+        }
+        match parse_dfs(&args(&["-tail", "-f", "/a"])).unwrap() {
+            DfsOp::Tail { follow, .. } => assert!(follow),
+            other => panic!("{other:?}"),
+        }
+        match parse_dfs(&args(&["-touch", "-c", "/a"])).unwrap() {
+            DfsOp::Touch { no_create, .. } => assert!(no_create),
+            other => panic!("{other:?}"),
+        }
     }
 }

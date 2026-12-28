@@ -23,9 +23,11 @@ hdfs-pqe = { workspace = true }
 hdfs-proto = { workspace = true }
 hdfs-zkfc = { workspace = true }
 prost = { workspace = true }
+flate2 = "1"
 
 [dev-dependencies]
 prost = { workspace = true }
+flate2 = "1"
 
 [lints]
 workspace = true

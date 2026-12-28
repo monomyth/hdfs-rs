@@ -1,14 +1,17 @@
 use std::io::{Read, Write};
 
 use hdfs_proto::vendor::hadoop::hdfs::{
-    AppendRequestProto, AppendResponseProto, CreateRequestProto, CreateResponseProto,
-    GetContentSummaryRequestProto, GetContentSummaryResponseProto, Rename2RequestProto,
+    AppendRequestProto, AppendResponseProto, ConcatRequestProto, ConcatResponseProto,
+    CreateRequestProto, CreateResponseProto, GetContentSummaryRequestProto,
+    GetContentSummaryResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
+    GetQuotaUsageRequestProto, GetQuotaUsageResponseProto, Rename2RequestProto,
     Rename2ResponseProto, RenameRequestProto, RenameResponseProto, SetOwnerRequestProto,
     SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
+    TruncateRequestProto, TruncateResponseProto,
 };
 use hdfs_proto::{HdfsError, INodeKind};
 
-use crate::blocks::{fit, BlockLoc, Blocks};
+use crate::blocks::{fit, BlockChecksum, BlockLoc, Blocks};
 use crate::dfs::{
     add_block, block_loc, complete, entry_at, file_info, locations_at, perm, prepare,
     server_defaults, Entry, CREATE_FLAG, FILE_PERM, NEW_BLOCK_FLAG, OVERWRITE_FLAG,
@@ -354,6 +357,127 @@ pub fn read_local(path: &str) -> Result<Vec<u8>, HdfsError> {
     file.read_to_end(&mut buf)
         .map_err(|err| HdfsError::Protocol(format!("cannot read {path}: {err}")))?;
     Ok(buf)
+}
+
+/// Filesystem capacity from `getFsStats`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FsStats {
+    pub capacity: u64,
+    pub used: u64,
+    pub remaining: u64,
+}
+
+/// Directory quota and usage from `getQuotaUsage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaUsage {
+    pub file_and_directory_count: u64,
+    pub quota: u64,
+    pub space_consumed: u64,
+    pub space_quota: u64,
+}
+
+/// Combined Hadoop file checksum (`MD5-of-0MD5-of-<bpc><crc>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChecksum {
+    pub algorithm: String,
+    pub bytes: Vec<u8>,
+}
+
+pub fn fs_stats<R: Rpc>(names: &mut Names<'_, R>) -> Result<FsStats, HdfsError> {
+    let stats: GetFsStatsResponseProto = request(names, "getFsStats", &GetFsStatusRequestProto {})?;
+    Ok(FsStats {
+        capacity: stats.capacity,
+        used: stats.used,
+        remaining: stats.remaining,
+    })
+}
+
+pub fn quota_usage<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<QuotaUsage, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: GetQuotaUsageResponseProto =
+        request(names, "getQuotaUsage", &GetQuotaUsageRequestProto { path })?;
+    Ok(QuotaUsage {
+        file_and_directory_count: response.usage.file_and_directory_count,
+        quota: response.usage.quota,
+        space_consumed: response.usage.space_consumed,
+        space_quota: response.usage.space_quota,
+    })
+}
+
+/// Truncate `path` to `new_length`. Returns true when the NameNode finished
+/// immediately; false means block recovery is still running.
+pub fn truncate_file<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    new_length: u64,
+) -> Result<bool, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: TruncateResponseProto = request(
+        names,
+        "truncate",
+        &TruncateRequestProto {
+            src: path,
+            new_length,
+            client_name: names.client_name.to_string(),
+        },
+    )?;
+    Ok(response.result)
+}
+
+pub fn concat_files<R: Rpc>(
+    names: &mut Names<'_, R>,
+    target: &str,
+    sources: &[String],
+) -> Result<(), HdfsError> {
+    let trg = prepare(names, target)?;
+    let mut srcs = Vec::with_capacity(sources.len());
+    for source in sources {
+        srcs.push(prepare(names, source)?);
+    }
+    let _: ConcatResponseProto = request(names, "concat", &ConcatRequestProto { trg, srcs })?;
+    Ok(())
+}
+
+/// Combine DataNode `MD5CRC` block checksums the way `DFSClient` does.
+pub fn file_checksum<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    raw: &str,
+) -> Result<FileChecksum, HdfsError> {
+    let path = prepare(names, raw)?;
+    let status = file_info(names, &path)?;
+    let entry = entry_at(&path, &status)?;
+    if entry.kind != INodeKind::File {
+        return Err(HdfsError::NotAFile(path));
+    }
+    let defaults = server_defaults(names)?;
+    let locations = locations_at(names, &path, entry.length)?;
+    let mut combined = Vec::new();
+    let mut bytes_per_crc = defaults.bytes_per_checksum;
+    let mut crc_type = "CRC32C".to_string();
+    for mut loc in locations {
+        if loc.bytes_per_checksum == 0 {
+            loc.bytes_per_checksum = defaults.bytes_per_checksum;
+        }
+        let BlockChecksum {
+            bytes_per_crc: bpc,
+            digest,
+            crc_type: kind,
+            ..
+        } = blocks.checksum(&loc)?;
+        bytes_per_crc = bpc;
+        crc_type = kind;
+        combined.extend_from_slice(&digest);
+    }
+    let md5 = crate::checksum::md5(&combined);
+    let mut bytes = Vec::with_capacity(28);
+    bytes.extend_from_slice(&(bytes_per_crc as i32).to_be_bytes());
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    bytes.extend_from_slice(&md5);
+    Ok(FileChecksum {
+        algorithm: format!("MD5-of-0MD5-of-{bytes_per_crc}{crc_type}"),
+        bytes,
+    })
 }
 
 /// Write bytes to a local path.
