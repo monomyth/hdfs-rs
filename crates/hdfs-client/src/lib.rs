@@ -38,7 +38,9 @@ pub use dfs::{
     cat, format_entry, get, list_status, mkdir, put, read_locations, remove, set_replication,
     Entry, Listing,
 };
-pub use fsck::{fsck_text, FsckOptions};
+pub use fsck::{
+    fsck_exit_code, fsck_http, fsck_query, fsck_text, namenode_http_is_active, FsckOptions,
+};
 pub use fsops::{
     append_bytes, content_summary, create_empty, file_stat, put_bytes, read_local, read_range,
     rename, set_owner, set_permission, write_local, ContentSummary,
@@ -705,9 +707,7 @@ mod tests {
             &mut names,
             &FsckOptions {
                 path: "/".into(),
-                files: false,
-                blocks: false,
-                locations: false,
+                ..FsckOptions::default()
             },
         )
         .unwrap();
@@ -735,9 +735,7 @@ mod tests {
             &mut names,
             &FsckOptions {
                 path: "/".into(),
-                files: false,
-                blocks: false,
-                locations: false,
+                ..FsckOptions::default()
             },
         )
         .unwrap();

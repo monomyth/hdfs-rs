@@ -68,16 +68,24 @@ fn dfs_without_a_namenode_does_not_run() {
 
 #[test]
 fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
-    for args in [vec!["fsck", "/", "-delete"], vec!["fsck", "-move", "/"]] {
+    for args in [
+        vec!["fsck", "/", "-includeSnapshots"],
+        vec!["fsck", "/", "-storagepolicies"],
+        vec!["fsck", "/", "-maintenance"],
+        vec!["fsck", "/", "-ec"],
+    ] {
         let output = hdfs().args(&args).output().unwrap();
         assert!(!output.status.success(), "{args:?}");
         let err = String::from_utf8_lossy(&output.stderr);
-        assert!(err.contains("refused"), "{args:?} {err}");
+        assert!(err.contains("not implemented"), "{args:?} {err}");
+        assert!(err.contains("needs"), "{args:?} {err}");
     }
     for args in [
         vec!["dfs", "-setrep", "3", "/a"],
         vec!["dfsadmin", "-report"],
         vec!["fsck", "/"],
+        vec!["fsck", "/", "-delete"],
+        vec!["fsck", "-move", "/"],
         vec!["haadmin", "-getAllServiceState"],
         vec!["haadmin", "-failover", "nn1", "nn2"],
     ] {
@@ -648,8 +656,8 @@ fn haadmin_failover_calls_zkfc_graceful_failover_when_auto_failover_enabled() {
 fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     use hdfs_journalnode::{JournalFormat, Quorum};
     use hdfs_namenode::{
-        format_name_dirs, prepare_served, serve_ha, set_served_settings, FailoverLease,
-        FormatOptions,
+        format_name_dirs, prepare_served, serve_ha, set_http_address, set_served_settings,
+        FailoverLease, FormatOptions,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -699,6 +707,11 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
 
     let nn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let nn_addr = nn_listener.local_addr().unwrap();
+    let nn_http = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    set_http_address(&nn_http.to_string());
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_nn = Arc::clone(&stop);
@@ -743,7 +756,7 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     std::fs::write(
         conf_dir_path.join("hdfs-site.xml"),
         format!(
-            "<configuration>            <property><name>dfs.namenode.rpc-address</name><value>{nn_addr}</value></property>            <property><name>dfs.replication</name><value>1</value></property>            <property><name>dfs.blocksize</name><value>1048576</value></property>            <property><name>dfs.bytes-per-checksum</name><value>512</value></property>            <property><name>dfs.checksum.type</name><value>CRC32C</value></property>            <property><name>dfs.datanode.data.dir</name><value>{}</value></property>            <property><name>dfs.datanode.address</name><value>127.0.0.1:{dn_xfer}</value></property>            <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{dn_ipc}</value></property>            <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{dn_http}</value></property>            <property><name>dfs.heartbeat.interval</name><value>1</value></property>            </configuration>",
+            "<configuration>            <property><name>dfs.namenode.rpc-address</name><value>{nn_addr}</value></property>            <property><name>dfs.namenode.http-address</name><value>{nn_http}</value></property>            <property><name>dfs.replication</name><value>1</value></property>            <property><name>dfs.blocksize</name><value>1048576</value></property>            <property><name>dfs.bytes-per-checksum</name><value>512</value></property>            <property><name>dfs.checksum.type</name><value>CRC32C</value></property>            <property><name>dfs.datanode.data.dir</name><value>{}</value></property>            <property><name>dfs.datanode.address</name><value>127.0.0.1:{dn_xfer}</value></property>            <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{dn_ipc}</value></property>            <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{dn_http}</value></property>            <property><name>dfs.heartbeat.interval</name><value>1</value></property>            </configuration>",
             dn_dir.display()
         ),
     )
@@ -870,8 +883,25 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
         String::from_utf8_lossy(&fsck_out.stderr)
     );
     let fsck_text = String::from_utf8_lossy(&fsck_out.stdout);
-    assert!(fsck_text.contains("Total files:	1"), "{fsck_text}");
+    assert!(fsck_text.contains("Total files:\t1"), "{fsck_text}");
     assert!(fsck_text.contains("Status: HEALTHY"), "{fsck_text}");
+    assert!(
+        fsck_text.contains("The filesystem under path '/' is HEALTHY"),
+        "{fsck_text}"
+    );
+    let fsck_files = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["fsck", "/", "-files", "-blocks", "-locations"])
+        .output()
+        .unwrap();
+    assert!(
+        fsck_files.status.success(),
+        "fsck -files failed: {}",
+        String::from_utf8_lossy(&fsck_files.stderr)
+    );
+    let fsck_files_text = String::from_utf8_lossy(&fsck_files.stdout);
+    assert!(fsck_files_text.contains("/hello.txt"), "{fsck_files_text}");
+    assert!(fsck_files_text.contains("Live_repl="), "{fsck_files_text}");
 
     run_ok(&conf_dir_path, &["dfs", "-mkdir", "-p", "/tier1/sub"]);
     run_ok(&conf_dir_path, &["dfs", "-touchz", "/tier1/empty"]);

@@ -1335,6 +1335,28 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub fn replica_corrupt(&self, block: u64, uuid: &str) -> bool {
+        self.ns.replica_corrupt(block, uuid)
+    }
+
+    #[must_use]
+    pub fn replica_excess(&self, block: u64, uuid: &str) -> bool {
+        self.ns.replica_excess(block, uuid)
+    }
+
+    /// Path of the file that currently owns `block`, if any.
+    #[must_use]
+    pub(crate) fn path_for_block(&self, block: u64) -> Option<String> {
+        let ns = self.ns.namespace();
+        for (id, node) in &ns.nodes {
+            if node.blocks.iter().any(|meta| meta.id == block) {
+                return ns.full_path(*id).ok();
+            }
+        }
+        None
+    }
+
+    #[must_use]
     pub fn configured_defaults(&self) -> crate::client::ServerDefaults {
         self.ns.configured_defaults()
     }
@@ -1743,6 +1765,11 @@ impl NameNodeProcess {
     /// Hadoop 3.5.0 `NamenodeFsck` text for `path`.
     pub fn fsck_report(&mut self, path: &str) -> String {
         crate::fsck::report(self, path)
+    }
+
+    /// Hadoop 3.5.0 `NamenodeFsck` for `/fsck` query parameters.
+    pub fn fsck_run(&mut self, query: &crate::fsck::FsckQuery) -> (String, Vec<PendingEdit>) {
+        crate::fsck::run(self, query)
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
