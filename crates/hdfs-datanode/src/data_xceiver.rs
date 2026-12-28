@@ -476,7 +476,8 @@ fn write_block(
     // Sequential CREATE from offset 0 can reuse verified packet CRCs and skip
     // the finalize re-read. Recovery, append, and mid-chunk packets fall back.
     let mut reuse_meta = create && on_disk == 0 && !recovery;
-    let mut write_buf = SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES);
+    let mut write_buf =
+        SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
     let mut published_len = on_disk;
     let loop_result = (|| -> io::Result<()> {
         while let Some(packet) = reader.read_unverified()? {
@@ -595,6 +596,7 @@ fn write_block(
             }
             if packet.last_in_block {
                 write_buf.flush_to(&file)?;
+                write_buf.release_excess_preallocation(&file, on_disk)?;
                 if let Some(pipe) = ack_pipe.as_ref() {
                     pipe.expect_last(packet.seqno)?;
                     pipe.wait_last_downstream()?;
@@ -659,6 +661,7 @@ fn write_block(
     })();
     if loop_result.is_err() {
         let _ = write_buf.flush_to(&file);
+        let _ = write_buf.release_excess_preallocation(&file, on_disk);
     }
     loop_result?;
     if let Some(pipe) = ack_pipe.take() {
@@ -675,17 +678,29 @@ fn crc_bytes_for_len(len: u64, bpc: u32) -> usize {
     usize::try_from(len.div_ceil(chunk).saturating_mul(4)).unwrap_or(0)
 }
 
+/// Delay `fallocate` until a replica has received at least 1 MiB so tiny files
+/// never reserve a full block on disk.
+const PREALLOCATE_MIN_BYTES: u64 = 1024 * 1024;
+/// Bound each `KEEP_SIZE` preallocation step to 8 MiB ahead of the write cursor.
+const PREALLOCATE_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Coalesce contiguous replica `pwrite` calls into one sequential write.
 struct SeqWriteBuf {
     bytes: Vec<u8>,
     offset: u64,
+    preallocate: bool,
+    block_size: u64,
+    preallocated_to: u64,
 }
 
 impl SeqWriteBuf {
-    fn with_capacity(capacity: usize) -> Self {
+    fn with_capacity(capacity: usize, preallocate: bool, block_size: u64) -> Self {
         Self {
             bytes: Vec::with_capacity(capacity),
             offset: 0,
+            preallocate,
+            block_size,
+            preallocated_to: 0,
         }
     }
 
@@ -719,25 +734,43 @@ impl SeqWriteBuf {
         if self.bytes.is_empty() {
             return Ok(());
         }
+        let end = self.end();
+        if self.preallocate && end >= PREALLOCATE_MIN_BYTES && end > self.preallocated_to {
+            let target = end
+                .saturating_add(PREALLOCATE_CHUNK_BYTES)
+                .min(self.block_size);
+            if target > self.preallocated_to {
+                preallocate_range(file, self.preallocated_to, target - self.preallocated_to);
+                self.preallocated_to = target;
+            }
+        }
         file.write_all_at(&self.bytes, self.offset)?;
         self.bytes.clear();
         Ok(())
     }
+
+    fn release_excess_preallocation(&mut self, file: &File, on_disk: u64) -> io::Result<()> {
+        if self.preallocated_to > on_disk {
+            file.set_len(on_disk)?;
+            self.preallocated_to = on_disk;
+        }
+        Ok(())
+    }
 }
 
-fn preallocate_replica(file: &File, block_size: u64) {
+fn preallocate_range(file: &File, offset: u64, len: u64) {
     #[cfg(target_os = "linux")]
     {
-        if block_size == 0 {
+        if len == 0 {
             return;
         }
         // Best-effort KEEP_SIZE preallocation. Ignore unsupported filesystems
         // and space errors; the subsequent writes still extend the file.
-        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, block_size);
+        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, offset, len);
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (file, block_size);
+        let _ = (file, offset, len);
     }
 }
 
@@ -785,10 +818,8 @@ fn open_replica(
                 }
             }
         }
+        let _ = block_size;
         let file = replica::open_write_nofollow(&rbw, true, true)?;
-        if stage == STAGE_CREATE {
-            preallocate_replica(&file, block_size);
-        }
         return Ok((file, 0));
     }
     let block_path = io_path(storage.block_file(block_id))?;
@@ -5675,5 +5706,81 @@ mod tests {
         pipe.finish().unwrap();
         client.join().unwrap();
         peer.join().unwrap();
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_and_medium_replicas_do_not_leak_preallocated_disk_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-fallocate-bounds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_with_config(&dir, XceiverConfig::default());
+
+        // 1) Tiny 4 KiB file with a 128 MiB block_size must not preallocate 128 MiB.
+        let block_size = 128 * 1024 * 1024;
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client
+                .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+                .unwrap();
+            client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+            let op = write_op(71, STAGE_CREATE, block_size);
+            write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+            assert_eq!(
+                read_response_status(&mut client).unwrap(),
+                Status::Success as i32
+            );
+            let mut acks = client.try_clone().unwrap();
+            let mut writer = PacketWriter::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
+            let small = vec![0x5a; 4096];
+            writer.write_from(&mut &small[..]).unwrap();
+            writer.flush().unwrap();
+            expect_success(&mut acks);
+            writer.finish(true).unwrap();
+            expect_success(&mut acks);
+        }
+        let small_meta = fs::metadata(dir.join("blocks").join("71")).unwrap();
+        assert_eq!(small_meta.len(), 4096);
+        let small_alloc = small_meta.blocks() * 512;
+        assert!(
+            small_alloc < 1024 * 1024,
+            "tiny 4 KiB replica allocated {small_alloc} bytes on disk"
+        );
+
+        // 2) 2 MiB file triggers lazy chunked preallocation and releases excess on finalize.
+        {
+            let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            client
+                .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+                .unwrap();
+            client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+            let op = write_op(72, STAGE_CREATE, block_size);
+            write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+            assert_eq!(
+                read_response_status(&mut client).unwrap(),
+                Status::Success as i32
+            );
+            let mut acks = client.try_clone().unwrap();
+            let mut writer = PacketWriter::new(&mut client, ChecksumKind::Crc32c, 512).unwrap();
+            let chunk = vec![0xa5; 64 * 1024];
+            for _ in 0..32 {
+                writer.write_from(&mut &chunk[..]).unwrap();
+                writer.flush().unwrap();
+                expect_success(&mut acks);
+            }
+            writer.finish(true).unwrap();
+            expect_success(&mut acks);
+        }
+        let med_meta = fs::metadata(dir.join("blocks").join("72")).unwrap();
+        assert_eq!(med_meta.len(), 2 * 1024 * 1024);
+        let med_alloc = med_meta.blocks() * 512;
+        assert!(
+            med_alloc < 4 * 1024 * 1024,
+            "2 MiB replica kept {med_alloc} allocated bytes after finalize"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
