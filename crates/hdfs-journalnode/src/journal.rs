@@ -55,6 +55,9 @@ struct JournalCore {
     /// Open `committed-txid` handle. Hadoop `BestEffortLongFile` keeps this
     /// for the journal's life and `pwrite`s eight bytes at offset 0.
     committed_file: Option<File>,
+    /// Modification stamp of current/ at the last getJournaledEdits rescan.
+    /// None until the first one.
+    highest_scan_stamp: Option<(i64, i64)>,
     /// Txids written by this process. `getJournaledEdits` serves only this
     /// cache. A restart starts empty, which is Java's `JournaledEditsCache`.
     cached_from: Option<u64>,
@@ -547,6 +550,15 @@ impl Journal {
         self.lock().refresh_highest()
     }
 
+    /// Like refresh_highest, for getJournaledEdits. The full scan reads every
+    /// edit segment, and the standby NameNode calls getJournaledEdits often,
+    /// so the scan runs only when the current/ directory changed since the
+    /// last scan. Appending to the open segment does not change the
+    /// directory, and this process already tracks those writes in highest.
+    pub(crate) fn refresh_highest_if_dir_changed(&self) -> Result<(), HdfsError> {
+        self.lock().refresh_highest_if_dir_changed()
+    }
+
     // java: Journal.abortCurSegment
     pub(crate) fn abort_segment(&self) {
         self.lock().abort_segment();
@@ -691,6 +703,7 @@ impl JournalCore {
             history_stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
             committed_file: None,
+            highest_scan_stamp: None,
             cached_from: None,
             cached_through: 0,
         })
@@ -751,6 +764,7 @@ impl JournalCore {
             history_stalled: Arc::new(AtomicBool::new(false)),
             fail_commits: 0,
             committed_file: None,
+            highest_scan_stamp: None,
             cached_from: None,
             cached_through: 0,
         })
@@ -1221,6 +1235,18 @@ impl JournalCore {
         Ok(())
     }
 
+    pub(crate) fn refresh_highest_if_dir_changed(&mut self) -> Result<(), HdfsError> {
+        let stamp = dir_stamp(self.current_dir());
+        if stamp.is_some() && stamp == self.highest_scan_stamp {
+            return Ok(());
+        }
+        // Read the stamp before listing, so a change made during the scan is
+        // seen by the next call.
+        self.highest = highest_txid(&self.dir())?;
+        self.highest_scan_stamp = stamp;
+        Ok(())
+    }
+
     /// Drop the in-memory segment. The file stays on disk.
     pub(crate) fn abort_segment(&mut self) {
         self.segment = None;
@@ -1494,6 +1520,12 @@ impl JournalCore {
         }
         Ok(())
     }
+}
+
+fn dir_stamp(dir: &Path) -> Option<(i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(dir).ok()?;
+    Some((meta.mtime(), meta.mtime_nsec()))
 }
 
 fn highest_txid(current: &crate::dirfd::JournalDir<'_>) -> Result<u64, HdfsError> {

@@ -78,7 +78,7 @@ impl RpcError {
     }
 }
 
-struct Live {
+pub(crate) struct Live {
     journal: Arc<Journal>,
     /// `None` is Java's `-1`: no IPC has been accepted in this epoch yet.
     ipc_serial: Option<u64>,
@@ -512,7 +512,7 @@ impl Node {
             "doRollback" => {
                 let request: qj::DoRollbackRequestProto = decode(body)?;
                 let live = self.get_or_open(jid(&request.jid), ns(&request.nameservice_id))?;
-                let guard = live.lock().unwrap_or_else(|err| err.into_inner());
+                let guard = Self::lock_live_for_rpc(&live)?;
                 let previous = guard
                     .journal
                     .current_dir()
@@ -619,7 +619,7 @@ impl Node {
             if !force {
                 return Err(RpcError::Io(format!("journal {id} is already formatted")));
             }
-            let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
+            let mut guard = Self::lock_live_for_rpc(&live)?;
             guard.journal.force_format(&spec).map_err(map_err)?;
             guard.ipc_serial = None;
             drop(guard);
@@ -883,7 +883,9 @@ impl Node {
         request: &qj::GetJournaledEditsRequestProto,
     ) -> Result<Vec<u8>, RpcError> {
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
-            live.journal.refresh_highest().map_err(map_err)?;
+            live.journal
+                .refresh_highest_if_dir_changed()
+                .map_err(map_err)?;
             let highest = live.journal.highest_txid();
             let since = request.since_tx_id;
             if since == highest.saturating_add(1) {
@@ -1135,6 +1137,28 @@ impl Node {
         Err(RpcError::Io("journal storage is not being upgraded".into()))
     }
 
+    /// Take the per-journal RPC mutex. While waiting, check every few
+    /// milliseconds whether the RPC client has closed its connection; a client
+    /// that timed out and went away gets no work done on its behalf and its
+    /// thread and socket are released instead of queueing behind the lock.
+    fn lock_live_for_rpc(live: &Mutex<Live>) -> Result<std::sync::MutexGuard<'_, Live>, RpcError> {
+        use std::sync::TryLockError;
+        loop {
+            match live.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => {
+                    if crate::rpc::peer_disconnected() {
+                        return Err(RpcError::Io(
+                            "client disconnected while waiting for the journal lock".into(),
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
     fn with_live<T>(
         &self,
         id: &str,
@@ -1142,7 +1166,7 @@ impl Node {
         f: impl FnOnce(&mut Live) -> Result<T, RpcError>,
     ) -> Result<T, RpcError> {
         let live = self.get_or_open(id, name_service)?;
-        let mut guard = live.lock().unwrap_or_else(|err| err.into_inner());
+        let mut guard = Self::lock_live_for_rpc(&live)?;
         f(&mut guard)
     }
 
@@ -1203,6 +1227,13 @@ impl Node {
         Ok(LiveJournal {
             journal: Arc::clone(&guard.journal),
         })
+    }
+
+    /// Test hook: the per-journal RPC mutex, so a test can hold it the way a
+    /// slow handler does.
+    #[cfg(test)]
+    pub(crate) fn live_mutex_for_test(&self, id: &str) -> Arc<Mutex<Live>> {
+        self.get_or_open(id, None).unwrap()
     }
 
     fn edits_root(&self, name_service: Option<&str>) -> PathBuf {
