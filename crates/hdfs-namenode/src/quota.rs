@@ -10,6 +10,13 @@ pub(crate) const QUOTA_DONT_SET: i64 = i64::MAX;
 /// `HdfsConstants.QUOTA_RESET`.
 pub(crate) const QUOTA_RESET: i64 = -1;
 
+/// True when `quota` is a finite enforced limit. Java `hdfs namenode -format`
+/// writes `QUOTA_DONT_SET` (`i64::MAX`) on `/`, which is not an active quota.
+#[must_use]
+pub(crate) fn is_finite(quota: i64) -> bool {
+    quota >= 0 && quota != QUOTA_DONT_SET
+}
+
 /// Protobuf `uint64` quota fields carry Java `long` bits, so `-1` is `u64::MAX`.
 #[must_use]
 pub(crate) fn quota_from_wire(value: u64) -> i64 {

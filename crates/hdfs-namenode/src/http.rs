@@ -1992,13 +1992,13 @@ mod tests {
             nn.mkdirs("/other", 0o755).unwrap();
             nn.create("/data/ok", "client", 1, 0o644, true, 134_217_728)
                 .unwrap();
-            let (block, _, _) = nn.add_block("/data/ok", "client", None).unwrap();
+            let (block, _, _) = nn.add_block("/data/ok", "client", None, &[]).unwrap();
             nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
                 .unwrap();
             nn.complete("/data/ok", "client", Some(10)).unwrap();
             nn.create("/other/big", "client", 1, 0o644, true, 134_217_728)
                 .unwrap();
-            let (other, _, _) = nn.add_block("/other/big", "client", None).unwrap();
+            let (other, _, _) = nn.add_block("/other/big", "client", None, &[]).unwrap();
             nn.received("dn-a", "s1", other.id, 40, other.gen_stamp)
                 .unwrap();
             nn.complete("/other/big", "client", Some(40)).unwrap();
@@ -2053,7 +2053,7 @@ mod tests {
             let mut nn = guard.namesystem();
             nn.create("/data/bad", "client", 1, 0o644, true, 134_217_728)
                 .unwrap();
-            let (bad, _, _) = nn.add_block("/data/bad", "client", None).unwrap();
+            let (bad, _, _) = nn.add_block("/data/bad", "client", None, &[]).unwrap();
             nn.received("dn-a", "s1", bad.id, 10, bad.gen_stamp)
                 .unwrap();
             nn.complete("/data/bad", "client", Some(10)).unwrap();

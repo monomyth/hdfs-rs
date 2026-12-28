@@ -1924,9 +1924,10 @@ impl NameNodeProcess {
         path: &str,
         client: &str,
         previous: Option<&BlockMeta>,
+        excluded: &[String],
     ) -> Result<(BlockMeta, Vec<String>, Vec<PendingEdit>), HdfsError> {
         self.require_active("addBlock")?;
-        let (block, targets) = self.ns.add_block(path, client, previous)?;
+        let (block, targets) = self.ns.add_block(path, client, previous, excluded)?;
         let blocks = self.ns.file_blocks(path)?;
         Ok((
             block.clone(),
@@ -2517,7 +2518,7 @@ pub fn process_walk() -> String {
 
         nn.heartbeat(&dn, 1_000_000_000, 0, 1_000_000_000);
         nn.heartbeat(&dn2, 1_000_000_000, 0, 1_000_000_000);
-        let (block, targets, edits) = nn.add_block(&file, "client", None).expect("addBlock");
+        let (block, targets, edits) = nn.add_block(&file, "client", None, &[]).expect("addBlock");
         note_edits(&mut nn, edits.len());
         push(
             &mut lines,
@@ -2720,7 +2721,7 @@ mod tests {
             &mut bytes,
             &mut txid,
         );
-        let (block, targets, add) = nn.add_block("/pipe/f", "writer", None).unwrap();
+        let (block, targets, add) = nn.add_block("/pipe/f", "writer", None, &[]).unwrap();
         push(add, &mut bytes, &mut txid);
         assert_eq!(targets.len(), 3);
         let (bumped, _, stamp_edit) = nn.bump_block_generation_stamp(block.id, "writer").unwrap();
@@ -2809,7 +2810,7 @@ mod tests {
             &mut bytes,
             &mut txid,
         );
-        let (block, _, add_block) = nn.add_block(copying, "client", None).unwrap();
+        let (block, _, add_block) = nn.add_block(copying, "client", None, &[]).unwrap();
         push(add_block, &mut bytes, &mut txid);
         nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
             .unwrap();
@@ -2840,7 +2841,7 @@ mod tests {
             &mut txid,
         );
         let (block, _, add_block) = nn
-            .add_block("/chip-data/prusa-metrics/rename2", "client", None)
+            .add_block("/chip-data/prusa-metrics/rename2", "client", None, &[])
             .unwrap();
         push(add_block, &mut bytes, &mut txid);
         nn.received("dn-a", "s1", block.id, 4, block.gen_stamp)
@@ -2877,7 +2878,7 @@ mod tests {
             &mut txid,
         );
         let (block, _, add_block) = nn
-            .add_block("/chip-data/prusa-metrics/open", "client", None)
+            .add_block("/chip-data/prusa-metrics/open", "client", None, &[])
             .unwrap();
         push(add_block, &mut bytes, &mut txid);
         nn.received("dn-a", "s1", block.id, 8, block.gen_stamp)
@@ -3122,7 +3123,7 @@ mod tests {
                 .create("/tail/f", "client", 1, 0o644, true, 134_217_728)
                 .unwrap(),
         );
-        let (block, _, add) = active.add_block("/tail/f", "client", None).unwrap();
+        let (block, _, add) = active.add_block("/tail/f", "client", None, &[]).unwrap();
         edits.extend(add);
         let (bytes, end_txid) = journal_segment(&edits);
 
@@ -3262,7 +3263,7 @@ mod tests {
         );
         let mut last = None;
         for _ in 0..3 {
-            let (block, targets, edits) = nn.add_block("/three/f", "client", None).unwrap();
+            let (block, targets, edits) = nn.add_block("/three/f", "client", None, &[]).unwrap();
             assert_eq!(targets, vec!["dn-a".to_string()]);
             assert_eq!(nn.node("dn-a").unwrap().xfer, 9866);
             assert_eq!(nn.node("dn-a").unwrap().host, "dn-a.example");
