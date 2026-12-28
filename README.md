@@ -71,11 +71,11 @@ The parent ZooKeeper path must already exist. This process does not run `hdfs zk
 
 The Rust `hdfs` command accepts:
 
-- `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`
+- `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`, `-metadataVersion`
 - `hdfs dfs` implements the Hadoop 3.5.0 verbs backed by current RPCs, including globbing, `-ls` sort flags, `-df`, `-put`/`-get` with multiple sources, `-getmerge`, `-find`, `-text`, `-checksum`, `-truncate`, `-concat`, `-help`, and `-usage`. See [LIMITS.md](LIMITS.md) for verbs and flags that still need NameNode or DataNode work.
-- `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
+- `hdfs dfsadmin -report [-live|-dead|-decommissioning|-enteringmaintenance|-inmaintenance]`, `-safemode get|enter|leave|wait|forceExit`, `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
 - `hdfs fsck` with `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-openforwrite`, `-list-corruptfileblocks`, `-blockId`, `-showprogress`, `-delete`, and `-move`
-- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
+- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-transitionToObserver`, `-failover`, `-ns`, `--forcemanual`, `--forceactive`, `--forcefence`
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
 - `hdfs fetchdt [--renewer <name>] [--cancel|--renew|--print] <tokenfile>`

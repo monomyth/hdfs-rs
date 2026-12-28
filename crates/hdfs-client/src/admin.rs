@@ -1,23 +1,53 @@
 use std::collections::BTreeMap;
+use std::thread;
+use std::time::Duration;
 
 use hdfs_proto::vendor::hadoop::common::HaServiceStateProto;
 use hdfs_proto::vendor::hadoop::hdfs::{
-    datanode_info_proto, DatanodeReportTypeProto, GetDatanodeReportRequestProto,
+    datanode_info_proto, DatanodeInfoProto, DatanodeReportTypeProto, GetDatanodeReportRequestProto,
     GetDatanodeReportResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    HaServiceStateRequestProto, HaServiceStateResponseProto, RollEditsRequestProto,
-    RollEditsResponseProto, SafeModeActionProto, SetQuotaRequestProto, SetQuotaResponseProto,
-    SetSafeModeRequestProto, SetSafeModeResponseProto, StorageTypeProto,
+    HaServiceStateRequestProto, HaServiceStateResponseProto, RefreshNodesRequestProto,
+    RefreshNodesResponseProto, RollEditsRequestProto, RollEditsResponseProto, SafeModeActionProto,
+    SaveNamespaceRequestProto, SaveNamespaceResponseProto, SetQuotaRequestProto,
+    SetQuotaResponseProto, SetSafeModeRequestProto, SetSafeModeResponseProto, StorageTypeProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::rpc::{in_nameservice, request, Names, Peer, Rpc};
 
+/// Hadoop `DFSAdmin` waits this long between `SAFEMODE_GET` polls.
+const SAFEMODE_WAIT: Duration = Duration::from_secs(5);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SafeMode {
     Get,
     Enter,
     Leave,
+    Wait,
+    ForceExit,
+}
+
+/// `dfsadmin -report` DataNode filters. All false means list every type,
+/// matching Hadoop `DFSAdmin.report`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportFilter {
+    pub live: bool,
+    pub dead: bool,
+    pub decommissioning: bool,
+    pub entering_maintenance: bool,
+    pub in_maintenance: bool,
+}
+
+impl ReportFilter {
+    #[must_use]
+    pub fn list_all(self) -> bool {
+        !self.live
+            && !self.dead
+            && !self.decommissioning
+            && !self.entering_maintenance
+            && !self.in_maintenance
+    }
 }
 
 /// `HdfsConstants.QUOTA_DONT_SET`.
@@ -27,9 +57,17 @@ pub const QUOTA_RESET: u64 = u64::MAX;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminAction {
-    Report,
+    Report(ReportFilter),
     Safemode(SafeMode),
     RollEdits,
+    RefreshNodes,
+    SaveNamespace {
+        time_window: u64,
+        tx_gap: u64,
+        before_shutdown: bool,
+    },
+    PrintTopology,
+    Help,
     SetQuota {
         quota: u64,
         paths: Vec<String>,
@@ -114,11 +152,19 @@ pub fn admin_text<R: Rpc>(
     action: AdminAction,
 ) -> Result<String, HdfsError> {
     match action {
-        AdminAction::Report => report(names),
+        AdminAction::Report(filter) => report(names, filter),
         AdminAction::Safemode(mode) => safemode(names, mode),
         AdminAction::RollEdits => roll_edits_report(names)
             .map(|report| report.text)
             .map_err(|failure| failure.error),
+        AdminAction::RefreshNodes => refresh_nodes(names),
+        AdminAction::SaveNamespace {
+            time_window,
+            tx_gap,
+            before_shutdown,
+        } => save_namespace(names, time_window, tx_gap, before_shutdown),
+        AdminAction::PrintTopology => print_topology(names),
+        AdminAction::Help => Ok(dfsadmin_usage()),
         AdminAction::SetQuota { quota, paths } => {
             set_quotas(names, &paths, quota, QUOTA_DONT_SET, None)
         }
@@ -139,6 +185,12 @@ pub fn admin_text<R: Rpc>(
             Ok(format!("Balancer bandwidth is set to {bandwidth}\n"))
         }
     }
+}
+
+/// Hadoop 3.5.0 `dfsadmin` usage for commands this client implements.
+#[must_use]
+pub fn dfsadmin_usage() -> String {
+    "usage: hdfs dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance] | -safemode get|enter|leave|wait|forceExit | -saveNamespace [-beforeShutdown] [-timeWindow <seconds>] [-txGap <n>] | -rollEdits | -refreshNodes | -printTopology | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode>\n".into()
 }
 
 fn set_quotas<R: Rpc>(
@@ -200,28 +252,150 @@ pub fn parse_quota_value(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("\"{text}\" is not a valid value for a quota."))
 }
 
-fn report<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
+fn report<R: Rpc>(names: &mut Names<'_, R>, filter: ReportFilter) -> Result<String, HdfsError> {
     let stats: GetFsStatsResponseProto = request(names, "getFsStats", &GetFsStatusRequestProto {})?;
-    let live = datanodes(names, DatanodeReportTypeProto::Live)?;
-    let dead = datanodes(names, DatanodeReportTypeProto::Dead)?;
-    let mut text = format!(
-        "Configured Capacity: {cap}\nDFS Used: {used}\nDFS Remaining: {remaining}\nUnder replicated blocks: {under}\nBlocks with corrupt replicas: {corrupt}\nMissing blocks: {missing}\n\nLive datanodes ({live_n}):\n",
-        cap = stats.capacity,
-        used = stats.used,
-        remaining = stats.remaining,
-        under = stats.under_replicated,
-        corrupt = stats.corrupt_blocks,
-        missing = stats.missing_blocks,
-        live_n = live.len(),
-    );
-    for node in &live {
-        text.push_str(&node_line(node));
+    let present = stats.used.saturating_add(stats.remaining);
+    let used_pct = if present == 0 {
+        0.0
+    } else {
+        stats.used as f64 / present as f64
+    };
+    let mut text = String::new();
+    if safemode_on(names)? {
+        text.push_str("Safe mode is ON\n");
+        if stats.blocks_in_future.unwrap_or(0) > 0 {
+            let bytes = stats.blocks_in_future.unwrap_or(0);
+            text.push_str("\nWARNING: \n");
+            text.push_str("Name node has detected blocks with generation stamps in future.\n");
+            text.push_str(&format!(
+                "Forcing exit from safemode will cause {bytes} byte(s) to be deleted.\n"
+            ));
+            text.push_str(
+                "If you are sure that the NameNode was started with the correct metadata files then you may proceed with '-safemode forceExit'\n\n",
+            );
+        }
     }
-    text.push_str(&format!("\nDead datanodes ({}):\n", dead.len()));
-    for node in &dead {
-        text.push_str(&node_line(node));
+    text.push_str(&format!(
+        "Configured Capacity: {cap} ({cap_h})\nPresent Capacity: {present} ({present_h})\nDFS Remaining: {remaining} ({remaining_h})\nDFS Used: {used} ({used_h})\nDFS Used%: {pct}\n",
+        cap = stats.capacity,
+        cap_h = byte_desc(stats.capacity),
+        present_h = byte_desc(present),
+        remaining = stats.remaining,
+        remaining_h = byte_desc(stats.remaining),
+        used = stats.used,
+        used_h = byte_desc(stats.used),
+        pct = format_percent(used_pct),
+    ));
+    text.push_str("Replicated Blocks:\n");
+    text.push_str(&format!(
+        "\tUnder replicated blocks: {}\n",
+        stats.under_replicated
+    ));
+    text.push_str(&format!(
+        "\tBlocks with corrupt replicas: {}\n",
+        stats.corrupt_blocks
+    ));
+    text.push_str(&format!("\tMissing blocks: {}\n", stats.missing_blocks));
+    text.push_str(&format!(
+        "\tMissing blocks (with replication factor 1): {}\n",
+        stats.missing_repl_one_blocks.unwrap_or(0)
+    ));
+    text.push_str(&format!(
+        "\tPending deletion blocks: {}\n",
+        stats.pending_deletion_blocks.unwrap_or(0)
+    ));
+    text.push('\n');
+    text.push_str("-------------------------------------------------\n");
+
+    let list_all = filter.list_all();
+    if list_all || filter.live {
+        append_node_section(
+            &mut text,
+            "Live",
+            &datanodes(names, DatanodeReportTypeProto::Live)?,
+            filter.live,
+        );
+    }
+    if list_all || filter.dead {
+        append_node_section(
+            &mut text,
+            "Dead",
+            &datanodes(names, DatanodeReportTypeProto::Dead)?,
+            filter.dead,
+        );
+    }
+    if list_all || filter.decommissioning {
+        append_node_section(
+            &mut text,
+            "Decommissioning",
+            &datanodes(names, DatanodeReportTypeProto::Decommissioning)?,
+            filter.decommissioning,
+        );
+    }
+    if list_all || filter.entering_maintenance {
+        append_node_section(
+            &mut text,
+            "Entering maintenance",
+            &datanodes(names, DatanodeReportTypeProto::EnteringMaintenance)?,
+            filter.entering_maintenance,
+        );
+    }
+    if list_all || filter.in_maintenance {
+        append_node_section(
+            &mut text,
+            "In maintenance",
+            &datanodes(names, DatanodeReportTypeProto::InMaintenance)?,
+            filter.in_maintenance,
+        );
     }
     Ok(text)
+}
+
+fn append_node_section(text: &mut String, label: &str, nodes: &[DatanodeInfoProto], listed: bool) {
+    if !nodes.is_empty() || listed {
+        text.push_str(&format!("{label} datanodes ({}):\n\n", nodes.len()));
+    }
+    for node in nodes {
+        text.push_str(&node_line(node));
+        text.push('\n');
+    }
+}
+
+fn safemode_on<R: Rpc>(names: &mut Names<'_, R>) -> Result<bool, HdfsError> {
+    let response: SetSafeModeResponseProto = request(
+        names,
+        "setSafeMode",
+        &SetSafeModeRequestProto {
+            action: SafeModeActionProto::SafemodeGet as i32,
+            checked: Some(false),
+        },
+    )?;
+    Ok(response.result)
+}
+
+/// Hadoop `StringUtils.byteDesc`.
+fn byte_desc(n: u64) -> String {
+    const UNITS: [(u64, &str); 6] = [
+        (1 << 60, "EB"),
+        (1 << 50, "PB"),
+        (1 << 40, "TB"),
+        (1 << 30, "GB"),
+        (1 << 20, "MB"),
+        (1 << 10, "KB"),
+    ];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    for (unit, suffix) in UNITS {
+        if n >= unit {
+            return format!("{:.2} {suffix}", n as f64 / unit as f64);
+        }
+    }
+    format!("{n} B")
+}
+
+fn format_percent(value: f64) -> String {
+    format!("{:.2}%", value * 100.0)
 }
 
 /// Live DataNodes with the capacity figures the balancer uses.
@@ -279,17 +453,67 @@ fn datanodes<R: Rpc>(
     Ok(response.di)
 }
 
-fn node_line(node: &hdfs_proto::vendor::hadoop::hdfs::DatanodeInfoProto) -> String {
-    format!(
-        "Name: {ip}:{port} ({host})\nDecommission Status: {state}\nConfigured Capacity: {cap}\nDFS Used: {used}\nDFS Remaining: {remaining}\n",
-        ip = node.id.ip_addr,
-        port = node.id.xfer_port,
-        host = node.id.host_name,
-        state = admin_state(node.admin_state.unwrap_or(0)),
-        cap = node.capacity.unwrap_or(0),
-        used = node.dfs_used.unwrap_or(0),
-        remaining = node.remaining.unwrap_or(0),
-    )
+fn node_line(node: &DatanodeInfoProto) -> String {
+    let cap = node.capacity.unwrap_or(0);
+    let used = node.dfs_used.unwrap_or(0);
+    let remaining = node.remaining.unwrap_or(0);
+    let non_dfs = node.non_dfs_used.unwrap_or(0);
+    let cache_cap = node.cache_capacity.unwrap_or(0);
+    let cache_used = node.cache_used.unwrap_or(0);
+    let cache_remaining = cache_cap.saturating_sub(cache_used);
+    let used_pct = percent_of(used, cap);
+    let remaining_pct = percent_of(remaining, cap);
+    let cache_used_pct = percent_of(cache_used, cache_cap);
+    let cache_remaining_pct = percent_of(cache_remaining, cache_cap);
+    let name = format!("{}:{}", node.id.ip_addr, node.id.xfer_port);
+    let mut text = format!("Name: {name}");
+    if !node.id.host_name.is_empty() && node.id.host_name != node.id.ip_addr {
+        text.push_str(&format!(" ({})", node.id.host_name));
+    }
+    text.push('\n');
+    text.push_str(&format!("Hostname: {}\n", node.id.host_name));
+    if let Some(location) = node.location.as_deref() {
+        if !location.is_empty() && location != "/default-rack" {
+            text.push_str(&format!("Rack: {location}\n"));
+        }
+    }
+    if let Some(domain) = node.upgrade_domain.as_deref() {
+        if !domain.is_empty() {
+            text.push_str(&format!("Upgrade domain: {domain}\n"));
+        }
+    }
+    text.push_str(&format!(
+        "Decommission Status : {}\nConfigured Capacity: {cap} ({cap_h})\nDFS Used: {used} ({used_h})\nNon DFS Used: {non_dfs} ({non_h})\nDFS Remaining: {remaining} ({remaining_h})\nDFS Used%: {used_pct}\nDFS Remaining%: {remaining_pct}\nConfigured Cache Capacity: {cache_cap} ({cache_h})\nCache Used: {cache_used} ({cache_used_h})\nCache Remaining: {cache_remaining} ({cache_rem_h})\nCache Used%: {cache_used_pct}\nCache Remaining%: {cache_remaining_pct}\nXceivers: {xceivers}\nLast contact: {contact}\nLast Block Report: {report}\nNum of Blocks: {blocks}\n",
+        admin_state(node.admin_state.unwrap_or(0)),
+        cap_h = byte_desc(cap),
+        used_h = byte_desc(used),
+        non_h = byte_desc(non_dfs),
+        remaining_h = byte_desc(remaining),
+        cache_h = byte_desc(cache_cap),
+        cache_used_h = byte_desc(cache_used),
+        cache_rem_h = byte_desc(cache_remaining),
+        xceivers = node.xceiver_count.unwrap_or(0),
+        contact = stamp(node.last_update.unwrap_or(0)),
+        report = stamp(node.last_block_report_time.unwrap_or(0)),
+        blocks = node.num_blocks.unwrap_or(0),
+    ));
+    text
+}
+
+fn percent_of(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        "0.00%".into()
+    } else {
+        format_percent(part as f64 / whole as f64)
+    }
+}
+
+fn stamp(ms: u64) -> String {
+    if ms == 0 {
+        "Never".into()
+    } else {
+        ms.to_string()
+    }
 }
 
 fn admin_state(value: i32) -> &'static str {
@@ -307,18 +531,183 @@ fn safemode<R: Rpc>(names: &mut Names<'_, R>, mode: SafeMode) -> Result<String, 
     let action = match mode {
         SafeMode::Leave => SafeModeActionProto::SafemodeLeave,
         SafeMode::Enter => SafeModeActionProto::SafemodeEnter,
-        SafeMode::Get => SafeModeActionProto::SafemodeGet,
+        SafeMode::Get | SafeMode::Wait => SafeModeActionProto::SafemodeGet,
+        SafeMode::ForceExit => SafeModeActionProto::SafemodeForceExit,
     };
-    let response: SetSafeModeResponseProto = request(
-        names,
+    let peers = nameservice_peer_indexes(names);
+    let ha = peers.len() > 1;
+    let mut text = String::new();
+    for index in peers {
+        let mut on = set_safe_mode_peer(&mut names.peers[index], action)?;
+        if mode == SafeMode::Wait {
+            while on {
+                thread::sleep(SAFEMODE_WAIT);
+                on = set_safe_mode_peer(&mut names.peers[index], SafeModeActionProto::SafemodeGet)?;
+            }
+        }
+        let word = if on { "ON" } else { "OFF" };
+        if ha {
+            text.push_str(&format!(
+                "Safe mode is {word} in {}\n",
+                names.peers[index].id
+            ));
+        } else {
+            text.push_str(&format!("Safe mode is {word}\n"));
+        }
+    }
+    Ok(text)
+}
+
+fn set_safe_mode_peer<R: Rpc>(
+    peer: &mut Peer<R>,
+    action: SafeModeActionProto,
+) -> Result<bool, HdfsError> {
+    let response: SetSafeModeResponseProto = call_peer(
+        peer,
         "setSafeMode",
         &SetSafeModeRequestProto {
             action: action as i32,
             checked: Some(false),
         },
     )?;
-    let word = if response.result { "ON" } else { "OFF" };
-    Ok(format!("Safe mode is {word}\n"))
+    Ok(response.result)
+}
+
+fn refresh_nodes<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
+    let peers = nameservice_peer_indexes(names);
+    let ha = peers.len() > 1;
+    let mut text = String::new();
+    let mut errors = Vec::new();
+    for index in peers {
+        let id = names.peers[index].id.clone();
+        match call_peer::<_, RefreshNodesResponseProto>(
+            &mut names.peers[index],
+            "refreshNodes",
+            &RefreshNodesRequestProto {},
+        ) {
+            Ok(_) if ha => text.push_str(&format!("Refresh nodes successful for {id}\n")),
+            Ok(_) => text.push_str("Refresh nodes successful\n"),
+            Err(err) if ha && is_standby(&err) => {}
+            Err(err) => {
+                errors.push(format!("Refresh nodes failed for {id}: {err}"));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(HdfsError::Protocol(errors.join("; ")));
+    }
+    if text.is_empty() {
+        return Err(HdfsError::Protocol("no active namenode".into()));
+    }
+    Ok(text)
+}
+
+fn save_namespace<R: Rpc>(
+    names: &mut Names<'_, R>,
+    time_window: u64,
+    tx_gap: u64,
+    before_shutdown: bool,
+) -> Result<String, HdfsError> {
+    let peers = nameservice_peer_indexes(names);
+    let ha = peers.len() > 1;
+    let mut text = String::new();
+    if before_shutdown {
+        text.push_str(&format!(
+            "Do checkpoint if necessary before stopping namenode. The time window is {time_window} seconds, and the transaction gap is {tx_gap}\n"
+        ));
+    }
+    let mut errors = Vec::new();
+    for index in peers {
+        let id = names.peers[index].id.clone();
+        match call_peer::<_, SaveNamespaceResponseProto>(
+            &mut names.peers[index],
+            "saveNamespace",
+            &SaveNamespaceRequestProto {
+                time_window: Some(time_window),
+                tx_gap: Some(tx_gap),
+            },
+        ) {
+            Ok(response) => {
+                let saved = response.saved.unwrap_or(true);
+                if ha {
+                    if saved {
+                        text.push_str(&format!("Save namespace successful for {id}\n"));
+                    } else {
+                        text.push_str(&format!("No extra checkpoint has been made for {id}\n"));
+                    }
+                } else if saved {
+                    text.push_str("Save namespace successful\n");
+                } else {
+                    text.push_str("No extra checkpoint has been made\n");
+                }
+            }
+            Err(err) if ha && is_standby(&err) => {}
+            Err(err) => errors.push(format!("Save namespace failed for {id}: {err}")),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(HdfsError::Protocol(errors.join("; ")));
+    }
+    Ok(text)
+}
+
+fn print_topology<R: Rpc>(names: &mut Names<'_, R>) -> Result<String, HdfsError> {
+    let nodes = datanodes(names, DatanodeReportTypeProto::All)?;
+    let mut racks: BTreeMap<String, BTreeMap<String, (String, String)>> = BTreeMap::new();
+    for node in nodes {
+        let location = node
+            .location
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/default-rack".into());
+        let name = format!("{}:{}", node.id.ip_addr, node.id.xfer_port);
+        let host = node.id.host_name.clone();
+        let state = topology_state(node.admin_state.unwrap_or(0));
+        racks
+            .entry(location)
+            .or_default()
+            .insert(name, (host, state));
+    }
+    let mut text = String::new();
+    for (rack, nodes) in racks {
+        text.push_str(&format!("Rack: {rack}\n"));
+        for (name, (host, state)) in nodes {
+            text.push_str(&format!("  {name}"));
+            if !host.is_empty() {
+                text.push_str(&format!(" ({host})"));
+            }
+            text.push_str(&format!(" {state}\n"));
+        }
+        text.push('\n');
+    }
+    Ok(text)
+}
+
+fn topology_state(value: i32) -> String {
+    match datanode_info_proto::AdminState::try_from(value) {
+        Ok(datanode_info_proto::AdminState::Normal) => "Normal".into(),
+        Ok(datanode_info_proto::AdminState::DecommissionInprogress) => {
+            "DecommissionInProgress".into()
+        }
+        Ok(datanode_info_proto::AdminState::Decommissioned) => "Decommissioned".into(),
+        Ok(datanode_info_proto::AdminState::EnteringMaintenance) => "EnteringMaintenance".into(),
+        Ok(datanode_info_proto::AdminState::InMaintenance) => "InMaintenance".into(),
+        Err(_) => "Unknown".into(),
+    }
+}
+
+fn nameservice_peer_indexes<R>(names: &Names<'_, R>) -> Vec<usize> {
+    names
+        .peers
+        .iter()
+        .enumerate()
+        .filter(|(_, peer)| in_nameservice(&peer.nameservice, names.nameservice))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn is_standby(err: &HdfsError) -> bool {
+    matches!(err, HdfsError::Remote { class, .. } if class.ends_with("StandbyException"))
 }
 
 /// Stdout text from a successful roll, plus probe warnings for stderr.

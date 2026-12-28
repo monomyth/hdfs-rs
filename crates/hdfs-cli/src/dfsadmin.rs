@@ -1,10 +1,16 @@
-use hdfs_client::{parse_bandwidth, parse_quota_value, parse_storage_type, AdminAction};
+use hdfs_client::{
+    dfsadmin_usage, parse_bandwidth, parse_quota_value, parse_storage_type, AdminAction,
+    ReportFilter,
+};
 
 pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
     match args {
-        [cmd] if cmd == "-report" => Ok(AdminAction::Report),
+        [cmd, rest @ ..] if cmd == "-report" => Ok(AdminAction::Report(parse_report_filter(rest)?)),
         [cmd, mode] if cmd == "-safemode" => Ok(AdminAction::Safemode(parse_mode(mode)?)),
         [cmd] if cmd == "-rollEdits" => Ok(AdminAction::RollEdits),
+        [cmd] if cmd == "-refreshNodes" => Ok(AdminAction::RefreshNodes),
+        [cmd] if cmd == "-printTopology" => Ok(AdminAction::PrintTopology),
+        [cmd, rest @ ..] if cmd == "-saveNamespace" => parse_save_namespace(rest),
         [cmd, quota, paths @ ..] if cmd == "-setQuota" && !paths.is_empty() => {
             let quota = parse_quota_value(quota)?;
             if quota == 0 {
@@ -25,10 +31,78 @@ pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
                 bandwidth: parse_bandwidth(bandwidth)?,
             })
         }
-        [cmd] if cmd == "-help" || cmd == "help" => Err(usage()),
+        [cmd] if cmd == "-help" || cmd == "help" => Ok(AdminAction::Help),
         [] => Err(usage()),
         [cmd, ..] => Err(format!("unknown dfsadmin command {cmd}; {}", usage())),
     }
+}
+
+fn parse_report_filter(args: &[String]) -> Result<ReportFilter, String> {
+    let mut filter = ReportFilter::default();
+    for arg in args {
+        match arg.as_str() {
+            "-live" => filter.live = true,
+            "-dead" => filter.dead = true,
+            "-decommissioning" => filter.decommissioning = true,
+            "-enteringmaintenance" => filter.entering_maintenance = true,
+            "-inmaintenance" => filter.in_maintenance = true,
+            "-slownodes" => {
+                return Err(
+                    "-slownodes requires NamenodeProtocol.getSlowDatanodeReport, which this NameNode does not serve"
+                        .into(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "unknown -report flag {other}; expected -live, -dead, -decommissioning, -enteringmaintenance, or -inmaintenance"
+                ));
+            }
+        }
+    }
+    Ok(filter)
+}
+
+fn parse_save_namespace(args: &[String]) -> Result<AdminAction, String> {
+    let mut before_shutdown = false;
+    let mut time_window = 0u64;
+    let mut tx_gap = 0u64;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "-beforeShutdown" => {
+                before_shutdown = true;
+                index += 1;
+            }
+            "-timeWindow" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("-timeWindow requires a value".into());
+                };
+                time_window = value
+                    .parse()
+                    .map_err(|_| format!("invalid -timeWindow {value}"))?;
+                index += 2;
+            }
+            "-txGap" => {
+                let Some(value) = args.get(index + 1) else {
+                    return Err("-txGap requires a value".into());
+                };
+                tx_gap = value
+                    .parse()
+                    .map_err(|_| format!("invalid -txGap {value}"))?;
+                index += 2;
+            }
+            other => {
+                return Err(format!(
+                    "unknown -saveNamespace flag {other}; expected -beforeShutdown, -timeWindow, or -txGap"
+                ));
+            }
+        }
+    }
+    Ok(AdminAction::SaveNamespace {
+        time_window,
+        tx_gap,
+        before_shutdown,
+    })
 }
 
 fn parse_space_quota(args: &[String], clear: bool) -> Result<AdminAction, String> {
@@ -74,14 +148,16 @@ fn parse_mode(mode: &str) -> Result<hdfs_client::SafeMode, String> {
         "get" => Ok(hdfs_client::SafeMode::Get),
         "enter" => Ok(hdfs_client::SafeMode::Enter),
         "leave" => Ok(hdfs_client::SafeMode::Leave),
+        "wait" => Ok(hdfs_client::SafeMode::Wait),
+        "forceExit" => Ok(hdfs_client::SafeMode::ForceExit),
         other => Err(format!(
-            "unknown safemode action {other}; expected get, enter, or leave"
+            "unknown safemode action {other}; expected get, enter, leave, wait, or forceExit"
         )),
     }
 }
 
 fn usage() -> String {
-    "usage: hdfs dfsadmin -report | -safemode get|enter|leave | -rollEdits | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode>".into()
+    dfsadmin_usage()
 }
 
 #[cfg(test)]
@@ -96,20 +172,64 @@ mod tests {
     fn parses_report_and_safemode() {
         assert_eq!(
             parse_dfsadmin(&args(&["-report"])).unwrap(),
-            AdminAction::Report
+            AdminAction::Report(ReportFilter::default())
         );
         assert_eq!(
             parse_dfsadmin(&args(&["-safemode", "get"])).unwrap(),
             AdminAction::Safemode(hdfs_client::SafeMode::Get)
         );
-        assert!(parse_dfsadmin(&args(&["-refreshNodes"])).is_err());
+        assert_eq!(
+            parse_dfsadmin(&args(&["-safemode", "wait"])).unwrap(),
+            AdminAction::Safemode(hdfs_client::SafeMode::Wait)
+        );
+        assert_eq!(
+            parse_dfsadmin(&args(&["-safemode", "forceExit"])).unwrap(),
+            AdminAction::Safemode(hdfs_client::SafeMode::ForceExit)
+        );
+        assert_eq!(
+            parse_dfsadmin(&args(&["-refreshNodes"])).unwrap(),
+            AdminAction::RefreshNodes
+        );
+        assert_eq!(
+            parse_dfsadmin(&args(&["-printTopology"])).unwrap(),
+            AdminAction::PrintTopology
+        );
+    }
+
+    #[test]
+    fn parses_report_filters_and_rejects_slownodes() {
+        match parse_dfsadmin(&args(&["-report", "-live", "-dead"])).unwrap() {
+            AdminAction::Report(filter) => {
+                assert!(filter.live);
+                assert!(filter.dead);
+                assert!(!filter.list_all());
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_dfsadmin(&args(&[
+            "-report",
+            "-decommissioning",
+            "-enteringmaintenance",
+            "-inmaintenance",
+        ]))
+        .unwrap()
+        {
+            AdminAction::Report(filter) => {
+                assert!(filter.decommissioning);
+                assert!(filter.entering_maintenance);
+                assert!(filter.in_maintenance);
+            }
+            other => panic!("{other:?}"),
+        }
+        let err = parse_dfsadmin(&args(&["-report", "-slownodes"])).unwrap_err();
+        assert!(err.contains("getSlowDatanodeReport"), "{err}");
     }
 
     #[test]
     fn unknown_command_still_fails_and_roll_edits_is_accepted() {
-        let err = parse_dfsadmin(&args(&["-refreshNodes"])).unwrap_err();
+        let err = parse_dfsadmin(&args(&["-notACommand"])).unwrap_err();
         assert!(
-            err.contains("unknown dfsadmin command -refreshNodes"),
+            err.contains("unknown dfsadmin command -notACommand"),
             "{err}"
         );
         assert_eq!(
@@ -120,6 +240,34 @@ mod tests {
         assert!(
             extra.contains("unknown dfsadmin command -rollEdits"),
             "{extra}"
+        );
+    }
+
+    #[test]
+    fn parses_save_namespace_flags() {
+        assert_eq!(
+            parse_dfsadmin(&args(&["-saveNamespace"])).unwrap(),
+            AdminAction::SaveNamespace {
+                time_window: 0,
+                tx_gap: 0,
+                before_shutdown: false,
+            }
+        );
+        assert_eq!(
+            parse_dfsadmin(&args(&[
+                "-saveNamespace",
+                "-beforeShutdown",
+                "-timeWindow",
+                "30",
+                "-txGap",
+                "10"
+            ]))
+            .unwrap(),
+            AdminAction::SaveNamespace {
+                time_window: 30,
+                tx_gap: 10,
+                before_shutdown: true,
+            }
         );
     }
 

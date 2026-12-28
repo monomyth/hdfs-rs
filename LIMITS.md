@@ -87,7 +87,7 @@ needed RPC or feature:
 
 `hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-delete` removes only closed corrupt files. `-move` relocates those files under `/lost+found`. Snapshot, storage-policy, maintenance, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
 
-`hdfs dfsadmin` implements `-report`, `-safemode`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
+`hdfs dfsadmin` implements `-report` (with live/dead/decommissioning/maintenance filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
 
 ## What this repository is not
 
