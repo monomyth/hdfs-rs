@@ -95,7 +95,7 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
     Ok(())
 }
 
-pub(crate) fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
+pub fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
     let mut file = File::open(path).map_err(|err| HdfsError::Protocol(format!("{err}")))?;
     let length = file
         .metadata()

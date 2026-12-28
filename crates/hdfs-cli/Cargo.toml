@@ -23,6 +23,7 @@ hdfs-pqe = { workspace = true }
 hdfs-proto = { workspace = true }
 hdfs-zkfc = { workspace = true }
 prost = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 prost = { workspace = true }

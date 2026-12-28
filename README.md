@@ -79,6 +79,12 @@ The Rust `hdfs` command accepts:
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
 - `hdfs fetchdt [--renewer <name>] [--cancel|--renew|--print] <tokenfile>`
+- `hdfs version`
+- `hdfs getconf -namenodes|-secondaryNameNodes|-backupNodes|-journalNodes|-includeFile|-excludeFile|-nnRpcAddresses|-confKey <key>`
+- `hdfs groups [username ...]`
+- `hdfs jmxget [-server host] [-port http_port] [-service NameNode|DataNode|JournalNode] [-url http://host:port/jmx]`
+- `hdfs oiv -i <fsimage> [-o <file>] [-p XML|Delimited|FileDistribution]`
+- `hdfs oev -i <edits> [-o <file>] [-p xml|stats]`
 - `hdfs config convert` from Hadoop XML to JSON
 
 Hadoop 3.5.0 Java clients can also talk to these servers. The parity gate runs that Java client against the Rust NameNode.

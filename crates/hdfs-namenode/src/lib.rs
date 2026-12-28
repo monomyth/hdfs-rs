@@ -32,6 +32,7 @@ mod md5;
 pub mod metrics;
 mod namespace;
 mod nnrpc;
+pub mod offline;
 #[cfg(test)]
 mod pipeline_recovery_gate;
 mod process;
@@ -65,16 +66,21 @@ pub use block_tokens::{
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
 pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
+pub use fsimage::read_image;
 pub use ha::{
     ha_roll_targets, ha_upload_targets, serve_ha, serve_ha_qjournal,
     serve_ha_qjournal_with_supergroup, serve_ha_tail_only, serve_ha_with_supergroup,
-    serve_ha_without_resources, set_ha_tail, set_http_address, set_rpc_security, FailoverLease,
-    HaTailSettings,
+    serve_ha_without_resources, set_ha_tail, set_http_address, set_rpc_security, unix_groups,
+    FailoverLease, HaTailSettings,
 };
 pub use http::set_http_meta;
 pub use lease::LeaseManager;
 pub use liveness::liveness_walk;
 pub use namespace::Namespace;
+pub use offline::{
+    load_fsimage, oev_stats, oev_xml, oiv_delimited, oiv_file_distribution, oiv_xml,
+    FileDistributionOptions,
+};
 pub use process::{
     install_served, peek_served, prepare_served, process_walk, set_served_exclude_file,
     set_served_hard_limit_ms, set_served_include_file, set_served_replication_timing,
