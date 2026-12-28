@@ -114,10 +114,15 @@ while alive() or os.path.exists(expect):
     fields = dict(part.split("=", 1) for part in text.split())
     deadline = time.time() + 25
     matched = False
+    last_item = None
+    last_err = None
     while time.time() < deadline:
         try:
             item = bean()
-        except Exception:
+            last_item = item
+            last_err = None
+        except Exception as exc:
+            last_err = exc
             time.sleep(0.1)
             continue
         if (str(item["LastAppliedTxId"]) == fields["txid"]
@@ -127,7 +132,16 @@ while alive() or os.path.exists(expect):
             break
         time.sleep(0.1)
     if not matched:
-        raise SystemExit(f"rust did not match {text}")
+        if last_item is not None:
+            actual = (
+                f"txid={last_item.get('LastAppliedTxId')} "
+                f"files={last_item.get('Files')} "
+                f"checkpoint={last_item.get('LastCheckpointTxId')} "
+                f"state={last_item.get('State')}"
+            )
+        else:
+            actual = f"unavailable ({last_err})"
+        raise SystemExit(f"rust did not match {text} (rust last observed: {actual})")
     open(ack, "w").write("ok\n")
     while os.path.exists(expect) and (alive() or os.path.exists(expect)):
         time.sleep(0.05)
