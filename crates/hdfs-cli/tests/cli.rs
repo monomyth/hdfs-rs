@@ -34,6 +34,184 @@ fn help_lists_server_commands() {
     assert!(text.contains("balancer"));
     assert!(text.contains("fetchdt"));
     assert!(text.contains("config"));
+    assert!(text.contains("version"));
+    assert!(text.contains("getconf"));
+    assert!(text.contains("groups"));
+    assert!(text.contains("jmxget"));
+    assert!(text.contains("oiv"));
+    assert!(text.contains("oev"));
+}
+
+#[test]
+fn version_prints_package_and_revision() {
+    let output = hdfs().arg("version").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("hdfs-rs "), "{text}");
+    assert!(
+        text.contains("Source code repository hdfs-rs -r "),
+        "{text}"
+    );
+    assert!(text.contains("Compiled with "), "{text}");
+}
+
+#[test]
+fn getconf_reads_replication_and_namenodes() {
+    let dir = std::env::temp_dir().join(format!("hdfs-rs-getconf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("core-site.xml"),
+        "<configuration><property><name>fs.defaultFS</name><value>hdfs://testns</value></property></configuration>",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("hdfs-site.xml"),
+        "<configuration>\
+         <property><name>dfs.nameservices</name><value>testns</value></property>\
+         <property><name>dfs.ha.namenodes.testns</name><value>nn1,nn2</value></property>\
+         <property><name>dfs.namenode.rpc-address.testns.nn1</name><value>nn-a:8020</value></property>\
+         <property><name>dfs.namenode.rpc-address.testns.nn2</name><value>nn-b:8020</value></property>\
+         <property><name>dfs.replication</name><value>2</value></property>\
+         <property><name>dfs.hosts</name><value>/etc/hadoop/dfs.hosts</value></property>\
+         </configuration>",
+    )
+    .unwrap();
+    let hosts = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-namenodes"])
+        .output()
+        .unwrap();
+    assert!(
+        hosts.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hosts.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&hosts.stdout), "nn-a nn-b\n");
+    let rpc = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-nnRpcAddresses"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&rpc.stdout),
+        "nn-a:8020\nnn-b:8020\n"
+    );
+    let key = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-confKey", "dfs.replication"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&key.stdout), "2\n");
+    let include = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-includeFile"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&include.stdout),
+        "/etc/hadoop/dfs.hosts\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn groups_prints_current_user() {
+    let output = hdfs().arg("groups").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(" :"), "{text}");
+}
+
+#[test]
+fn oiv_and_oev_dump_namenode_fixtures() {
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hdfs-namenode/fixtures");
+    let image = fixtures.join("java-fsimage-txid19");
+    let xml = hdfs()
+        .args(["oiv", "-i", image.to_str().unwrap(), "-p", "XML"])
+        .output()
+        .unwrap();
+    assert!(
+        xml.status.success(),
+        "{}",
+        String::from_utf8_lossy(&xml.stderr)
+    );
+    let xml_text = String::from_utf8_lossy(&xml.stdout);
+    assert!(xml_text.contains("<fsimage>"), "{xml_text}");
+    assert!(xml_text.contains("<INodeSection>"), "{xml_text}");
+    let delimited = hdfs()
+        .args(["oiv", "-i", image.to_str().unwrap(), "-p", "Delimited"])
+        .output()
+        .unwrap();
+    assert!(delimited.status.success());
+    let delimited_text = String::from_utf8_lossy(&delimited.stdout);
+    assert!(
+        delimited_text.contains("/dir/nested/hello.txt"),
+        "{delimited_text}"
+    );
+    let edits = fixtures.join("client-ops.edits");
+    let oev = hdfs()
+        .args(["oev", "-i", edits.to_str().unwrap(), "-p", "xml"])
+        .output()
+        .unwrap();
+    assert!(
+        oev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oev.stderr)
+    );
+    let oev_text = String::from_utf8_lossy(&oev.stdout);
+    assert!(oev_text.contains("<OPCODE>OP_MKDIR</OPCODE>"), "{oev_text}");
+    assert!(oev_text.contains("<PATH>/work</PATH>"), "{oev_text}");
+    let stats = hdfs()
+        .args(["oev", "-i", edits.to_str().unwrap(), "-p", "stats"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let stats_text = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats_text.contains("OP_MKDIR"), "{stats_text}");
+}
+
+#[test]
+fn jmxget_prints_beans_from_http_jmx() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"beans":[{"name":"Hadoop:service=NameNode,name=NameNodeStatus","State":"active"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+    });
+    let output = hdfs()
+        .args([
+            "jmxget",
+            "-server",
+            "127.0.0.1",
+            "-port",
+            &port.to_string(),
+            "State",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "State=active\n");
 }
 
 #[test]
@@ -67,17 +245,42 @@ fn dfs_without_a_namenode_does_not_run() {
 }
 
 #[test]
+fn dfs_help_and_usage_do_not_need_a_namenode() {
+    let help = hdfs().args(["dfs", "-help"]).output().unwrap();
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("-ls"), "{text}");
+    assert!(text.contains("-checksum"), "{text}");
+    let usage = hdfs().args(["dfs", "-usage", "df"]).output().unwrap();
+    assert!(usage.status.success());
+    let usage_text = String::from_utf8_lossy(&usage.stdout);
+    assert!(usage_text.contains("-df"), "{usage_text}");
+}
+
+#[test]
 fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
-    for args in [vec!["fsck", "/", "-delete"], vec!["fsck", "-move", "/"]] {
+    for args in [
+        vec!["fsck", "/", "-includeSnapshots"],
+        vec!["fsck", "/", "-storagepolicies"],
+        vec!["fsck", "/", "-maintenance"],
+        vec!["fsck", "/", "-ec"],
+    ] {
         let output = hdfs().args(&args).output().unwrap();
         assert!(!output.status.success(), "{args:?}");
         let err = String::from_utf8_lossy(&output.stderr);
-        assert!(err.contains("refused"), "{args:?} {err}");
+        assert!(err.contains("not implemented"), "{args:?} {err}");
+        assert!(err.contains("needs"), "{args:?} {err}");
     }
     for args in [
         vec!["dfs", "-setrep", "3", "/a"],
         vec!["dfsadmin", "-report"],
         vec!["fsck", "/"],
+        vec!["fsck", "/", "-delete"],
+        vec!["fsck", "-move", "/"],
         vec!["haadmin", "-getAllServiceState"],
         vec!["haadmin", "-failover", "nn1", "nn2"],
     ] {
@@ -701,8 +904,8 @@ fn haadmin_failover_calls_zkfc_graceful_failover_when_auto_failover_enabled() {
 fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     use hdfs_journalnode::{JournalFormat, Quorum};
     use hdfs_namenode::{
-        format_name_dirs, prepare_served, serve_ha, set_served_settings, FailoverLease,
-        FormatOptions,
+        format_name_dirs, prepare_served, serve_ha, set_http_address, set_served_settings,
+        FailoverLease, FormatOptions,
     };
     use std::sync::atomic::AtomicBool;
 
@@ -752,6 +955,11 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
 
     let nn_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let nn_addr = nn_listener.local_addr().unwrap();
+    let nn_http = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    set_http_address(&nn_http.to_string());
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_nn = Arc::clone(&stop);
@@ -796,7 +1004,7 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     std::fs::write(
         conf_dir_path.join("hdfs-site.xml"),
         format!(
-            "<configuration>            <property><name>dfs.namenode.rpc-address</name><value>{nn_addr}</value></property>            <property><name>dfs.replication</name><value>1</value></property>            <property><name>dfs.blocksize</name><value>1048576</value></property>            <property><name>dfs.bytes-per-checksum</name><value>512</value></property>            <property><name>dfs.checksum.type</name><value>CRC32C</value></property>            <property><name>dfs.datanode.data.dir</name><value>{}</value></property>            <property><name>dfs.datanode.address</name><value>127.0.0.1:{dn_xfer}</value></property>            <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{dn_ipc}</value></property>            <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{dn_http}</value></property>            <property><name>dfs.heartbeat.interval</name><value>1</value></property>            </configuration>",
+            "<configuration>            <property><name>dfs.namenode.rpc-address</name><value>{nn_addr}</value></property>            <property><name>dfs.namenode.http-address</name><value>{nn_http}</value></property>            <property><name>dfs.replication</name><value>1</value></property>            <property><name>dfs.blocksize</name><value>1048576</value></property>            <property><name>dfs.bytes-per-checksum</name><value>512</value></property>            <property><name>dfs.checksum.type</name><value>CRC32C</value></property>            <property><name>dfs.datanode.data.dir</name><value>{}</value></property>            <property><name>dfs.datanode.address</name><value>127.0.0.1:{dn_xfer}</value></property>            <property><name>dfs.datanode.ipc.address</name><value>127.0.0.1:{dn_ipc}</value></property>            <property><name>dfs.datanode.http.address</name><value>127.0.0.1:{dn_http}</value></property>            <property><name>dfs.heartbeat.interval</name><value>1</value></property>            </configuration>",
             dn_dir.display()
         ),
     )
@@ -1004,8 +1212,25 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
         String::from_utf8_lossy(&fsck_out.stderr)
     );
     let fsck_text = String::from_utf8_lossy(&fsck_out.stdout);
-    assert!(fsck_text.contains("Total files:	1"), "{fsck_text}");
+    assert!(fsck_text.contains("Total files:\t1"), "{fsck_text}");
     assert!(fsck_text.contains("Status: HEALTHY"), "{fsck_text}");
+    assert!(
+        fsck_text.contains("The filesystem under path '/' is HEALTHY"),
+        "{fsck_text}"
+    );
+    let fsck_files = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["fsck", "/", "-files", "-blocks", "-locations"])
+        .output()
+        .unwrap();
+    assert!(
+        fsck_files.status.success(),
+        "fsck -files failed: {}",
+        String::from_utf8_lossy(&fsck_files.stderr)
+    );
+    let fsck_files_text = String::from_utf8_lossy(&fsck_files.stdout);
+    assert!(fsck_files_text.contains("/hello.txt"), "{fsck_files_text}");
+    assert!(fsck_files_text.contains("Live_repl="), "{fsck_files_text}");
 
     run_ok(&conf_dir_path, &["dfs", "-mkdir", "-p", "/tier1/sub"]);
     run_ok(&conf_dir_path, &["dfs", "-touchz", "/tier1/empty"]);
@@ -1082,6 +1307,129 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     assert!(run_ok(&conf_dir_path, &["dfs", "-test", "-z", "/touched"])
         .status
         .success());
+
+    run_ok(&conf_dir_path, &["dfs", "-mkdir", "-p", "/parity"]);
+    let glob_a = base.join("glob-a.txt");
+    let glob_b = base.join("glob-b.txt");
+    std::fs::write(&glob_a, b"alpha\n").unwrap();
+    std::fs::write(&glob_b, b"beta\n").unwrap();
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-put",
+            glob_a.to_str().unwrap(),
+            glob_b.to_str().unwrap(),
+            "/parity",
+        ],
+    );
+    let globbed = run_ok(&conf_dir_path, &["dfs", "-ls", "-C", "/parity/*.txt"]);
+    let globbed_text = String::from_utf8_lossy(&globbed.stdout);
+    assert!(
+        globbed_text.contains("/parity/glob-a.txt"),
+        "{globbed_text}"
+    );
+    assert!(
+        globbed_text.contains("/parity/glob-b.txt"),
+        "{globbed_text}"
+    );
+    let cat_glob = run_ok(&conf_dir_path, &["dfs", "-cat", "/parity/glob-?.txt"]);
+    assert_eq!(cat_glob.stdout, b"alpha\nbeta\n");
+    let df = run_ok(&conf_dir_path, &["dfs", "-df", "-h"]);
+    let df_text = String::from_utf8_lossy(&df.stdout);
+    assert!(df_text.contains("Filesystem"), "{df_text}");
+    assert!(df_text.contains("Use%"), "{df_text}");
+    let found = run_ok(
+        &conf_dir_path,
+        &["dfs", "-find", "/parity", "-name", "glob-*.txt"],
+    );
+    let found_text = String::from_utf8_lossy(&found.stdout);
+    assert!(found_text.contains("/parity/glob-a.txt"), "{found_text}");
+    let merged = base.join("merged.txt");
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-getmerge",
+            "-nl",
+            "/parity",
+            merged.to_str().unwrap(),
+        ],
+    );
+    let merged_text = std::fs::read_to_string(&merged).unwrap();
+    assert!(merged_text.contains("alpha"), "{merged_text}");
+    assert!(merged_text.contains("beta"), "{merged_text}");
+    let checksum = run_ok(&conf_dir_path, &["dfs", "-checksum", "/parity/glob-a.txt"]);
+    let checksum_text = String::from_utf8_lossy(&checksum.stdout);
+    assert!(checksum_text.contains("MD5-of-0MD5-of-"), "{checksum_text}");
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-truncate", "-w", "0", "/parity/glob-a.txt"],
+    );
+    let truncated = run_ok(&conf_dir_path, &["dfs", "-cat", "/parity/glob-a.txt"]);
+    assert_eq!(truncated.stdout, b"");
+    let concat_a = base.join("concat-a");
+    let concat_b = base.join("concat-b");
+    let concat_t = base.join("concat-t");
+    std::fs::write(&concat_a, b"AAAA").unwrap();
+    std::fs::write(&concat_b, b"BBBB").unwrap();
+    std::fs::write(&concat_t, b"TTTT").unwrap();
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", concat_t.to_str().unwrap(), "/parity/target"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", concat_a.to_str().unwrap(), "/parity/src-a"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", concat_b.to_str().unwrap(), "/parity/src-b"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-concat",
+            "/parity/target",
+            "/parity/src-a",
+            "/parity/src-b",
+        ],
+    );
+    let concatenated = run_ok(&conf_dir_path, &["dfs", "-cat", "/parity/target"]);
+    assert_eq!(concatenated.stdout, b"TTTTAAAABBBB");
+    let gz_path = base.join("note.gz");
+    {
+        use std::io::Write;
+        let file = std::fs::File::create(&gz_path).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        encoder.write_all(b"gzip-body\n").unwrap();
+        encoder.finish().unwrap();
+    }
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", gz_path.to_str().unwrap(), "/parity/note.gz"],
+    );
+    let text = run_ok(&conf_dir_path, &["dfs", "-text", "/parity/note.gz"]);
+    assert_eq!(text.stdout, b"gzip-body\n");
+    let local_get = base.join("got-a.txt");
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-copyToLocal",
+            "/parity/glob-b.txt",
+            local_get.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(std::fs::read(&local_get).unwrap(), b"beta\n");
+    run_ok(&conf_dir_path, &["dfs", "-count", "-u", "-v", "/parity"]);
+    run_ok(&conf_dir_path, &["dfs", "-du", "-x", "/parity"]);
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-rm", "-r", "-skipTrash", "/parity"],
+    );
+    run_ok(&conf_dir_path, &["dfs", "-rm", "-skipTrash", "/touched"]);
 
     let _ = dn_child.kill();
     let _ = dn_child.wait();

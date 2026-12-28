@@ -34,6 +34,21 @@ pub trait Blocks {
         let _ = (loc, existing, data);
         Err(HdfsError::Unimplemented("block append"))
     }
+
+    /// Hadoop `MD5CRC` of one replica: MD5 of the stored chunk CRCs.
+    fn checksum(&mut self, loc: &BlockLoc) -> Result<BlockChecksum, HdfsError> {
+        let _ = loc;
+        Err(HdfsError::Unimplemented("block checksum"))
+    }
+}
+
+/// One DataNode `OP_BLOCK_CHECKSUM` reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockChecksum {
+    pub bytes_per_crc: u32,
+    pub crc_per_block: u64,
+    pub digest: Vec<u8>,
+    pub crc_type: String,
 }
 
 #[derive(Debug, Default)]
@@ -91,6 +106,28 @@ impl Blocks for MemoryBlocks {
         next.extend_from_slice(data);
         self.blocks.insert(loc.block_id, next);
         Ok(())
+    }
+
+    fn checksum(&mut self, loc: &BlockLoc) -> Result<BlockChecksum, HdfsError> {
+        let data = self
+            .blocks
+            .get(&loc.block_id)
+            .ok_or_else(|| HdfsError::NotFound(format!("block {}", loc.block_id)))?;
+        let bpc = loc.bytes_per_checksum.max(1) as usize;
+        let mut crcs = Vec::new();
+        if data.is_empty() {
+            crcs.extend_from_slice(&crc32c::crc32c(&[]).to_be_bytes());
+        } else {
+            for chunk in data.chunks(bpc) {
+                crcs.extend_from_slice(&crc32c::crc32c(chunk).to_be_bytes());
+            }
+        }
+        Ok(BlockChecksum {
+            bytes_per_crc: loc.bytes_per_checksum.max(1),
+            crc_per_block: u64::try_from(crcs.len() / 4).unwrap_or(0),
+            digest: crate::checksum::md5(&crcs).to_vec(),
+            crc_type: "CRC32C".into(),
+        })
     }
 }
 

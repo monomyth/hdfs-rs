@@ -23,6 +23,10 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn finish(self) -> Result<(), HdfsError> {
+        self.ensure_finished()
+    }
+
+    pub(crate) fn ensure_finished(&self) -> Result<(), HdfsError> {
         if self.pos == self.data.len() {
             Ok(())
         } else {
@@ -165,15 +169,33 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn skip_rpc(&mut self) -> Result<(), HdfsError> {
+        let _ = self.rpc_ids()?;
+        Ok(())
+    }
+
+    /// RPC client id bytes and call id that follow many namespace edits.
+    pub(crate) fn rpc_ids(&mut self) -> Result<(Vec<u8>, i32), HdfsError> {
         let len = usize::from(self.u16()?);
         if len > 1024 {
             return Err(HdfsError::Protocol(format!(
                 "edit rpc client id is {len} bytes"
             )));
         }
-        let _ = self.take(len)?;
-        let _ = self.u32()?;
-        Ok(())
+        let id = self.take(len)?.to_vec();
+        let call = self.u32()? as i32;
+        Ok((id, call))
+    }
+
+    pub(crate) fn acl_count(&mut self) -> Result<u32, HdfsError> {
+        self.u32()
+    }
+
+    pub(crate) fn xattr_blob_len(&mut self) -> Result<u32, HdfsError> {
+        self.varint32()
+    }
+
+    pub(crate) fn take_bytes(&mut self, len: usize) -> Result<&'a [u8], HdfsError> {
+        self.take(len)
     }
 
     pub(crate) fn raw_blocks(&mut self) -> Result<Vec<BlockMeta>, HdfsError> {

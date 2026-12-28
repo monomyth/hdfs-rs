@@ -72,13 +72,19 @@ The parent ZooKeeper path must already exist. This process does not run `hdfs zk
 The Rust `hdfs` command accepts:
 
 - `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`, `-metadataVersion`
-- `hdfs dfs -ls [-R] [-h]`, `-put`, `-get`, `-mkdir [-p]`, `-rm [-r|-R] [-f]`, `-cat`, `-setrep [-w] [-R]`, `-mv`, `-cp [-f]`, `-chmod [-R]`, `-chown [-R]`, `-chgrp [-R]`, `-du [-s] [-h] [-v]`, `-count [-q] [-h] [-v]`, `-stat`, `-test -[edfsz]`, `-touchz`, `-touch [-c]`, `-rmdir`, `-tail`, `-head`, `-appendToFile [-n]`
+- `hdfs dfs` implements the Hadoop 3.5.0 verbs backed by current RPCs, including globbing, `-ls` sort flags, `-df`, `-put`/`-get` with multiple sources, `-getmerge`, `-find`, `-text`, `-checksum`, `-truncate`, `-concat`, `-help`, and `-usage`. See [LIMITS.md](LIMITS.md) for verbs and flags that still need NameNode or DataNode work.
 - `hdfs dfsadmin -report [-live|-dead|-decommissioning|-enteringmaintenance|-inmaintenance]`, `-safemode get|enter|leave|wait|forceExit`, `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
-- `hdfs fsck` with `-files`, `-blocks`, `-locations`
+- `hdfs fsck` with `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-openforwrite`, `-list-corruptfileblocks`, `-blockId`, `-showprogress`, `-delete`, and `-move`
 - `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-transitionToObserver`, `-failover`, `-ns`, `--forcemanual`, `--forceactive`, `--forcefence`
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
 - `hdfs fetchdt [--renewer <name>] [--cancel|--renew|--print] <tokenfile>`
+- `hdfs version`
+- `hdfs getconf -namenodes|-secondaryNameNodes|-backupNodes|-journalNodes|-includeFile|-excludeFile|-nnRpcAddresses|-confKey <key>`
+- `hdfs groups [username ...]`
+- `hdfs jmxget [-server host] [-port http_port] [-service NameNode|DataNode|JournalNode] [-url http://host:port/jmx]`
+- `hdfs oiv -i <fsimage> [-o <file>] [-p XML|Delimited|FileDistribution]`
+- `hdfs oev -i <edits> [-o <file>] [-p xml|stats]`
 - `hdfs config convert` from Hadoop XML to JSON
 
 Hadoop 3.5.0 Java clients can also talk to these servers. The parity gate runs that Java client against the Rust NameNode.
@@ -150,7 +156,7 @@ Each item below was checked against the current source on `main`.
 
 ### Rust `hdfs` command
 
-- `hdfs fsck -delete` and `hdfs fsck -move` are refused.
+- `hdfs fsck -includeSnapshots`, `-storagepolicies`, `-maintenance`, `-ec`, `-upgradedomains`, and `-replicate` are refused until those NameNode features exist.
 - Hadoop `dfs` verbs that need RPCs this NameNode does not serve, such as snapshots, ACLs, xattrs, and `-touch` timestamp updates (`setTimes`), are not accepted. `-touch` creates a missing file and leaves an existing file unchanged.
 - `dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config. With no address they exit non-zero and do not open a socket.
 
