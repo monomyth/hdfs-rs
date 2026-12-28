@@ -44,7 +44,85 @@ fn protocol_allowed(name: &str) -> bool {
     name == PROTOCOL || name == INTER_PROTOCOL || name == INTER_PROTOCOL_ALIAS
 }
 
+/// Most RPC connections served at once. Each connection is one OS thread.
+/// The CHIP boards cap the JournalNode service at 984 tasks, and a client
+/// that times out and reconnects while its earlier request still waits on the
+/// journal lock used to add a thread and a CLOSE_WAIT socket every time.
+/// Past this limit a new connection is closed at accept.
+pub(crate) const MAX_RPC_CONNECTIONS: usize = 64;
+
+static OPEN_RPC_CONNECTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Holds one connection slot until the connection thread ends.
+struct ConnectionSlot;
+
+impl ConnectionSlot {
+    fn try_acquire(limit: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut open = OPEN_RPC_CONNECTIONS.load(Ordering::SeqCst);
+        loop {
+            if open >= limit {
+                return None;
+            }
+            match OPEN_RPC_CONNECTIONS.compare_exchange_weak(
+                open,
+                open + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(current) => open = current,
+            }
+        }
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        OPEN_RPC_CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// Socket of the RPC connection this thread serves, so a handler waiting
+    /// on the journal lock can notice that the client has gone away.
+    static PEER_SOCKET: std::cell::Cell<Option<std::os::fd::RawFd>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// True when the RPC client served by this thread has closed its side or the
+/// socket failed. False when this thread serves no RPC connection.
+#[allow(unsafe_code)]
+pub(crate) fn peer_disconnected() -> bool {
+    use std::os::fd::BorrowedFd;
+    let Some(fd) = PEER_SOCKET.with(std::cell::Cell::get) else {
+        return false;
+    };
+    // The request being handled has been read in full, so anything readable
+    // now is either a later request or the end of the stream.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let mut byte = [0u8; 1];
+    loop {
+        match rustix::net::recv(
+            borrowed,
+            &mut byte[..],
+            rustix::net::RecvFlags::PEEK | rustix::net::RecvFlags::DONTWAIT,
+        ) {
+            Ok((_, 0)) => return true,
+            Ok(_) => return false,
+            Err(rustix::io::Errno::AGAIN) => return false,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) -> Result<(), HdfsError> {
+    serve_with_limit(listener, node, MAX_RPC_CONNECTIONS)
+}
+
+fn serve_with_limit(listener: TcpListener, node: Arc<Node>, limit: usize) -> Result<(), HdfsError> {
     loop {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -53,18 +131,31 @@ pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) -> Result<(), HdfsEr
                 continue;
             }
         };
+        let Some(slot) = ConnectionSlot::try_acquire(limit) else {
+            debug!("journal rpc connection limit reached; closing new connection");
+            drop(stream);
+            continue;
+        };
         let node = Arc::clone(&node);
-        let _ = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("jn-rpc".into())
             .spawn(move || {
+                let _slot = slot;
                 if let Err(err) = serve_connection(stream, &node) {
                     debug!(%err, "journal rpc closed");
                 }
             });
+        if let Err(err) = spawned {
+            // The slot and the stream were moved into the closure and are
+            // dropped with it, so the slot is released.
+            debug!(%err, "journal rpc thread did not start");
+        }
     }
 }
 
 fn serve_connection(mut stream: std::net::TcpStream, node: &Node) -> Result<(), HdfsError> {
+    use std::os::fd::AsRawFd;
+    PEER_SOCKET.with(|peer| peer.set(Some(stream.as_raw_fd())));
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
@@ -441,5 +532,152 @@ mod tests {
             rpc_response_header_proto::RpcStatusProto::Error as i32
         );
         assert_eq!(payload, header.encode_length_delimited_to_vec().as_slice());
+    }
+
+    fn open_connections() -> usize {
+        OPEN_RPC_CONNECTIONS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Both tests read the process-wide connection counter.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn preamble() -> [u8; 7] {
+        [b'h', b'r', b'p', b'c', 9, 0, 0]
+    }
+
+    #[test]
+    fn rpc_connections_are_capped_and_slots_are_released() {
+        let _serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let node = Arc::new(node());
+        std::thread::spawn(move || serve_with_limit(listener, node, 3));
+        let base = open_connections();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(&preamble()).unwrap();
+            held.push(client);
+        }
+        wait_until("three connection threads", || {
+            open_connections() >= base + 3
+        });
+        let mut extra = TcpStream::connect(addr).unwrap();
+        extra
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let read = extra.read(&mut byte);
+        assert!(
+            matches!(read, Ok(0)) || read.is_err(),
+            "a connection past the limit must be closed, got {read:?}"
+        );
+        assert!(open_connections() <= base + 3, "connection limit exceeded");
+        held.pop();
+        wait_until("a slot is released", || open_connections() <= base + 2);
+        let mut again = TcpStream::connect(addr).unwrap();
+        again.write_all(&preamble()).unwrap();
+        wait_until("released slot is reused", || open_connections() >= base + 3);
+        drop(again);
+        drop(held);
+    }
+
+    #[test]
+    fn a_client_that_disconnects_while_waiting_on_the_journal_lock_is_released() {
+        let _serial = SERIAL.lock().unwrap_or_else(|err| err.into_inner());
+        use hdfs_datanode::RpcClient;
+        use hdfs_proto::vendor::hadoop::hdfs::qjournal as qj;
+        use prost::Message;
+        use std::net::TcpStream;
+        let root = std::env::temp_dir().join(format!("hdfs-jn-lockwait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let node = Arc::new(Node::new(
+            root.clone(),
+            BTreeMap::new(),
+            "127.0.0.1:1".parse::<SocketAddr>().unwrap(),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_node = Arc::clone(&node);
+        std::thread::spawn(move || serve_with_limit(listener, server_node, 64));
+        let jid = qj::JournalIdProto {
+            identifier: "ns1".into(),
+        };
+        {
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut rpc = RpcClient::handshake(stream, "hdfs", [7; 16], PROTOCOL, 1).unwrap();
+            let format = qj::FormatRequestProto {
+                jid: jid.clone(),
+                ns_info: hdfs_proto::vendor::hadoop::hdfs::NamespaceInfoProto {
+                    build_version: "3.5.0".into(),
+                    unused: 0,
+                    block_pool_id: "BP-test".into(),
+                    storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                        layout_version: u32::from_ne_bytes((-67i32).to_ne_bytes()),
+                        namespce_id: 7,
+                        cluster_id: "CID-test".into(),
+                        c_time: 0,
+                    },
+                    software_version: "3.5.0".into(),
+                    capabilities: None,
+                    state: None,
+                },
+                name_service_id: None,
+                force: None,
+            };
+            rpc.call("format", &format.encode_to_vec()).unwrap();
+        }
+        let live = node.live_mutex_for_test("ns1");
+        let held = live.lock().unwrap_or_else(|err| err.into_inner());
+        // The format connection's thread may still be winding down.
+        wait_until("format connection closed", || open_connections() == 0);
+        let base = open_connections();
+        let mut waiters = Vec::new();
+        for _ in 0..4 {
+            let stream = TcpStream::connect(addr).unwrap();
+            let mut rpc =
+                RpcClient::handshake(stream.try_clone().unwrap(), "hdfs", [8; 16], PROTOCOL, 1)
+                    .unwrap();
+            let request = qj::GetJournalStateRequestProto {
+                jid: jid.clone(),
+                name_service_id: None,
+            };
+            // The call blocks until the answer, which waits on the journal
+            // lock this test holds.
+            let closer = stream.try_clone().unwrap();
+            let body = request.encode_to_vec();
+            std::thread::spawn(move || {
+                let _ = rpc.call("getJournalState", &body);
+            });
+            waiters.push(closer);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let blocked = open_connections();
+        for closer in &waiters {
+            closer.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let after = open_connections();
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            blocked >= base + 4,
+            "waiters did not connect: {blocked} vs {base}"
+        );
+        assert!(
+            after <= base,
+            "disconnected waiters stayed alive while the lock was held: {after} vs {base}"
+        );
     }
 }
