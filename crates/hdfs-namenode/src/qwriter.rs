@@ -982,6 +982,7 @@ impl<C: FailoverController> RemoteActiveWriter<C> {
 
     /// Sync every edit appended so far.
     pub fn drain(&self) -> Result<(), HdfsError> {
+        crate::active::delay_journal_io_for_test();
         let txid = self.inner().next_txid.saturating_sub(1);
         if txid == 0 {
             return Ok(());
@@ -1075,6 +1076,7 @@ impl<C: FailoverController> RemoteActiveWriter<C> {
     }
 
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
+        crate::active::delay_journal_io_for_test();
         let end = self.log(hdfs_journalnode::SegmentMarker::End)?;
         let segment = self.inner().segment_txid;
         let mut quorum = self.quorum();

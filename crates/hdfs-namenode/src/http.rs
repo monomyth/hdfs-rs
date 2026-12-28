@@ -144,7 +144,7 @@ fn route<C: FailoverController>(
         "/isActive" => {
             let active = {
                 let guard = service.read().unwrap_or_else(|err| err.into_inner());
-                let state = guard.namesystem().jmx_state() == "active";
+                let state = guard.namesystem_read().jmx_state() == "active";
                 state
             };
             if active {
@@ -1028,7 +1028,7 @@ fn xml_escape(value: &str) -> String {
 fn startup_json<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
     let started = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
-        let started = guard.namesystem().started_ms();
+        let started = guard.namesystem_read().started_ms();
         started
     };
     let elapsed = now_ms().saturating_sub(started);
@@ -1077,7 +1077,7 @@ fn page(title: &str, body: &str) -> String {
 
 fn topology<C: FailoverController>(service: &RwLock<Service<C>>) -> String {
     let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let nn = guard.namesystem();
+    let nn = guard.namesystem_read();
     let nodes = nn.datanode_report();
     if nodes.is_empty() {
         return "No DataNodes".to_string();
@@ -1188,8 +1188,10 @@ fn webhdfs<C: FailoverController>(
     }
     let fs_path = webhdfs_path(path);
     let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let mut nn = guard.namesystem();
-    nn.absorb_published();
+    if crate::process::published_pending() {
+        guard.namesystem().absorb_published();
+    }
+    let nn = guard.namesystem_read();
     let started_ms = nn.started_ms();
     match op_upper.as_str() {
         "LISTSTATUS" => match nn.ui_listing(&fs_path) {

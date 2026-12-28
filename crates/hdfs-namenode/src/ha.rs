@@ -10,11 +10,12 @@
 //! recovered, and `OP_START_LOG_SEGMENT` is synced. `getServiceStatus`
 //! before that stays standby.
 
-use std::collections::VecDeque;
-use std::io::{BufReader, Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockWriteGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,10 @@ pub(crate) struct Service<C: FailoverController> {
     promoting: bool,
     /// Same flag as `promoting`, readable without the service lock.
     promoting_now: Arc<AtomicBool>,
+    /// Serializes journal drain, roll, and finalize so those RPCs can drop
+    /// `service.write()` during network I/O without overlapping each other
+    /// or a concurrent namesystem write. Health RPCs do not take this lock.
+    journal_coord: Arc<Mutex<()>>,
     /// RPC authentication. SIMPLE unless the process loaded PQE credentials.
     rpc_security: hdfs_pqe::RpcSecurity,
     /// Set when the HA accept loop stops. The tailer exits on the next pass.
@@ -207,6 +212,7 @@ fn new_service<C: FailoverController>(
             .clone(),
         promoting: false,
         promoting_now: Arc::new(AtomicBool::new(false)),
+        journal_coord: Arc::new(Mutex::new(())),
         rpc_security: rpc_security(),
         halt: Arc::new(AtomicBool::new(false)),
         fatal: Arc::new(AtomicBool::new(false)),
@@ -234,11 +240,97 @@ fn rpc_security() -> hdfs_pqe::RpcSecurity {
         .clone()
 }
 
+const SLOW_LOCK_HOLD: Duration = Duration::from_millis(2000);
+
+thread_local! {
+    static LOCK_OP: std::cell::Cell<&'static str> = const { std::cell::Cell::new("unknown") };
+}
+
+struct LockOpGuard {
+    prev: &'static str,
+}
+
+impl Drop for LockOpGuard {
+    fn drop(&mut self) {
+        LOCK_OP.with(|cell| cell.set(self.prev));
+    }
+}
+
+fn set_lock_op(op: &'static str) -> LockOpGuard {
+    let prev = LOCK_OP.with(|cell| cell.replace(op));
+    LockOpGuard { prev }
+}
+
+fn current_lock_op() -> &'static str {
+    LOCK_OP.with(std::cell::Cell::get)
+}
+
+/// Write guard that logs a warning when the lock is held longer than 2 s.
+pub(crate) struct TimedWriteGuard<'a, T> {
+    inner: RwLockWriteGuard<'a, T>,
+    started: Instant,
+    lock: &'static str,
+    op: &'static str,
+}
+
+impl<T> Drop for TimedWriteGuard<'_, T> {
+    fn drop(&mut self) {
+        let held = self.started.elapsed();
+        if held >= SLOW_LOCK_HOLD {
+            tracing::warn!(
+                lock = self.lock,
+                op = self.op,
+                held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                "lock held longer than 2000 ms"
+            );
+        }
+    }
+}
+
+impl<T> Deref for TimedWriteGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> DerefMut for TimedWriteGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
+
+fn write_service<'a, C: FailoverController>(
+    service: &'a RwLock<Service<C>>,
+    op: &'static str,
+) -> TimedWriteGuard<'a, Service<C>> {
+    TimedWriteGuard {
+        inner: service.write().unwrap_or_else(|err| err.into_inner()),
+        started: Instant::now(),
+        lock: "service",
+        op,
+    }
+}
+
+fn write_process(
+    process: &RwLock<crate::process::NameNodeProcess>,
+) -> TimedWriteGuard<'_, crate::process::NameNodeProcess> {
+    TimedWriteGuard {
+        inner: process.write().unwrap_or_else(|err| err.into_inner()),
+        started: Instant::now(),
+        lock: "namesystem",
+        op: current_lock_op(),
+    }
+}
+
+fn clone_journal_coord<C: FailoverController>(service: &RwLock<Service<C>>) -> Arc<Mutex<()>> {
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
+    Arc::clone(&guard.journal_coord)
+}
+
 impl<C: FailoverController> Service<C> {
-    pub(crate) fn namesystem(
-        &self,
-    ) -> std::sync::RwLockWriteGuard<'_, crate::process::NameNodeProcess> {
-        self.process.write().unwrap_or_else(|err| err.into_inner())
+    pub(crate) fn namesystem(&self) -> TimedWriteGuard<'_, crate::process::NameNodeProcess> {
+        write_process(&self.process)
     }
 
     pub(crate) fn namesystem_read(
@@ -1003,6 +1095,38 @@ impl<C: FailoverController> SyncHandle<C> {
             SyncHandle::Remote(writer) => writer.log_sync(txid),
         }
     }
+
+    fn drain(&self) -> Result<(), HdfsError> {
+        match self {
+            SyncHandle::Local(writer) => writer.drain(),
+            SyncHandle::Remote(writer) => writer.drain(),
+        }
+    }
+
+    fn roll_segment(&mut self) -> Result<u64, HdfsError> {
+        match self {
+            SyncHandle::Local(writer) => writer.roll_segment(),
+            SyncHandle::Remote(writer) => writer.roll_segment(),
+        }
+    }
+
+    fn finalize_open(&mut self) -> Result<u64, HdfsError> {
+        match self {
+            SyncHandle::Local(writer) => writer.finalize_open(),
+            SyncHandle::Remote(writer) => writer.finalize_open(),
+        }
+    }
+}
+
+fn clone_writer_opt<C: FailoverController>(guard: &Service<C>) -> Option<SyncHandle<C>> {
+    if let Some(writer) = guard.writer.as_ref() {
+        Some(SyncHandle::Local(ActiveWriter::clone(writer)))
+    } else {
+        guard
+            .remote
+            .as_ref()
+            .map(|writer| SyncHandle::Remote(RemoteActiveWriter::clone(writer)))
+    }
 }
 
 fn clone_writer<C: FailoverController>(guard: &Service<C>) -> Result<SyncHandle<C>, HdfsError> {
@@ -1024,8 +1148,11 @@ where
         &mut crate::process::NameNodeProcess,
     ) -> Result<(T, Vec<crate::process::PendingEdit>), HdfsError>,
 {
+    let _op = set_lock_op("webhdfs_write");
+    let coord = clone_journal_coord(service);
+    let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
     let (result, sync) = {
-        let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let mut guard = write_service(service, "webhdfs_write");
         if guard.role != Role::Active {
             return Err(HdfsError::Protocol(
                 "Operation category WRITE is not supported in state standby".into(),
@@ -1051,6 +1178,7 @@ where
         };
         (value, sync)
     };
+    drop(journal);
     if let Some((writer, txid)) = sync {
         writer.log_sync(txid)?;
     }
@@ -1106,7 +1234,7 @@ fn promote_to_active<C: FailoverController + Clone>(
 ) -> Result<(), HdfsError> {
     let settings = ha_tail_settings();
     let (journals, journal_id, format, mut last_applied, controller, qjournal, safemode, process) = {
-        let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let mut guard = write_service(service, "transitionToActive");
         guard.promoting = true;
         guard.promoting_now.store(true, Ordering::SeqCst);
         (
@@ -1209,14 +1337,21 @@ fn promote_to_active<C: FailoverController + Clone>(
             Promotion::Local(prepared) => (Some(prepared.open()?), None),
             Promotion::Remote(prepared) => (None, Some(prepared.open()?)),
         };
-        let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let mut guard = write_service(service, "transitionToActive");
         let now = guard.namesystem().now_ms();
         guard.leases.renew_all(now);
         guard.writer = local_writer;
         guard.remote = remote_writer;
         let accepted = guard.namesystem().accept_segment_start(start);
         if let Err(err) = accepted {
-            abandon_open_writer(&mut guard);
+            let writer = clone_writer_opt(&guard);
+            drop(guard);
+            if let Some(mut writer) = writer {
+                let _ = writer.finalize_open();
+            }
+            let mut guard = write_service(service, "transitionToActive");
+            guard.writer = None;
+            guard.remote = None;
             return Err(err);
         }
         guard.last_applied = start;
@@ -1230,9 +1365,23 @@ fn promote_to_active<C: FailoverController + Clone>(
         );
         Ok(())
     })();
-    let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+    if outcome.is_err() {
+        let writer = {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            if guard.role != Role::Active {
+                clone_writer_opt(&guard)
+            } else {
+                None
+            }
+        };
+        if let Some(mut writer) = writer {
+            let _ = writer.finalize_open();
+        }
+    }
+    let mut guard = write_service(service, "transitionToActive");
     if outcome.is_err() && guard.role != Role::Active {
-        abandon_open_writer(&mut guard);
+        guard.writer = None;
+        guard.remote = None;
         if fenced.load(Ordering::SeqCst) {
             guard.halt.store(true, Ordering::SeqCst);
             guard.fatal.store(true, Ordering::SeqCst);
@@ -1241,18 +1390,6 @@ fn promote_to_active<C: FailoverController + Clone>(
     guard.promoting = false;
     guard.promoting_now.store(false, Ordering::SeqCst);
     outcome
-}
-
-/// Drop a writer opened by a promotion that did not become active.
-fn abandon_open_writer<C: FailoverController>(guard: &mut Service<C>) {
-    if let Some(writer) = guard.writer.as_mut() {
-        let _ = writer.finalize_open();
-    }
-    if let Some(writer) = guard.remote.as_mut() {
-        let _ = writer.finalize_open();
-    }
-    guard.writer = None;
-    guard.remote = None;
 }
 
 /// Hadoop serializes `transitionToStandby` behind an in-flight
@@ -1363,7 +1500,7 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
         settings.period
     };
     let halt = {
-        let guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
         Arc::clone(&guard.halt)
     };
     let mut last_roll = std::time::Instant::now();
@@ -1376,11 +1513,11 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
             thread::sleep(Duration::from_millis(10));
         }
         let snapshot = {
-            let guard = service.write().unwrap_or_else(|err| err.into_inner());
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
             if guard.promoting || guard.role == Role::Active {
                 None
             } else {
-                let namesystem = guard.namesystem();
+                let namesystem = guard.namesystem_read();
                 Some((namesystem.txid(), namesystem.storage_info()))
             }
         };
@@ -1424,7 +1561,7 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
                 &mut io,
             ) {
                 Ok(tail) => {
-                    let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+                    let mut guard = write_service(&service, "standby_tail");
                     let current = guard.namesystem().txid();
                     if !guard.promoting && guard.role != Role::Active && current == applied {
                         let result = guard.namesystem().apply_remote_tail(&tail);
@@ -1446,7 +1583,7 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
             if !halt.load(Ordering::SeqCst) && last_check.elapsed() >= settings.checkpoint_check {
                 last_check = std::time::Instant::now();
                 let saved = {
-                    let guard = service.write().unwrap_or_else(|err| err.into_inner());
+                    let guard = write_service(&service, "standby_checkpoint");
                     if guard.promoting || guard.role == Role::Active {
                         None
                     } else {
@@ -1539,7 +1676,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         thread::spawn(move || serve_http(&http_addr, http_service));
     }
     let (fatal, halt, supergroup) = {
-        let guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
         (
             Arc::clone(&guard.fatal),
             Arc::clone(&guard.halt),
@@ -1548,6 +1685,10 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     };
     let rpc_pool = RpcPool::<C>::start();
     let live = Arc::new(LiveRpcConnections::new());
+    #[cfg(test)]
+    if let Ok(port) = listener.local_addr().map(|addr| addr.port()) {
+        register_live_rpc_for_test(port, &live);
+    }
     let mut connections = Vec::new();
     let lease_service = Arc::clone(&service);
     let lease_fatal = Arc::clone(&fatal);
@@ -1556,8 +1697,11 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
             break;
         }
         thread::sleep(Duration::from_secs(1));
+        let _op = set_lock_op("lease_monitor");
+        let coord = clone_journal_coord(&lease_service);
+        let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
         let pending = {
-            let mut guard = lease_service.write().unwrap_or_else(|err| err.into_inner());
+            let mut guard = write_service(&lease_service, "lease_monitor");
             if guard.namesystem().lease_monitor_running() {
                 let edits = guard.namesystem().tick_leases();
                 let pending = match journal_lease_edits(&mut guard, &edits) {
@@ -1575,6 +1719,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                 None
             }
         };
+        drop(journal);
         if let Some((txid, writer)) = pending {
             if let Err(err) = writer.log_sync(txid) {
                 tracing::warn!(%err, "lease monitor did not sync the edit log");
@@ -1582,7 +1727,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         }
     });
     let tail_uri = {
-        let guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
         if guard.tail_only {
             None
         } else {
@@ -1599,26 +1744,35 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     while !stop.load(Ordering::SeqCst) && !fatal.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
-                live.track(&stream);
+                let tracked = live.track(&stream);
                 let service = Arc::clone(&service);
                 let pool = Arc::clone(&rpc_pool);
                 let halt = Arc::clone(&halt);
                 let supergroup = Arc::clone(&supergroup);
                 connections.push(thread::spawn(move || {
+                    let _tracked = tracked;
                     let _ = serve_connection(stream, service, pool, halt, supergroup);
                 }));
                 connections.retain(|handle| !handle.is_finished());
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(err) => {
-                halt.store(true, Ordering::SeqCst);
-                live.shutdown_all();
-                join_rpc_connections(connections);
-                rpc_pool.shutdown();
-                return Err(HdfsError::Protocol(err.to_string()));
-            }
+            Err(err) => match accept_error_action(&err) {
+                AcceptErrorAction::WouldBlock => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                AcceptErrorAction::Retry { backoff } => {
+                    tracing::warn!(%err, "namenode rpc accept failed; continuing");
+                    if backoff {
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                AcceptErrorAction::Fatal => {
+                    halt.store(true, Ordering::SeqCst);
+                    live.shutdown_all();
+                    join_rpc_connections(connections);
+                    rpc_pool.shutdown();
+                    return Err(HdfsError::Protocol(err.to_string()));
+                }
+            },
         }
     }
     halt.store(true, Ordering::SeqCst);
@@ -1642,32 +1796,122 @@ const RPC_CALL_QUEUE: usize = 128;
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct LiveRpcConnections {
-    streams: Mutex<Vec<TcpStream>>,
+    next_id: AtomicU64,
+    streams: Mutex<HashMap<u64, TcpStream>>,
+}
+
+/// Drops the cloned accept socket when `serve_connection` returns, including
+/// on panic, so finished RPC connections do not stay in `CLOSE_WAIT`.
+struct LiveRpcGuard {
+    live: Arc<LiveRpcConnections>,
+    id: Option<u64>,
+}
+
+impl Drop for LiveRpcGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.live.remove(id);
+        }
+    }
 }
 
 impl LiveRpcConnections {
     fn new() -> Self {
         Self {
-            streams: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            streams: Mutex::new(HashMap::new()),
         }
     }
 
-    fn track(&self, stream: &TcpStream) {
-        if let Ok(clone) = stream.try_clone() {
+    fn track(self: &Arc<Self>, stream: &TcpStream) -> LiveRpcGuard {
+        let id = stream.try_clone().ok().map(|clone| {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             self.streams
                 .lock()
                 .unwrap_or_else(|err| err.into_inner())
-                .push(clone);
+                .insert(id, clone);
+            id
+        });
+        LiveRpcGuard {
+            live: Arc::clone(self),
+            id,
         }
+    }
+
+    fn remove(&self, id: u64) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&id);
     }
 
     fn shutdown_all(&self) {
         let streams =
             std::mem::take(&mut *self.streams.lock().unwrap_or_else(|err| err.into_inner()));
-        for stream in streams {
+        for (_, stream) in streams {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.streams
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .len()
+    }
+}
+
+/// How the HA accept loop should treat a failed `accept`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptErrorAction {
+    WouldBlock,
+    Retry { backoff: bool },
+    Fatal,
+}
+
+/// Transient and resource errors must not stop the NameNode. `EMFILE` and
+/// `ENFILE` back off so a full descriptor table can drain.
+fn accept_error_action(err: &io::Error) -> AcceptErrorAction {
+    if err.kind() == io::ErrorKind::WouldBlock {
+        return AcceptErrorAction::WouldBlock;
+    }
+    if err.kind() == io::ErrorKind::Interrupted
+        || err.kind() == io::ErrorKind::ConnectionAborted
+        || err.kind() == io::ErrorKind::ConnectionReset
+    {
+        return AcceptErrorAction::Retry { backoff: false };
+    }
+    match err.raw_os_error() {
+        Some(libc_emfile) if libc_emfile == 24 || libc_emfile == 23 => {
+            AcceptErrorAction::Retry { backoff: true }
+        }
+        Some(4 | 103 | 104) => AcceptErrorAction::Retry { backoff: false },
+        _ => AcceptErrorAction::Fatal,
+    }
+}
+
+#[cfg(test)]
+static TEST_LIVE_RPC: Mutex<Option<HashMap<u16, std::sync::Weak<LiveRpcConnections>>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn register_live_rpc_for_test(port: u16, live: &Arc<LiveRpcConnections>) {
+    let mut slot = TEST_LIVE_RPC.lock().unwrap_or_else(|err| err.into_inner());
+    slot.get_or_insert_with(HashMap::new)
+        .insert(port, Arc::downgrade(live));
+}
+
+#[cfg(test)]
+fn live_rpc_count_for_test(port: u16) -> usize {
+    TEST_LIVE_RPC
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&port))
+        .and_then(std::sync::Weak::upgrade)
+        .map(|live| live.active_count())
+        .unwrap_or(0)
 }
 
 fn join_rpc_connections(connections: Vec<thread::JoinHandle<()>>) {
@@ -2165,6 +2409,19 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
                 .map_err(|err| HdfsError::Protocol(err.to_string()));
         }
     }
+    let _op = set_lock_op(match request.method_name.as_str() {
+        "monitorHealth" => "monitorHealth",
+        "getServiceStatus" => "getServiceStatus",
+        "getHAServiceState" => "getHAServiceState",
+        "transitionToActive" => "transitionToActive",
+        "transitionToStandby" => "transitionToStandby",
+        "transitionToObserver" => "transitionToObserver",
+        "blockReport" => "blockReport",
+        "rollEditLog" => "rollEditLog",
+        "rollEdits" => "rollEdits",
+        "saveNamespace" => "saveNamespace",
+        _ => "rpc",
+    });
     let result = if is_readonly_namesystem_method(&request.method_name)
         && !promoting_now.load(Ordering::Acquire)
         && !crate::process::published_pending()
@@ -2241,11 +2498,24 @@ fn dispatch<C: FailoverController + Clone>(
     promoting_now: &AtomicBool,
     caller: Option<&str>,
 ) -> Result<Vec<u8>, HdfsError> {
+    let _op = set_lock_op(match method {
+        "monitorHealth" => "monitorHealth",
+        "getServiceStatus" => "getServiceStatus",
+        "getHAServiceState" => "getHAServiceState",
+        "transitionToActive" => "transitionToActive",
+        "transitionToStandby" => "transitionToStandby",
+        "transitionToObserver" => "transitionToObserver",
+        "blockReport" => "blockReport",
+        "rollEditLog" => "rollEditLog",
+        "rollEdits" => "rollEdits",
+        "saveNamespace" => "saveNamespace",
+        _ => "rpc",
+    });
     match method {
         "getServiceStatus" => {
             let _ = GetServiceStatusRequestProto::decode(body);
-            let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
-            note_resources(&mut guard);
+            refresh_resource_safemode(service);
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let (state, ready, reason) = service_status(&guard);
             let mut out = Vec::new();
             GetServiceStatusResponseProto {
@@ -2265,8 +2535,8 @@ fn dispatch<C: FailoverController + Clone>(
             // ACTIVE, STANDBY, and OBSERVER. Java `STOPPING` maps to
             // INITIALIZING on that wire (`ClientNamenodeProtocolServerSideTranslatorPB`).
             let _ = HaServiceStateRequestProto::decode(body);
-            let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
-            note_resources(&mut guard);
+            refresh_resource_safemode(service);
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let state = ha_service_state(&guard);
             let mut out = Vec::new();
             HaServiceStateResponseProto {
@@ -2278,8 +2548,8 @@ fn dispatch<C: FailoverController + Clone>(
         }
         "monitorHealth" => {
             let _ = MonitorHealthRequestProto::decode(body);
-            let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
-            note_resources(&mut guard);
+            refresh_resource_safemode(service);
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
             if !resources_available(&guard.volumes) {
                 return Err(HdfsError::Remote {
                     class: "org.apache.hadoop.ha.HealthCheckFailedException".into(),
@@ -2306,7 +2576,7 @@ fn dispatch<C: FailoverController + Clone>(
             // methods are `synchronized`, and `transitionToActive` is a
             // no-op when the node is already active (`HAServiceProtocol`).
             loop {
-                let guard = service.write().unwrap_or_else(|err| err.into_inner());
+                let guard = write_service(service, "transitionToActive");
                 if guard.tail_only {
                     return Err(HdfsError::Remote {
                         class: "org.apache.hadoop.ha.ServiceFailedException".into(),
@@ -2355,7 +2625,7 @@ fn dispatch<C: FailoverController + Clone>(
                 // the in-progress segment and a second catch-up applies it.
                 drop(guard);
                 {
-                    let mut starting = service.write().unwrap_or_else(|err| err.into_inner());
+                    let mut starting = write_service(service, "transitionToActive");
                     if starting.promoting {
                         drop(starting);
                         wait_while_promoting(promoting_now);
@@ -2382,20 +2652,32 @@ fn dispatch<C: FailoverController + Clone>(
             // demotes that active node and finalizes its segment.
             loop {
                 wait_while_promoting(promoting_now);
-                let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
-                if guard.promoting {
-                    drop(guard);
-                    continue;
-                }
-                if guard.role != Role::Standby {
-                    // The failover lock stays held. Java becomes active again
-                    // (`NameNode.java` 2010-2024, `TestHAStateTransitions.java` 219).
-                    if let Some(writer) = guard.writer.as_mut() {
-                        let end = writer.finalize_open()?;
-                        guard.last_applied = end;
+                let coord = clone_journal_coord(service);
+                let _journal = coord.lock().unwrap_or_else(|err| err.into_inner());
+                let (writer, demote) = {
+                    let guard = write_service(service, "transitionToStandby");
+                    if guard.promoting {
+                        drop(guard);
+                        drop(_journal);
+                        continue;
                     }
-                    if let Some(writer) = guard.remote.as_mut() {
-                        let end = writer.finalize_open()?;
+                    if guard.role == Role::Standby {
+                        (None, false)
+                    } else {
+                        (clone_writer_opt(&guard), true)
+                    }
+                };
+                // Finalize the open segment off the service lock so
+                // `monitorHealth`, `getServiceStatus`, and `/jmx` can answer
+                // while the journals sync.
+                let finalized = if let Some(mut writer) = writer {
+                    Some(writer.finalize_open()?)
+                } else {
+                    None
+                };
+                if demote {
+                    let mut guard = write_service(service, "transitionToStandby");
+                    if let Some(end) = finalized {
                         guard.last_applied = end;
                     }
                     guard.writer = None;
@@ -2425,7 +2707,7 @@ fn dispatch<C: FailoverController + Clone>(
             // (`NameNode.java` 2045-2049).
             loop {
                 wait_while_promoting(promoting_now);
-                let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+                let mut guard = write_service(service, "transitionToObserver");
                 if guard.promoting {
                     drop(guard);
                     continue;
@@ -2480,21 +2762,38 @@ fn dispatch<C: FailoverController + Clone>(
                     return Ok(bytes);
                 }
             }
+            let coord = clone_journal_coord(service);
+            let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
             let (bytes, sync) = loop {
                 wait_while_promoting(promoting_now);
-                let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
+                if matches!(other, "saveNamespace" | "rollEditLog" | "rollEdits") {
+                    let writer = {
+                        let guard = write_service(service, other_lock_op(other));
+                        if guard.promoting {
+                            None
+                        } else {
+                            clone_writer_opt(&guard)
+                        }
+                    };
+                    if service
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .promoting
+                    {
+                        continue;
+                    }
+                    // Drain journal I/O off the service lock. Health RPCs
+                    // and `/jmx` take a read lock and must not wait here.
+                    if let Some(writer) = writer {
+                        writer.drain()?;
+                    }
+                }
+                let mut guard = write_service(service, other_lock_op(other));
                 if guard.promoting {
                     drop(guard);
                     continue;
                 }
                 guard.namesystem().absorb_published();
-                if matches!(other, "saveNamespace" | "rollEditLog" | "rollEdits") {
-                    if let Some(writer) = guard.writer.as_ref() {
-                        writer.drain()?;
-                    } else if let Some(writer) = guard.remote.as_ref() {
-                        writer.drain()?;
-                    }
-                }
                 guard
                     .namesystem()
                     .set_rpc_caller(caller.map(str::to_string), None);
@@ -2502,13 +2801,10 @@ fn dispatch<C: FailoverController + Clone>(
                     crate::nnrpc::dispatch(other, body, &mut guard.namesystem(), peer_ip)?;
                 let last = append_service_edits(&mut guard, &edits)?;
                 if other == "rollEditLog" || other == "rollEdits" {
-                    let txid = if let Some(writer) = guard.writer.as_mut() {
-                        writer.roll_segment()?
-                    } else if let Some(writer) = guard.remote.as_mut() {
-                        writer.roll_segment()?
-                    } else {
-                        return Err(HdfsError::Protocol("active writer is not open".into()));
-                    };
+                    let mut writer = clone_writer(&guard)?;
+                    drop(guard);
+                    let txid = writer.roll_segment()?;
+                    let mut guard = write_service(service, other_lock_op(other));
                     if txid > 0 {
                         guard.namesystem().note_applied(txid - 1)?;
                     }
@@ -2546,6 +2842,7 @@ fn dispatch<C: FailoverController + Clone>(
                 };
                 break (bytes, sync);
             };
+            drop(journal);
             if let Some((txid, writer)) = sync {
                 writer.log_sync(txid)?;
             }
@@ -2590,6 +2887,31 @@ fn available_bytes(path: &std::path::Path) -> u64 {
         return 0;
     };
     stat.f_bavail.saturating_mul(stat.f_frsize)
+}
+
+fn other_lock_op(method: &str) -> &'static str {
+    match method {
+        "blockReport" => "blockReport",
+        "rollEditLog" => "rollEditLog",
+        "rollEdits" => "rollEdits",
+        "saveNamespace" => "saveNamespace",
+        _ => "rpc",
+    }
+}
+
+/// Refresh volume safemode without holding `service.write()` on the common
+/// path. Health RPCs call this, then answer from a read lock.
+fn refresh_resource_safemode<C: FailoverController>(service: &RwLock<Service<C>>) {
+    let needs_write = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        let ok = resources_available(&guard.volumes);
+        (!ok && guard.role == Role::Active && !guard.safemode_from_resources)
+            || (ok && guard.safemode_from_resources)
+    };
+    if needs_write {
+        let mut guard = write_service(service, "note_resources");
+        note_resources(&mut guard);
+    }
 }
 
 /// Cache the volume check. While active, a short volume enters safemode
@@ -3113,7 +3435,8 @@ fn handle_http_ready<C: FailoverController>(
             .unwrap_or(0);
         let body = read_http_body(stream, head, rest)?;
         let status = {
-            let guard = service.write().unwrap_or_else(|err| err.into_inner());
+            let _op = set_lock_op("imagetransfer");
+            let guard = write_service(service, "imagetransfer");
             let status = guard.namesystem().admit_upload(txid, now);
             status
         };
@@ -3126,7 +3449,7 @@ fn handle_http_ready<C: FailoverController>(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let guard = service.write().unwrap_or_else(|err| err.into_inner());
+        let guard = write_service(service, "imagetransfer");
         guard.namesystem().finish_upload(txid, now, saved.is_ok());
         match saved {
             Ok(()) => write_http(stream, 200, b"")?,
@@ -3146,12 +3469,14 @@ fn persist_image<C: FailoverController>(
     head: &str,
     body: &[u8],
 ) -> Result<(), HdfsError> {
-    let mut guard = service.write().unwrap_or_else(|err| err.into_inner());
-    let namesystem = guard.namesystem();
-    let Some(dir) = namesystem.name_dir() else {
-        return Err(HdfsError::Protocol("name directory is not set".into()));
+    let current = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        let namesystem = guard.namesystem_read();
+        let Some(dir) = namesystem.name_dir() else {
+            return Err(HdfsError::Protocol("name directory is not set".into()));
+        };
+        dir.to_path_buf().join("current")
     };
-    let current = dir.to_path_buf().join("current");
     let name = format!("fsimage_{txid:019}");
     let image = current.join(&name);
     if image.is_file() {
@@ -3174,7 +3499,6 @@ fn persist_image<C: FailoverController>(
         format!("{hex} *{name}\n"),
     )
     .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    drop(namesystem);
     let retention = ha_tail_settings();
     if retention.retention_purge {
         if let Err(err) = crate::standby::purge_images(&current, retention.retention_checkpoints) {
@@ -3190,7 +3514,11 @@ fn persist_image<C: FailoverController>(
             let _ = crate::follow::purge_local_edits(&current, purge_from);
             // Match Hadoop 3.5.0 `FSEditLog.purgeLogsOlderThan` (`FSEditLog.java` 1519-1542):
             // only purge shared QJM logs when this NameNode holds the active writer.
-            if let Some(remote) = guard.remote.as_mut() {
+            let mut remote = {
+                let guard = service.read().unwrap_or_else(|err| err.into_inner());
+                guard.remote.clone()
+            };
+            if let Some(remote) = remote.as_mut() {
                 if let Err(err) = remote.purge_logs_older_than(purge_from) {
                     tracing::warn!(%err, purge_from, "active QJM edit-log purge failed");
                 }
@@ -6380,5 +6708,271 @@ mod tests {
 
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
         let _ = std::fs::remove_file(&include);
+    }
+
+    fn proc_fd_count() -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+    }
+
+    fn proc_close_wait_count(port: Option<u16>) -> usize {
+        let mut inodes = std::collections::HashSet::new();
+        let port_hex = port.map(|value| format!("{value:04X}"));
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            let Ok(text) = std::fs::read_to_string(table) else {
+                continue;
+            };
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() > 9 && cols[3] == "08" {
+                    if let Some(want) = port_hex.as_deref() {
+                        let local_port = cols[1].rsplit(':').next().unwrap_or("");
+                        if !local_port.eq_ignore_ascii_case(want) {
+                            continue;
+                        }
+                    }
+                    inodes.insert(cols[9].to_string());
+                }
+            }
+        }
+        let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+            return 0;
+        };
+        fds.flatten()
+            .filter(|entry| {
+                std::fs::read_link(entry.path())
+                    .ok()
+                    .and_then(|target| {
+                        let text = target.to_string_lossy();
+                        let inode = text.strip_prefix("socket:[")?.strip_suffix(']')?;
+                        Some(inodes.contains(inode))
+                    })
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+
+    fn http_get_stall(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
+        body
+    }
+
+    #[test]
+    fn rpc_accept_errors_that_are_transient_are_not_fatal() {
+        assert_eq!(
+            accept_error_action(&std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            AcceptErrorAction::WouldBlock
+        );
+        assert_eq!(
+            accept_error_action(&std::io::Error::from_raw_os_error(24)),
+            AcceptErrorAction::Retry { backoff: true },
+            "EMFILE"
+        );
+        assert_eq!(
+            accept_error_action(&std::io::Error::from_raw_os_error(23)),
+            AcceptErrorAction::Retry { backoff: true },
+            "ENFILE"
+        );
+        assert_eq!(
+            accept_error_action(&std::io::Error::from_raw_os_error(103)),
+            AcceptErrorAction::Retry { backoff: false },
+            "ECONNABORTED"
+        );
+        assert_eq!(
+            accept_error_action(&std::io::Error::from_raw_os_error(4)),
+            AcceptErrorAction::Retry { backoff: false },
+            "EINTR"
+        );
+        assert_eq!(
+            accept_error_action(&std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            AcceptErrorAction::Retry { backoff: false }
+        );
+        assert_eq!(
+            accept_error_action(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            AcceptErrorAction::Fatal
+        );
+    }
+
+    #[test]
+    fn finished_hrpc_connections_release_cloned_fds() {
+        let (scratch, _dirs, port) = boot_local_ha("fd-leak");
+        thread::sleep(Duration::from_millis(50));
+        let baseline_fds = proc_fd_count();
+        let baseline_close_wait = proc_close_wait_count(Some(port));
+        for id in 0..220 {
+            let mut client = ha_client(port);
+            let _ = call(&mut client, id, "getServiceStatus", &[]);
+            drop(client);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && live_rpc_count_for_test(port) != 0 {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            live_rpc_count_for_test(port),
+            0,
+            "LiveRpcConnections still tracks finished sockets"
+        );
+        // Other tests share this process, so the raw fd count can rise. A
+        // leaked accept clone stays in CLOSE_WAIT, which is the live failure.
+        let after_fds = proc_fd_count();
+        let after_close_wait = proc_close_wait_count(Some(port));
+        assert!(
+            after_close_wait <= baseline_close_wait + 4,
+            "CLOSE_WAIT leak: baseline {baseline_close_wait} after {after_close_wait}"
+        );
+        assert!(
+            after_fds < baseline_fds + 180,
+            "fd count grew like a CLOSE_WAIT leak: baseline {baseline_fds} after {after_fds}"
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn health_and_jmx_answer_while_journal_drain_or_finalize_is_slow() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-ha-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dirs: Vec<_> = (0..3)
+            .map(|index| scratch.join(format!("jn{index}")))
+            .collect();
+        {
+            let quorum =
+                Quorum::open(&dirs, "ns1", &JournalFormat::hadoop_3_5(7, "CID-test")).unwrap();
+            quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
+            quorum.start_segment(Epoch::new(1), 1).unwrap();
+            quorum
+                .journal(
+                    Epoch::new(1),
+                    1,
+                    1,
+                    &hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1),
+                )
+                .unwrap();
+        }
+        let http_probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = http_probe.local_addr().unwrap().port();
+        drop(http_probe);
+        let previous_http = HTTP_ADDR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        set_http_address(&format!("127.0.0.1:{http_port}"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serve_dirs = dirs.clone();
+        thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let _ = serve_ha(
+                listener,
+                serve_dirs,
+                "ns1".into(),
+                JournalFormat::hadoop_3_5(7, "CID-test"),
+                0,
+                FailoverLease::held(),
+                &stop,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok()
+                && TcpStream::connect(("127.0.0.1", http_port)).is_ok()
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        set_http_address(&previous_http);
+        let mut client = ha_client(port);
+        let _ = call(&mut client, 1, "transitionToActive", &active_request());
+        crate::active::JOURNAL_IO_DELAY_MS.store(1200, Ordering::SeqCst);
+        let roll = thread::spawn(move || {
+            client_rpc(
+                port,
+                2,
+                "rollEdits",
+                &RollEditsRequestProto {}.encode_to_vec(),
+            )
+        });
+        thread::sleep(Duration::from_millis(150));
+        let started = Instant::now();
+        let mut health = ha_client(port);
+        let health_header = rpc(&mut health, 3, "monitorHealth", &[]);
+        let health_ms = started.elapsed();
+        assert!(
+            health_header.exception_class_name.is_none(),
+            "{health_header:?}"
+        );
+        assert!(
+            health_ms < Duration::from_secs(1),
+            "monitorHealth waited {health_ms:?} during drain"
+        );
+        let started = Instant::now();
+        let status = call(&mut health, 4, "getServiceStatus", &[]);
+        let status_ms = started.elapsed();
+        assert_eq!(status.state, HaServiceStateProto::Active as i32);
+        assert!(
+            status_ms < Duration::from_secs(1),
+            "getServiceStatus waited {status_ms:?} during drain"
+        );
+        let started = Instant::now();
+        let jmx = http_get_stall(http_port, "/jmx");
+        let jmx_ms = started.elapsed();
+        assert!(jmx.contains("Hadoop:service=NameNode"), "{jmx}");
+        assert!(
+            jmx_ms < Duration::from_secs(1),
+            "/jmx waited {jmx_ms:?} during drain"
+        );
+        let rolled = roll.join().unwrap();
+        assert!(rolled.exception_class_name.is_none(), "{rolled:?}");
+
+        let demote = spawn_ha_call(port, 5, "transitionToStandby", Vec::new());
+        thread::sleep(Duration::from_millis(150));
+        let started = Instant::now();
+        let mut health = ha_client(port);
+        let health_header = rpc(&mut health, 6, "monitorHealth", &[]);
+        let health_ms = started.elapsed();
+        assert!(
+            health_header.exception_class_name.is_none(),
+            "{health_header:?}"
+        );
+        assert!(
+            health_ms < Duration::from_secs(1),
+            "monitorHealth waited {health_ms:?} during finalize_open"
+        );
+        let started = Instant::now();
+        let _ = call(&mut health, 7, "getServiceStatus", &[]);
+        let status_ms = started.elapsed();
+        assert!(
+            status_ms < Duration::from_secs(1),
+            "getServiceStatus waited {status_ms:?} during finalize_open"
+        );
+        let started = Instant::now();
+        let jmx = http_get_stall(http_port, "/jmx");
+        let jmx_ms = started.elapsed();
+        assert!(jmx.contains("\"beans\""), "{jmx}");
+        assert!(
+            jmx_ms < Duration::from_secs(1),
+            "/jmx waited {jmx_ms:?} during finalize_open"
+        );
+        let demoted = demote.join().unwrap();
+        assert!(demoted.exception_class_name.is_none(), "{demoted:?}");
+        crate::active::JOURNAL_IO_DELAY_MS.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -17,6 +17,8 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +29,22 @@ use hdfs_proto::HdfsError;
 
 thread_local! {
     static FENCED_LOCAL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Test-only stall injected into journal `drain` / `finalize_open`.
+#[cfg(test)]
+pub static JOURNAL_IO_DELAY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Sleep when a test asked journal I/O to stall. Production builds compile
+/// this to a no-op so drain and finalize stay on the fast path.
+pub fn delay_journal_io_for_test() {
+    #[cfg(test)]
+    {
+        let delay = JOURNAL_IO_DELAY_MS.load(Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
 }
 
 /// Re-reads whether this NameNode still holds the failover lock.
@@ -180,6 +198,7 @@ impl<C: FailoverController> ActiveWriter<C> {
 
     /// Sync every edit appended so far.
     pub fn drain(&self) -> Result<(), HdfsError> {
+        delay_journal_io_for_test();
         let txid = self.inner().next_txid.saturating_sub(1);
         if txid == 0 {
             return Ok(());
@@ -263,6 +282,7 @@ impl<C: FailoverController> ActiveWriter<C> {
 
     /// Finalize the open segment without opening the next one.
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
+        delay_journal_io_for_test();
         let end = self.log(SegmentMarker::End)?;
         let epoch = self.inner().epoch;
         let segment = self.inner().segment_txid;
