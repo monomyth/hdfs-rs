@@ -223,30 +223,35 @@ Continuous integration is `.github/workflows/ci.yml`. On a normal push or pull r
 
 ### AWS comparison with Apache Hadoop 3.5.0
 
-On December 25, 2026, Java HDFS 3.5.0 and Rust `hdfs-rs` at commit `2f32eeb6` were run back-to-back on the same 10-node AWS cluster in `us-west-2`: 1 `c7i.xlarge` client, 5 `c7i.large` instances for the NameNodes, JournalNodes, and ZooKeeper, and 4 `m7i.xlarge` DataNodes, with 600 GB of gp3 storage in total. Both stacks were driven by the official Hadoop 3.5.0 Java client. Throughput and metadata figures are the mean of 2 trials.
+On December 28, 2026, Java Hadoop 3.5.0 (JVM) and Rust `hdfs-rs` at commit `2a68b464` were run back-to-back on the same 10-node AWS cluster in `us-west-2a` (run `run-20261228-aws-2a68b464`): 1 `c7i.xlarge` client, 5 `c7i.large` instances for the NameNodes, JournalNodes, and ZooKeeper, and 4 `m7i.xlarge` DataNodes, with 600 GB of gp3 storage in total. Both stacks were driven by the official Hadoop 3.5.0 Java client. Throughput and metadata figures are the mean of 2 trials.
 
-| Metric | Java 3.5.0 | Rust `hdfs-rs` `2f32eeb6` | Rust vs Java |
+![AWS benchmark: Rust hdfs-rs 2a68b464 vs Java Hadoop 3.5.0 (JVM)](docs/aws-benchmark.png)
+
+| Metric | Java Hadoop 3.5.0 (JVM) | Rust `hdfs-rs` `2a68b464` | Rust vs Java |
 |---|---:|---:|---|
-| Startup (mean of 3 resets) | 59.73 s | 41.90 s | -30% |
-| 1-stream write | 219.76 MiB/s | 369.59 MiB/s | +68% |
-| 1-stream read, cold / warm | 202.06 / 329.15 MiB/s | 200.99 / 180.57 MiB/s | tied / -45% |
-| 8-stream write | 845.44 MiB/s | 932.67 MiB/s | +10% |
-| 8-stream read, cold / warm | 418.71 / 483.40 MiB/s | 417.73 / 795.28 MiB/s | tied / +65% |
-| Metadata wall, 4,000 ops incl. seeding | 110.03 s | 43.58 s | 2.5× faster |
-| Metadata 16-worker concurrent phase | 4.46 s | 1.89 s | 2.35× faster |
-| Create p50 / p99 | 21.1 / 427.4 ms | 15.7 / 38.4 ms | -26% / 11× lower p99 |
-| Stat / List p50 | 0.35 / 1.70 ms | 0.57 / 2.63 ms | slower |
-| Rename / Delete p50 | 4.25 / 5.41 ms | 3.12 / 3.56 ms | -27% / -34% |
-| Fault 1: graceful failover | 7.66 s | 7.32 s | faster (`promote_to_active` 29 ms) |
-| Fault 2: JournalNode stop and catch-up | 127.6 s (6/5/5 segments) | 126.9 s (6/6/6 segments) | faster |
-| Fault 3: DataNode killed mid-write, put / restore | 9.85 / 4.11 s | 9.62 / 4.02 s | faster, SHA-256 match |
-| Fault 4: hard active NameNode crash | 2.01 s | 1.85 s | faster (`promote_to_active` 34 ms) |
-| Max CPU, DataNode / NameNode / JournalNode | 103% / 87% / 18% | 40% / 18% / 4.6% | lower |
-| Avg RAM, DataNode / NameNode / JournalNode | 268 / 276 / 183 MiB | 13 / 10 / 4.5 MiB | 95–98% lower |
+| Startup (mean of 3 resets) | 55.71 s | 40.60 s | −27.1% |
+| 1-stream write | 228.08 MiB/s | 403.14 MiB/s | +76.8% |
+| 1-stream cold read | 256.92 MiB/s | 199.49 MiB/s | −22.4% |
+| 1-stream warm read | 289.32 MiB/s | 399.10 MiB/s | +37.9% |
+| 8-stream write | 1,091.78 MiB/s | 1,059.96 MiB/s | −2.9% |
+| 8-stream cold read | 332.17 MiB/s | 458.53 MiB/s | +38.0% |
+| 8-stream warm read | 376.91 MiB/s | 1,244.26 MiB/s | 3.30× faster |
+| Metadata wall, 4,000 ops incl. seeding | 100.14 s (39.95 ops/s) | 41.60 s (96.25 ops/s) | 2.41× faster |
+| Create p50 / p99 | 19.79 / 424.32 ms | 14.38 / 28.66 ms | −27.3% / 14.80× lower p99 |
+| Stat p50 / p99 | 0.353 / 6.09 ms | 0.497 / 5.48 ms | +41.0% p50 / −10.0% p99 |
+| List p50 / p99 | 1.47 / 41.25 ms | 1.96 / 64.55 ms | +33.0% p50 / +56.5% p99 |
+| Rename p50 / p99 | 4.08 / 13.85 ms | 2.89 / 9.57 ms | −29.2% / −30.9% |
+| Delete p50 / p99 | 5.16 / 17.08 ms | 3.17 / 10.59 ms | −38.5% / −38.0% |
+| Fault 1: graceful failover | 6.412 s | 5.925 s | −7.6% |
+| Fault 2: JournalNode stop and catch-up | 134.13 s (6/5/5 segments) | not recorded (5/6/6 segments) | no comparison |
+| Fault 3: DataNode killed mid-write, put / restore 3 replicas | 9.58 / 4.02 s | 9.00 / 3.53 s | −6.1% / −12.2%, SHA-256 match on both |
+| Fault 4: hard active NameNode crash | 6.062 s | 1.767 s | 3.43× faster |
+| Avg CPU per process, DataNode / NameNode / JournalNode | 9.1% / 8.4% / 3.0% | 4.8% / 1.9% / 1.2% | lower |
+| Avg RAM, DataNode / NameNode / JournalNode | 262.7 / 271.6 / 182.5 MiB | 24.5 / 10.6 / 4.8 MiB | −90.7% / −96.1% / −97.4% |
 
-Cold read is the first read after the write; warm read is the second read. Rust was faster on startup, writes, 8-stream warm read, metadata wall time, the 16-worker concurrent phase, create, rename, delete, and all four fault tests, and used much less CPU and memory. Rust still trails Java in two places: 1-stream warm read (180.57 vs 329.15 MiB/s) and `stat`/`list` p50 (0.57 / 2.63 ms vs 0.35 / 1.70 ms).
+Cold read is the first read after the write; warm read is the second read. Rust was faster on startup, 1-stream write, 1-stream warm read, 8-stream cold and warm reads, metadata wall time, create, rename, delete, graceful failover, the mid-write DataNode kill, and the hard active NameNode crash, and used less CPU and memory. Rust trails Java on 8-stream write (1,059.96 vs 1,091.78 MiB/s), 1-stream cold read (199.49 vs 256.92 MiB/s), `stat` p50 (0.497 vs 0.353 ms), and `list` p50 / p99 (1.96 / 64.55 ms vs 1.47 / 41.25 ms). The Rust JournalNode catch-up time was not recorded (`caught_up_s: null`), so Fault 2 has no time comparison.
 
-The external SHA-256 verifier passed for Java. It reported failures for Rust because it only looks for replicas in the Java DataNode layout (`*/finalized/blk_*`), while the Rust DataNodes on these instances store blocks in the native layout (`/data/dfs/dn/blocks/<id>`). Checks on the live nodes before teardown found that all 67 post-fault files read back with a matching SHA-256, and all 71 blocks had 3 matching native replicas spread evenly across the 4 DataNodes.
+The external SHA-256 verifier passed for Java. For Rust it reported FAIL: 4 `unreadable_block` findings in each of the 2 trials, and 81 findings after the fault suite (56 `missing_replica`, 25 `unreadable_block`). Every file it read back through the client still matched its expected SHA-256 (4 of 4, 4 of 4, and 81 of 81 files). The verifier's physical replica scan only looks for `*/finalized/blk_*` files, and the Rust DataNode logs show `data_dir="/data/dfs/dn"`, whose native layout keeps blocks under `blocks/<id>`. That explains why the scan found 0 physical copies in the trials. It does not explain everything: after the fault suite the scan found 56 copies, all on `dn1`. No replica inventory of the native layout from before teardown is in this result set.
 
 ### Earlier gate measurements
 
