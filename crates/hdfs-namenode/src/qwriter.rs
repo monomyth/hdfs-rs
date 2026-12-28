@@ -1859,18 +1859,23 @@ mod tests {
         (port, connects)
     }
 
-    fn resettable_proxy(target: std::net::SocketAddr) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    fn resettable_proxy(
+        target: std::net::SocketAddr,
+    ) -> (u16, Arc<AtomicUsize>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let connects = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&connects);
         let gen = Arc::clone(&generation);
+        let drops = Arc::clone(&closed);
         std::thread::spawn(move || {
             for incoming in listener.incoming().flatten() {
                 seen.fetch_add(1, Ordering::SeqCst);
                 let target = target;
                 let gen = Arc::clone(&gen);
+                let drops = Arc::clone(&drops);
                 let born = gen.load(Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let Ok(mut upstream) = std::net::TcpStream::connect(target) else {
@@ -1909,10 +1914,18 @@ mod tests {
                             Err(_) => break,
                         }
                     }
+                    // Close both sockets before reporting the reset, so a
+                    // waiter knows the client side has seen the drop.
+                    let reset = gen.load(Ordering::SeqCst) != born;
+                    drop(downstream);
+                    drop(upstream);
+                    if reset {
+                        drops.fetch_add(1, Ordering::SeqCst);
+                    }
                 });
             }
         });
-        (port, connects, generation)
+        (port, connects, generation, closed)
     }
 
     fn delay_each_chunk_proxy(target: std::net::SocketAddr, delay: std::time::Duration) -> u16 {
@@ -2091,12 +2104,14 @@ mod tests {
         let mut ports = Vec::new();
         let mut gens = Vec::new();
         let mut connects = Vec::new();
+        let mut closed_counts: Vec<Arc<AtomicUsize>> = Vec::new();
         for index in 0..3 {
             let edits = scratch.0.join(format!("jn{index}"));
             fs::create_dir_all(&edits).unwrap();
             let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
             format_journal(rpc, &format);
-            let (port, count, generation) = resettable_proxy(rpc);
+            let (port, count, generation, closed) = resettable_proxy(rpc);
+            closed_counts.push(closed);
             ports.push(port);
             connects.push(count);
             gens.push(generation);
@@ -2114,8 +2129,34 @@ mod tests {
         for generation in &gens {
             generation.fetch_add(1, Ordering::SeqCst);
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        // The proxy notices a generation change only after its current
+        // 50 ms read timeouts expire (up to about 100 ms per loop), so a
+        // fixed short sleep raced the drop. Wait until every proxy has
+        // actually closed its sockets.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while closed_counts
+            .iter()
+            .any(|count| count.load(Ordering::SeqCst) == 0)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "proxy did not drop the journal sockets within 10 s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         writer.log_edit(3, b"/reconnect-b").unwrap();
+        // A `journal` call returns once a majority of journals answer, so a
+        // slower journal may still be reconnecting when it returns. Wait for
+        // every journal to reconnect before checking the counters.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while connects
+            .iter()
+            .zip(&before)
+            .any(|(count, start)| count.load(Ordering::SeqCst) <= *start)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         for (index, count) in connects.iter().enumerate() {
             assert!(
                 count.load(Ordering::SeqCst) > before[index],
