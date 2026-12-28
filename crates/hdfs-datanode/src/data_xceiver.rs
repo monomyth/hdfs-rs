@@ -33,7 +33,9 @@ use crate::checksum::{checksum_reader, md5, ChecksumKind, ChunkChecksum, Running
 use crate::java_layout::ReplicaState;
 use crate::messages::{BlockChange, BlockEvent, Registration};
 use crate::metrics::DnMetrics;
-use crate::replica::{self, publish_live_rbw, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar};
+use crate::replica::{
+    self, publish_live_rbw, reserve_live_rbw, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar,
+};
 use crate::transfer::{
     write_block_packets, BlockPacketRead, PacketReader, PacketWriter, DEFAULT_PACKET_DATA,
 };
@@ -203,7 +205,10 @@ pub fn handle_connection_with_config(
 const PACKET_READ_BUFFER: usize = 128 * 1024;
 
 /// Staged native checksums flush once the trailer grows by this many bytes.
-const CHECKSUM_FLUSH_BYTES: usize = 64 * 1024;
+const CHECKSUM_FLUSH_BYTES: usize = 256 * 1024;
+
+/// Sequential replica writes are coalesced up to this many bytes.
+const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
 fn respond_busy(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<()> {
     let mut version = [0u8; 2];
@@ -361,6 +366,7 @@ fn write_block(
         op.stage,
         op.min_bytes_rcvd,
         &op.header.base_header.block.pool_id,
+        block_size,
     ) {
         Ok(file) => file,
         Err(err) => {
@@ -376,6 +382,8 @@ fn write_block(
             return Err(err);
         }
     };
+    let crc_cap = crc_bytes_for_len(block_size, bpc);
+    sums.reserve_data_len(block_size);
     let create = op.stage == STAGE_CREATE
         || op.stage == STAGE_TRANSFER_RBW
         || op.stage == STAGE_TRANSFER_FINALIZED;
@@ -394,7 +402,10 @@ fn write_block(
         pool: &op.header.base_header.block.pool_id,
         create,
     }) {
-        Ok(meta) => meta,
+        Ok(mut meta) => {
+            meta.reserve_checksums(crc_cap);
+            Some(meta)
+        }
         Err(err) => {
             write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
             return Err(err);
@@ -404,7 +415,9 @@ fn write_block(
         // Generation-stamp bump and pipeline recovery persist the truncated
         // replica before more packets arrive.
         file.sync_data()?;
-        meta.sync()?;
+        meta.as_mut()
+            .expect("rbw meta stays open until the last packet")
+            .sync()?;
     }
     // Hadoop sends the connect ack for a client write that is not a
     // TRANSFER_RBW / TRANSFER_FINALIZED. Those stages reply after the last
@@ -423,18 +436,27 @@ fn write_block(
     let live_rbw = if replicas.storage().is_java() {
         None
     } else {
-        Some(replicas.register_live_rbw(crate::replica::LiveRbwUpdate {
-            block_id,
-            generation,
-            len: on_disk,
-            pool: &op.header.base_header.block.pool_id,
-            data: io_path(replicas.storage().rbw_file(block_id))?,
-            meta: meta.path().to_path_buf(),
-            kind,
-            bpc,
-            sums: &sums,
-        }))
+        Some(
+            replicas.register_live_rbw(crate::replica::LiveRbwUpdate {
+                block_id,
+                generation,
+                len: on_disk,
+                pool: &op.header.base_header.block.pool_id,
+                data: io_path(replicas.storage().rbw_file(block_id))?,
+                meta: meta
+                    .as_ref()
+                    .expect("rbw meta stays open until the last packet")
+                    .path()
+                    .to_path_buf(),
+                kind,
+                bpc,
+                sums: &sums,
+            }),
+        )
     };
+    if let Some(live) = live_rbw.as_ref() {
+        reserve_live_rbw(live, crc_cap);
+    }
 
     let mut ack_pipe = if transfer {
         None
@@ -444,118 +466,201 @@ fn write_block(
         None
     };
 
+    // Hadoop `BlockReceiver.shouldVerifyChecksum()`: skip CRC only when this
+    // DN is not last in the pipeline and the writer is a client. Checksum
+    // translation would also force verification; this receiver stores the
+    // requested polynomial, so translation is not required.
+    let should_verify = downstream.is_none() || op.header.client_name.is_empty();
+
     let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?;
     // Sequential CREATE from offset 0 can reuse verified packet CRCs and skip
     // the finalize re-read. Recovery, append, and mid-chunk packets fall back.
     let mut reuse_meta = create && on_disk == 0 && !recovery;
-    while let Some(packet) = reader.read_unverified()? {
-        if let Some(next) = downstream.as_mut() {
-            next.write_all(&packet.wire)?;
-        }
-        reader.verify_packet(&packet)?;
-        let heartbeat = packet.seqno == -1 && packet.data().is_empty();
-        if !heartbeat {
-            let data_len = u64::try_from(packet.data().len()).unwrap_or(u64::MAX);
-            let end = packet.offset_in_block.saturating_add(data_len);
-            // Hadoop rejects only an offset past the bytes already on disk.
-            // hflush keeps a short chunk, and the next packet (or a retry, or
-            // close) starts again at that chunk boundary and repeats the tail.
+    let mut write_buf = SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES);
+    let mut published_len = on_disk;
+    let loop_result = (|| -> io::Result<()> {
+        while let Some(packet) = reader.read_unverified()? {
+            if let Some(next) = downstream.as_mut() {
+                next.write_all(&packet.wire)?;
+            }
+            if should_verify {
+                reader.verify_packet(&packet)?;
+            }
+            // Overlap the downstream ACK with the local disk write on
+            // non-verifying DNs. Sync, last, and verifying packets stay
+            // strictly after local write/flush/sync/finalize.
+            let early_ack = !should_verify && !packet.sync_block && !packet.last_in_block;
+            let heartbeat = packet.seqno == -1 && packet.data().is_empty();
             let chunk = u64::from(bpc);
-            let starts_mid_chunk = chunk > 1 && packet.offset_in_block % chunk != 0;
-            if packet.offset_in_block > on_disk
-                || end > block_size
-                || (starts_mid_chunk && data_len > chunk)
-            {
-                if !transfer {
-                    write_ack(upstream, packet.seqno, &[Status::Error as i32])?;
+            let mut short_packet = false;
+            if !heartbeat {
+                let data_len = u64::try_from(packet.data().len()).unwrap_or(u64::MAX);
+                let end = packet.offset_in_block.saturating_add(data_len);
+                // Hadoop rejects only an offset past the bytes already on disk.
+                // hflush keeps a short chunk, and the next packet (or a retry, or
+                // close) starts again at that chunk boundary and repeats the tail.
+                let starts_mid_chunk = chunk > 1 && packet.offset_in_block % chunk != 0;
+                if packet.offset_in_block > on_disk
+                    || end > block_size
+                    || (starts_mid_chunk && data_len > chunk)
+                {
+                    write_buf.flush_to(&file)?;
+                    if !transfer {
+                        write_ack(upstream, packet.seqno, &[Status::Error as i32])?;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "packet offset is past the replica length",
+                    ));
                 }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "packet offset is past the replica length",
-                ));
-            }
-            if !packet.data().is_empty() && starts_mid_chunk {
-                reuse_meta = false;
-            }
-            let skip = usize::try_from(on_disk - packet.offset_in_block).unwrap_or(usize::MAX);
-            let new_bytes = packet.data().get(skip..).unwrap_or(&[]);
-            if !new_bytes.is_empty() {
-                file.write_all_at(new_bytes, on_disk)?;
-                // The resent prefix is already in `sums`. Pushing it again
-                // would checksum those bytes twice.
-                let reused = skip == 0
-                    && packet.offset_in_block % chunk.max(1) == 0
-                    && sums.push_verified(new_bytes, packet.checksums());
-                if !reused {
-                    sums.push(new_bytes);
+                if !packet.data().is_empty() && starts_mid_chunk {
                     reuse_meta = false;
                 }
-                on_disk = on_disk.saturating_add(u64::try_from(new_bytes.len()).unwrap_or(0));
-            } else if skip > 0 {
-                reuse_meta = false;
+                short_packet = !packet.data().is_empty()
+                    && (packet.data().len() < DEFAULT_PACKET_DATA
+                        || starts_mid_chunk
+                        || end % chunk.max(1) != 0);
+                let skip = usize::try_from(on_disk - packet.offset_in_block).unwrap_or(usize::MAX);
+                if skip > 0 && !write_buf.is_empty() {
+                    write_buf.flush_to(&file)?;
+                }
+                let new_bytes = packet.data().get(skip..).unwrap_or(&[]);
+                if !new_bytes.is_empty() {
+                    if !write_buf.is_empty() && write_buf.end() != on_disk {
+                        write_buf.flush_to(&file)?;
+                    }
+                    write_buf.append(new_bytes, on_disk)?;
+                    // The resent prefix is already in `sums`. Pushing it again
+                    // would checksum those bytes twice.
+                    let reused = skip == 0
+                        && packet.offset_in_block % chunk.max(1) == 0
+                        && sums.push_verified(new_bytes, packet.checksums());
+                    if !reused {
+                        sums.push(new_bytes);
+                        reuse_meta = false;
+                    }
+                    on_disk = on_disk.saturating_add(u64::try_from(new_bytes.len()).unwrap_or(0));
+                } else if skip > 0 {
+                    reuse_meta = false;
+                }
             }
+            if early_ack {
+                if let Some(pipe) = ack_pipe.as_ref() {
+                    pipe.expect_ack(packet.seqno)?;
+                }
+            }
+            let flush_data = packet.sync_block
+                || packet.last_in_block
+                || short_packet
+                || write_buf.len() >= WRITE_BUFFER_BYTES
+                || (!write_buf.is_empty() && write_buf.end() != on_disk);
+            if flush_data {
+                write_buf.flush_to(&file)?;
+            }
+            // Stage checksums in memory. Persist them on hsync, the last packet,
+            // or when the staged trailer reaches CHECKSUM_FLUSH_BYTES. Drop still
+            // flushes if the connection closes after hflush.
+            if !heartbeat
+                && (!packet.data().is_empty() || packet.sync_block || packet.last_in_block)
+            {
+                let meta_ref = meta
+                    .as_mut()
+                    .expect("rbw meta stays open until the last packet");
+                meta_ref.append_checksums(&sums, on_disk)?;
+                if flush_data || packet.sync_block || packet.last_in_block || short_packet {
+                    if on_disk != published_len {
+                        if let Some(live) = live_rbw.as_ref() {
+                            publish_live_rbw(live, generation, on_disk, &sums);
+                        }
+                        published_len = on_disk;
+                    }
+                    if packet.sync_block
+                        || packet.last_in_block
+                        || meta_ref.pending_checksum_bytes() >= CHECKSUM_FLUSH_BYTES
+                    {
+                        meta_ref.flush()?;
+                    }
+                }
+            }
+            if should_sync_replica(
+                packet.sync_block,
+                packet.last_in_block,
+                config.sync_on_close,
+            ) {
+                write_buf.flush_to(&file)?;
+                file.sync_data()?;
+                meta.as_mut()
+                    .expect("rbw meta stays open until the last packet")
+                    .sync()?;
+            }
+            if packet.last_in_block {
+                write_buf.flush_to(&file)?;
+                if let Some(pipe) = ack_pipe.as_ref() {
+                    pipe.expect_last(packet.seqno)?;
+                    pipe.wait_last_downstream()?;
+                }
+                if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
+                    if let Some(mut open_meta) = meta.take() {
+                        open_meta.flush()?;
+                    }
+                    finalize_replica(replicas, block_id, reuse_meta, on_disk, kind, bpc, &sums)?;
+                    replicas.clear_live_rbw(block_id);
+                    replicas.publish(BlockEvent {
+                        block_id,
+                        generation,
+                        num_bytes: on_disk,
+                        change: BlockChange::Received,
+                        block_pool_id: op.header.base_header.block.pool_id.clone(),
+                    });
+                } else if !heartbeat {
+                    drop(meta.take());
+                }
+                if !heartbeat {
+                    metrics.add_bytes_written(on_disk);
+                }
+                if let Some(pipe) = ack_pipe.as_ref() {
+                    pipe.release_last()?;
+                } else if !transfer {
+                    write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
+                }
+                reader.recycle(packet);
+                break;
+            }
+            if !early_ack {
+                // Verifying, sync, and single-DN packets ACK only after the
+                // bytes are on disk so hflush/hsync readers can see them.
+                write_buf.flush_to(&file)?;
+                if on_disk != published_len {
+                    if !heartbeat {
+                        if let Some(meta_ref) = meta.as_mut() {
+                            meta_ref.append_checksums(&sums, on_disk)?;
+                        }
+                    }
+                    if let Some(live) = live_rbw.as_ref() {
+                        publish_live_rbw(live, generation, on_disk, &sums);
+                    }
+                    published_len = on_disk;
+                }
+                if let Some(pipe) = ack_pipe.as_ref() {
+                    pipe.expect_ack(packet.seqno)?;
+                } else if !transfer {
+                    write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
+                }
+            }
+            reader.recycle(packet);
         }
-        // Stage checksums in memory. Persist them on hsync, the last packet,
-        // or when the staged trailer reaches CHECKSUM_FLUSH_BYTES. Drop still
-        // flushes if the connection closes after hflush.
-        if !heartbeat && (!packet.data().is_empty() || packet.sync_block || packet.last_in_block) {
-            meta.append_checksums(&sums, on_disk)?;
+        write_buf.flush_to(&file)?;
+        if on_disk != published_len {
             if let Some(live) = live_rbw.as_ref() {
                 publish_live_rbw(live, generation, on_disk, &sums);
             }
-            if packet.sync_block
-                || packet.last_in_block
-                || meta.pending_checksum_bytes() >= CHECKSUM_FLUSH_BYTES
-            {
-                meta.flush()?;
-            }
         }
-        if should_sync_replica(
-            packet.sync_block,
-            packet.last_in_block,
-            config.sync_on_close,
-        ) {
-            file.sync_data()?;
-            meta.sync()?;
-        }
-        if packet.last_in_block {
-            if let Some(pipe) = ack_pipe.as_ref() {
-                pipe.expect_last(packet.seqno)?;
-                pipe.wait_last_downstream()?;
-            }
-            if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
-                meta.flush()?;
-                drop(meta);
-                finalize_replica(replicas, block_id, reuse_meta, on_disk, kind, bpc, &sums)?;
-                replicas.clear_live_rbw(block_id);
-                replicas.publish(BlockEvent {
-                    block_id,
-                    generation,
-                    num_bytes: on_disk,
-                    change: BlockChange::Received,
-                    block_pool_id: op.header.base_header.block.pool_id.clone(),
-                });
-            } else if !heartbeat {
-                drop(meta);
-            }
-            if !heartbeat {
-                metrics.add_bytes_written(on_disk);
-            }
-            if let Some(pipe) = ack_pipe.as_ref() {
-                pipe.release_last()?;
-            } else if !transfer {
-                write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
-            }
-            reader.recycle(packet);
-            break;
-        }
-        if let Some(pipe) = ack_pipe.as_ref() {
-            pipe.expect_ack(packet.seqno)?;
-        } else if !transfer {
-            write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
-        }
-        reader.recycle(packet);
+        Ok(())
+    })();
+    if loop_result.is_err() {
+        let _ = write_buf.flush_to(&file);
     }
+    loop_result?;
     if let Some(pipe) = ack_pipe.take() {
         pipe.finish()?;
     }
@@ -565,6 +670,77 @@ fn write_block(
     Ok(())
 }
 
+fn crc_bytes_for_len(len: u64, bpc: u32) -> usize {
+    let chunk = u64::from(bpc.max(1));
+    usize::try_from(len.div_ceil(chunk).saturating_mul(4)).unwrap_or(0)
+}
+
+/// Coalesce contiguous replica `pwrite` calls into one sequential write.
+struct SeqWriteBuf {
+    bytes: Vec<u8>,
+    offset: u64,
+}
+
+impl SeqWriteBuf {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
+            offset: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn end(&self) -> u64 {
+        self.offset
+            .saturating_add(u64::try_from(self.bytes.len()).unwrap_or(u64::MAX))
+    }
+
+    fn append(&mut self, data: &[u8], at: u64) -> io::Result<()> {
+        if self.bytes.is_empty() {
+            self.offset = at;
+        } else if self.end() != at {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write buffer offset is not contiguous",
+            ));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn flush_to(&mut self, file: &File) -> io::Result<()> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        file.write_all_at(&self.bytes, self.offset)?;
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+fn preallocate_replica(file: &File, block_size: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        if block_size == 0 {
+            return;
+        }
+        // Best-effort KEEP_SIZE preallocation. Ignore unsupported filesystems
+        // and space errors; the subsequent writes still extend the file.
+        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, block_size);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, block_size);
+    }
+}
+
 fn open_replica(
     replicas: &ReplicaSet,
     block_id: u64,
@@ -572,6 +748,7 @@ fn open_replica(
     stage: i32,
     min_bytes_rcvd: u64,
     pool: &str,
+    block_size: u64,
 ) -> io::Result<(File, u64)> {
     let storage = replicas.storage();
     storage.note_generation(block_id, generation);
@@ -609,6 +786,9 @@ fn open_replica(
             }
         }
         let file = replica::open_write_nofollow(&rbw, true, true)?;
+        if stage == STAGE_CREATE {
+            preallocate_replica(&file, block_size);
+        }
         return Ok((file, 0));
     }
     let block_path = io_path(storage.block_file(block_id))?;
@@ -856,14 +1036,14 @@ impl AckPipeline {
     }
 
     fn expect_ack(&self, seqno: i64) -> io::Result<()> {
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.pending.fetch_add(1, Ordering::Relaxed);
         self.expect
             .send(AckCmd::Packet(seqno))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ack pipeline stopped"))
     }
 
     fn expect_last(&self, seqno: i64) -> io::Result<()> {
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        self.pending.fetch_add(1, Ordering::Relaxed);
         self.expect
             .send(AckCmd::Last(seqno))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ack pipeline stopped"))
@@ -923,30 +1103,33 @@ fn ack_loop(
     pending: &AtomicUsize,
 ) -> io::Result<()> {
     let mut down = BufReader::new(down);
+    let mut read_buf = Vec::new();
+    let mut replies = Vec::new();
     let mut ack_buf = Vec::new();
+    let mut incoming = PipelineAckProto::default();
+    let mut outgoing = PipelineAckProto::default();
     loop {
         match expect.recv() {
             Ok(AckCmd::Packet(seqno)) => {
-                let ack = read_ack(&mut down)?;
-                let mut replies = vec![Status::Success as i32];
-                replies.extend(ack.reply);
-                write_ack_into(up, seqno, &replies, &mut ack_buf)?;
-                pending.fetch_sub(1, Ordering::SeqCst);
+                read_ack_into(&mut down, &mut read_buf, &mut incoming)?;
+                replies.clear();
+                replies.push(Status::Success as i32);
+                replies.extend_from_slice(&incoming.reply);
+                write_ack_reused(up, seqno, &replies, &mut ack_buf, &mut outgoing)?;
+                pending.fetch_sub(1, Ordering::Relaxed);
             }
             Ok(AckCmd::Last(seqno)) => {
-                let ack = match read_ack(&mut down) {
-                    Ok(ack) => ack,
-                    Err(err) => {
-                        let _ = last_ready.send(Err(io::Error::new(err.kind(), err.to_string())));
-                        return Err(err);
-                    }
-                };
-                let mut replies = vec![Status::Success as i32];
-                replies.extend(ack.reply);
+                if let Err(err) = read_ack_into(&mut down, &mut read_buf, &mut incoming) {
+                    let _ = last_ready.send(Err(io::Error::new(err.kind(), err.to_string())));
+                    return Err(err);
+                }
+                replies.clear();
+                replies.push(Status::Success as i32);
+                replies.extend_from_slice(&incoming.reply);
                 let _ = last_ready.send(Ok(()));
                 let _ = release.recv();
-                write_ack_into(up, seqno, &replies, &mut ack_buf)?;
-                pending.fetch_sub(1, Ordering::SeqCst);
+                write_ack_reused(up, seqno, &replies, &mut ack_buf, &mut outgoing)?;
+                pending.fetch_sub(1, Ordering::Relaxed);
             }
             Ok(AckCmd::Stop) | Err(_) => return Ok(()),
         }
@@ -1262,7 +1445,7 @@ fn replace_block(
     let generation = block.generation_stamp;
     let pool = block.pool_id.clone();
     let block_id = block.block_id;
-    let (file, _) = open_replica(replicas, block_id, generation, STAGE_CREATE, 0, &pool)?;
+    let (file, _) = open_replica(replicas, block_id, generation, STAGE_CREATE, 0, &pool, 0)?;
     let mut sums = ChunkChecksum::new(kind, bpc);
     let mut meta = open_rbw_meta(RbwSetup {
         replicas,
@@ -1711,16 +1894,25 @@ fn write_ack_into(
     replies: &[i32],
     buf: &mut Vec<u8>,
 ) -> io::Result<()> {
-    let ack = PipelineAckProto {
-        seqno,
-        reply: replies.to_vec(),
-        downstream_ack_time_nanos: Some(0),
-        flag: Vec::new(),
-    };
-    let bytes = ack.encode_to_vec();
+    let mut ack = PipelineAckProto::default();
+    write_ack_reused(stream, seqno, replies, buf, &mut ack)
+}
+
+fn write_ack_reused(
+    stream: &mut impl Write,
+    seqno: i64,
+    replies: &[i32],
+    buf: &mut Vec<u8>,
+    ack: &mut PipelineAckProto,
+) -> io::Result<()> {
+    ack.clear();
+    ack.seqno = seqno;
+    ack.reply.extend_from_slice(replies);
+    ack.downstream_ack_time_nanos = Some(0);
     buf.clear();
-    append_varint(buf, bytes.len());
-    buf.extend_from_slice(&bytes);
+    append_varint(buf, ack.encoded_len());
+    ack.encode(buf)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     stream.write_all(buf)?;
     stream.flush()?;
     Ok(())
@@ -1753,7 +1945,24 @@ fn read_ack(stream: &mut impl Read) -> io::Result<PipelineAckProto> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
 
+fn read_ack_into(
+    stream: &mut impl Read,
+    buf: &mut Vec<u8>,
+    ack: &mut PipelineAckProto,
+) -> io::Result<()> {
+    read_delimited_into(stream, buf)?;
+    ack.clear();
+    ack.merge(buf.as_slice())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
+}
+
 fn read_delimited(input: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    read_delimited_into(input, &mut buf)?;
+    Ok(buf)
+}
+
+fn read_delimited_into(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<()> {
     let mut len = 0u64;
     let mut shift = 0;
     for _ in 0..10 {
@@ -1768,9 +1977,9 @@ fn read_delimited(input: &mut impl Read) -> io::Result<Vec<u8>> {
                     "delimited message too large",
                 ));
             }
-            let mut buf = vec![0u8; len];
-            input.read_exact(&mut buf)?;
-            return Ok(buf);
+            buf.resize(len, 0);
+            input.read_exact(buf)?;
+            return Ok(());
         }
         shift += 7;
     }
@@ -3235,6 +3444,155 @@ mod tests {
         assert_eq!(op.targets.len(), 1);
         assert_eq!(op.targets[0].id.ip_addr, "192.0.2.2");
         assert_eq!(op.header.base_header.block.num_bytes, Some(4));
+    }
+
+    fn transfer_node(port: u16, uuid: &str) -> TransferNode {
+        TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: uuid.into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        }
+    }
+
+    fn send_packet_bytes(
+        stream: &mut TcpStream,
+        seqno: i64,
+        offset: u64,
+        data: &[u8],
+        checksums: &[u8],
+        last: bool,
+    ) {
+        let header = hdfs_proto::vendor::hadoop::hdfs::PacketHeaderProto {
+            offset_in_block: i64::try_from(offset).unwrap(),
+            seqno,
+            last_packet_in_block: last,
+            data_len: i32::try_from(data.len()).unwrap(),
+            sync_block: None,
+        };
+        let mut header_buf = Vec::new();
+        header.encode(&mut header_buf).unwrap();
+        let payload_len = 4u32
+            .saturating_add(u32::try_from(checksums.len()).unwrap())
+            .saturating_add(u32::try_from(data.len()).unwrap());
+        stream.write_all(&payload_len.to_be_bytes()).unwrap();
+        stream
+            .write_all(&(u16::try_from(header_buf.len()).unwrap()).to_be_bytes())
+            .unwrap();
+        stream.write_all(&header_buf).unwrap();
+        stream.write_all(checksums).unwrap();
+        stream.write_all(data).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn begin_pipeline_write(
+        stream: &mut TcpStream,
+        client_name: &str,
+        block: u64,
+        len: u64,
+        targets: &[TransferNode],
+    ) {
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        stream.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let op = write_request(client_name, "BP", block, 1001, len, 512, targets);
+        write_delimited(stream, &op.encode_to_vec()).unwrap();
+        assert_eq!(
+            read_response_status(stream).unwrap(),
+            Status::Success as i32
+        );
+    }
+
+    #[test]
+    fn two_datanode_pipeline_replicates_a_block() {
+        let dir1 = std::env::temp_dir().join(format!("hdfs-rs-pipe-a-{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("hdfs-rs-pipe-b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        let port1 = serve_concurrent(&dir1);
+        let port2 = serve_concurrent(&dir2);
+        let nodes = [transfer_node(port1, "a"), transfer_node(port2, "b")];
+        let payload: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        client_write_block("hdfs-rs", "BP", 41, 1001, 512, &nodes, &payload).unwrap();
+        assert_eq!(fs::read(dir1.join("blocks").join("41")).unwrap(), payload);
+        assert_eq!(fs::read(dir2.join("blocks").join("41")).unwrap(), payload);
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn tail_datanode_rejects_a_corrupt_pipeline_packet() {
+        let dir1 = std::env::temp_dir().join(format!("hdfs-rs-tail-a-{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("hdfs-rs-tail-b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        let port1 = serve_concurrent(&dir1);
+        let port2 = serve_concurrent(&dir2);
+        let nodes = [transfer_node(port1, "a"), transfer_node(port2, "b")];
+        let payload = b"pipeline-checksum-bytes";
+        let mut corrupt = payload.to_vec();
+        corrupt[0] ^= 0xff;
+        let checksums = checksum_bytes(ChecksumKind::Crc32c, 512, payload);
+        let mut client = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        begin_pipeline_write(&mut client, "hdfs-rs", 42, payload.len() as u64, &nodes);
+        send_packet_bytes(&mut client, 0, 0, &corrupt, &checksums, false);
+        send_packet_bytes(&mut client, 1, payload.len() as u64, &[], &[], true);
+        let ack = read_ack(&mut client);
+        assert!(
+            ack.is_err()
+                || ack
+                    .unwrap()
+                    .reply
+                    .iter()
+                    .any(|status| *status != Status::Success as i32),
+            "tail datanode must reject a corrupt packet"
+        );
+        assert!(
+            !dir2.join("blocks").join("42").is_file(),
+            "corrupt replica must not finalize on the tail"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn datanode_transfer_still_verifies_checksums_on_the_receiver() {
+        let dir1 = std::env::temp_dir().join(format!("hdfs-rs-dn-a-{}", std::process::id()));
+        let dir2 = std::env::temp_dir().join(format!("hdfs-rs-dn-b-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        let port1 = serve_concurrent(&dir1);
+        let port2 = serve_concurrent(&dir2);
+        let nodes = [transfer_node(port1, "a"), transfer_node(port2, "b")];
+        let payload = b"dn-to-dn-checksum-bytes";
+        let mut corrupt = payload.to_vec();
+        corrupt[0] ^= 0xff;
+        let checksums = checksum_bytes(ChecksumKind::Crc32c, 512, payload);
+        let mut client = TcpStream::connect(("127.0.0.1", port1)).unwrap();
+        // Empty client name is the DN-to-DN transfer marker. The first DN is
+        // not the tail, but it still verifies because the writer is a datanode.
+        begin_pipeline_write(&mut client, "", 43, payload.len() as u64, &nodes);
+        send_packet_bytes(&mut client, 0, 0, &corrupt, &checksums, false);
+        send_packet_bytes(&mut client, 1, payload.len() as u64, &[], &[], true);
+        let ack = read_ack(&mut client);
+        assert!(
+            ack.is_err()
+                || ack
+                    .unwrap()
+                    .reply
+                    .iter()
+                    .any(|status| *status != Status::Success as i32),
+            "DN-to-DN receiver must reject a corrupt packet"
+        );
+        assert!(
+            !dir1.join("blocks").join("43").is_file(),
+            "corrupt DN-to-DN replica must not finalize on the receiver"
+        );
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
     }
 
     #[test]

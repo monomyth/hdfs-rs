@@ -1041,6 +1041,12 @@ fn write_live(live: &RwLock<LiveRbw>) -> std::sync::RwLockWriteGuard<'_, LiveRbw
     live.write().unwrap_or_else(|err| err.into_inner())
 }
 
+/// Reserve checksum space on a live RBW sidecar so a 128 MiB write does
+/// not reallocate the published CRC vector on every packet.
+pub fn reserve_live_rbw(live: &RwLock<LiveRbw>, crc_bytes: usize) {
+    write_live(live).sidecar.crcs.reserve(crc_bytes);
+}
+
 /// Append checksums that arrived since the last publish. A changed
 /// [`ChunkChecksum::reset_epoch`] replaces the sidecar instead of slicing.
 pub fn publish_live_rbw(live: &RwLock<LiveRbw>, generation: u64, len: u64, sums: &ChunkChecksum) {
@@ -1364,6 +1370,12 @@ impl RbwMeta {
     #[must_use]
     pub fn pending_checksum_bytes(&self) -> usize {
         self.pending_crcs.len().saturating_sub(self.crc_bytes)
+    }
+
+    /// Reserve staging space for a block's checksum trailer.
+    pub fn reserve_checksums(&mut self, crc_bytes: usize) {
+        self.pending_crcs.reserve(crc_bytes);
+        self.hex_buf.reserve(crc_bytes.saturating_mul(2));
     }
 
     /// Write staged checksums. Call before acknowledging `hsync`, the last
