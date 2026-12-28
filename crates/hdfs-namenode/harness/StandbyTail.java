@@ -131,24 +131,32 @@ public final class StandbyTail {
         Thread.sleep(1500);
         long deadline = System.currentTimeMillis() + 20000;
         long last = -1;
+        long lastCheckpoint = -1;
         int stable = 0;
         while (System.currentTimeMillis() < deadline) {
             long files = standby.getNamesystem().getFilesTotal();
             long txid = standby.getNamesystem().getFSImage().getLastAppliedTxId();
-            if (files == wantFiles && txid == last) {
+            long checkpoint = standby.getNamesystem().getFSImage().getStorage()
+                .getMostRecentCheckpointTxId();
+            if (files == wantFiles && txid == last
+                    && checkpoint == txid && checkpoint == lastCheckpoint) {
                 stable++;
                 if (stable >= 3) {
-                    publish(kind);
+                    publish(kind, txid, files, checkpoint);
                     return;
                 }
             } else {
                 stable = 0;
                 last = txid;
+                lastCheckpoint = checkpoint;
             }
             Thread.sleep(200);
         }
         throw new IllegalStateException(kind + " standby files "
-            + standby.getNamesystem().getFilesTotal() + " want " + wantFiles);
+            + standby.getNamesystem().getFilesTotal() + " want " + wantFiles
+            + " txid=" + standby.getNamesystem().getFSImage().getLastAppliedTxId()
+            + " checkpoint=" + standby.getNamesystem().getFSImage().getStorage()
+                .getMostRecentCheckpointTxId());
     }
 
     private void waitCheckpoint() throws Exception {
@@ -166,11 +174,7 @@ public final class StandbyTail {
             + standby.getNamesystem().getFSImage().getLastAppliedTxId());
     }
 
-    private void publish(String kind) throws Exception {
-        long txid = standby.getNamesystem().getFSImage().getLastAppliedTxId();
-        long files = standby.getNamesystem().getFilesTotal();
-        long checkpoint = standby.getNamesystem().getFSImage().getStorage()
-            .getMostRecentCheckpointTxId();
+    private void publish(String kind, long txid, long files, long checkpoint) throws Exception {
         String body = "txid=" + txid + " files=" + files + " checkpoint=" + checkpoint
             + " kind=" + kind + "\n";
         Path tmp = expect.resolveSibling(expect.getFileName() + ".tmp");
@@ -218,6 +222,8 @@ public final class StandbyTail {
         conf.setInt("dfs.namenode.safemode.min.datanodes", 0);
         conf.setInt("dfs.ha.tail-edits.period", 1);
         conf.setInt("dfs.ha.log-roll.period", -1);
+        conf.setFloat(DFSConfigKeys.DFS_NAMENODE_EDIT_LOG_AUTOROLL_MULTIPLIER_THRESHOLD, 1000000.0f);
+        conf.setInt(DFSConfigKeys.DFS_NAMENODE_EDIT_LOG_AUTOROLL_CHECK_INTERVAL_MS, 3600000);
         conf.setBoolean("dfs.ha.tail-edits.in-progress", true);
         conf.setInt("dfs.namenode.checkpoint.period", 1);
         conf.setInt("dfs.namenode.checkpoint.txns", 1);
