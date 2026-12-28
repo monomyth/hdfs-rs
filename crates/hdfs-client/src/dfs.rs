@@ -19,7 +19,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 use hdfs_proto::vendor::hadoop::hdfs::{DatanodeIdProto, DatanodeInfoProto};
 use hdfs_proto::{HdfsError, INodeKind};
 
-use crate::blocks::{fit, BlockLoc, Blocks, DataNode};
+use crate::blocks::{BlockLoc, Blocks, DataNode};
 use crate::rpc::{bind_authority, request, resolve_path, Names, Rpc};
 
 pub(crate) const CREATE_FLAG: u32 = 0x01;
@@ -188,22 +188,53 @@ pub fn put<R: Rpc, B: Blocks>(
     local: &str,
     remote: &str,
 ) -> Result<(), HdfsError> {
+    put_with(names, blocks, local, remote, false)
+}
+
+pub fn put_with<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    local: &str,
+    remote: &str,
+    overwrite: bool,
+) -> Result<(), HdfsError> {
     let remote = prepare(names, remote)?;
-    let mut file = File::open(local)
-        .map_err(|err| HdfsError::Protocol(format!("cannot read {local}: {err}")))?;
-    let len = file
-        .metadata()
-        .map_err(|err| HdfsError::Protocol(format!("cannot stat {local}: {err}")))?
-        .len();
+    let data = if local == "-" {
+        crate::fsops::read_local("-")?
+    } else {
+        let mut file = File::open(local)
+            .map_err(|err| HdfsError::Protocol(format!("cannot read {local}: {err}")))?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|err| HdfsError::Protocol(format!("cannot read {local}: {err}")))?;
+        buf
+    };
+    put_bytes_flags(names, blocks, &remote, &data, overwrite)
+}
+
+fn put_bytes_flags<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+    data: &[u8],
+    overwrite: bool,
+) -> Result<(), HdfsError> {
+    let len = u64::try_from(data.len())
+        .map_err(|_| HdfsError::Protocol("file length does not fit u64".into()))?;
     let defaults = server_defaults(names)?;
+    let flags = if overwrite {
+        CREATE_FLAG | OVERWRITE_FLAG
+    } else {
+        CREATE_FLAG
+    };
     let created: CreateResponseProto = request(
         names,
         "create",
         &CreateRequestProto {
-            src: remote.clone(),
+            src: remote.to_string(),
             masked: perm(FILE_PERM),
             client_name: names.client_name.to_string(),
-            create_flag: CREATE_FLAG,
+            create_flag: flags,
             create_parent: false,
             replication: defaults.replication,
             block_size: defaults.block_size,
@@ -215,17 +246,20 @@ pub fn put<R: Rpc, B: Blocks>(
     )?;
     let file_id = created.fs.as_ref().and_then(|status| status.file_id);
     if len == 0 {
-        return complete(names, &remote, file_id, None);
+        return complete(names, remote, file_id, None);
     }
     let mut written = 0u64;
     let mut previous: Option<ExtendedBlockProto> = None;
     while written < len {
-        let added = add_block(names, &remote, previous.clone(), file_id)?;
+        let added = add_block(names, remote, previous.clone(), file_id)?;
         let mut loc = block_loc(&added.block, defaults.bytes_per_checksum)?;
         let chunk = defaults.block_size.min(len - written);
         loc.length = chunk;
-        let buf = read_chunk(&mut file, chunk)?;
-        blocks.write(&loc, &buf)?;
+        let start = usize::try_from(written)
+            .map_err(|_| HdfsError::Protocol("write offset does not fit usize".into()))?;
+        let take = usize::try_from(chunk)
+            .map_err(|_| HdfsError::Protocol("write length does not fit usize".into()))?;
+        blocks.write(&loc, &data[start..start + take])?;
         previous = Some(ExtendedBlockProto {
             pool_id: loc.pool_id,
             block_id: loc.block_id,
@@ -236,7 +270,7 @@ pub fn put<R: Rpc, B: Blocks>(
             .checked_add(chunk)
             .ok_or_else(|| HdfsError::Protocol("file length overflow".into()))?;
     }
-    complete(names, &remote, file_id, previous)
+    complete(names, remote, file_id, previous)
 }
 
 pub fn get<R: Rpc, B: Blocks>(
@@ -246,6 +280,12 @@ pub fn get<R: Rpc, B: Blocks>(
     local: &str,
 ) -> Result<(), HdfsError> {
     let bytes = read_file(names, blocks, remote)?;
+    if local == "-" {
+        std::io::stdout()
+            .write_all(&bytes)
+            .map_err(|err| HdfsError::Protocol(format!("cannot write stdout: {err}")))?;
+        return Ok(());
+    }
     let mut file = File::create(local)
         .map_err(|err| HdfsError::Protocol(format!("cannot write {local}: {err}")))?;
     file.write_all(&bytes)
@@ -531,14 +571,6 @@ pub(crate) fn block_loc(
 
 pub(crate) fn perm(bits: u32) -> FsPermissionProto {
     FsPermissionProto { perm: bits }
-}
-
-fn read_chunk(file: &mut File, len: u64) -> Result<Vec<u8>, HdfsError> {
-    let size = fit(len)?;
-    let mut buf = vec![0u8; size];
-    file.read_exact(&mut buf)
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    Ok(buf)
 }
 
 fn utc_minute(ms: u64) -> String {

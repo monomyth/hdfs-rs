@@ -50,6 +50,16 @@ pub fn format_size(n: u64, human: bool) -> String {
 
 #[must_use]
 pub fn format_entry_sized(entry: &Entry, human: bool) -> String {
+    format_ls_line(entry, human, false, false)
+}
+
+#[must_use]
+pub fn format_ls_line(
+    entry: &Entry,
+    human: bool,
+    use_atime: bool,
+    hide_non_printable: bool,
+) -> String {
     let kind = match entry.kind {
         INodeKind::Directory => 'd',
         INodeKind::File => '-',
@@ -67,14 +77,104 @@ pub fn format_entry_sized(entry: &Entry, human: bool) -> String {
         INodeKind::Directory => "-".to_string(),
         INodeKind::File | INodeKind::Symlink => entry.replication.to_string(),
     };
+    let stamp = if use_atime {
+        entry.atime_ms
+    } else {
+        entry.mtime_ms
+    };
+    let path = if hide_non_printable {
+        printable_path(&entry.path)
+    } else {
+        entry.path.clone()
+    };
     format!(
         "{mode} {replication} {} {} {} {} {}",
         entry.owner,
         entry.group,
         format_size(entry.length, human),
-        utc_minute(entry.mtime_ms),
-        entry.path
+        utc_minute(stamp),
+        path
     )
+}
+
+#[must_use]
+pub fn printable_path(path: &str) -> String {
+    path.chars()
+        .map(|ch| {
+            if ch.is_ascii_graphic() || ch == ' ' {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+#[must_use]
+pub fn format_df(filesystem: &str, stats: &hdfs_client::FsStats, human: bool) -> String {
+    let percent = match stats.used.saturating_mul(100).checked_div(stats.capacity) {
+        Some(value) => format!("{value}%"),
+        None => "0%".to_string(),
+    };
+    format!(
+        "{:<16} {:>14} {:>14} {:>14} {:>5}\n{:<16} {:>14} {:>14} {:>14} {:>5}\n",
+        "Filesystem",
+        "Size",
+        "Used",
+        "Available",
+        "Use%",
+        filesystem,
+        format_size(stats.capacity, human),
+        format_size(stats.used, human),
+        format_size(stats.remaining, human),
+        percent
+    )
+}
+
+#[must_use]
+pub fn format_quota_usage(usage: &hdfs_client::QuotaUsage, human: bool) -> String {
+    let (quota, rem) = if usage.quota > 0 && usage.quota != UNLIMITED {
+        (
+            format_size(usage.quota, human),
+            format_size(
+                usage.quota.saturating_sub(usage.file_and_directory_count),
+                human,
+            ),
+        )
+    } else {
+        ("none".into(), "inf".into())
+    };
+    let (space, space_rem) = if usage.space_quota != UNLIMITED {
+        (
+            format_size(usage.space_quota, human),
+            format_size(
+                usage.space_quota.saturating_sub(usage.space_consumed),
+                human,
+            ),
+        )
+    } else {
+        ("none".into(), "inf".into())
+    };
+    format!("{quota:>12} {rem:>15} {space:>15} {space_rem:>15} ")
+}
+
+#[must_use]
+pub fn quota_usage_header() -> String {
+    format!(
+        "{:>12} {:>15} {:>15} {:>15} ",
+        "QUOTA", "REM_QUOTA", "SPACE_QUOTA", "REM_SPACE_QUOTA"
+    )
+}
+
+#[must_use]
+pub fn hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 #[must_use]

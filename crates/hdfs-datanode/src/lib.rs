@@ -42,9 +42,9 @@ pub use block_tokens::{check_token, install_exported_keys, tokens_required};
 pub use checksum::{checksum_bytes, ChecksumKind};
 pub use commands::{CommandEffect, CommandHandler, RecoveryRequest, TransferJob};
 pub use data_xceiver::{
-    client_append_block, client_copy_block, client_read_block, client_replace_block,
-    client_transfer_block, client_write_block, set_transfer_token, TransferNode,
-    REPLICA_CHECKSUM_REFRESHES, REPLICA_CHECKSUM_REUSES,
+    client_append_block, client_block_checksum, client_copy_block, client_read_block,
+    client_replace_block, client_transfer_block, client_write_block, set_transfer_token,
+    TransferNode, REPLICA_CHECKSUM_REFRESHES, REPLICA_CHECKSUM_REUSES,
 };
 #[cfg(unix)]
 pub use domain::{recv_fds, send_fds, serve_domain_connection};

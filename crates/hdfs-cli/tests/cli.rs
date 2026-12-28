@@ -245,6 +245,23 @@ fn dfs_without_a_namenode_does_not_run() {
 }
 
 #[test]
+fn dfs_help_and_usage_do_not_need_a_namenode() {
+    let help = hdfs().args(["dfs", "-help"]).output().unwrap();
+    assert!(
+        help.status.success(),
+        "{}",
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let text = String::from_utf8_lossy(&help.stdout);
+    assert!(text.contains("-ls"), "{text}");
+    assert!(text.contains("-checksum"), "{text}");
+    let usage = hdfs().args(["dfs", "-usage", "df"]).output().unwrap();
+    assert!(usage.status.success());
+    let usage_text = String::from_utf8_lossy(&usage.stdout);
+    assert!(usage_text.contains("-df"), "{usage_text}");
+}
+
+#[test]
 fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
     for args in [
         vec!["fsck", "/", "-includeSnapshots"],
@@ -1156,6 +1173,129 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     assert!(run_ok(&conf_dir_path, &["dfs", "-test", "-z", "/touched"])
         .status
         .success());
+
+    run_ok(&conf_dir_path, &["dfs", "-mkdir", "-p", "/parity"]);
+    let glob_a = base.join("glob-a.txt");
+    let glob_b = base.join("glob-b.txt");
+    std::fs::write(&glob_a, b"alpha\n").unwrap();
+    std::fs::write(&glob_b, b"beta\n").unwrap();
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-put",
+            glob_a.to_str().unwrap(),
+            glob_b.to_str().unwrap(),
+            "/parity",
+        ],
+    );
+    let globbed = run_ok(&conf_dir_path, &["dfs", "-ls", "-C", "/parity/*.txt"]);
+    let globbed_text = String::from_utf8_lossy(&globbed.stdout);
+    assert!(
+        globbed_text.contains("/parity/glob-a.txt"),
+        "{globbed_text}"
+    );
+    assert!(
+        globbed_text.contains("/parity/glob-b.txt"),
+        "{globbed_text}"
+    );
+    let cat_glob = run_ok(&conf_dir_path, &["dfs", "-cat", "/parity/glob-?.txt"]);
+    assert_eq!(cat_glob.stdout, b"alpha\nbeta\n");
+    let df = run_ok(&conf_dir_path, &["dfs", "-df", "-h"]);
+    let df_text = String::from_utf8_lossy(&df.stdout);
+    assert!(df_text.contains("Filesystem"), "{df_text}");
+    assert!(df_text.contains("Use%"), "{df_text}");
+    let found = run_ok(
+        &conf_dir_path,
+        &["dfs", "-find", "/parity", "-name", "glob-*.txt"],
+    );
+    let found_text = String::from_utf8_lossy(&found.stdout);
+    assert!(found_text.contains("/parity/glob-a.txt"), "{found_text}");
+    let merged = base.join("merged.txt");
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-getmerge",
+            "-nl",
+            "/parity",
+            merged.to_str().unwrap(),
+        ],
+    );
+    let merged_text = std::fs::read_to_string(&merged).unwrap();
+    assert!(merged_text.contains("alpha"), "{merged_text}");
+    assert!(merged_text.contains("beta"), "{merged_text}");
+    let checksum = run_ok(&conf_dir_path, &["dfs", "-checksum", "/parity/glob-a.txt"]);
+    let checksum_text = String::from_utf8_lossy(&checksum.stdout);
+    assert!(checksum_text.contains("MD5-of-0MD5-of-"), "{checksum_text}");
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-truncate", "-w", "0", "/parity/glob-a.txt"],
+    );
+    let truncated = run_ok(&conf_dir_path, &["dfs", "-cat", "/parity/glob-a.txt"]);
+    assert_eq!(truncated.stdout, b"");
+    let concat_a = base.join("concat-a");
+    let concat_b = base.join("concat-b");
+    let concat_t = base.join("concat-t");
+    std::fs::write(&concat_a, b"AAAA").unwrap();
+    std::fs::write(&concat_b, b"BBBB").unwrap();
+    std::fs::write(&concat_t, b"TTTT").unwrap();
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", concat_t.to_str().unwrap(), "/parity/target"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", concat_a.to_str().unwrap(), "/parity/src-a"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", concat_b.to_str().unwrap(), "/parity/src-b"],
+    );
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-concat",
+            "/parity/target",
+            "/parity/src-a",
+            "/parity/src-b",
+        ],
+    );
+    let concatenated = run_ok(&conf_dir_path, &["dfs", "-cat", "/parity/target"]);
+    assert_eq!(concatenated.stdout, b"TTTTAAAABBBB");
+    let gz_path = base.join("note.gz");
+    {
+        use std::io::Write;
+        let file = std::fs::File::create(&gz_path).unwrap();
+        let mut encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        encoder.write_all(b"gzip-body\n").unwrap();
+        encoder.finish().unwrap();
+    }
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-put", gz_path.to_str().unwrap(), "/parity/note.gz"],
+    );
+    let text = run_ok(&conf_dir_path, &["dfs", "-text", "/parity/note.gz"]);
+    assert_eq!(text.stdout, b"gzip-body\n");
+    let local_get = base.join("got-a.txt");
+    run_ok(
+        &conf_dir_path,
+        &[
+            "dfs",
+            "-copyToLocal",
+            "/parity/glob-b.txt",
+            local_get.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(std::fs::read(&local_get).unwrap(), b"beta\n");
+    run_ok(&conf_dir_path, &["dfs", "-count", "-u", "-v", "/parity"]);
+    run_ok(&conf_dir_path, &["dfs", "-du", "-x", "/parity"]);
+    run_ok(
+        &conf_dir_path,
+        &["dfs", "-rm", "-r", "-skipTrash", "/parity"],
+    );
+    run_ok(&conf_dir_path, &["dfs", "-rm", "-skipTrash", "/touched"]);
 
     let _ = dn_child.kill();
     let _ = dn_child.wait();

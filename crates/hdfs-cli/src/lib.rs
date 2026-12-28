@@ -7,10 +7,12 @@ mod balancer;
 mod connect;
 mod dfs;
 mod dfs_fmt;
+mod dfs_help;
 mod dfsadmin;
 mod fetchdt;
 mod fsck;
 mod getconf;
+mod glob;
 mod groups;
 mod haadmin;
 mod jmxget;
@@ -38,7 +40,9 @@ use hdfs_datanode::{namenode_endpoints, NamenodeEndpoint};
 use hdfs_proto::HdfsError;
 use prost::Message;
 
-pub use dfs::{execute_dfs, parse_dfs, DfsOp, DfsOutput};
+use dfs_help::help_text as hdfs_help;
+
+pub use dfs::{dfs_needs_cluster, execute_dfs, follow_tail, parse_dfs, DfsOp, DfsOutput};
 
 #[derive(Parser)]
 #[command(
@@ -192,6 +196,21 @@ pub fn run() -> Result<(), CliError> {
     match Cli::parse().command {
         Command::Dfs { args } => {
             let op = parse_dfs(&args).map_err(CliError::Usage)?;
+            if !dfs_needs_cluster(&op) {
+                let text = match &op {
+                    DfsOp::Help { commands } => {
+                        hdfs_help(commands, true).map_err(CliError::Usage)?
+                    }
+                    DfsOp::Usage { commands } => {
+                        hdfs_help(commands, false).map_err(CliError::Usage)?
+                    }
+                    _ => String::new(),
+                };
+                io::stdout()
+                    .write_all(text.as_bytes())
+                    .map_err(|err| CliError::Io(err.to_string()))?;
+                return Ok(());
+            }
             let (nameservice, endpoints) = client_config()?;
             let user = ha_login_user();
             let mut peers =
@@ -220,6 +239,18 @@ pub fn run() -> Result<(), CliError> {
                 .map_err(|err| CliError::Io(err.to_string()))?;
             if output.code != 0 {
                 return Err(CliError::TestFailed);
+            }
+            if let DfsOp::Tail {
+                path,
+                follow: true,
+                sleep_ms,
+            } = &op
+            {
+                follow_tail(&mut names, &mut blocks, path, *sleep_ms, |chunk| {
+                    io::stdout()
+                        .write_all(chunk)
+                        .map_err(|err| hdfs_proto::HdfsError::Protocol(err.to_string()))
+                })?;
             }
             Ok(())
         }

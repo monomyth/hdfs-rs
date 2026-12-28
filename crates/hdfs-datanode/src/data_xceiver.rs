@@ -2254,6 +2254,65 @@ fn read_block_op(
     }
 }
 
+/// Ask one DataNode for the Hadoop `MD5CRC` of `block_id`.
+pub fn client_block_checksum(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    length: u64,
+    nodes: &[TransferNode],
+) -> Result<(u32, u64, Vec<u8>, i32), HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    let op = OpBlockChecksumProto {
+        header: hdfs_proto::vendor::hadoop::hdfs::BaseHeaderProto {
+            block: hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+                pool_id: pool_id.to_string(),
+                block_id,
+                generation_stamp: generation,
+                num_bytes: Some(length),
+            },
+            token: attached_token(),
+            trace_info: None,
+        },
+        block_checksum_options: Some(BlockChecksumOptionsProto {
+            block_checksum_type: Some(BlockChecksumTypeProto::Md5crc as i32),
+            stripe_length: None,
+        }),
+    };
+    let _ = client_name;
+    let mut stream = connect_transfer(&nodes[0])?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream
+        .write_all(&[OP_BLOCK_CHECKSUM])
+        .map_err(transfer_io)?;
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
+    let resp = BlockOpResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if resp.status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "block checksum {block_id} status {}",
+            resp.status
+        )));
+    }
+    let checksum = resp.checksum_response.ok_or_else(|| {
+        HdfsError::Protocol(format!("block checksum {block_id} omitted the digest"))
+    })?;
+    Ok((
+        checksum.bytes_per_crc,
+        checksum.crc_per_block,
+        checksum.block_checksum,
+        checksum
+            .crc_type
+            .unwrap_or(ChecksumTypeProto::ChecksumCrc32c as i32),
+    ))
+}
+
 pub fn client_read_block(
     client_name: &str,
     pool_id: &str,
