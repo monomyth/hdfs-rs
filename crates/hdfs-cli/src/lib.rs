@@ -10,7 +10,13 @@ mod dfs_fmt;
 mod dfsadmin;
 mod fetchdt;
 mod fsck;
+mod getconf;
+mod groups;
 mod haadmin;
+mod jmxget;
+mod oev;
+mod oiv;
+mod version;
 
 use std::fs;
 use std::io::{self, Write};
@@ -98,6 +104,33 @@ enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+    /// Print version, git revision, and rustc target.
+    Version,
+    /// Read cluster configuration (`-namenodes`, `-nnRpcAddresses`, `-confKey`, ...).
+    Getconf {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Print Unix groups for one or more users.
+    Groups {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Dump Hadoop `/jmx` beans from a daemon HTTP port.
+    Jmxget {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Offline fsimage viewer (`-p XML|Delimited|FileDistribution`).
+    Oiv {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Offline edits viewer (`-p xml|stats`).
+    Oev {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
     },
 }
 
@@ -228,6 +261,12 @@ pub fn run() -> Result<(), CliError> {
         Command::Balancer { args } => run_balancer_command(&args),
         Command::Haadmin { args } => run_haadmin(&args),
         Command::Fetchdt { args } => run_fetchdt(&args),
+        Command::Version => print_text(&version::version_text()),
+        Command::Getconf { args } => run_getconf(&args),
+        Command::Groups { args } => run_groups(&args),
+        Command::Jmxget { args } => run_jmxget(&args),
+        Command::Oiv { args } => run_oiv(&args),
+        Command::Oev { args } => run_oev(&args),
         Command::Config {
             command:
                 ConfigCommand::Convert {
@@ -499,6 +538,54 @@ fn print_text(text: &str) -> Result<(), CliError> {
     io::stdout()
         .write_all(text.as_bytes())
         .map_err(|err| CliError::Io(err.to_string()))
+}
+
+fn run_getconf(args: &[String]) -> Result<(), CliError> {
+    let op = getconf::parse_getconf(args).map_err(CliError::Usage)?;
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    report_warnings(&loaded.warnings);
+    let text = getconf::getconf_text(&loaded, &op).map_err(CliError::Usage)?;
+    print_text(&text)
+}
+
+fn run_groups(args: &[String]) -> Result<(), CliError> {
+    let users = groups::parse_groups(args).map_err(CliError::Usage)?;
+    print_text(&groups::groups_text(&users))
+}
+
+fn run_jmxget(args: &[String]) -> Result<(), CliError> {
+    let options = jmxget::parse_jmxget(args).map_err(CliError::Usage)?;
+    let text = jmxget::jmxget_text(&options).map_err(CliError::Usage)?;
+    print_text(&text)
+}
+
+fn run_oiv(args: &[String]) -> Result<(), CliError> {
+    let options = oiv::parse_oiv(args).map_err(CliError::Usage)?;
+    let text = oiv::oiv_text(&options).map_err(CliError::Usage)?;
+    oiv::write_oiv(&options, &text).map_err(CliError::Io)?;
+    if options.output.is_none() {
+        print_text(&text)?;
+    }
+    Ok(())
+}
+
+fn run_oev(args: &[String]) -> Result<(), CliError> {
+    let options = oev::parse_oev(args).map_err(CliError::Usage)?;
+    let bytes = oev::oev_bytes(&options).map_err(CliError::Usage)?;
+    oev::write_oev(&options, &bytes).map_err(CliError::Io)?;
+    if options.output.is_none() {
+        io::stdout()
+            .write_all(&bytes)
+            .map_err(|err| CliError::Io(err.to_string()))?;
+    }
+    Ok(())
 }
 
 fn run_zkfc(args: &ServerArgs, namenode_id: Option<&str>) -> Result<(), CliError> {

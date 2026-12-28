@@ -34,6 +34,184 @@ fn help_lists_server_commands() {
     assert!(text.contains("balancer"));
     assert!(text.contains("fetchdt"));
     assert!(text.contains("config"));
+    assert!(text.contains("version"));
+    assert!(text.contains("getconf"));
+    assert!(text.contains("groups"));
+    assert!(text.contains("jmxget"));
+    assert!(text.contains("oiv"));
+    assert!(text.contains("oev"));
+}
+
+#[test]
+fn version_prints_package_and_revision() {
+    let output = hdfs().arg("version").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("hdfs-rs "), "{text}");
+    assert!(
+        text.contains("Source code repository hdfs-rs -r "),
+        "{text}"
+    );
+    assert!(text.contains("Compiled with "), "{text}");
+}
+
+#[test]
+fn getconf_reads_replication_and_namenodes() {
+    let dir = std::env::temp_dir().join(format!("hdfs-rs-getconf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("core-site.xml"),
+        "<configuration><property><name>fs.defaultFS</name><value>hdfs://testns</value></property></configuration>",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("hdfs-site.xml"),
+        "<configuration>\
+         <property><name>dfs.nameservices</name><value>testns</value></property>\
+         <property><name>dfs.ha.namenodes.testns</name><value>nn1,nn2</value></property>\
+         <property><name>dfs.namenode.rpc-address.testns.nn1</name><value>nn-a:8020</value></property>\
+         <property><name>dfs.namenode.rpc-address.testns.nn2</name><value>nn-b:8020</value></property>\
+         <property><name>dfs.replication</name><value>2</value></property>\
+         <property><name>dfs.hosts</name><value>/etc/hadoop/dfs.hosts</value></property>\
+         </configuration>",
+    )
+    .unwrap();
+    let hosts = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-namenodes"])
+        .output()
+        .unwrap();
+    assert!(
+        hosts.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hosts.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&hosts.stdout), "nn-a nn-b\n");
+    let rpc = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-nnRpcAddresses"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&rpc.stdout),
+        "nn-a:8020\nnn-b:8020\n"
+    );
+    let key = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-confKey", "dfs.replication"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&key.stdout), "2\n");
+    let include = hdfs()
+        .env("HADOOP_CONF_DIR", &dir)
+        .args(["getconf", "-includeFile"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&include.stdout),
+        "/etc/hadoop/dfs.hosts\n"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn groups_prints_current_user() {
+    let output = hdfs().arg("groups").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(" :"), "{text}");
+}
+
+#[test]
+fn oiv_and_oev_dump_namenode_fixtures() {
+    let fixtures =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../hdfs-namenode/fixtures");
+    let image = fixtures.join("java-fsimage-txid19");
+    let xml = hdfs()
+        .args(["oiv", "-i", image.to_str().unwrap(), "-p", "XML"])
+        .output()
+        .unwrap();
+    assert!(
+        xml.status.success(),
+        "{}",
+        String::from_utf8_lossy(&xml.stderr)
+    );
+    let xml_text = String::from_utf8_lossy(&xml.stdout);
+    assert!(xml_text.contains("<fsimage>"), "{xml_text}");
+    assert!(xml_text.contains("<INodeSection>"), "{xml_text}");
+    let delimited = hdfs()
+        .args(["oiv", "-i", image.to_str().unwrap(), "-p", "Delimited"])
+        .output()
+        .unwrap();
+    assert!(delimited.status.success());
+    let delimited_text = String::from_utf8_lossy(&delimited.stdout);
+    assert!(
+        delimited_text.contains("/dir/nested/hello.txt"),
+        "{delimited_text}"
+    );
+    let edits = fixtures.join("client-ops.edits");
+    let oev = hdfs()
+        .args(["oev", "-i", edits.to_str().unwrap(), "-p", "xml"])
+        .output()
+        .unwrap();
+    assert!(
+        oev.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oev.stderr)
+    );
+    let oev_text = String::from_utf8_lossy(&oev.stdout);
+    assert!(oev_text.contains("<OPCODE>OP_MKDIR</OPCODE>"), "{oev_text}");
+    assert!(oev_text.contains("<PATH>/work</PATH>"), "{oev_text}");
+    let stats = hdfs()
+        .args(["oev", "-i", edits.to_str().unwrap(), "-p", "stats"])
+        .output()
+        .unwrap();
+    assert!(stats.status.success());
+    let stats_text = String::from_utf8_lossy(&stats.stdout);
+    assert!(stats_text.contains("OP_MKDIR"), "{stats_text}");
+}
+
+#[test]
+fn jmxget_prints_beans_from_http_jmx() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = r#"{"beans":[{"name":"Hadoop:service=NameNode,name=NameNodeStatus","State":"active"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+    });
+    let output = hdfs()
+        .args([
+            "jmxget",
+            "-server",
+            "127.0.0.1",
+            "-port",
+            &port.to_string(),
+            "State",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "State=active\n");
 }
 
 #[test]

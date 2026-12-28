@@ -593,7 +593,7 @@ pub(crate) fn process_user() -> String {
 
 /// `Shell.getGroupsForUserCommand` then `ShellBasedUnixGroupsMapping.getUnixGroups`.
 /// A missing account yields an empty set.
-pub(crate) fn unix_groups(user: &str) -> Vec<String> {
+pub fn unix_groups(user: &str) -> Vec<String> {
     let quoted = format!("'{}'", user.replace('\'', "'\\''"));
     let script = format!("id -gn {quoted}; id -Gn {quoted}");
     let Ok(output) = std::process::Command::new("bash")
