@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -61,14 +61,85 @@ pub(crate) struct Peer {
     pub rpc_port: u16,
 }
 
+struct SignalState {
+    stop: bool,
+    nudge_gen: u64,
+}
+
+struct SyncSignal {
+    state: Mutex<SignalState>,
+    cv: Condvar,
+}
+
+impl SyncSignal {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SignalState {
+                stop: false,
+                nudge_gen: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        guard.stop = true;
+        self.cv.notify_all();
+    }
+
+    fn nudge(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        guard.nudge_gen = guard.nudge_gen.wrapping_add(1);
+        self.cv.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .stop
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .nudge_gen
+    }
+
+    fn wait_for_next(&self, interval: Duration, seen_gen: u64) -> bool {
+        let deadline = Instant::now() + interval;
+        let mut guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            if guard.stop {
+                return true;
+            }
+            if guard.nudge_gen != seen_gen {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (next_guard, _) = self
+                .cv
+                .wait_timeout(guard, wait)
+                .unwrap_or_else(|err| err.into_inner());
+            guard = next_guard;
+        }
+    }
+}
+
 struct SyncHandle {
-    stop: Arc<AtomicBool>,
+    signal: Arc<SyncSignal>,
     join: Option<JoinHandle<()>>,
 }
 
 impl SyncHandle {
     fn stop(mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.signal.stop();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -77,7 +148,7 @@ impl SyncHandle {
 
 impl Drop for SyncHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.signal.stop();
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
@@ -136,13 +207,13 @@ impl SyncRuntime {
         else {
             return;
         };
-        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::new(SyncSignal::new());
         let interval = self.settings.interval;
         let id = journal_id.to_string();
-        let stop_flag = Arc::clone(&stop);
+        let worker_signal = Arc::clone(&signal);
         let join = thread::Builder::new()
             .name(format!("jn-sync-{journal_id}"))
-            .spawn(move || run_syncer(node, id, peers, interval, stop_flag))
+            .spawn(move || run_syncer(node, id, peers, interval, worker_signal))
             .ok();
         if join.is_some() {
             info!(
@@ -151,12 +222,19 @@ impl SyncRuntime {
                 "starting JournalNodeSyncer"
             );
         }
-        handles.insert(journal_id.to_string(), SyncHandle { stop, join });
+        handles.insert(journal_id.to_string(), SyncHandle { signal, join });
     }
 
     pub(crate) fn start_known(&self, ids: impl IntoIterator<Item = String>) {
         for id in ids {
             self.start_journal(&id);
+        }
+    }
+
+    pub(crate) fn nudge(&self, journal_id: &str) {
+        let handles = self.handles.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(handle) = handles.get(journal_id) {
+            handle.signal.nudge();
         }
     }
 
@@ -172,7 +250,7 @@ impl SyncRuntime {
         self.settings
             .peers
             .iter()
-            .filter(|peer| local == 0 || peer.rpc_port != local || !is_local_host(&peer.host))
+            .filter(|peer| !is_local_peer(peer, local))
             .cloned()
             .collect()
     }
@@ -236,7 +314,7 @@ pub(crate) fn settings_from_extra(
     }
     if let Some((_, port)) = local_rpc.rsplit_once(':') {
         if let Ok(port) = port.parse::<u16>() {
-            peers.retain(|peer| peer.rpc_port != port || !is_local_host(&peer.host));
+            peers.retain(|peer| !is_local_peer(peer, port));
         }
     }
     peers.sort_by(|left, right| {
@@ -368,22 +446,101 @@ fn is_local_host(host: &str) -> bool {
     )
 }
 
+/// True when `peer` refers to this JournalNode's own RPC endpoint.
+/// Matches Hadoop `JournalNodeSyncer.getJournalAddrList` + `NetUtils.isLocalAddress`.
+pub(crate) fn is_local_peer(peer: &Peer, local_port: u16) -> bool {
+    if local_port == 0 || peer.rpc_port != local_port {
+        return false;
+    }
+    if is_local_host(&peer.host) {
+        return true;
+    }
+    if let Ok(nodename) = local_hostname() {
+        let peer_lower = peer.host.trim().to_ascii_lowercase();
+        let node_lower = nodename.to_ascii_lowercase();
+        let short_node = node_lower.split('.').next().unwrap_or(&node_lower);
+        let short_peer = peer_lower.split('.').next().unwrap_or(&peer_lower);
+        if peer_lower == node_lower
+            || (!short_node.is_empty() && peer_lower == short_node)
+            || short_peer == node_lower
+        {
+            return true;
+        }
+    }
+    let addr = format!("{}:{}", peer.host, peer.rpc_port);
+    if let Ok(addrs) = addr.to_socket_addrs() {
+        for sock in addrs {
+            let ip = sock.ip();
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn local_hostname() -> Result<String, ()> {
+    for path in ["/proc/sys/kernel/hostname", "/etc/hostname"] {
+        if let Ok(text) = fs::read_to_string(path) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err(())
+}
+
+const NUDGE_COOLDOWN: Duration = Duration::from_millis(250);
+
 fn run_syncer(
     node: Arc<Node>,
     journal_id: String,
     peers: Vec<Peer>,
     interval: Duration,
-    stop: Arc<AtomicBool>,
+    signal: Arc<SyncSignal>,
 ) {
     let mut index = 0usize;
-    while !stop.load(Ordering::SeqCst) {
-        if let Err(err) = sync_once(&node, &journal_id, &peers, index) {
-            debug!(journal_id, %err, "journal sync cycle failed");
+    let mut last_attempt: Option<Instant> = None;
+    while !signal.is_stopped() {
+        let seen_gen = signal.current_gen();
+        if let Some(prev) = last_attempt {
+            let since = prev.elapsed();
+            if since < NUDGE_COOLDOWN && signal.wait_for_next(NUDGE_COOLDOWN - since, seen_gen) {
+                break;
+            }
         }
+        let seen_gen = signal.current_gen();
         if !peers.is_empty() {
-            index = (index + 1) % peers.len();
+            let mut synced = false;
+            for step in 0..peers.len() {
+                let candidate = (index + step) % peers.len();
+                match sync_once(&node, &journal_id, &peers, candidate) {
+                    Ok(()) => {
+                        index = (candidate + 1) % peers.len();
+                        synced = true;
+                        break;
+                    }
+                    Err(err) => {
+                        debug!(journal_id, %err, "journal sync cycle failed");
+                    }
+                }
+            }
+            if !synced {
+                index = (index + 1) % peers.len();
+            }
         }
-        if sleep_until_stop(&stop, interval) {
+        last_attempt = Some(Instant::now());
+        if signal.wait_for_next(interval, seen_gen) {
             break;
         }
     }
@@ -391,18 +548,6 @@ fn run_syncer(
         let root = journal_root(&live.journal);
         let _ = fs::remove_dir_all(root.join("edits.sync"));
     }
-}
-
-fn sleep_until_stop(stop: &AtomicBool, interval: Duration) -> bool {
-    let deadline = Instant::now() + interval;
-    while Instant::now() < deadline {
-        if stop.load(Ordering::SeqCst) {
-            return true;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(left.min(Duration::from_millis(50)));
-    }
-    stop.load(Ordering::SeqCst)
 }
 
 fn sync_once(node: &Node, journal_id: &str, peers: &[Peer], index: usize) -> Result<(), HdfsError> {
@@ -442,17 +587,11 @@ fn sync_once(node: &Node, journal_id: &str, peers: &[Peer], index: usize) -> Res
     Ok(())
 }
 
+/// True only when this JournalNode is actively writing `start`.
+/// A stale pre-crash `edits_inprogress_<start>` on disk after restart must not
+/// block syncing the quorum-finalized `edits_<start>-<end>` from peers.
 fn stop_if_busy(journal: &Journal, start: u64) -> bool {
-    if journal.writing_segment() == Some(start) {
-        return true;
-    }
-    journal.with_current(|dir| {
-        dir.exists(&segment::in_progress_name(start))
-            || segment::locate_segment(dir, start)
-                .ok()
-                .flatten()
-                .is_some_and(|found| matches!(found, segment::LocatedSegment::InProgress { .. }))
-    })
+    journal.writing_segment() == Some(start)
 }
 
 fn local_finalized(journal: &Journal) -> Result<Vec<(u64, u64)>, HdfsError> {
@@ -681,6 +820,10 @@ pub(crate) fn install_tmp_segment(
         file.sync_all().map_err(|err| storage::io_err(tmp, &err))?;
     }
     fs::rename(tmp, &dest).map_err(|err| storage::io_err(&dest, &err))?;
+    let stale_in_progress = current.join(segment::in_progress_name(start));
+    if stale_in_progress.is_file() && journal.writing_segment() != Some(start) {
+        let _ = fs::remove_file(&stale_in_progress);
+    }
     journal.with_current(|dir| dir.sync())?;
     journal.refresh_highest()?;
     advance_committed(journal, start, end)?;
@@ -691,7 +834,7 @@ fn advance_committed(journal: &Journal, start: u64, end: u64) -> Result<(), Hdfs
     let Some(committed) = journal.stored_committed() else {
         return Ok(());
     };
-    if start == committed.saturating_add(1) && end > committed {
+    if start <= committed.saturating_add(1) && end > committed {
         journal.record_committed_watermark(end)?;
     }
     Ok(())
@@ -1093,5 +1236,61 @@ mod tests {
         // returns.
         assert!(fetch_peer_manifest(&dead, "ns1").is_err());
         assert!(fetch_peer_manifest(&dead, "ns1").is_err());
+    }
+
+    #[test]
+    fn install_replaces_stale_in_progress_after_restart_and_advances_committed() {
+        let dir = scratch("stale-inprogress");
+        {
+            let journal = open_journal(&dir);
+            journal.new_epoch(Epoch::new(1), "ns1").unwrap();
+            journal.start_segment(Epoch::new(1), 1).unwrap();
+            let mut records = encode_marker(SegmentMarker::Start, 1);
+            records.extend(encode_edit(7, 2, &perm_body()).unwrap());
+            journal.journal(Epoch::new(1), 1, 1, &records).unwrap();
+            journal.note_committed(Epoch::new(1), 2).unwrap();
+        }
+        // Build a finalized segment (1..4) in a peer journal.
+        let peer_dir = scratch("stale-peer");
+        let peer_journal = open_journal(&peer_dir);
+        write_finalized(&peer_journal, 1, 4);
+        let peer_final = peer_journal
+            .current_dir()
+            .join(segment::finalized_name(1, 4));
+        let staged = dir.join("staged-1-4");
+        fs::copy(&peer_final, &staged).unwrap();
+
+        // Reopen local journal (simulating restart: writing_segment() is None,
+        // stale edits_inprogress_0000000000000000001 still on disk).
+        let restarted = open_journal(&dir);
+        assert_eq!(restarted.writing_segment(), None);
+        install_tmp_segment(&restarted, &staged, 1, 4).unwrap();
+        assert!(restarted
+            .current_dir()
+            .join(segment::finalized_name(1, 4))
+            .is_file());
+        assert!(!restarted
+            .current_dir()
+            .join(segment::in_progress_name(1))
+            .exists());
+        assert_eq!(restarted.stored_committed(), Some(4));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&peer_dir);
+    }
+
+    #[test]
+    fn is_local_peer_excludes_own_hostname_same_port_only() {
+        let host = local_hostname().unwrap();
+        let self_peer = Peer {
+            host: host.clone(),
+            rpc_port: 8485,
+        };
+        let other_port = Peer {
+            host,
+            rpc_port: 8486,
+        };
+        assert!(is_local_peer(&self_peer, 8485));
+        assert!(!is_local_peer(&other_port, 8485));
+        assert!(!is_local_peer(&self_peer, 0));
     }
 }

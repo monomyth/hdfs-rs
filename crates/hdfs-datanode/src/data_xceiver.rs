@@ -202,7 +202,7 @@ pub fn handle_connection_with_config(
 /// Socket read-ahead for packet headers and payloads. One buffer is shared
 /// for the life of the connection so a later op still sees bytes already
 /// pulled off the socket.
-const PACKET_READ_BUFFER: usize = 128 * 1024;
+const PACKET_READ_BUFFER: usize = 256 * 1024;
 
 /// Staged native checksums flush once the trailer grows by this many bytes.
 const CHECKSUM_FLUSH_BYTES: usize = 256 * 1024;
@@ -478,6 +478,8 @@ fn write_block(
     let mut reuse_meta = create && on_disk == 0 && !recovery;
     let mut write_buf =
         SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
+    let mut tail_ack_buf = Vec::with_capacity(32);
+    let mut tail_ack = PipelineAckProto::default();
     let mut published_len = on_disk;
     let loop_result = (|| -> io::Result<()> {
         while let Some(packet) = reader.read_unverified()? {
@@ -527,10 +529,14 @@ fn write_block(
                 }
                 let new_bytes = packet.data().get(skip..).unwrap_or(&[]);
                 if !new_bytes.is_empty() {
-                    if !write_buf.is_empty() && write_buf.end() != on_disk {
-                        write_buf.flush_to(&file)?;
+                    if !early_ack && write_buf.is_empty() {
+                        write_buf.write_direct(&file, new_bytes, on_disk)?;
+                    } else {
+                        if !write_buf.is_empty() && write_buf.end() != on_disk {
+                            write_buf.flush_to(&file)?;
+                        }
+                        write_buf.append(new_bytes, on_disk)?;
                     }
-                    write_buf.append(new_bytes, on_disk)?;
                     // The resent prefix is already in `sums`. Pushing it again
                     // would checksum those bytes twice.
                     let reused = skip == 0
@@ -623,7 +629,13 @@ fn write_block(
                 if let Some(pipe) = ack_pipe.as_ref() {
                     pipe.release_last()?;
                 } else if !transfer {
-                    write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
+                    write_ack_reused(
+                        upstream,
+                        packet.seqno,
+                        &[Status::Success as i32],
+                        &mut tail_ack_buf,
+                        &mut tail_ack,
+                    )?;
                 }
                 reader.recycle(packet);
                 break;
@@ -633,11 +645,6 @@ fn write_block(
                 // bytes are on disk so hflush/hsync readers can see them.
                 write_buf.flush_to(&file)?;
                 if on_disk != published_len {
-                    if !heartbeat {
-                        if let Some(meta_ref) = meta.as_mut() {
-                            meta_ref.append_checksums(&sums, on_disk)?;
-                        }
-                    }
                     if let Some(live) = live_rbw.as_ref() {
                         publish_live_rbw(live, generation, on_disk, &sums);
                     }
@@ -646,7 +653,13 @@ fn write_block(
                 if let Some(pipe) = ack_pipe.as_ref() {
                     pipe.expect_ack(packet.seqno)?;
                 } else if !transfer {
-                    write_ack(upstream, packet.seqno, &[Status::Success as i32])?;
+                    write_ack_reused(
+                        upstream,
+                        packet.seqno,
+                        &[Status::Success as i32],
+                        &mut tail_ack_buf,
+                        &mut tail_ack,
+                    )?;
                 }
             }
             reader.recycle(packet);
@@ -730,11 +743,7 @@ impl SeqWriteBuf {
         Ok(())
     }
 
-    fn flush_to(&mut self, file: &File) -> io::Result<()> {
-        if self.bytes.is_empty() {
-            return Ok(());
-        }
-        let end = self.end();
+    fn maybe_preallocate(&mut self, file: &File, end: u64) {
         if self.preallocate && end >= PREALLOCATE_MIN_BYTES && end > self.preallocated_to {
             let target = end
                 .saturating_add(PREALLOCATE_CHUNK_BYTES)
@@ -744,6 +753,23 @@ impl SeqWriteBuf {
                 self.preallocated_to = target;
             }
         }
+    }
+
+    fn write_direct(&mut self, file: &File, data: &[u8], at: u64) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = at.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        self.maybe_preallocate(file, end);
+        file.write_all_at(data, at)
+    }
+
+    fn flush_to(&mut self, file: &File) -> io::Result<()> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        let end = self.end();
+        self.maybe_preallocate(file, end);
         file.write_all_at(&self.bytes, self.offset)?;
         self.bytes.clear();
         Ok(())
@@ -1546,10 +1572,14 @@ fn read_block(
         return Ok(());
     }
     let path = located.data;
-    let file_len = replica::open_read_nofollow(&path)
-        .and_then(|file| file.metadata())
-        .map(|meta| meta.len())
-        .unwrap_or(0);
+    let mut file = match replica::open_read_nofollow(&path) {
+        Ok(file) => file,
+        Err(_) => {
+            write_response(stream, Status::Error, None, None, Some("block not found"))?;
+            return Ok(());
+        }
+    };
+    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let end = op.offset.saturating_add(op.len);
     if op.header.base_header.block.generation_stamp != meta.generation
         || op.offset > file_len
@@ -1594,7 +1624,6 @@ fn read_block(
         chunk_offset,
     };
     write_response(stream, Status::Success, Some(info), None, None)?;
-    let mut file = replica::open_read_nofollow(&path)?;
     let stored = if send_checksums && meta.kind != ChecksumKind::Null {
         let first = usize::try_from((chunk_offset / chunk).saturating_mul(4)).unwrap_or(0);
         Some(meta.crcs.get(first..).unwrap_or(&[]))

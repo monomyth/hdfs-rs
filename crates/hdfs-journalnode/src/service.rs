@@ -698,14 +698,15 @@ impl Node {
                     )));
                 }
                 let sync_started = std::time::Instant::now();
-                live.journal
-                    .journal(
-                        Epoch::new(request.req_info.epoch),
-                        request.segment_txn_id,
-                        request.first_txn_id,
-                        &request.records,
-                    )
-                    .map_err(map_err)?;
+                if let Err(err) = live.journal.journal(
+                    Epoch::new(request.req_info.epoch),
+                    request.segment_txn_id,
+                    request.first_txn_id,
+                    &request.records,
+                ) {
+                    self.sync.nudge(&request.req_info.journal_id.identifier);
+                    return Err(map_err(err));
+                }
                 live.batches_written = live.batches_written.saturating_add(1);
                 live.txns_written = live
                     .txns_written
@@ -766,9 +767,13 @@ impl Node {
                         "layout {layout} is not a length-prefixed edit log"
                     )));
                 }
+                let prev_highest = live.journal.highest_txid();
                 live.journal
                     .start_segment_for_rpc(Epoch::new(request.req_info.epoch), request.txid, layout)
                     .map_err(map_err)?;
+                if request.txid > prev_highest.saturating_add(1) {
+                    self.sync.nudge(&request.req_info.journal_id.identifier);
+                }
                 Ok(encoded(&qj::StartLogSegmentResponseProto {}))
             },
         )
@@ -795,7 +800,10 @@ impl Node {
                         "finalize changed last-writer-epoch before the segment was accepted".into(),
                     ));
                 }
-                result.map_err(map_err)?;
+                if let Err(err) = result {
+                    self.sync.nudge(&request.req_info.journal_id.identifier);
+                    return Err(map_err(err));
+                }
                 Ok(encoded(&qj::FinalizeLogSegmentResponseProto {}))
             },
         )
