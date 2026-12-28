@@ -901,7 +901,7 @@ mod tests {
     ) -> (u64, u64) {
         nn.create(path, "client", replication, 0o644, true, 134_217_728)
             .unwrap();
-        let (block, _, _) = nn.add_block(path, "client", None).unwrap();
+        let (block, _, _) = nn.add_block(path, "client", None, &[]).unwrap();
         for holder in holders {
             nn.received(holder, "s1", block.id, bytes, block.gen_stamp)
                 .unwrap();

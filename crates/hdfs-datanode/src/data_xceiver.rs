@@ -2476,6 +2476,9 @@ fn verify_op_token(op: u8, body: &[u8], replicas: &ReplicaSet) -> Result<(), Str
         OpBlockChecksumProto, OpCopyBlockProto, OpReadBlockProto, OpReplaceBlockProto,
         OpTransferBlockProto, OpWriteBlockProto,
     };
+    if !replicas.tokens_enabled() {
+        return Ok(());
+    }
     let (token, pool, block, mode) = match op {
         OP_WRITE_BLOCK => {
             let parsed = OpWriteBlockProto::decode(body).map_err(|err| err.to_string())?;

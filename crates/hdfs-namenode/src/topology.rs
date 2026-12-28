@@ -375,7 +375,10 @@ fn holder_distance(
 /// 3. Third replica on the same rack as the second replica.
 ///
 /// Remaining replicas fill unused nodes. A single-rack cluster falls back to
-/// distinct nodes on that rack.
+/// distinct nodes on that rack. Client-excluded nodes are skipped. When at
+/// least `replication` non-excluded live DataNodes exist, an excluded node is
+/// never returned; otherwise every remaining non-excluded live DataNode is
+/// returned.
 #[must_use]
 pub fn choose_targets(
     live: &[NodePlace],
@@ -383,38 +386,49 @@ pub fn choose_targets(
     writer_rack: Option<&str>,
     replication: usize,
     cursor: usize,
+    excluded: &[String],
 ) -> Vec<String> {
     if live.is_empty() || replication == 0 {
         return Vec::new();
     }
-    let count = replication.min(live.len());
+    let available = live
+        .iter()
+        .filter(|node| !is_client_excluded(node, excluded))
+        .count();
+    if available == 0 {
+        return Vec::new();
+    }
+    let count = replication.min(available);
     let mut chosen: Vec<NodePlace> = Vec::with_capacity(count);
-    let mut excluded = BTreeSet::new();
+    let mut taken = BTreeSet::new();
 
-    if let Some(local) = writer.and_then(|writer| find_writer(live, writer)) {
+    if let Some(local) = writer.and_then(|writer| find_writer(live, writer, excluded)) {
         chosen.push(local.clone());
-        excluded.insert(local.uuid.clone());
-    } else if let Some(rack) = writer_rack.filter(|rack| live.iter().any(|node| node.rack == *rack))
-    {
-        if let Some(node) = pick_from_rack(live, rack, &excluded, cursor) {
+        taken.insert(local.uuid.clone());
+    } else if let Some(rack) = writer_rack.filter(|rack| {
+        live.iter()
+            .any(|node| node.rack == *rack && !is_client_excluded(node, excluded))
+    }) {
+        if let Some(node) = pick_from_rack(live, rack, excluded, &taken, cursor) {
             chosen.push(node.clone());
-            excluded.insert(node.uuid.clone());
+            taken.insert(node.uuid.clone());
         }
     }
     if chosen.is_empty() {
-        if let Some(node) = pick_any(live, &excluded, cursor) {
+        if let Some(node) = pick_any(live, excluded, &taken, cursor) {
             chosen.push(node.clone());
-            excluded.insert(node.uuid.clone());
+            taken.insert(node.uuid.clone());
         }
     }
 
     if chosen.len() < count {
         let first_rack = chosen[0].rack.clone();
-        if let Some(node) = pick_other_rack(live, &first_rack, &excluded, cursor.wrapping_add(1))
-            .or_else(|| pick_any(live, &excluded, cursor.wrapping_add(1)))
+        if let Some(node) =
+            pick_other_rack(live, &first_rack, excluded, &taken, cursor.wrapping_add(1))
+                .or_else(|| pick_any(live, excluded, &taken, cursor.wrapping_add(1)))
         {
             chosen.push(node.clone());
-            excluded.insert(node.uuid.clone());
+            taken.insert(node.uuid.clone());
         }
     }
 
@@ -423,76 +437,101 @@ pub fn choose_targets(
             .get(1)
             .map(|node| node.rack.clone())
             .unwrap_or_else(|| chosen[0].rack.clone());
-        if let Some(node) = pick_from_rack(live, &second_rack, &excluded, cursor.wrapping_add(2))
-            .or_else(|| pick_any(live, &excluded, cursor.wrapping_add(2)))
+        if let Some(node) =
+            pick_from_rack(live, &second_rack, excluded, &taken, cursor.wrapping_add(2))
+                .or_else(|| pick_any(live, excluded, &taken, cursor.wrapping_add(2)))
         {
             chosen.push(node.clone());
-            excluded.insert(node.uuid.clone());
+            taken.insert(node.uuid.clone());
         }
     }
 
     let mut offset = 3usize;
     while chosen.len() < count {
-        let Some(node) = pick_any(live, &excluded, cursor.wrapping_add(offset)) else {
+        let Some(node) = pick_any(live, excluded, &taken, cursor.wrapping_add(offset)) else {
             break;
         };
         chosen.push(node.clone());
-        excluded.insert(node.uuid.clone());
+        taken.insert(node.uuid.clone());
         offset += 1;
     }
 
     chosen.into_iter().map(|node| node.uuid).collect()
 }
 
-fn find_writer<'a>(live: &'a [NodePlace], writer: &str) -> Option<&'a NodePlace> {
+fn is_client_excluded(node: &NodePlace, excluded: &[String]) -> bool {
+    excluded
+        .iter()
+        .any(|item| item == &node.uuid || item == &node.ip || item == &node.host)
+}
+
+fn find_writer<'a>(
+    live: &'a [NodePlace],
+    writer: &str,
+    excluded: &[String],
+) -> Option<&'a NodePlace> {
     let writer = writer.trim();
-    live.iter()
-        .find(|node| node.ip == writer || node.host == writer || node.uuid == writer)
+    live.iter().find(|node| {
+        !is_client_excluded(node, excluded)
+            && (node.ip == writer || node.host == writer || node.uuid == writer)
+    })
 }
 
 fn pick_from_rack<'a>(
     live: &'a [NodePlace],
     rack: &str,
-    excluded: &BTreeSet<String>,
+    excluded: &[String],
+    taken: &BTreeSet<String>,
     cursor: usize,
 ) -> Option<&'a NodePlace> {
-    let candidates: Vec<&NodePlace> = live
-        .iter()
-        .filter(|node| node.rack == rack && !excluded.contains(&node.uuid))
-        .collect();
-    pick_round_robin(&candidates, cursor)
+    pick_circular(live, cursor, |node| {
+        node.rack != rack || taken.contains(&node.uuid) || is_client_excluded(node, excluded)
+    })
 }
 
 fn pick_other_rack<'a>(
     live: &'a [NodePlace],
     rack: &str,
-    excluded: &BTreeSet<String>,
+    excluded: &[String],
+    taken: &BTreeSet<String>,
     cursor: usize,
 ) -> Option<&'a NodePlace> {
-    let candidates: Vec<&NodePlace> = live
-        .iter()
-        .filter(|node| node.rack != rack && !excluded.contains(&node.uuid))
-        .collect();
-    pick_round_robin(&candidates, cursor)
+    pick_circular(live, cursor, |node| {
+        node.rack == rack || taken.contains(&node.uuid) || is_client_excluded(node, excluded)
+    })
 }
 
 fn pick_any<'a>(
     live: &'a [NodePlace],
-    excluded: &BTreeSet<String>,
+    excluded: &[String],
+    taken: &BTreeSet<String>,
     cursor: usize,
 ) -> Option<&'a NodePlace> {
-    let candidates: Vec<&NodePlace> = live
-        .iter()
-        .filter(|node| !excluded.contains(&node.uuid))
-        .collect();
-    pick_round_robin(&candidates, cursor)
+    pick_circular(live, cursor, |node| {
+        taken.contains(&node.uuid) || is_client_excluded(node, excluded)
+    })
 }
 
-fn pick_round_robin<'a>(candidates: &[&'a NodePlace], cursor: usize) -> Option<&'a NodePlace> {
-    if candidates.is_empty() {
+/// Walk `live` in circular order from `cursor % live.len()`, skipping nodes
+/// that fail `skip`. Indexing the original slice keeps round-robin uniform
+/// when candidates shrink after each replica is chosen.
+fn pick_circular(
+    live: &[NodePlace],
+    cursor: usize,
+    skip: impl Fn(&NodePlace) -> bool,
+) -> Option<&NodePlace> {
+    if live.is_empty() {
         return None;
     }
-    Some(candidates[cursor % candidates.len()])
+    let start = cursor % live.len();
+    for i in 0..live.len() {
+        let node = &live[(start + i) % live.len()];
+        if skip(node) {
+            continue;
+        }
+        return Some(node);
+    }
+    None
 }
 
 /// Distinct rack paths among the given nodes.
@@ -617,7 +656,7 @@ mod tests {
             place("dn-c", "10.0.0.3", "/rack2"),
             place("dn-d", "10.0.0.4", "/rack2"),
         ];
-        let chosen = choose_targets(&live, Some("10.0.0.1"), Some("/rack1"), 3, 0);
+        let chosen = choose_targets(&live, Some("10.0.0.1"), Some("/rack1"), 3, 0, &[]);
         assert_eq!(chosen.len(), 3);
         assert_eq!(chosen[0], "dn-a");
         let racks: Vec<&str> = chosen
@@ -650,7 +689,7 @@ mod tests {
             place("dn-c", "10.0.0.3", DEFAULT_RACK),
             place("dn-d", "10.0.0.4", DEFAULT_RACK),
         ];
-        let chosen = choose_targets(&live, Some("client.example"), None, 3, 1);
+        let chosen = choose_targets(&live, Some("client.example"), None, 3, 1, &[]);
         assert_eq!(chosen.len(), 3);
         let unique: BTreeSet<_> = chosen.iter().cloned().collect();
         assert_eq!(unique.len(), 3);
@@ -677,5 +716,120 @@ mod tests {
             reader_distance(Some("10.0.0.1"), "/rack1", places.get("dn-c").unwrap()),
             4
         );
+    }
+
+    fn four_single_rack() -> Vec<NodePlace> {
+        vec![
+            place("dn0", "10.0.0.1", DEFAULT_RACK),
+            place("dn1", "10.0.0.2", DEFAULT_RACK),
+            place("dn2", "10.0.0.3", DEFAULT_RACK),
+            place("dn3", "10.0.0.4", DEFAULT_RACK),
+        ]
+    }
+
+    fn two_racks_two_nodes() -> Vec<NodePlace> {
+        vec![
+            place("dn0", "10.0.1.1", "/rack1"),
+            place("dn1", "10.0.1.2", "/rack1"),
+            place("dn2", "10.0.2.1", "/rack2"),
+            place("dn3", "10.0.2.2", "/rack2"),
+        ]
+    }
+
+    fn rack_of<'a>(live: &'a [NodePlace], uuid: &str) -> &'a str {
+        live.iter()
+            .find(|node| node.uuid == uuid)
+            .unwrap()
+            .rack
+            .as_str()
+    }
+
+    #[test]
+    fn choose_targets_is_uniform_on_single_rack() {
+        let live = four_single_rack();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for uuid in ["dn0", "dn1", "dn2", "dn3"] {
+            counts.insert(uuid.into(), 0);
+        }
+        for cursor in 0..120 {
+            let chosen = choose_targets(&live, None, None, 3, cursor, &[]);
+            assert_eq!(chosen.len(), 3, "cursor {cursor} chose {chosen:?}");
+            let unique: BTreeSet<_> = chosen.iter().cloned().collect();
+            assert_eq!(unique.len(), 3, "cursor {cursor} reused a node: {chosen:?}");
+            for uuid in chosen {
+                *counts.get_mut(&uuid).unwrap() += 1;
+            }
+        }
+        for uuid in ["dn0", "dn1", "dn2", "dn3"] {
+            assert_eq!(
+                counts[uuid], 90,
+                "{uuid} was chosen {} times, expected 90",
+                counts[uuid]
+            );
+        }
+    }
+
+    #[test]
+    fn choose_targets_is_uniform_and_rack_aware_on_two_racks() {
+        let live = two_racks_two_nodes();
+        let mut counts = BTreeMap::<String, usize>::new();
+        for uuid in ["dn0", "dn1", "dn2", "dn3"] {
+            counts.insert(uuid.into(), 0);
+        }
+        for cursor in 0..120 {
+            let chosen = choose_targets(&live, None, None, 3, cursor, &[]);
+            assert_eq!(chosen.len(), 3, "cursor {cursor} chose {chosen:?}");
+            let unique: BTreeSet<_> = chosen.iter().cloned().collect();
+            assert_eq!(unique.len(), 3, "cursor {cursor} reused a node: {chosen:?}");
+            assert_ne!(
+                rack_of(&live, &chosen[0]),
+                rack_of(&live, &chosen[1]),
+                "cursor {cursor} kept the second replica on the first rack: {chosen:?}"
+            );
+            assert_eq!(
+                rack_of(&live, &chosen[1]),
+                rack_of(&live, &chosen[2]),
+                "cursor {cursor} moved the third replica off the second rack: {chosen:?}"
+            );
+            for uuid in chosen {
+                *counts.get_mut(&uuid).unwrap() += 1;
+            }
+        }
+        for uuid in ["dn0", "dn1", "dn2", "dn3"] {
+            assert_eq!(
+                counts[uuid], 90,
+                "{uuid} was chosen {} times, expected 90",
+                counts[uuid]
+            );
+        }
+    }
+
+    #[test]
+    fn choose_targets_honors_excluded_nodes() {
+        let live = four_single_rack();
+        for cursor in 0..12 {
+            for index in 0..4 {
+                let excluded = vec![live[index].uuid.clone()];
+                let chosen = choose_targets(&live, None, None, 3, cursor, &excluded);
+                assert_eq!(
+                    chosen.len(),
+                    3,
+                    "cursor {cursor} exclude {} chose {chosen:?}",
+                    live[index].uuid
+                );
+                assert!(
+                    !chosen.iter().any(|uuid| uuid == &live[index].uuid),
+                    "cursor {cursor} returned excluded {}: {chosen:?}",
+                    live[index].uuid
+                );
+            }
+        }
+
+        let excluded = vec![live[0].uuid.clone(), live[1].uuid.clone()];
+        let chosen = choose_targets(&live, None, None, 3, 0, &excluded);
+        assert_eq!(chosen.len(), 2, "{chosen:?}");
+        assert!(!chosen.iter().any(|uuid| uuid == "dn0" || uuid == "dn1"));
+        let unique: BTreeSet<_> = chosen.iter().cloned().collect();
+        assert_eq!(unique, BTreeSet::from(["dn2".into(), "dn3".into()]));
     }
 }

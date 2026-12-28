@@ -675,8 +675,13 @@ pub fn dispatch(
                     num_bytes: block.num_bytes.unwrap_or(0),
                     gen_stamp: block.generation_stamp,
                 });
-            let (block, targets, edits) =
-                process.add_block(&request.src, &request.client_name, previous.as_ref())?;
+            let excluded = excluded_nodes(process, &request.exclude_nodes);
+            let (block, targets, edits) = process.add_block(
+                &request.src,
+                &request.client_name,
+                previous.as_ref(),
+                &excluded,
+            )?;
             let offset = process
                 .file_blocks(&request.src)?
                 .iter()
@@ -1578,6 +1583,44 @@ fn storage_types(count: usize) -> Vec<i32> {
     vec![1; count]
 }
 
+/// Resolve `AddBlockRequestProto.exclude_nodes` to identifiers `choose_targets`
+/// can match. Prefer `datanode_uuid` when it is present; otherwise match a
+/// registered DataNode by `ip_addr` or `host_name`.
+fn excluded_nodes(process: &NameNodeProcess, nodes: &[DatanodeInfoProto]) -> Vec<String> {
+    let report = process.datanode_report();
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let id = &node.id;
+            if !id.datanode_uuid.is_empty() {
+                return Some(id.datanode_uuid.clone());
+            }
+            report
+                .iter()
+                .find_map(|(uuid, ip, host, _)| {
+                    let ip_match =
+                        !id.ip_addr.is_empty() && (ip == &id.ip_addr || host == &id.ip_addr);
+                    let host_match =
+                        !id.host_name.is_empty() && (host == &id.host_name || ip == &id.host_name);
+                    if ip_match || host_match {
+                        Some(uuid.clone())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    if !id.ip_addr.is_empty() {
+                        Some(id.ip_addr.clone())
+                    } else if !id.host_name.is_empty() {
+                        Some(id.host_name.clone())
+                    } else {
+                        None
+                    }
+                })
+        })
+        .collect()
+}
+
 fn storage_ids(process: &crate::process::NameNodeProcess, holders: &[String]) -> Vec<String> {
     holders
         .iter()
@@ -1827,7 +1870,7 @@ mod tests {
         nn.mkdirs("/data", 0o755).unwrap();
         nn.create("/data/f", "client", 1, 0o644, true, 134_217_728)
             .unwrap();
-        let (block, _, _) = nn.add_block("/data/f", "client", None).unwrap();
+        let (block, _, _) = nn.add_block("/data/f", "client", None, &[]).unwrap();
         nn.received("dn-a", "s1", block.id, 10, block.gen_stamp)
             .unwrap();
         nn.complete("/data/f", "client", Some(10)).unwrap();
@@ -1873,7 +1916,7 @@ mod tests {
         for index in 0..8 {
             let path = format!("/spread/f{index}");
             nn.create(&path, "client", 4, 0o644, true, 1024).unwrap();
-            let (block, targets, _) = nn.add_block(&path, "client", None).unwrap();
+            let (block, targets, _) = nn.add_block(&path, "client", None, &[]).unwrap();
             assert_eq!(targets.len(), 4, "{targets:?}");
             for uuid in &targets {
                 nn.received(uuid, "s1", block.id, 10, block.gen_stamp)
@@ -3441,7 +3484,7 @@ mod tests {
         nn.mkdirs("/racked", 0o755).unwrap();
         nn.create_with_machine("/racked/f", "client", 3, 0o644, true, 1024, "10.0.2.1")
             .unwrap();
-        let (_block, chosen, _) = nn.add_block("/racked/f", "client", None).unwrap();
+        let (_block, chosen, _) = nn.add_block("/racked/f", "client", None, &[]).unwrap();
         assert_eq!(chosen.len(), 3, "{chosen:?}");
         assert_eq!(chosen[0], "dn-1", "writer DataNode holds the first replica");
         let racks: Vec<&str> = chosen.iter().map(|uuid| nn.node_rack(uuid)).collect();
@@ -3460,13 +3503,103 @@ mod tests {
         }
         nn.mkdirs("/one", 0o755).unwrap();
         nn.create("/one/f", "client", 3, 0o644, true, 1024).unwrap();
-        let (_block, targets, _) = nn.add_block("/one/f", "client", None).unwrap();
+        let (_block, targets, _) = nn.add_block("/one/f", "client", None, &[]).unwrap();
         assert_eq!(targets.len(), 3);
         let unique: std::collections::BTreeSet<_> = targets.iter().cloned().collect();
         assert_eq!(unique.len(), 3);
         for uuid in &targets {
             assert_eq!(nn.node_rack(uuid), "/default-rack");
         }
+    }
+
+    #[test]
+    fn add_block_rpc_honors_exclude_nodes() {
+        let nodes = ["dn0", "dn1", "dn2", "dn3"];
+        for (index, excluded_uuid) in nodes.iter().enumerate() {
+            let mut nn = NameNodeProcess::new();
+            nn.become_active_logged().unwrap();
+            for uuid in nodes {
+                nn.register_addr(uuid, "127.0.0.1", uuid, 9866);
+                nn.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+            }
+            nn.mkdirs("/exclude", 0o755).unwrap();
+            for cursor in 0..12 {
+                let path = format!("/exclude/f{index}-{cursor}");
+                nn.create(&path, "client", 3, 0o644, true, 1024).unwrap();
+                let (bytes, _) = rpc(
+                    "addBlock",
+                    &AddBlockRequestProto {
+                        src: path.clone(),
+                        client_name: "client".into(),
+                        previous: None,
+                        exclude_nodes: vec![datanode_with(
+                            excluded_uuid,
+                            "127.0.0.1",
+                            excluded_uuid,
+                            9866,
+                            "/default-rack",
+                        )],
+                        file_id: None,
+                        favored_nodes: Vec::new(),
+                        flags: Vec::new(),
+                    }
+                    .encode_to_vec(),
+                    &mut nn,
+                )
+                .unwrap();
+                let located = AddBlockResponseProto::decode(bytes.as_slice())
+                    .unwrap()
+                    .block;
+                let targets: Vec<_> = located
+                    .locs
+                    .iter()
+                    .map(|loc| loc.id.datanode_uuid.clone())
+                    .collect();
+                assert_eq!(targets.len(), 3, "{path} targets {targets:?}");
+                assert!(
+                    !targets.iter().any(|uuid| uuid == excluded_uuid),
+                    "cursor {cursor} returned excluded {excluded_uuid}: {targets:?}"
+                );
+            }
+        }
+
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for uuid in nodes {
+            nn.register_addr(uuid, "127.0.0.1", uuid, 9866);
+            nn.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+        }
+        nn.mkdirs("/remain", 0o755).unwrap();
+        nn.create("/remain/f", "client", 3, 0o644, true, 1024)
+            .unwrap();
+        let (bytes, _) = rpc(
+            "addBlock",
+            &AddBlockRequestProto {
+                src: "/remain/f".into(),
+                client_name: "client".into(),
+                previous: None,
+                exclude_nodes: vec![
+                    datanode_with("dn0", "127.0.0.1", "dn0", 9866, "/default-rack"),
+                    datanode_with("dn1", "127.0.0.1", "dn1", 9866, "/default-rack"),
+                ],
+                file_id: None,
+                favored_nodes: Vec::new(),
+                flags: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let located = AddBlockResponseProto::decode(bytes.as_slice())
+            .unwrap()
+            .block;
+        let targets: Vec<_> = located
+            .locs
+            .iter()
+            .map(|loc| loc.id.datanode_uuid.clone())
+            .collect();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert!(!targets.iter().any(|uuid| uuid == "dn0" || uuid == "dn1"));
     }
 
     #[test]
@@ -3502,7 +3635,7 @@ mod tests {
         nn.mkdirs("/read", 0o755).unwrap();
         nn.create("/read/f", "client", 3, 0o644, true, 1024)
             .unwrap();
-        let (block, targets, _) = nn.add_block("/read/f", "client", None).unwrap();
+        let (block, targets, _) = nn.add_block("/read/f", "client", None, &[]).unwrap();
         for uuid in &targets {
             nn.received(uuid, "s1", block.id, 8, block.gen_stamp)
                 .unwrap();
@@ -3629,7 +3762,7 @@ mod tests {
         nn.delete("/quota/a", true).unwrap();
         nn.create("/quota/f", "client", 1, 0o644, true, 16).unwrap();
         quota_rpc(&mut nn, "/quota", i64::MAX as u64, 8);
-        let block_err = nn.add_block("/quota/f", "client", None).unwrap_err();
+        let block_err = nn.add_block("/quota/f", "client", None, &[]).unwrap_err();
         match block_err {
             HdfsError::Remote { class, message } => {
                 assert!(class.ends_with("DSQuotaExceededException"), "{class}");
@@ -3675,7 +3808,7 @@ mod tests {
         let mut repl = active_with_dn();
         repl.mkdirs("/r", 0o755).unwrap();
         repl.create("/r/f", "client", 1, 0o644, true, 16).unwrap();
-        let (block, _, _) = repl.add_block("/r/f", "client", None).unwrap();
+        let (block, _, _) = repl.add_block("/r/f", "client", None, &[]).unwrap();
         repl.received("dn-a", "s1", block.id, 8, block.gen_stamp)
             .unwrap();
         repl.complete("/r/f", "client", Some(8)).unwrap();
@@ -3695,7 +3828,7 @@ mod tests {
         appending
             .create("/a/f", "client", 1, 0o644, true, 16)
             .unwrap();
-        let (block, _, _) = appending.add_block("/a/f", "client", None).unwrap();
+        let (block, _, _) = appending.add_block("/a/f", "client", None, &[]).unwrap();
         appending
             .received("dn-a", "s1", block.id, 16, block.gen_stamp)
             .unwrap();
@@ -3719,7 +3852,7 @@ mod tests {
         nn.mkdirs("/data", 0o755).unwrap();
         nn.create("/data/f", "client", 1, 0o644, true, 1024)
             .unwrap();
-        let (block, _, _) = nn.add_block("/data/f", "client", None).unwrap();
+        let (block, _, _) = nn.add_block("/data/f", "client", None, &[]).unwrap();
         nn.received("dn-a", "s1", block.id, 64, block.gen_stamp)
             .unwrap();
         nn.complete("/data/f", "client", Some(64)).unwrap();

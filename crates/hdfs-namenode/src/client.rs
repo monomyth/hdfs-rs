@@ -787,12 +787,13 @@ impl ClientNamesystem {
         path: &str,
         client: &str,
         previous: Option<&BlockMeta>,
+        excluded: &[String],
     ) -> Result<(BlockMeta, Vec<String>), HdfsError> {
         self.write_allowed(path)?;
         self.require_holder(path, client)?;
         let replication = self.file_replication(path)?;
         let writer = self.file_writer(path);
-        let targets = self.choose_targets(replication, writer.as_deref())?;
+        let targets = self.choose_targets(replication, writer.as_deref(), excluded)?;
         // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
         let penultimate = self.commit_previous(path, previous)?;
@@ -1197,6 +1198,7 @@ impl ClientNamesystem {
                 .as_deref(),
             needed.max(live.len()),
             self.target_cursor,
+            &blocked,
         );
         for uuid in extra {
             if chosen.len() >= needed {
@@ -2553,6 +2555,20 @@ impl ClientNamesystem {
             .namespace
             .lookup(src)?
             .ok_or_else(|| HdfsError::NotFound(src.to_string()))?;
+        let dest_parent = if let Some(dest) = self.namespace.lookup(dst)? {
+            self.namespace
+                .parent_id(dest)?
+                .ok_or_else(|| HdfsError::Protocol(format!("{dst} has no parent")))?
+        } else {
+            self.namespace.parent_path_id(dst)?
+        };
+        let common = self.namespace.common_ancestor(src_id, dest_parent)?;
+        if !self
+            .namespace
+            .ancestor_has_finite_quota(dest_parent, Some(common))?
+        {
+            return Ok(());
+        }
         let src_counts = self.namespace.quota_counts(src_id)?;
         let dest_counts = if overwrite {
             match self.namespace.lookup(dst)? {
@@ -2563,14 +2579,6 @@ impl ClientNamesystem {
             QuotaCounts::default()
         };
         let delta = src_counts.saturating_sub(dest_counts);
-        let dest_parent = if let Some(dest) = self.namespace.lookup(dst)? {
-            self.namespace
-                .parent_id(dest)?
-                .ok_or_else(|| HdfsError::Protocol(format!("{dst} has no parent")))?
-        } else {
-            self.namespace.parent_path_id(dst)?
-        };
-        let common = self.namespace.common_ancestor(src_id, dest_parent)?;
         self.namespace
             .verify_quota(dest_parent, delta, Some(common))
     }
@@ -2718,6 +2726,7 @@ impl ClientNamesystem {
         &mut self,
         replication: u32,
         writer: Option<&str>,
+        excluded: &[String],
     ) -> Result<Vec<String>, HdfsError> {
         let live = self.live_places();
         if live.is_empty() {
@@ -2730,6 +2739,7 @@ impl ClientNamesystem {
             writer_rack.as_deref(),
             replication as usize,
             self.target_cursor,
+            excluded,
         );
         self.target_cursor = self.target_cursor.wrapping_add(1);
         if chosen.is_empty() {
@@ -2765,7 +2775,7 @@ fn client_protocol_trace() -> String {
         ns.get_listing("/").unwrap().join(",")
     ));
     ns.create("/data/a", "client", "chip", 1, 0o644).unwrap();
-    let (block, targets) = ns.add_block("/data/a", "client", None).unwrap();
+    let (block, targets) = ns.add_block("/data/a", "client", None, &[]).unwrap();
     lines.push(format!(
         "STATE add /data/a id={} stamp={} targets={}",
         block.id,
@@ -2795,7 +2805,7 @@ fn client_protocol_trace() -> String {
     ns.set_times("/data/a", 10, 11).unwrap();
     push_info(&ns, "/data/a", &mut lines);
     ns.create("/data/b", "client", "chip", 1, 0o644).unwrap();
-    let (abandoned, _) = ns.add_block("/data/b", "client", None).unwrap();
+    let (abandoned, _) = ns.add_block("/data/b", "client", None, &[]).unwrap();
     ns.abandon_block("/data/b", "client", abandoned.id).unwrap();
     push_info(&ns, "/data/b", &mut lines);
     ns.rename("/data/b", "/data/c", false).unwrap();
@@ -2810,7 +2820,7 @@ fn client_protocol_trace() -> String {
         Some(_) => "STATE info /data/keep present".into(),
     });
     ns.create("/data/e", "client", "chip", 1, 0o644).unwrap();
-    let _ = ns.add_block("/data/e", "client", None).unwrap();
+    let _ = ns.add_block("/data/e", "client", None, &[]).unwrap();
     ns.advance_ms(600);
     ns.recover_lease("/data/e", "other").unwrap();
     push_info(&ns, "/data/e", &mut lines);
@@ -2986,7 +2996,7 @@ impl RandomWalk {
     }
 
     fn allocate(&mut self, path: &str, client: &str, kind: &str) {
-        let code = match self.ns.add_block(path, client, None) {
+        let code = match self.ns.add_block(path, client, None, &[]) {
             Ok(_) => "ok".to_string(),
             Err(err) => outcome(&err),
         };
@@ -3177,7 +3187,7 @@ mod tests {
         for index in 0..8 {
             let path = format!("/spread/f{index}");
             ns.create(&path, "client", "127.0.0.1", 3, 0o644).unwrap();
-            let (_block, targets) = ns.add_block(&path, "client", None).unwrap();
+            let (_block, targets) = ns.add_block(&path, "client", None, &[]).unwrap();
             assert_eq!(targets.len(), 3, "{path} targets {targets:?}");
             let unique: BTreeSet<_> = targets.iter().cloned().collect();
             assert_eq!(unique.len(), 3, "{path} reused a datanode: {targets:?}");
@@ -3192,6 +3202,75 @@ mod tests {
     }
 
     #[test]
+    fn add_block_honors_excluded_nodes() {
+        let nodes = ["dn0", "dn1", "dn2", "dn3"];
+        for (index, excluded_uuid) in nodes.iter().enumerate() {
+            let mut ns = ClientNamesystem::new(3);
+            for uuid in nodes {
+                ns.register_datanode(uuid, 1_000_000_000, 0, 1_000_000_000);
+            }
+            ns.mkdirs("/exclude", 0o755).unwrap();
+            for cursor in 0..12 {
+                let path = format!("/exclude/f{index}-{cursor}");
+                ns.create(&path, "client", "127.0.0.1", 3, 0o644).unwrap();
+                let (_block, targets) = ns
+                    .add_block(&path, "client", None, &[(*excluded_uuid).to_string()])
+                    .unwrap();
+                assert_eq!(targets.len(), 3, "{path} targets {targets:?}");
+                assert!(
+                    !targets.iter().any(|uuid| uuid == excluded_uuid),
+                    "cursor {cursor} returned excluded {excluded_uuid}: {targets:?}"
+                );
+            }
+        }
+
+        let mut ns = ClientNamesystem::new(3);
+        for uuid in nodes {
+            ns.register_datanode(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        ns.mkdirs("/remain", 0o755).unwrap();
+        ns.create("/remain/f", "client", "127.0.0.1", 3, 0o644)
+            .unwrap();
+        let (_block, targets) = ns
+            .add_block("/remain/f", "client", None, &["dn0".into(), "dn1".into()])
+            .unwrap();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert!(!targets.iter().any(|uuid| uuid == "dn0" || uuid == "dn1"));
+    }
+
+    #[test]
+    fn rename_quota_skips_dont_set_and_enforces_finite_child_quota() {
+        let mut ns = ClientNamesystem::new(1);
+        ns.register_datanode("dn-a", 1_000_000_000, 0, 1_000_000_000);
+        ns.set_quota("/", quota::QUOTA_DONT_SET, -1, None).unwrap();
+        ns.mkdirs("/src", 0o755).unwrap();
+        ns.mkdirs("/dst", 0o755).unwrap();
+        ns.create("/src/f", "client", "127.0.0.1", 1, 0o644)
+            .unwrap();
+        ns.complete("/src/f", "client", Some(0)).unwrap();
+        crate::namespace::reset_quota_counts_calls();
+        ns.rename("/src/f", "/dst/f", false).unwrap();
+        assert_eq!(
+            crate::namespace::quota_counts_calls(),
+            0,
+            "rename under QUOTA_DONT_SET must not walk quota_counts"
+        );
+
+        ns.set_quota("/dst", 1, -1, None).unwrap();
+        ns.create("/src/g", "client", "127.0.0.1", 1, 0o644)
+            .unwrap();
+        ns.complete("/src/g", "client", Some(0)).unwrap();
+        let err = ns.rename("/src/g", "/dst/g", false).unwrap_err();
+        match err {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("NSQuotaExceededException"), "{class}");
+                assert!(message.contains("/dst"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
     fn pipeline_recovery_bumps_stamp_and_replays_update_blocks() {
         let mut ns = ClientNamesystem::with_leases(3, 500, 1_000);
         for uuid in ["dn-a", "dn-b", "dn-c", "dn-d"] {
@@ -3200,7 +3279,7 @@ mod tests {
         ns.mkdirs("/pipe", 0o755).unwrap();
         ns.create("/pipe/f", "writer", "127.0.0.1", 3, 0o644)
             .unwrap();
-        let (block, targets) = ns.add_block("/pipe/f", "writer", None).unwrap();
+        let (block, targets) = ns.add_block("/pipe/f", "writer", None, &[]).unwrap();
         assert_eq!(targets.len(), 3);
         let stored = ns.file_blocks("/pipe/f").unwrap()[0].gen_stamp;
         let (_path, bumped, locs) = ns.bump_block_generation_stamp(block.id, "writer").unwrap();

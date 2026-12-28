@@ -11,6 +11,21 @@ use hdfs_proto::HdfsError;
 
 use crate::quota::{self, QuotaCounts};
 
+#[cfg(test)]
+thread_local! {
+    static QUOTA_COUNTS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_quota_counts_calls() {
+    QUOTA_COUNTS_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn quota_counts_calls() -> u64 {
+    QUOTA_COUNTS_CALLS.with(std::cell::Cell::get)
+}
+
 /// `INodeId.ROOT_INODE_ID` on the Hadoop 3.5.0 tag.
 pub const ROOT_INODE_ID: u64 = 16_385;
 
@@ -765,6 +780,8 @@ impl Namespace {
 
     /// Namespace names and replicated bytes under `id`, including a directory itself.
     pub(crate) fn quota_counts(&self, id: u64) -> Result<QuotaCounts, HdfsError> {
+        #[cfg(test)]
+        QUOTA_COUNTS_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
         let node = self.node(id)?;
         match node.kind {
             Kind::Directory => {
@@ -790,9 +807,41 @@ impl Namespace {
     pub(crate) fn quota_is_set(&self, id: u64) -> Result<bool, HdfsError> {
         let node = self.node(id)?;
         Ok(node.kind == Kind::Directory
-            && (node.ns_quota >= 0
-                || node.ds_quota >= 0
-                || node.type_quotas.iter().any(|(_, quota)| *quota >= 0)))
+            && (quota::is_finite(node.ns_quota)
+                || quota::is_finite(node.ds_quota)
+                || node
+                    .type_quotas
+                    .iter()
+                    .any(|(_, quota)| quota::is_finite(*quota))))
+    }
+
+    /// True when `dir_id` or an ancestor before `stop_at` has a finite quota.
+    pub(crate) fn ancestor_has_finite_quota(
+        &self,
+        dir_id: u64,
+        stop_at: Option<u64>,
+    ) -> Result<bool, HdfsError> {
+        let mut current = Some(dir_id);
+        let mut guard = 0usize;
+        while let Some(id) = current {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return Err(HdfsError::Protocol(
+                    "quota walk is deeper than the namespace limit".into(),
+                ));
+            }
+            if stop_at == Some(id) {
+                return Ok(false);
+            }
+            let node = self.node(id)?;
+            if node.kind == Kind::Directory
+                && (quota::is_finite(node.ns_quota) || quota::is_finite(node.ds_quota))
+            {
+                return Ok(true);
+            }
+            current = node.parent;
+        }
+        Ok(false)
     }
 
     /// Walk `dir_id` and its ancestors, stopping before `stop_at`.
@@ -818,7 +867,9 @@ impl Namespace {
                 return Ok(());
             }
             let node = self.node(id)?;
-            if node.kind == Kind::Directory && (node.ns_quota >= 0 || node.ds_quota >= 0) {
+            let check_ns = delta.ns > 0 && quota::is_finite(node.ns_quota);
+            let check_ds = delta.ss > 0 && quota::is_finite(node.ds_quota);
+            if node.kind == Kind::Directory && (check_ns || check_ds) {
                 let usage = self.quota_counts(id)?;
                 let path = self.full_path(id)?;
                 if quota::is_violated(node.ns_quota, usage.ns, delta.ns) {
@@ -1433,6 +1484,51 @@ mod quota_tests {
             other => panic!("{other}"),
         }
         let _ = quota::QUOTA_RESET;
+    }
+
+    #[test]
+    fn dont_set_root_quota_is_not_enforced_and_finite_child_quotas_are() {
+        let mut ns = Namespace::new();
+        ns.set_quota("/", quota::QUOTA_DONT_SET, -1).unwrap();
+        dir(&mut ns, "/child");
+        reset_quota_counts_calls();
+        ns.verify_quota(ROOT_INODE_ID, QuotaCounts { ns: 1, ss: 16 }, None)
+            .unwrap();
+        assert_eq!(
+            quota_counts_calls(),
+            0,
+            "QUOTA_DONT_SET must not walk quota_counts"
+        );
+        assert!(!ns.quota_is_set(ROOT_INODE_ID).unwrap());
+
+        ns.set_quota("/child", 1, -1).unwrap();
+        let child = ns.lookup("/child").unwrap().unwrap();
+        reset_quota_counts_calls();
+        let ns_err = ns
+            .verify_quota(child, QuotaCounts { ns: 1, ss: 0 }, None)
+            .unwrap_err();
+        match ns_err {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("NSQuotaExceededException"), "{class}");
+                assert!(message.contains("/child"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+        assert!(quota_counts_calls() > 0);
+
+        ns.set_quota("/child", quota::QUOTA_DONT_SET, 8).unwrap();
+        reset_quota_counts_calls();
+        let ds_err = ns
+            .verify_quota(child, QuotaCounts { ns: 0, ss: 16 }, None)
+            .unwrap_err();
+        match ds_err {
+            HdfsError::Remote { class, message } => {
+                assert!(class.ends_with("DSQuotaExceededException"), "{class}");
+                assert!(message.contains("/child"), "{message}");
+            }
+            other => panic!("{other}"),
+        }
+        assert!(quota_counts_calls() > 0);
     }
 }
 

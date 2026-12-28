@@ -242,6 +242,13 @@ impl ReplicaSet {
             .issue_token(pool_id, block_id, mode)
     }
 
+    /// True when this DataNode must verify block access tokens.
+    #[must_use]
+    pub fn tokens_enabled(&self) -> bool {
+        let guard = self.security.read().unwrap_or_else(|err| err.into_inner());
+        guard.tokens_enabled || guard.transfer.tokens_enabled
+    }
+
     pub fn check_block_token(
         &self,
         token: Option<&hdfs_proto::vendor::hadoop::common::TokenProto>,
