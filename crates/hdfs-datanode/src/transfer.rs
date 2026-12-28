@@ -12,6 +12,11 @@ use std::fs::File;
 use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::sync::{
+    mpsc::{self, SyncSender},
+    Arc, OnceLock,
+};
 
 use hdfs_proto::vendor::hadoop::hdfs::PacketHeaderProto;
 use prost::Message;
@@ -276,6 +281,67 @@ pub fn write_block_packets(
     Ok(sent)
 }
 
+/// Hadoop `dfs.datanode.readahead.bytes` default: 4 MiB.
+#[cfg(target_os = "linux")]
+const READAHEAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Issue the next 4 MiB readahead once half the window has been sent.
+#[cfg(target_os = "linux")]
+const READAHEAD_STEP_BYTES: u64 = 2 * 1024 * 1024;
+/// Only trigger readahead on sequential reads at least this large.
+#[cfg(target_os = "linux")]
+const READAHEAD_MIN_LEN: u64 = 256 * 1024;
+
+#[cfg(target_os = "linux")]
+struct ReadaheadReq {
+    file: Arc<File>,
+    offset: u64,
+    len: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn readahead_pool() -> &'static SyncSender<ReadaheadReq> {
+    static POOL: OnceLock<SyncSender<ReadaheadReq>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<ReadaheadReq>(64);
+        let shared = Arc::new(std::sync::Mutex::new(rx));
+        for worker_id in 0..2 {
+            let rx = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name(format!("dn-readahead-{worker_id}"))
+                .spawn(move || loop {
+                    let req = {
+                        let Ok(guard) = rx.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    let Ok(req) = req else {
+                        break;
+                    };
+                    let _ = rustix::fs::fadvise(
+                        &*req.file,
+                        req.offset,
+                        std::num::NonZeroU64::new(req.len),
+                        rustix::fs::Advice::WillNeed,
+                    );
+                });
+        }
+        tx
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn submit_readahead(file: &Arc<File>, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let _ = readahead_pool().try_send(ReadaheadReq {
+        file: Arc::clone(file),
+        offset,
+        len,
+    });
+}
+
 #[cfg(target_os = "linux")]
 fn write_block_packets_sendfile(
     stream: &mut TcpStream,
@@ -298,13 +364,41 @@ fn write_block_packets_sendfile(
     let mut seqno = 0i64;
     let mut stored_at = 0usize;
     let mut header_buf = Vec::with_capacity(32);
-    let mut checksum_buf = Vec::new();
-    let mut hash_buf = vec![0u8; DEFAULT_PACKET_DATA];
+    let mut checksum_buf = Vec::with_capacity((DEFAULT_PACKET_DATA / 512) * 4);
+    // Lazily allocated only if a chunk actually needs on-the-fly hashing.
+    let mut hash_buf = Vec::new();
+    // Match Hadoop BlockSender: hint sequential access and pipeline 4 MiB
+    // asynchronous POSIX_FADV_WILLNEED readahead so cold sendfile reads do not
+    // stall on synchronous 64 KiB disk round-trips.
+    let mut readahead_to = offset;
+    let readahead_file = if request.len >= READAHEAD_MIN_LEN {
+        let _ = rustix::fs::fadvise(
+            &*file,
+            request.start,
+            std::num::NonZeroU64::new(request.len),
+            rustix::fs::Advice::Sequential,
+        );
+        file.try_clone().ok().map(Arc::new)
+    } else {
+        None
+    };
+    if let Some(ra_file) = readahead_file.as_ref() {
+        let first = request.len.min(READAHEAD_BYTES);
+        submit_readahead(ra_file, offset, first);
+        readahead_to = offset.saturating_add(first);
+    }
     // Cork so the packet prefix and sendfile payload leave as one segment.
     // Drop clears TCP_CORK on every return path, including errors, so a
     // reused connection with TCP_NODELAY stays usable.
     let cork = TcpCorkGuard::arm(stream);
     while offset < end {
+        if let Some(ra_file) = readahead_file.as_ref() {
+            if readahead_to < end && offset.saturating_add(READAHEAD_STEP_BYTES) >= readahead_to {
+                let next_len = (end - readahead_to).min(READAHEAD_BYTES);
+                submit_readahead(ra_file, readahead_to, next_len);
+                readahead_to = readahead_to.saturating_add(next_len);
+            }
+        }
         let data_len = (end - offset).min(packet);
         fill_packet_checksums(
             file,
@@ -375,7 +469,7 @@ impl Drop for TcpCorkGuard {
 #[cfg(target_os = "linux")]
 struct PacketChecksumBufs<'a> {
     checksums: &'a mut Vec<u8>,
-    hash: &'a mut [u8],
+    hash: &'a mut Vec<u8>,
 }
 
 struct PacketChecksumSpan<'a> {
@@ -403,6 +497,16 @@ fn fill_packet_checksums(
     let chunk_usize = usize::try_from(span.chunk).unwrap_or(usize::MAX).max(1);
     let data_len_usize = usize::try_from(span.data_len)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet does not fit"))?;
+    if let Some(crcs) = span.stored_crcs {
+        let chunks = data_len_usize.div_ceil(chunk_usize);
+        let need = chunks.saturating_mul(4);
+        let end_pos = stored_at.saturating_add(need);
+        if (data_len_usize % chunk_usize == 0 || end_pos == crcs.len()) && end_pos <= crcs.len() {
+            checksum_buf.extend_from_slice(&crcs[*stored_at..end_pos]);
+            *stored_at = end_pos;
+            return Ok(());
+        }
+    }
     let mut done = 0usize;
     while done < data_len_usize {
         let end = (done + chunk_usize).min(data_len_usize);
@@ -427,6 +531,9 @@ fn fill_packet_checksums(
             };
             checksum_buf.extend_from_slice(crc);
         } else {
+            if hash_buf.len() < piece_len {
+                hash_buf.resize(piece_len.max(chunk_usize), 0);
+            }
             let at = span
                 .offset
                 .saturating_add(u64::try_from(done).unwrap_or(u64::MAX));
