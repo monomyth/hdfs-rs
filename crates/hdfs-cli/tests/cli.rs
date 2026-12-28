@@ -122,6 +122,35 @@ fn unknown_dfsadmin_command_still_fails_before_a_connection() {
     assert_eq!(bandwidth.status.code(), Some(2));
     let err = String::from_utf8(bandwidth.stderr).unwrap();
     assert!(err.contains("no namenode address"), "{err}");
+
+    for args in [
+        vec!["dfsadmin", "-refreshNodes"],
+        vec!["dfsadmin", "-saveNamespace"],
+        vec!["dfsadmin", "-printTopology"],
+        vec!["dfsadmin", "-safemode", "wait"],
+        vec!["dfsadmin", "-safemode", "forceExit"],
+        vec!["dfsadmin", "-report", "-live"],
+    ] {
+        let output = hdfs().args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains("no namenode address"), "{args:?} {err}");
+        assert!(!err.contains("unknown dfsadmin command"), "{args:?} {err}");
+    }
+
+    let fetch = hdfs()
+        .args(["dfsadmin", "-fetchImage", "/tmp"])
+        .output()
+        .unwrap();
+    assert_eq!(fetch.status.code(), Some(2));
+    let err = String::from_utf8(fetch.stderr).unwrap();
+    assert!(err.contains("/imagetransfer"), "{err}");
+
+    let help = hdfs().args(["dfsadmin", "-help"]).output().unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(text.contains("-refreshNodes"), "{text}");
+    assert!(text.contains("-printTopology"), "{text}");
 }
 
 #[test]
@@ -565,6 +594,30 @@ fn namenode_format_creates_hadoop_35_storage_and_respects_force() {
         "{version2}"
     );
 
+    let metadata = hdfs()
+        .args([
+            "namenode",
+            "-metadataVersion",
+            "--config",
+            conf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let metadata_out = String::from_utf8_lossy(&metadata.stdout);
+    assert!(
+        metadata.status.success(),
+        "{}",
+        String::from_utf8_lossy(&metadata.stderr)
+    );
+    assert!(
+        metadata_out.contains("HDFS Image Version: -67"),
+        "{metadata_out}"
+    );
+    assert!(
+        metadata_out.contains("Software format version: -67"),
+        "{metadata_out}"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -856,7 +909,88 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     assert!(report_out.status.success());
     let report_text = String::from_utf8_lossy(&report_out.stdout);
     assert!(report_text.contains("Live datanodes (1):"), "{report_text}");
-    assert!(report_text.contains("Dead datanodes (0):"), "{report_text}");
+    assert!(!report_text.contains("Dead datanodes"), "{report_text}");
+    assert!(
+        report_text.contains("Configured Capacity:"),
+        "{report_text}"
+    );
+    assert!(report_text.contains("DFS Used%:"), "{report_text}");
+
+    let live_only = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-report", "-live"])
+        .output()
+        .unwrap();
+    assert!(live_only.status.success());
+    let live_text = String::from_utf8_lossy(&live_only.stdout);
+    assert!(live_text.contains("Live datanodes (1):"), "{live_text}");
+    assert!(!live_text.contains("Dead datanodes"), "{live_text}");
+
+    let refresh = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-refreshNodes"])
+        .output()
+        .unwrap();
+    assert!(
+        refresh.status.success(),
+        "refreshNodes failed: {}",
+        String::from_utf8_lossy(&refresh.stderr)
+    );
+    assert!(String::from_utf8_lossy(&refresh.stdout).contains("Refresh nodes successful"));
+
+    let safemode = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-safemode", "get"])
+        .output()
+        .unwrap();
+    assert!(safemode.status.success());
+    let wait = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-safemode", "wait"])
+        .output()
+        .unwrap();
+    assert!(
+        wait.status.success(),
+        "safemode wait failed: {}",
+        String::from_utf8_lossy(&wait.stderr)
+    );
+
+    let enter = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-safemode", "enter"])
+        .output()
+        .unwrap();
+    assert!(enter.status.success());
+    let saved = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-saveNamespace"])
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "saveNamespace failed: {}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert!(String::from_utf8_lossy(&saved.stdout).contains("Save namespace successful"));
+    let leave = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-safemode", "leave"])
+        .output()
+        .unwrap();
+    assert!(leave.status.success());
+
+    let topology = hdfs()
+        .env("HADOOP_CONF_DIR", &conf_dir_path)
+        .args(["dfsadmin", "-printTopology"])
+        .output()
+        .unwrap();
+    assert!(
+        topology.status.success(),
+        "printTopology failed: {}",
+        String::from_utf8_lossy(&topology.stderr)
+    );
+    let topology_text = String::from_utf8_lossy(&topology.stdout);
+    assert!(topology_text.contains("Rack:"), "{topology_text}");
 
     // 5. hdfs fsck /
     let fsck_out = hdfs()
@@ -1176,6 +1310,7 @@ fn balancer_bandwidth_and_rebalance_between_two_datanodes() {
     let used: Vec<u64> = report_text
         .lines()
         .filter_map(|line| line.strip_prefix("DFS Used: "))
+        .filter_map(|value| value.split_whitespace().next())
         .filter_map(|value| value.parse().ok())
         .collect();
     assert!(

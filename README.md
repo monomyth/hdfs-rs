@@ -71,11 +71,11 @@ The parent ZooKeeper path must already exist. This process does not run `hdfs zk
 
 The Rust `hdfs` command accepts:
 
-- `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`
+- `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`, `-metadataVersion`
 - `hdfs dfs -ls [-R] [-h]`, `-put`, `-get`, `-mkdir [-p]`, `-rm [-r|-R] [-f]`, `-cat`, `-setrep [-w] [-R]`, `-mv`, `-cp [-f]`, `-chmod [-R]`, `-chown [-R]`, `-chgrp [-R]`, `-du [-s] [-h] [-v]`, `-count [-q] [-h] [-v]`, `-stat`, `-test -[edfsz]`, `-touchz`, `-touch [-c]`, `-rmdir`, `-tail`, `-head`, `-appendToFile [-n]`
-- `hdfs dfsadmin -report`, `-safemode get|enter|leave`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
+- `hdfs dfsadmin -report [-live|-dead|-decommissioning|-enteringmaintenance|-inmaintenance]`, `-safemode get|enter|leave|wait|forceExit`, `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
 - `hdfs fsck` with `-files`, `-blocks`, `-locations`
-- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-failover`
+- `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-transitionToObserver`, `-failover`, `-ns`, `--forcemanual`, `--forceactive`, `--forcefence`
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
 - `hdfs fetchdt [--renewer <name>] [--cancel|--renew|--print] <tokenfile>`

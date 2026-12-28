@@ -68,7 +68,7 @@ does not serve `setTimes`.
 
 `hdfs fsck` is read-only. `-delete` and `-move` are refused.
 
-`hdfs dfsadmin` implements `-report`, `-safemode`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
+`hdfs dfsadmin` implements `-report` (with live/dead/decommissioning/maintenance filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
 
 ## What this repository is not
 

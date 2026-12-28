@@ -24,10 +24,10 @@ mod transfer;
 use hdfs_proto::{FileStatus, INodeKind};
 
 pub use admin::{
-    admin_text, block_pool_id, get_blocks, live_balancer_nodes, parse_bandwidth, parse_quota_value,
-    parse_storage_type, roll_edits_report, roll_edits_targets, set_balancer_bandwidth,
-    upgrade_finalized, AdminAction, BlockCandidate, RollFailure, RollReport, RollTarget, SafeMode,
-    QUOTA_DONT_SET, QUOTA_RESET,
+    admin_text, block_pool_id, dfsadmin_usage, get_blocks, live_balancer_nodes, parse_bandwidth,
+    parse_quota_value, parse_storage_type, roll_edits_report, roll_edits_targets,
+    set_balancer_bandwidth, upgrade_finalized, AdminAction, BlockCandidate, ReportFilter,
+    RollFailure, RollReport, RollTarget, SafeMode, QUOTA_DONT_SET, QUOTA_RESET,
 };
 pub use balancer::{
     bytes_to_shed, choose_target, nodes_by_uuid, plan_utilization, BalancerNode, BalancerOptions,
@@ -163,15 +163,105 @@ mod tests {
                 rpc: &mut seq,
             }],
         };
-        let report = admin_text(&mut names, AdminAction::Report).unwrap();
+        let report = admin_text(&mut names, AdminAction::Report(ReportFilter::default())).unwrap();
         assert!(report.contains("Under replicated blocks: 0"));
         assert!(report.contains("Missing blocks: 0"));
         assert!(report.contains("Blocks with corrupt replicas: 0"));
         assert!(report.contains("Name: 192.0.2.50:9866 (nodea)"));
-        assert!(report.contains("Decommission Status: Normal"));
+        assert!(report.contains("Decommission Status : Normal"));
+        assert!(report.contains("Configured Capacity: 100 (100 B)"));
+        assert!(report.contains("DFS Used%: 40.00%"));
         let mode = admin_text(&mut names, AdminAction::Safemode(SafeMode::Get)).unwrap();
         assert_eq!(mode, "Safe mode is OFF\n");
         assert!(!seq.calls.iter().any(|call| call == "setReplication"));
+    }
+
+    #[test]
+    fn dfsadmin_refresh_save_topology_and_safemode_force_exit() {
+        let mut seq = Seq::new(|method, request| match method {
+            "refreshNodes" => {
+                Ok(hdfs_proto::vendor::hadoop::hdfs::RefreshNodesResponseProto {}.encode_to_vec())
+            }
+            "saveNamespace" => {
+                let req =
+                    hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceRequestProto::decode(request)
+                        .unwrap();
+                assert_eq!(req.time_window, Some(30));
+                assert_eq!(req.tx_gap, Some(10));
+                Ok(
+                    hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceResponseProto {
+                        saved: Some(true),
+                    }
+                    .encode_to_vec(),
+                )
+            }
+            "getDatanodeReport" => {
+                let mut node = data_node("192.0.2.50", 9866);
+                node.id.host_name = "nodea".into();
+                node.location = Some("/rack1".into());
+                node.admin_state = Some(datanode_info_proto::AdminState::Normal as i32);
+                Ok(GetDatanodeReportResponseProto { di: vec![node] }.encode_to_vec())
+            }
+            "setSafeMode" => {
+                let req =
+                    hdfs_proto::vendor::hadoop::hdfs::SetSafeModeRequestProto::decode(request)
+                        .unwrap();
+                assert!(
+                    req.action
+                        == hdfs_proto::vendor::hadoop::hdfs::SafeModeActionProto::SafemodeForceExit
+                            as i32
+                        || req.action
+                            == hdfs_proto::vendor::hadoop::hdfs::SafeModeActionProto::SafemodeGet
+                                as i32,
+                    "action {}",
+                    req.action
+                );
+                Ok(SetSafeModeResponseProto { result: false }.encode_to_vec())
+            }
+            other => Err(hdfs_proto::HdfsError::Protocol(other.into())),
+        });
+        let mut names = Names {
+            client_name: "hdfs-rs",
+            user: "hdfs",
+            nameservice: "ns1",
+            open_authority: None,
+            direct: None,
+            peers: &mut [Peer {
+                id: "nn1".into(),
+                nameservice: String::new(),
+                rpc: &mut seq,
+            }],
+        };
+        assert_eq!(
+            admin_text(&mut names, AdminAction::RefreshNodes).unwrap(),
+            "Refresh nodes successful\n"
+        );
+        assert_eq!(
+            admin_text(
+                &mut names,
+                AdminAction::SaveNamespace {
+                    time_window: 30,
+                    tx_gap: 10,
+                    before_shutdown: false,
+                },
+            )
+            .unwrap(),
+            "Save namespace successful\n"
+        );
+        let topology = admin_text(&mut names, AdminAction::PrintTopology).unwrap();
+        assert!(topology.contains("Rack: /rack1"), "{topology}");
+        assert!(
+            topology.contains("192.0.2.50:9866 (nodea) Normal"),
+            "{topology}"
+        );
+        assert_eq!(
+            admin_text(&mut names, AdminAction::Safemode(SafeMode::ForceExit)).unwrap(),
+            "Safe mode is OFF\n"
+        );
+        assert_eq!(
+            admin_text(&mut names, AdminAction::Safemode(SafeMode::Wait)).unwrap(),
+            "Safe mode is OFF\n"
+        );
     }
 
     #[test]

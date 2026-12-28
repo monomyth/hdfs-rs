@@ -2,6 +2,7 @@ use hdfs_proto::vendor::hadoop::common::{
     GetServiceStatusRequestProto, GetServiceStatusResponseProto, HaRequestSource,
     HaServiceStateProto, HaStateChangeRequestInfoProto, MonitorHealthRequestProto,
     MonitorHealthResponseProto, TransitionToActiveRequestProto, TransitionToActiveResponseProto,
+    TransitionToObserverRequestProto, TransitionToObserverResponseProto,
     TransitionToStandbyRequestProto, TransitionToStandbyResponseProto,
 };
 use hdfs_proto::HdfsError;
@@ -20,6 +21,7 @@ pub enum HaAction {
     Transition {
         id: String,
         active: bool,
+        observer: bool,
         force: bool,
     },
     Failover {
@@ -28,9 +30,16 @@ pub enum HaAction {
         force_fence: bool,
         force_active: bool,
     },
+    Help,
 }
 
 pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<String, HdfsError> {
+    if matches!(action, HaAction::Help) {
+        return Ok(
+            "usage: hdfs haadmin [-ns <nameserviceId>] -getServiceState <id> | -getAllServiceState | -checkHealth <id> | -transitionToActive [--forceactive] [--forcemanual] <id> | -transitionToStandby [--forcemanual] <id> | -transitionToObserver [--forcemanual] <id> | -failover [--forcefence] [--forceactive] <from> <to>\n"
+                .into(),
+        );
+    }
     if peers.is_empty() {
         return Err(HdfsError::InvalidArgument("no namenode address".into()));
     }
@@ -57,7 +66,12 @@ pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<Strin
             )?;
             Ok(String::new())
         }
-        HaAction::Transition { id, active, force } => {
+        HaAction::Transition {
+            id,
+            active,
+            observer,
+            force,
+        } => {
             if *active && !force {
                 let mut blocker = None;
                 for peer in peers.iter_mut() {
@@ -79,7 +93,13 @@ pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<Strin
             let info = HaStateChangeRequestInfoProto {
                 req_source: HaRequestSource::RequestByUser as i32,
             };
-            if *active {
+            if *observer {
+                let _: TransitionToObserverResponseProto = call(
+                    &mut peers[index],
+                    "transitionToObserver",
+                    &TransitionToObserverRequestProto { req_info: info },
+                )?;
+            } else if *active {
                 let _: TransitionToActiveResponseProto = call(
                     &mut peers[index],
                     "transitionToActive",
@@ -97,7 +117,7 @@ pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<Strin
         HaAction::Failover {
             from,
             to,
-            force_fence: _,
+            force_fence,
             force_active,
         } => {
             if from == to {
@@ -117,11 +137,16 @@ pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<Strin
             let info = HaStateChangeRequestInfoProto {
                 req_source: HaRequestSource::RequestByUser as i32,
             };
-            let _: TransitionToStandbyResponseProto = call(
+            let standby: Result<TransitionToStandbyResponseProto, HdfsError> = call(
                 &mut peers[from_idx],
                 "transitionToStandby",
                 &TransitionToStandbyRequestProto { req_info: info },
-            )?;
+            );
+            if let Err(err) = standby {
+                if !*force_fence {
+                    return Err(err);
+                }
+            }
             let activate: Result<TransitionToActiveResponseProto, HdfsError> = call(
                 &mut peers[to_idx],
                 "transitionToActive",
@@ -137,6 +162,7 @@ pub fn ha_text<R: Rpc>(peers: &mut [Peer<R>], action: &HaAction) -> Result<Strin
             }
             Ok(format!("Failover from {from} to {to} successful\n"))
         }
+        HaAction::Help => unreachable!("help is handled before peer checks"),
     }
 }
 
@@ -270,6 +296,68 @@ mod failover_tests {
     }
 
     #[test]
+    fn forcefence_activates_the_target_when_standby_transition_fails() {
+        struct FenceMock {
+            calls: Vec<String>,
+            fail_standby: bool,
+        }
+        impl Rpc for FenceMock {
+            fn call(&mut self, method: &str, _request: &[u8]) -> Result<Vec<u8>, HdfsError> {
+                self.calls.push(method.to_string());
+                if method == "transitionToStandby" && self.fail_standby {
+                    return Err(HdfsError::Protocol("standby failed".into()));
+                }
+                Ok(Vec::new())
+            }
+        }
+        let mut peers = vec![
+            Peer {
+                id: "nn1".into(),
+                nameservice: "ns".into(),
+                rpc: FenceMock {
+                    calls: Vec::new(),
+                    fail_standby: true,
+                },
+            },
+            Peer {
+                id: "nn2".into(),
+                nameservice: "ns".into(),
+                rpc: FenceMock {
+                    calls: Vec::new(),
+                    fail_standby: false,
+                },
+            },
+        ];
+        let err = ha_text(
+            &mut peers,
+            &HaAction::Failover {
+                from: "nn1".into(),
+                to: "nn2".into(),
+                force_fence: false,
+                force_active: true,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("standby failed"), "{err}");
+
+        peers[0].rpc.calls.clear();
+        peers[1].rpc.calls.clear();
+        let out = ha_text(
+            &mut peers,
+            &HaAction::Failover {
+                from: "nn1".into(),
+                to: "nn2".into(),
+                force_fence: true,
+                force_active: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out, "Failover from nn1 to nn2 successful\n");
+        assert_eq!(peers[0].rpc.calls, vec!["transitionToStandby"]);
+        assert_eq!(peers[1].rpc.calls, vec!["transitionToActive"]);
+    }
+
+    #[test]
     fn zkfc_graceful_failover_calls_zkfc_protocol_method() {
         let mut mock = MockHa {
             calls: Vec::new(),
@@ -328,6 +416,7 @@ mod tests {
             &HaAction::Transition {
                 id: "nn2".into(),
                 active: true,
+                observer: false,
                 force: false,
             },
         )
@@ -361,6 +450,7 @@ mod tests {
             &HaAction::Transition {
                 id: "nn2".into(),
                 active: true,
+                observer: false,
                 force: true,
             },
         )
