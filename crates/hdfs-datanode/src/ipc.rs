@@ -309,6 +309,112 @@ fn dispatch(
                 .encode_to_vec(),
             )
         }
+        "refreshNamenodes" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::RefreshNamenodesRequestProto::decode(body);
+            replicas.refresh_namenodes();
+            Ok(hdfs_proto::vendor::hadoop::hdfs::RefreshNamenodesResponseProto {}.encode_to_vec())
+        }
+        "deleteBlockPool" => {
+            let req = hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolRequestProto::decode(body)
+                .map_err(|err| {
+                IpcFailure::application("java.io.IOException", err.to_string())
+            })?;
+            if !identity.block_pool_id.is_empty() && req.block_pool == identity.block_pool_id {
+                return Err(IpcFailure::application(
+                    "java.io.IOException",
+                    format!("Block pool {} is still active.", req.block_pool),
+                ));
+            }
+            replicas
+                .delete_block_pool(&req.block_pool, req.force)
+                .map_err(|msg| IpcFailure::application("java.io.IOException", msg))?;
+            Ok(hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolResponseProto {}.encode_to_vec())
+        }
+        "shutdownDatanode" => {
+            let req = hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeRequestProto::decode(body)
+                .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+            replicas.request_shutdown(req.for_upgrade);
+            Ok(hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeResponseProto {}.encode_to_vec())
+        }
+        "evictWriters" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::EvictWritersRequestProto::decode(body);
+            replicas.evict_writers();
+            Ok(hdfs_proto::vendor::hadoop::hdfs::EvictWritersResponseProto {}.encode_to_vec())
+        }
+        "getDatanodeInfo" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeInfoRequestProto::decode(body);
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::GetDatanodeInfoResponseProto {
+                    local_info: hdfs_proto::vendor::hadoop::hdfs::DatanodeLocalInfoProto {
+                        software_version: "3.5.0".into(),
+                        config_version: "hdfs-rs".into(),
+                        uptime: replicas.uptime_secs(),
+                    },
+                }
+                .encode_to_vec(),
+            )
+        }
+        "triggerBlockReport" => {
+            let req =
+                hdfs_proto::vendor::hadoop::hdfs::TriggerBlockReportRequestProto::decode(body)
+                    .map_err(|err| {
+                        IpcFailure::application("java.io.IOException", err.to_string())
+                    })?;
+            replicas.trigger_block_report(req.incremental, req.nn_address.as_deref());
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::TriggerBlockReportResponseProto {}
+                    .encode_to_vec(),
+            )
+        }
+        "startReconfiguration" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationRequestProto::decode(body);
+            replicas.start_reconfiguration();
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationResponseProto {}
+                    .encode_to_vec(),
+            )
+        }
+        "getReconfigurationStatus" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusRequestProto::decode(
+                body,
+            );
+            let status = replicas.reconfiguration_status();
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusResponseProto {
+                    start_time: status.start_time_ms,
+                    end_time: status.end_time_ms,
+                    changes: status
+                        .changes
+                        .into_iter()
+                        .map(|c| {
+                            hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusConfigChangeProto {
+                                name: c.name,
+                                old_value: c.old_value,
+                                new_value: c.new_value,
+                                error_message: c.error_message,
+                            }
+                        })
+                        .collect(),
+                }
+                .encode_to_vec(),
+            )
+        }
+        "listReconfigurableProperties" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesRequestProto::decode(
+                    body,
+                );
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesResponseProto {
+                    name: crate::replica::DN_RECONFIGURABLE_PROPERTIES
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                }
+                .encode_to_vec(),
+            )
+        }
         _ => Err(IpcFailure::NoSuchMethod),
     }
 }
@@ -568,6 +674,7 @@ fn write_rpc(
     Ok(())
 }
 
+#[derive(Debug)]
 enum IpcFailure {
     NoSuchMethod,
     Application { class: String, message: String },
@@ -1306,5 +1413,175 @@ mod tests {
         drop(client);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    #[test]
+    fn client_datanode_admin_and_reconfig_rpcs_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-dn-admin-rpc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        let _ = replicas.register_actor("127.0.0.1:8020");
+        let identity = registration("DS-admin-1", "BP-admin-test");
+        let sc = ShortCircuitConfig::from_extra(&std::collections::BTreeMap::new());
+
+        // getDatanodeInfo
+        let out = dispatch(
+            "getDatanodeInfo",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeInfoRequestProto {}.encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        let info =
+            hdfs_proto::vendor::hadoop::hdfs::GetDatanodeInfoResponseProto::decode(out.as_slice())
+                .unwrap();
+        assert_eq!(info.local_info.software_version, "3.5.0");
+
+        // triggerBlockReport
+        dispatch(
+            "triggerBlockReport",
+            &hdfs_proto::vendor::hadoop::hdfs::TriggerBlockReportRequestProto {
+                incremental: true,
+                nn_address: Some("127.0.0.1:8020".into()),
+            }
+            .encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        assert_eq!(replicas.take_triggered_report("127.0.0.1:8020"), Some(true));
+        assert_eq!(replicas.take_triggered_report("127.0.0.1:8020"), None);
+
+        // refreshNamenodes & evictWriters
+        dispatch(
+            "refreshNamenodes",
+            &hdfs_proto::vendor::hadoop::hdfs::RefreshNamenodesRequestProto {}.encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        dispatch(
+            "evictWriters",
+            &hdfs_proto::vendor::hadoop::hdfs::EvictWritersRequestProto {}.encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+
+        // listReconfigurableProperties, startReconfiguration, getReconfigurationStatus
+        let props_out = dispatch(
+            "listReconfigurableProperties",
+            &hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesRequestProto {}
+                .encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        let props =
+            hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesResponseProto::decode(
+                props_out.as_slice(),
+            )
+            .unwrap();
+        assert!(props
+            .name
+            .iter()
+            .any(|p| p == "dfs.datanode.balance.bandwidthPerSec"));
+
+        dispatch(
+            "startReconfiguration",
+            &hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationRequestProto {}.encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        let status_out = dispatch(
+            "getReconfigurationStatus",
+            &hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusRequestProto {}
+                .encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        let status =
+            hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusResponseProto::decode(
+                status_out.as_slice(),
+            )
+            .unwrap();
+        assert!(status.start_time > 0);
+        assert!(status.end_time.is_some());
+
+        // deleteBlockPool on the active block pool is refused even when force=true (Hadoop parity)
+        for force in [false, true] {
+            let err = dispatch(
+                "deleteBlockPool",
+                &hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolRequestProto {
+                    block_pool: identity.block_pool_id.clone(),
+                    force,
+                }
+                .encode_to_vec(),
+                &replicas,
+                &identity,
+                &sc,
+                "hdfs",
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:?}").contains("still active"),
+                "expected active pool refusal (force={force}), got {err:?}"
+            );
+        }
+
+        // deleteBlockPool on an empty/absent pool succeeds cleanly
+        dispatch(
+            "deleteBlockPool",
+            &hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolRequestProto {
+                block_pool: "BP-other".into(),
+                force: false,
+            }
+            .encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+
+        // shutdownDatanode sets shutdown flag
+        assert_eq!(replicas.shutdown_requested(), None);
+        dispatch(
+            "shutdownDatanode",
+            &hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeRequestProto { for_upgrade: false }
+                .encode_to_vec(),
+            &replicas,
+            &identity,
+            &sc,
+            "hdfs",
+        )
+        .unwrap();
+        assert_eq!(replicas.shutdown_requested(), Some(false));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

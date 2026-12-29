@@ -102,6 +102,10 @@ pub struct NameNodeProcess {
     includes: crate::hosts::LoadedHosts,
     /// `dfs.hosts` is set and the file could not be read. Fail closed.
     include_unreadable: bool,
+    /// Dynamic reconfiguration status (`ReconfigurationProtocol`).
+    reconfig_start_ms: i64,
+    reconfig_end_ms: Option<i64>,
+    reconfig_changes: Vec<(String, String, Option<String>, Option<String>)>,
     disallowed: BTreeSet<String>,
     /// Pending `BalancerBandwidthCommand` values, keyed by DataNode uuid.
     /// Hadoop clears the stored value after the heartbeat command is issued.
@@ -332,6 +336,9 @@ impl NameNodeProcess {
             hosts_provider: None,
             includes: crate::hosts::LoadedHosts::default(),
             include_unreadable: false,
+            reconfig_start_ms: 0,
+            reconfig_end_ms: None,
+            reconfig_changes: Vec::new(),
             disallowed: BTreeSet::new(),
             balancer_bandwidth: BTreeMap::new(),
             tokens: crate::token::TokenRuntime::default(),
@@ -1572,7 +1579,10 @@ impl NameNodeProcess {
     }
 
     /// `ClientProtocol.reportBadBlocks` and `DatanodeProtocol.reportBadBlocks`.
-    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) -> Result<(), HdfsError> {
+    pub fn report_bad_blocks(
+        &mut self,
+        reports: &[(u64, Option<u64>, Vec<String>)],
+    ) -> Result<(), HdfsError> {
         self.require_active("reportBadBlocks")?;
         self.touch_clock();
         self.ns.report_bad_blocks(reports);
@@ -1585,6 +1595,52 @@ impl NameNodeProcess {
         self.touch_clock();
         self.ns.error_report(uuid, code, message);
         Ok(())
+    }
+
+    /// Hadoop 3.5.0 NameNode reconfigurable properties supported by hdfs-rs.
+    pub const RECONFIGURABLE_PROPERTIES: &'static [&'static str] = &[
+        "dfs.heartbeat.interval",
+        "dfs.namenode.heartbeat.recheck-interval",
+        "dfs.namenode.reconstruction.pending.timeout-sec",
+        "dfs.namenode.maintenance.replication.min",
+        "dfs.namenode.safemode.min.datanodes",
+    ];
+
+    /// `ReconfigurationProtocol.startReconfiguration`.
+    pub fn start_reconfiguration(&mut self) -> Result<(), HdfsError> {
+        let now = wall_ms() as i64;
+        self.reconfig_start_ms = now;
+        self.reconfig_changes.clear();
+        // Reload hosts file if configured as part of reconfiguration.
+        if self.include_file.is_some() {
+            if let Err(err) = self.reload_includes() {
+                self.reconfig_changes.push((
+                    "dfs.hosts".into(),
+                    String::new(),
+                    None,
+                    Some(err.to_string()),
+                ));
+            }
+        }
+        self.reconfig_end_ms = Some(wall_ms() as i64);
+        Ok(())
+    }
+
+    /// `ReconfigurationProtocol.getReconfigurationStatus`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn reconfiguration_status(
+        &self,
+    ) -> (
+        i64,
+        Option<i64>,
+        &[(String, String, Option<String>, Option<String>)],
+    ) {
+        (
+            self.reconfig_start_ms,
+            self.reconfig_end_ms,
+            &self.reconfig_changes,
+        )
     }
 
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {

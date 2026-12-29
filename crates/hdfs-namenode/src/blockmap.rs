@@ -7,6 +7,7 @@
 //! extension holds safe mode after the block count is met.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hdfs_proto::{BlockId, HdfsError};
@@ -48,6 +49,10 @@ const DEFAULT_PENDING_MS: u64 = 300_000;
 const DEFAULT_RECHECK_MS: u64 = 300_000;
 /// Default `dfs.heartbeat.interval`, in seconds.
 const DEFAULT_HEARTBEAT_SEC: u64 = 3;
+/// Interval between background safety-net full rescans of the block map.
+const DEFAULT_RESCAN_INTERVAL_MS: u64 = 60_000;
+/// Maximum blocks checked per safety-net rescan slice (keeps lock hold < 0.5 ms).
+const DEFAULT_RESCAN_SLICE_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockChange {
@@ -243,6 +248,20 @@ pub struct BlockManager {
     mode: Mode,
     queues_ready: bool,
     blocks: BTreeMap<u64, Tracked>,
+    /// Blocks whose replication state may need `schedule_one`.
+    dirty_blocks: BTreeSet<u64>,
+    /// Blocks that currently have non-empty `pending` transfers.
+    pending_blocks: BTreeSet<u64>,
+    /// Set on global topology/mode transitions so the next `schedule` scans once.
+    all_dirty: bool,
+    /// Minimum interval between safety-net full rescans, in milliseconds.
+    rescan_interval_ms: u64,
+    /// Maximum number of blocks examined in one safety-net rescan slice.
+    rescan_slice_size: usize,
+    /// Next block id to visit during an in-progress safety-net rescan (`None` when idle).
+    rescan_cursor: Option<u64>,
+    /// `now_ms` when the previous safety-net rescan completed.
+    last_rescan_done_ms: u64,
     nodes: BTreeMap<String, Node>,
     errors: Vec<DatanodeError>,
 }
@@ -268,6 +287,13 @@ impl BlockManager {
             mode: Mode::Unset,
             queues_ready: false,
             blocks: BTreeMap::new(),
+            dirty_blocks: BTreeSet::new(),
+            pending_blocks: BTreeSet::new(),
+            all_dirty: false,
+            rescan_interval_ms: DEFAULT_RESCAN_INTERVAL_MS,
+            rescan_slice_size: DEFAULT_RESCAN_SLICE_SIZE,
+            rescan_cursor: None,
+            last_rescan_done_ms: 0,
             nodes: BTreeMap::new(),
             errors: Vec::new(),
         }
@@ -336,6 +362,13 @@ impl BlockManager {
     /// Update `dfs.namenode.maintenance.replication.min` in place.
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
         self.min_maintenance_replication = min_repl;
+        self.all_dirty = true;
+    }
+
+    /// Configure the low-frequency bounded-slice safety-net rescan.
+    pub fn set_rescan_config(&mut self, interval_ms: u64, slice_size: usize) {
+        self.rescan_interval_ms = interval_ms;
+        self.rescan_slice_size = slice_size;
     }
 
     #[must_use]
@@ -374,6 +407,7 @@ impl BlockManager {
     /// Install the configured `dfs.replication` after the process loads config.
     pub fn set_default_replication(&mut self, default_replication: u32) {
         self.default_replication = default_replication;
+        self.all_dirty = true;
     }
 
     /// `(long)(total * threshold)` with Java's `float` multiply.
@@ -400,6 +434,7 @@ impl BlockManager {
         } else {
             replication
         };
+        let inserted = !self.blocks.contains_key(&block);
         self.blocks.entry(block).or_insert(Tracked {
             replication,
             bytes,
@@ -409,6 +444,9 @@ impl BlockManager {
             excess: BTreeSet::new(),
             pending: Vec::new(),
         });
+        if inserted {
+            self.dirty_blocks.insert(block);
+        }
     }
 
     /// A block that is still under construction. The redundancy monitor
@@ -430,6 +468,7 @@ impl BlockManager {
             if stamp != 0 {
                 tracked.stamp = stamp;
             }
+            self.dirty_blocks.insert(block);
         }
     }
 
@@ -470,6 +509,7 @@ impl BlockManager {
                 );
             }
         }
+        self.dirty_blocks.insert(block);
     }
 
     /// Drop blocks the namespace no longer owns and invalidate their replicas.
@@ -491,6 +531,8 @@ impl BlockManager {
                 self.queue_invalidate(&uuid, *id);
             }
             self.blocks.remove(id);
+            self.dirty_blocks.remove(id);
+            self.pending_blocks.remove(id);
         }
     }
 
@@ -508,6 +550,7 @@ impl BlockManager {
     pub fn set_block_replication(&mut self, block: u64, replication: u32) {
         if let Some(tracked) = self.blocks.get_mut(&block) {
             tracked.replication = replication;
+            self.dirty_blocks.insert(block);
         }
     }
 
@@ -540,6 +583,9 @@ impl BlockManager {
     /// 1234). The next report diffs those replicas off.
     pub fn register_datanode(&mut self, uuid: &str) {
         if let Some(node) = self.nodes.get_mut(uuid) {
+            if !node.alive {
+                self.all_dirty = true;
+            }
             node.alive = true;
             node.last = self.now_ms;
             node.open_reports.clone_from(&node.reported);
@@ -548,6 +594,7 @@ impl BlockManager {
             }
             return;
         }
+        self.all_dirty = true;
         self.nodes.insert(
             uuid.to_string(),
             Node {
@@ -641,6 +688,8 @@ impl BlockManager {
             block.pending.clear();
             block.excess.clear();
         }
+        self.pending_blocks.clear();
+        self.all_dirty = true;
     }
 
     /// `FSNamesystem.stopActiveServices` drops the replication queues.
@@ -652,6 +701,7 @@ impl BlockManager {
     /// `BlockManager.initializeReplQueues`.
     pub fn initialize_repl_queues(&mut self) {
         self.queues_ready = true;
+        self.all_dirty = true;
         self.schedule();
     }
 
@@ -742,6 +792,7 @@ impl BlockManager {
                 if on_storage && !reported.contains(&id) {
                     block.replicas.remove(uuid);
                     block.excess.remove(uuid);
+                    self.dirty_blocks.insert(id);
                 }
             }
             for &(id, bytes, stamp) in blocks {
@@ -780,6 +831,7 @@ impl BlockManager {
                 if let Some(tracked) = self.blocks.get_mut(&block) {
                     tracked.replicas.remove(uuid);
                     tracked.excess.remove(uuid);
+                    self.dirty_blocks.insert(block);
                 }
                 Ok(())
             }
@@ -817,9 +869,64 @@ impl BlockManager {
         if self.in_safemode() {
             return;
         }
-        let ids: Vec<u64> = self.blocks.keys().copied().collect();
-        for id in ids {
+        if self.all_dirty {
+            self.all_dirty = false;
+            self.dirty_blocks.clear();
+            self.rescan_cursor = None;
+            self.last_rescan_done_ms = self.now_ms;
+            let ids: Vec<u64> = self.blocks.keys().copied().collect();
+            for id in ids {
+                self.schedule_one(id);
+            }
+            return;
+        }
+        let dirty = std::mem::take(&mut self.dirty_blocks);
+        for &id in &dirty {
             self.schedule_one(id);
+        }
+        self.rescan_slice(&dirty);
+    }
+
+    /// Low-frequency bounded-slice safety net: sweeps the full block map in
+    /// small slices (`rescan_slice_size`) every `rescan_interval_ms` so any
+    /// block whose dirty mark was missed is still repaired without holding the
+    /// NameNode write lock for a full scan.
+    fn rescan_slice(&mut self, already_scheduled: &BTreeSet<u64>) {
+        if self.rescan_slice_size == 0 || self.blocks.is_empty() {
+            self.rescan_cursor = None;
+            return;
+        }
+        if self.rescan_cursor.is_none() {
+            if self.now_ms.saturating_sub(self.last_rescan_done_ms) < self.rescan_interval_ms {
+                return;
+            }
+            self.rescan_cursor = self.blocks.keys().next().copied();
+        }
+        let Some(start) = self.rescan_cursor else {
+            return;
+        };
+        let slice: Vec<u64> = self
+            .blocks
+            .range(start..)
+            .take(self.rescan_slice_size)
+            .map(|(&id, _)| id)
+            .collect();
+        let next = slice.last().and_then(|&last| {
+            self.blocks
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .next()
+                .map(|(&id, _)| id)
+        });
+        if let Some(next_id) = next {
+            self.rescan_cursor = Some(next_id);
+        } else {
+            self.rescan_cursor = None;
+            self.last_rescan_done_ms = self.now_ms;
+        }
+        for id in slice {
+            if !already_scheduled.contains(&id) {
+                self.schedule_one(id);
+            }
         }
     }
 
@@ -860,6 +967,7 @@ impl BlockManager {
             return;
         }
         node.admin = AdminState::DecommissionInProgress;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode decommission in progress");
     }
 
@@ -875,6 +983,7 @@ impl BlockManager {
             return;
         }
         node.admin = AdminState::Normal;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode recommissioned");
     }
 
@@ -893,10 +1002,12 @@ impl BlockManager {
         }
         if !node.alive {
             node.admin = AdminState::InMaintenance;
+            self.all_dirty = true;
             tracing::info!(datanode = %uuid, expire_ms, "datanode in maintenance");
             return;
         }
         node.admin = AdminState::EnteringMaintenance;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, expire_ms, "datanode entering maintenance");
     }
 
@@ -921,6 +1032,7 @@ impl BlockManager {
         if drop_dead_replicas {
             self.remove_node_replicas(uuid);
         }
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode maintenance stopped");
     }
 
@@ -963,6 +1075,7 @@ impl BlockManager {
                 if let Some(node) = self.nodes.get_mut(&uuid) {
                     node.admin = AdminState::InMaintenance;
                 }
+                self.all_dirty = true;
                 tracing::info!(datanode = %uuid, "datanode in maintenance");
             }
         }
@@ -1382,6 +1495,7 @@ impl BlockManager {
             };
             if self.mode == Mode::Off {
                 self.queues_ready = true;
+                self.all_dirty = true;
             }
         }
         if self.mode == Mode::Pending && self.thresholds_met() {
@@ -1390,12 +1504,14 @@ impl BlockManager {
                 self.mode = Mode::Extension(self.now_ms.saturating_add(self.extension_ms));
             } else {
                 self.mode = Mode::Off;
+                self.all_dirty = true;
             }
             self.queues_ready = true;
         }
         if let Mode::Extension(until) = self.mode {
             if self.now_ms >= until && self.thresholds_met() {
                 self.mode = Mode::Off;
+                self.all_dirty = true;
             }
         }
     }
@@ -1423,14 +1539,29 @@ impl BlockManager {
                 corrupt,
             },
         );
+        self.dirty_blocks.insert(id);
     }
 
     /// `BlockManager.findAndMarkBlockAsCorrupt`: mark a specific replica on
     /// `uuid` corrupt (e.g. from `reportBadBlocks`), invalidate it once enough
     /// good copies exist, or schedule re-replication immediately.
-    pub fn mark_replica_corrupt(&mut self, id: u64, uuid: &str) -> bool {
+    ///
+    /// Matches Hadoop 3.5.0: reports carrying a stale generation stamp
+    /// (`reported_stamp != block.stamp`) are ignored rather than marking a newer
+    /// good replica corrupt.
+    pub fn mark_replica_corrupt(
+        &mut self,
+        id: u64,
+        uuid: &str,
+        reported_stamp: Option<u64>,
+    ) -> bool {
         self.tick();
         let marked = if let Some(block) = self.blocks.get_mut(&id) {
+            if let Some(gs) = reported_stamp {
+                if gs != 0 && block.stamp != 0 && gs != block.stamp {
+                    return false;
+                }
+            }
             if let Some(replica) = block.replicas.get_mut(uuid) {
                 replica.corrupt = true;
                 block.excess.remove(uuid);
@@ -1444,6 +1575,7 @@ impl BlockManager {
         if !marked {
             return false;
         }
+        self.dirty_blocks.insert(id);
         self.drop_satisfied_corrupt_for(id);
         if !self.in_safemode() {
             self.schedule_one(id);
@@ -1456,7 +1588,10 @@ impl BlockManager {
             let Some(block) = self.blocks.get(&id) else {
                 return;
             };
-            if self.service_replicas(block) < block.replication as usize {
+            // Hadoop BlockManager: never invalidate a corrupt replica unless at
+            // least one good live replica exists and target replication is met.
+            let live = self.service_replicas(block);
+            if live == 0 || live < block.replication as usize {
                 return;
             }
             block
@@ -1478,6 +1613,7 @@ impl BlockManager {
         for uuid in corrupt_uuids {
             self.queue_invalidate(&uuid, id);
         }
+        self.dirty_blocks.insert(id);
     }
 
     /// `DatanodeManager.setDatanodeDead` for a disallowed heartbeat.
@@ -1489,8 +1625,11 @@ impl BlockManager {
         let ids: Vec<u64> = self.blocks.keys().copied().collect();
         for id in ids {
             if let Some(block) = self.blocks.get_mut(&id) {
-                block.replicas.remove(uuid);
-                block.excess.remove(uuid);
+                let removed_replica = block.replicas.remove(uuid).is_some();
+                let removed_excess = block.excess.remove(uuid);
+                if removed_replica || removed_excess {
+                    self.dirty_blocks.insert(id);
+                }
             }
         }
     }
@@ -1510,6 +1649,7 @@ impl BlockManager {
             node.transfers.clear();
             node.invalidates.clear();
         }
+        self.all_dirty = true;
     }
 
     /// `pendingReconstruction.decrement` when the target reports the block
@@ -1522,6 +1662,9 @@ impl BlockManager {
             return;
         }
         tracked.pending.retain(|pending| pending.target != uuid);
+        if tracked.pending.is_empty() {
+            self.pending_blocks.remove(&block);
+        }
         let block_id = block;
         for node in self.nodes.values_mut() {
             node.transfers.retain(|command| match command {
@@ -1534,12 +1677,30 @@ impl BlockManager {
     }
 
     fn expire_pending(&mut self) {
+        if self.pending_blocks.is_empty() {
+            return;
+        }
         let now = self.now_ms;
         let timeout = self.pending_ms;
-        for block in self.blocks.values_mut() {
-            block
-                .pending
-                .retain(|pending| now.saturating_sub(pending.at) < timeout);
+        let mut finished = Vec::new();
+        for &id in &self.pending_blocks {
+            if let Some(block) = self.blocks.get_mut(&id) {
+                let before = block.pending.len();
+                block
+                    .pending
+                    .retain(|pending| now.saturating_sub(pending.at) < timeout);
+                if block.pending.len() != before {
+                    self.dirty_blocks.insert(id);
+                }
+                if block.pending.is_empty() {
+                    finished.push(id);
+                }
+            } else {
+                finished.push(id);
+            }
+        }
+        for id in finished {
+            self.pending_blocks.remove(&id);
         }
     }
 
@@ -1566,6 +1727,13 @@ impl BlockManager {
                 block.excess.insert(victim.clone());
             }
             self.queue_invalidate(&victim, id);
+        }
+        if let Some(block) = self.blocks.get(&id) {
+            let still_under = self.is_under_replicated(block);
+            let still_over = self.live_replicas(id) > block.replication as usize;
+            if still_under || still_over {
+                self.dirty_blocks.insert(id);
+            }
         }
     }
 
@@ -1731,6 +1899,7 @@ impl BlockManager {
                 target: target.to_string(),
                 at: now,
             });
+            self.pending_blocks.insert(block);
         }
     }
 
@@ -2885,5 +3054,56 @@ mod tests {
             },
         );
         assert_eq!(blocks.volume_failures_total(), (1, 500_000_000));
+    }
+
+    #[test]
+    fn safety_net_rescan_repairs_unmarked_under_replicated_block_in_bounded_slices() {
+        let mut blocks = BlockManager::new(2).with_safemode(0.0, 0);
+        blocks.set_rescan_config(60_000, 3);
+        blocks.register_datanode("dn1");
+        blocks.register_datanode("dn2");
+        blocks.register_datanode("dn3");
+        blocks.initialize_repl_queues();
+
+        // Blocks 1..=9 are healthy (2 replicas on dn1 and dn2); block 10 is on dn1 only.
+        for id in 1..=10 {
+            blocks.expect_meta(id, 2, 1024, 1000 + id);
+        }
+        let all_ten: Vec<ReportedBlock> = (1..=10).map(|id| (id, 1024, 1000 + id)).collect();
+        let first_nine: Vec<ReportedBlock> = (1..=9).map(|id| (id, 1024, 1000 + id)).collect();
+        blocks.block_report("dn1", "s1", &all_ten).unwrap();
+        blocks.block_report("dn2", "s2", &first_nine).unwrap();
+
+        // Deliberately clear dirty tracking to simulate a missed mutation path.
+        blocks.dirty_blocks.clear();
+        blocks.all_dirty = false;
+
+        // Before the rescan interval elapses, schedule() does not touch unmarked block 10.
+        blocks.advance_ms(30_000);
+        blocks.schedule();
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+
+        // Once the rescan interval elapses, each schedule() checks at most 3 blocks.
+        blocks.advance_ms(30_000);
+        blocks.schedule(); // slice 1: blocks 1, 2, 3
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+        assert_eq!(blocks.rescan_cursor, Some(4));
+
+        blocks.schedule(); // slice 2: blocks 4, 5, 6
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+        assert_eq!(blocks.rescan_cursor, Some(7));
+
+        blocks.schedule(); // slice 3: blocks 7, 8, 9
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+        assert_eq!(blocks.rescan_cursor, Some(10));
+
+        blocks.schedule(); // slice 4: block 10 -> repaired!
+        assert_eq!(blocks.rescan_cursor, None);
+        let cmds = blocks.send_heartbeat("dn1").unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            DatanodeCommand::Transfer { block: 10, target } if target == "dn2" || target == "dn3"
+        ));
     }
 }
