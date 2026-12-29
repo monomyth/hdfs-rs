@@ -85,9 +85,9 @@ needed RPC or feature:
 - `-appendToFile` of a directory source
 - `-moveToLocal` is implemented as get plus remote delete; Java 3.5.0 itself still prints "Not implemented yet"
 
-`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-delete` removes only closed corrupt files. `-move` relocates those files under `/lost+found`. Snapshot, storage-policy, maintenance, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
+`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-openforwrite`, `-list-corruptfileblocks`, `-showprogress`, `-blockId`, `-delete` (closed corrupt files only), and `-move` (to `/lost+found`) are implemented. Snapshot, storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
 
-`hdfs dfsadmin` implements `-report` (with live/dead/decommissioning/maintenance filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
+`hdfs dfsadmin` implements `-report` (with `-live`, `-dead`, `-decommissioning`, `-enteringmaintenance`, `-inmaintenance` filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`, `-setBalancerBandwidth`, `-getBalancerBandwidth`, `-refreshNamenodes`, `-deleteBlockPool`, `-shutdownDatanode`, `-evictWriters`, `-getDatanodeInfo`, `-triggerBlockReport`, `-reconfig datanode|namenode`, `-refreshServiceAcl`, `-refreshUserToGroupsMappings`, `-refreshSuperUserGroupsConfiguration`, `-refreshCallQueue`, `-refresh`, `-listOpenFiles`, `-metasave`, and `-fetchImage`.
 
 ## WebHDFS
 

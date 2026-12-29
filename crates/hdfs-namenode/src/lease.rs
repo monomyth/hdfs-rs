@@ -59,6 +59,15 @@ impl LeaseManager {
         self.hard_limit_ms = hard_ms;
     }
 
+    /// Return all active `(path, holder)` leases.
+    #[must_use]
+    pub fn all_leases(&self) -> Vec<(String, String)> {
+        self.path_holder
+            .iter()
+            .map(|(path, holder)| (path.clone(), holder.clone()))
+            .collect()
+    }
+
     pub fn grant(&mut self, holder: &str, path: &str, now: u64) -> Result<(), HdfsError> {
         if let Some(current) = self.path_holder.get(path) {
             if current != holder {

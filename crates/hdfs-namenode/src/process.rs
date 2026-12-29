@@ -1744,6 +1744,48 @@ impl NameNodeProcess {
         )
     }
 
+    /// `ClientProtocol.listOpenFiles`.
+    #[allow(clippy::type_complexity)]
+    pub fn list_open_files(
+        &self,
+        prev_id: i64,
+        blocking_decommission: bool,
+        path_prefix: Option<&str>,
+    ) -> Result<(Vec<(i64, String, String, String)>, bool), HdfsError> {
+        self.require_readable("listOpenFiles")?;
+        Ok(self
+            .ns
+            .list_open_files(prev_id, blocking_decommission, path_prefix))
+    }
+
+    /// `ClientProtocol.metaSave`: write a metadata diagnostic snapshot into
+    /// `HADOOP_LOG_DIR` (or `name_dir` / temp dir fallback). Rejects path
+    /// separators and `..` to prevent directory traversal.
+    pub fn meta_save(&self, filename: &str) -> Result<PathBuf, HdfsError> {
+        self.require_active("metaSave")?;
+        let trimmed = filename.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+        {
+            return Err(HdfsError::Protocol(format!(
+                "invalid metasave filename: {filename:?}"
+            )));
+        }
+        let dir = std::env::var("HADOOP_LOG_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.name_dir.clone())
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&dir).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let path = dir.join(trimmed);
+        let report = self.ns.meta_save_report();
+        std::fs::write(&path, report).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        Ok(path)
+    }
+
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
         self.ns.set_min_maintenance_replication(min_repl);
     }

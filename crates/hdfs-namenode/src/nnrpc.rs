@@ -62,11 +62,24 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getListing"
             | "getBlockLocations"
             | "getFsStats"
+            | "getFsReplicatedBlockStats"
             | "getContentSummary"
             | "getQuotaUsage"
             | "listCorruptFileBlocks"
+            | "listOpenFiles"
+            | "metaSave"
+            | "reportBadBlocks"
+            | "errorReport"
+            | "refreshNodes"
+            | "startReconfiguration"
             | "getReconfigurationStatus"
             | "listReconfigurableProperties"
+            | "refreshServiceAcl"
+            | "refreshUserToGroupsMappings"
+            | "refreshSuperUserGroupsConfiguration"
+            | "refreshCallQueue"
+            | "refresh"
+            | "getDatanodeStorageReport"
             | "setQuota"
             | "setReplication"
             | "setPermission"
@@ -135,13 +148,16 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getListing"
             | "getBlockLocations"
             | "getFsStats"
+            | "getFsReplicatedBlockStats"
             | "getContentSummary"
             | "getQuotaUsage"
             | "listCorruptFileBlocks"
+            | "listOpenFiles"
             | "getReconfigurationStatus"
             | "listReconfigurableProperties"
             | "versionRequest"
             | "getDatanodeReport"
+            | "getDatanodeStorageReport"
             | "getBlocks"
             | "getDataEncryptionKey"
             | "isUpgradeFinalized"
@@ -319,6 +335,61 @@ pub fn dispatch_readonly_with_caller(
                 missing_repl_one_blocks: Some(stats.missing_repl_one_blocks),
                 blocks_in_future: Some(stats.blocks_in_future),
                 pending_deletion_blocks: Some(stats.pending_deletion_blocks),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getFsReplicatedBlockStats" => {
+            process.require_readable("getFsReplicatedBlockStats")?;
+            let _ = hdfs_proto::vendor::hadoop::hdfs::GetFsReplicatedBlockStatsRequestProto::decode(
+                body,
+            );
+            let h = process.block_health();
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::GetFsReplicatedBlockStatsResponseProto {
+                low_redundancy: h.under_replicated_blocks,
+                corrupt_blocks: h.corrupt_blocks,
+                missing_blocks: h.missing_blocks,
+                missing_repl_one_blocks: h.missing_repl_one_blocks,
+                blocks_in_future: 0,
+                pending_deletion_blocks: h.pending_deletion_blocks,
+                highest_prio_low_redundancy_blocks: Some(0),
+                badly_distributed_blocks: Some(0),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "listOpenFiles" => {
+            process.require_readable("listOpenFiles")?;
+            let request = hdfs_proto::vendor::hadoop::hdfs::ListOpenFilesRequestProto::decode(body)
+                .map_err(proto)?;
+            let blocking_only = !request.types.is_empty()
+                && !request.types.contains(
+                    &(hdfs_proto::vendor::hadoop::hdfs::OpenFilesTypeProto::AllOpenFiles as i32),
+                )
+                && request.types.contains(
+                    &(hdfs_proto::vendor::hadoop::hdfs::OpenFilesTypeProto::BlockingDecommission
+                        as i32),
+                );
+            let (entries, has_more) =
+                process.list_open_files(request.id, blocking_only, request.path.as_deref())?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::ListOpenFilesResponseProto {
+                entries: entries
+                    .into_iter()
+                    .map(|(id, path, client_name, client_machine)| {
+                        hdfs_proto::vendor::hadoop::hdfs::OpenFilesBatchResponseProto {
+                            id,
+                            path,
+                            client_name,
+                            client_machine,
+                        }
+                    })
+                    .collect(),
+                has_more,
+                types: request.types,
             }
             .encode(&mut out)
             .map_err(proto)?;
@@ -590,6 +661,88 @@ pub fn dispatch_readonly_with_caller(
                         info.num_blocks = Some(process.node_blocks(&uuid) as u32);
                         info.upgrade_domain = process.node_upgrade_domain(&uuid);
                         info
+                    })
+                    .collect(),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getDatanodeStorageReport" => {
+            process.require_readable("getDatanodeStorageReport")?;
+            let request =
+                hdfs_proto::vendor::hadoop::hdfs::GetDatanodeStorageReportRequestProto::decode(
+                    body,
+                )
+                .map_err(proto)?;
+            let report_type = DatanodeReportTypeProto::try_from(request.r#type)
+                .unwrap_or(DatanodeReportTypeProto::All);
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::GetDatanodeStorageReportResponseProto {
+                datanode_storage_reports: process
+                    .datanode_report()
+                    .into_iter()
+                    .filter(|(uuid, _, _, _)| {
+                        let alive = process.is_node_alive(uuid);
+                        let admin = process.admin_state(uuid);
+                        match report_type {
+                            DatanodeReportTypeProto::All => true,
+                            DatanodeReportTypeProto::Live => alive,
+                            DatanodeReportTypeProto::Dead => !alive,
+                            DatanodeReportTypeProto::Decommissioning => {
+                                admin
+                                    == datanode_info_proto::AdminState::DecommissionInprogress
+                                        as i32
+                                    || admin
+                                        == datanode_info_proto::AdminState::Decommissioned as i32
+                            }
+                            DatanodeReportTypeProto::EnteringMaintenance => {
+                                admin == datanode_info_proto::AdminState::EnteringMaintenance as i32
+                            }
+                            DatanodeReportTypeProto::InMaintenance => {
+                                admin == datanode_info_proto::AdminState::InMaintenance as i32
+                            }
+                        }
+                    })
+                    .map(|(uuid, ip, host, xfer)| {
+                        let mut info =
+                            datanode_with(&uuid, &ip, &host, xfer, process.node_rack(&uuid));
+                        let (capacity, used, remaining) = process.node_storage(&uuid);
+                        info.capacity = Some(capacity);
+                        info.dfs_used = Some(used);
+                        info.remaining = Some(remaining);
+                        info.admin_state = Some(process.admin_state(&uuid));
+                        info.num_blocks = Some(process.node_blocks(&uuid) as u32);
+                        info.upgrade_domain = process.node_upgrade_domain(&uuid);
+                        let storage_uuid = format!("DS-{uuid}");
+                        #[allow(deprecated)]
+                        let report = hdfs_proto::vendor::hadoop::hdfs::StorageReportProto {
+                            storage_uuid: storage_uuid.clone(),
+                                    failed: Some(false),
+                                    capacity: Some(capacity),
+                                    dfs_used: Some(used),
+                                    remaining: Some(remaining),
+                                    block_pool_used: Some(used),
+                                    storage: Some(
+                                        hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageProto {
+                                            storage_uuid,
+                                            state: Some(
+                                                hdfs_proto::vendor::hadoop::hdfs::datanode_storage_proto::StorageState::Normal as i32,
+                                            ),
+                                            storage_type: Some(
+                                                hdfs_proto::vendor::hadoop::hdfs::StorageTypeProto::Disk as i32,
+                                            ),
+                                        },
+                                    ),
+                                    non_dfs_used: Some(
+                                        capacity.saturating_sub(used).saturating_sub(remaining),
+                                    ),
+                                    mount: None,
+                        };
+                        hdfs_proto::vendor::hadoop::hdfs::DatanodeStorageReportProto {
+                            datanode_info: info,
+                            storage_reports: vec![report],
+                        }
                     })
                     .collect(),
             }
@@ -886,6 +1039,16 @@ pub fn dispatch(
                 .collect();
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto { responses }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "metaSave" => {
+            let request = hdfs_proto::vendor::hadoop::hdfs::MetaSaveRequestProto::decode(body)
+                .map_err(proto)?;
+            let _ = process.meta_save(&request.filename)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::MetaSaveResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, Vec::new()))
@@ -4750,5 +4913,101 @@ mod tests {
         assert_eq!(unk_resp.responses[0].exit_status, Some(-1));
 
         assert_eq!(nn.runtime_refresh_counts(), (1, 1, 1, 2, 2));
+    }
+
+    #[test]
+    fn list_open_files_metasave_and_extended_stats_rpcs_work() {
+        let mut nn = NameNodeProcess::new();
+        let dir = std::env::temp_dir().join(format!("hdfs-metasave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        nn.set_name_dir(dir.clone());
+        nn.become_active_logged().unwrap();
+        nn.register_addr("dn-1", "10.0.0.1", "dn-1", 50010);
+        nn.heartbeat("dn-1", 1_000_000, 4096, 995_904);
+
+        let _ = nn
+            .create("/open/file.bin", "client-a", 0o644, 1, true, 134_217_728)
+            .unwrap();
+
+        let (resp_bytes, _) = rpc(
+            "listOpenFiles",
+            &hdfs_proto::vendor::hadoop::hdfs::ListOpenFilesRequestProto {
+                id: 0,
+                types: vec![
+                    hdfs_proto::vendor::hadoop::hdfs::OpenFilesTypeProto::AllOpenFiles as i32,
+                ],
+                path: Some("/open".into()),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let open_resp = hdfs_proto::vendor::hadoop::hdfs::ListOpenFilesResponseProto::decode(
+            resp_bytes.as_slice(),
+        )
+        .unwrap();
+        assert!(!open_resp.has_more);
+        assert_eq!(open_resp.entries.len(), 1);
+        assert_eq!(open_resp.entries[0].path, "/open/file.bin");
+        assert_eq!(open_resp.entries[0].client_name, "client-a");
+        assert!(!open_resp.entries[0].client_name.is_empty());
+
+        let (rb_bytes, _) = rpc(
+            "getFsReplicatedBlockStats",
+            &hdfs_proto::vendor::hadoop::hdfs::GetFsReplicatedBlockStatsRequestProto {}
+                .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let rb = hdfs_proto::vendor::hadoop::hdfs::GetFsReplicatedBlockStatsResponseProto::decode(
+            rb_bytes.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(rb.corrupt_blocks, 0);
+        assert_eq!(rb.missing_blocks, 0);
+
+        let (sr_bytes, _) = rpc(
+            "getDatanodeStorageReport",
+            &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeStorageReportRequestProto {
+                r#type: DatanodeReportTypeProto::Live as i32,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let sr = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeStorageReportResponseProto::decode(
+            sr_bytes.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(sr.datanode_storage_reports.len(), 1);
+        assert_eq!(
+            sr.datanode_storage_reports[0].storage_reports[0].capacity,
+            Some(1_000_000)
+        );
+
+        assert!(rpc(
+            "metaSave",
+            &hdfs_proto::vendor::hadoop::hdfs::MetaSaveRequestProto {
+                filename: "../escape.txt".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .is_err());
+        rpc(
+            "metaSave",
+            &hdfs_proto::vendor::hadoop::hdfs::MetaSaveRequestProto {
+                filename: "nn-meta.txt".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let saved = std::fs::read_to_string(dir.join("nn-meta.txt")).unwrap();
+        assert!(saved.contains("Open files: 1"), "{saved}");
+        assert!(saved.contains("/open/file.bin"), "{saved}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

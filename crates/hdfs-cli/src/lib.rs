@@ -616,6 +616,15 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
             )?;
             Ok(Some(()))
         }
+        "-fetchImage" => {
+            let Some(local_dir) = args.get(1) else {
+                return Err(CliError::Usage(
+                    "usage: hdfs dfsadmin -fetchImage <local directory>".into(),
+                ));
+            };
+            fetch_image_command(local_dir)?;
+            Ok(Some(()))
+        }
         "-refresh" => {
             let (Some(target), Some(identifier)) = (args.get(1), args.get(2)) else {
                 return Err(CliError::Usage(
@@ -671,6 +680,91 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
         }
         _ => Ok(None),
     }
+}
+
+fn fetch_image_command(local_dir: &str) -> Result<(), CliError> {
+    let dir = std::path::Path::new(local_dir);
+    if !dir.is_dir() {
+        return Err(CliError::Usage(format!(
+            "fetchImage destination {local_dir} is not an existing directory"
+        )));
+    }
+    let loaded = load_from_flags(&ConfigFlags {
+        config: None,
+        core_site: None,
+        hdfs_site: None,
+        extra_xml: Vec::new(),
+        drop_in: true,
+        allow_xml: false,
+    })?;
+    let (_ns, endpoints) = client_config()?;
+    let default_http = loaded.extra.get("dfs.namenode.http-address").cloned();
+    let targets = fsck::namenode_http_targets(&endpoints, &loaded.extra, default_http.as_deref());
+    if targets.is_empty() {
+        return Err(CliError::Usage(
+            "no NameNode HTTP address configured for -fetchImage".into(),
+        ));
+    }
+    let mut last_err = None;
+    for target in targets {
+        match http_get_raw(&target, "/imagetransfer?getimage=1&txid=latest") {
+            Ok((200, headers, body)) => {
+                let txid = headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("x-image-txid"))
+                    .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let out_path = dir.join(format!("fsimage_{txid:019}"));
+                std::fs::write(&out_path, &body)
+                    .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+                print_text(&format!(
+                    "Downloaded fsimage ({} bytes) to {}\n",
+                    body.len(),
+                    out_path.display()
+                ))?;
+                return Ok(());
+            }
+            Ok((status, _, _)) => {
+                last_err = Some(CliError::Hdfs(HdfsError::Protocol(format!(
+                    "NameNode HTTP {target} returned status {status} for /imagetransfer"
+                ))));
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| CliError::Hdfs(HdfsError::Protocol("failed to fetch fsimage".into()))))
+}
+
+#[allow(clippy::type_complexity)]
+fn http_get_raw(addr: &str, path: &str) -> Result<(u16, Vec<(String, String)>, Vec<u8>), CliError> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(addr)
+        .map_err(|err| CliError::Hdfs(HdfsError::Protocol(format!("{addr}: {err}"))))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+    let sep = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| CliError::Hdfs(HdfsError::Protocol("malformed HTTP response".into())))?;
+    let head = String::from_utf8_lossy(&buf[..sep]);
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect();
+    Ok((status, headers, buf[sep + 4..].to_vec()))
 }
 
 fn dial_datanode(target: &str) -> Result<impl hdfs_client::Rpc, CliError> {
