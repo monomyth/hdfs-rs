@@ -251,6 +251,19 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         });
         warn_standalone_ha();
         tracing::info!(%addr, uri = shared, last_applied, "namenode ha service");
+        let reload_flags = ConfigFlags {
+            config: args.config.clone(),
+            core_site: args.core_site.clone(),
+            hdfs_site: args.hdfs_site.clone(),
+            extra_xml: Vec::new(),
+            drop_in: !args.no_drop_in,
+            allow_xml: args.allow_xml,
+        };
+        hdfs_namenode::set_supergroup_reloader(move || {
+            let reloaded = load_from_flags(&reload_flags)
+                .map_err(|err| hdfs_proto::HdfsError::Protocol(format!("reload config: {err}")))?;
+            Ok(Some(configured_supergroup(&reloaded.extra).to_string()))
+        });
         let stop = AtomicBool::new(false);
         hdfs_namenode::serve_ha_qjournal_with_supergroup(
             listener,

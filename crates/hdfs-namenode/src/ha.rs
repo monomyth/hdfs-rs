@@ -472,6 +472,30 @@ pub fn set_ha_tail(settings: HaTailSettings) {
     *HA_TAIL.lock().unwrap_or_else(|err| err.into_inner()) = settings;
 }
 
+type SupergroupReloader = Arc<dyn Fn() -> Result<Option<String>, HdfsError> + Send + Sync>;
+static SERVED_SUPERGROUP_RELOADER: std::sync::OnceLock<Mutex<Option<SupergroupReloader>>> =
+    std::sync::OnceLock::new();
+
+/// Install a callback that reloads `dfs.permissions.superusergroup` from the
+/// NameNode's configuration files when `refreshSuperUserGroupsConfiguration` is called.
+pub fn set_supergroup_reloader(
+    reloader: impl Fn() -> Result<Option<String>, HdfsError> + Send + Sync + 'static,
+) {
+    let slot = SERVED_SUPERGROUP_RELOADER.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::new(reloader));
+}
+
+fn reload_configured_supergroup() -> Result<Option<String>, HdfsError> {
+    let Some(slot) = SERVED_SUPERGROUP_RELOADER.get() else {
+        return Ok(None);
+    };
+    let reloader = slot.lock().unwrap_or_else(|err| err.into_inner()).clone();
+    match reloader {
+        Some(f) => f(),
+        None => Ok(None),
+    }
+}
+
 fn ha_tail_settings() -> HaTailSettings {
     HA_TAIL
         .lock()
@@ -1291,7 +1315,7 @@ fn promote_to_active<C: FailoverController + Clone>(
             Arc::clone(&guard.process),
         )
     };
-    wait_for_promotion_test();
+    wait_for_promotion_test(&journals, qjournal.as_deref());
     #[cfg(test)]
     {
         let txid = process.read().unwrap_or_else(|err| err.into_inner()).txid();
@@ -1341,8 +1365,8 @@ fn promote_to_active<C: FailoverController + Clone>(
             }
             Promotion::Local(prepared?)
         };
-        wait_after_fence_test();
-        fail_after_fence_test()?;
+        wait_after_fence_test(&journals, qjournal.as_deref());
+        fail_after_fence_test(&journals, qjournal.as_deref())?;
         let fence_ms = fence_started.elapsed().as_millis();
         let segment_started = Instant::now();
         let start = prepared.next_txid();
@@ -1449,6 +1473,8 @@ fn wait_while_promoting(promoting_now: &AtomicBool) {
 #[cfg(test)]
 static PROMOTE_TEST: Mutex<()> = Mutex::new(());
 #[cfg(test)]
+static PROMOTE_TEST_DIR: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+#[cfg(test)]
 static PROMOTE_PAUSE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static PROMOTE_PAUSE_AFTER_FENCE: AtomicBool = AtomicBool::new(false);
@@ -1464,9 +1490,21 @@ static TAIL_HOLD: AtomicBool = AtomicBool::new(false);
 static PROMOTE_START_TXID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
 
-fn wait_for_promotion_test() {
+#[cfg(test)]
+fn is_promote_test_target(journals: &[std::path::PathBuf], qjournal: Option<&str>) -> bool {
+    let guard = PROMOTE_TEST_DIR.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(target) = guard.as_deref() else {
+        return false;
+    };
+    if target.as_os_str() == "__qjournal__" {
+        return qjournal.is_some();
+    }
+    journals.first().is_some_and(|p| p.starts_with(target))
+}
+
+fn wait_for_promotion_test(_journals: &[std::path::PathBuf], _qjournal: Option<&str>) {
     #[cfg(test)]
-    {
+    if is_promote_test_target(_journals, _qjournal) {
         PROMOTE_WAITING.store(true, Ordering::SeqCst);
         while PROMOTE_PAUSE.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10));
@@ -1475,9 +1513,9 @@ fn wait_for_promotion_test() {
     }
 }
 
-fn wait_after_fence_test() {
+fn wait_after_fence_test(_journals: &[std::path::PathBuf], _qjournal: Option<&str>) {
     #[cfg(test)]
-    {
+    if is_promote_test_target(_journals, _qjournal) {
         PROMOTE_WAITING_AFTER_FENCE.store(true, Ordering::SeqCst);
         while PROMOTE_PAUSE_AFTER_FENCE.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10));
@@ -1505,9 +1543,9 @@ fn wait_until_promotion_paused(after_fence: bool) {
     }
 }
 
-fn fail_after_fence_test() -> Result<(), HdfsError> {
+fn fail_after_fence_test(_journals: &[std::path::PathBuf], _qjournal: Option<&str>) -> Result<(), HdfsError> {
     #[cfg(test)]
-    if PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst) {
+    if is_promote_test_target(_journals, _qjournal) && PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst) {
         return Err(HdfsError::Protocol(
             "injected promotion failure after the fence".into(),
         ));
@@ -2933,7 +2971,13 @@ fn dispatch<C: FailoverController + Clone>(
                         nn.absorb_published();
                     }
                     nn.set_rpc_caller(caller.map(str::to_string), None);
+                    let _owner_guard = crate::client::CreateOwnerGuard::for_caller(caller);
                     let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut nn, peer_ip)?;
+                    if other == "refreshSuperUserGroupsConfiguration" {
+                        if let Some(new_sg) = reload_configured_supergroup()? {
+                            guard.supergroup = new_sg;
+                        }
+                    }
                     let last = append_service_edits_with_nn(&mut guard, &mut nn, &edits)?;
                     (bytes, last)
                 };
@@ -5629,6 +5673,7 @@ mod tests {
 
     impl Drop for PromoteTestGuard {
         fn drop(&mut self) {
+            *PROMOTE_TEST_DIR.lock().unwrap_or_else(|err| err.into_inner()) = None;
             PROMOTE_PAUSE.store(false, Ordering::SeqCst);
             PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
             PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
@@ -5637,8 +5682,10 @@ mod tests {
         }
     }
 
-    fn promote_test_guard() -> PromoteTestGuard {
+    fn promote_test_guard(scratch: &std::path::Path) -> PromoteTestGuard {
         let lock = PROMOTE_TEST.lock().unwrap_or_else(|err| err.into_inner());
+        *PROMOTE_TEST_DIR.lock().unwrap_or_else(|err| err.into_inner()) =
+            Some(scratch.to_path_buf());
         PROMOTE_PAUSE.store(false, Ordering::SeqCst);
         PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
         PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
@@ -5651,9 +5698,9 @@ mod tests {
     /// and the waiting standby call demotes that active node.
     #[test]
     fn ha_transitions_before_promotion_catch_up_wait_and_then_apply() {
-        let _guard = promote_test_guard();
-        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let (scratch, dirs, port) = boot_local_ha("before");
+        let _guard = promote_test_guard(&scratch);
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(false);
@@ -5687,9 +5734,9 @@ mod tests {
 
     #[test]
     fn a_second_transition_to_active_waits_for_the_promotion_in_progress() {
-        let _guard = promote_test_guard();
-        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let (scratch, _dirs, port) = boot_local_ha("second-active");
+        let _guard = promote_test_guard(&scratch);
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(false);
         let second = spawn_ha_call(port, 2, "transitionToActive", active_request());
@@ -5712,9 +5759,9 @@ mod tests {
     /// and the demotion then finalizes that writer. A later promotion can write.
     #[test]
     fn a_standby_transition_after_the_fence_does_not_leave_the_cluster_writerless() {
-        let _guard = promote_test_guard();
-        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
         let (scratch, dirs, port) = boot_local_ha("after-fence");
+        let _guard = promote_test_guard(&scratch);
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(true);
@@ -5745,9 +5792,9 @@ mod tests {
     /// Observer cannot follow a promotion that has already become active.
     #[test]
     fn an_observer_transition_during_promotion_waits_and_is_refused_once_active() {
-        let _guard = promote_test_guard();
-        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let (scratch, _dirs, port) = boot_local_ha("observer");
+        let _guard = promote_test_guard(&scratch);
+        PROMOTE_PAUSE.store(true, Ordering::SeqCst);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(false);
         let observer = spawn_ha_call(port, 2, "transitionToObserver", Vec::new());
@@ -5777,9 +5824,9 @@ mod tests {
     /// finished to active.
     #[test]
     fn an_observer_transition_after_the_fence_waits_and_is_refused() {
-        let _guard = promote_test_guard();
-        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
         let (scratch, dirs, port) = boot_local_ha("observer-after-fence");
+        let _guard = promote_test_guard(&scratch);
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(true);
@@ -5814,9 +5861,9 @@ mod tests {
     /// up as a healthy standby on journals it has already fenced.
     #[test]
     fn a_promotion_failure_after_the_fence_stops_the_service() {
-        let _guard = promote_test_guard();
-        PROMOTE_FAIL_AFTER_FENCE.store(true, Ordering::SeqCst);
         let (scratch, dirs, port) = boot_local_ha("fail-fence");
+        let _guard = promote_test_guard(&scratch);
+        PROMOTE_FAIL_AFTER_FENCE.store(true, Ordering::SeqCst);
         let epoch_before = promised_epoch(&dirs[0]);
         let failed = spawn_ha_call(port, 1, "transitionToActive", active_request());
         let header = failed.join().unwrap();
@@ -6063,9 +6110,9 @@ mod tests {
 
     #[test]
     fn a_qjournal_standby_transition_after_the_fence_waits_for_promotion() {
-        let _guard = promote_test_guard();
-        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
         let (scratch, port) = boot_qjournal_ha("qjournal-after-fence");
+        let _guard = promote_test_guard(std::path::Path::new("__qjournal__"));
+        PROMOTE_PAUSE_AFTER_FENCE.store(true, Ordering::SeqCst);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(true);
         let standby = spawn_ha_call(port, 2, "transitionToStandby", Vec::new());
@@ -7307,6 +7354,142 @@ mod tests {
         let demoted = demote.join().unwrap();
         assert!(demoted.exception_class_name.is_none(), "{demoted:?}");
         crate::active::JOURNAL_IO_DELAY_MS.store(0, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn rpc_create_and_mkdirs_record_caller_owner_and_persist_in_edit_log() {
+        let (scratch, dirs, port) = boot_local_ha("rpc-owner");
+        let mut admin = ha_client(port);
+        let _ = call(&mut admin, 1, "transitionToActive", &active_request());
+
+        // Superuser creates /work owned by alice (mode 0755)
+        let mk_work = hdfs_proto::vendor::hadoop::hdfs::MkdirsRequestProto {
+            src: "/work".into(),
+            masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+            create_parent: true,
+            unmasked: None,
+        };
+        let _ = call(&mut admin, 2, "mkdirs", &mk_work.encode_to_vec());
+        let chown = hdfs_proto::vendor::hadoop::hdfs::SetOwnerRequestProto {
+            src: "/work".into(),
+            username: Some("alice-non-superuser".into()),
+            groupname: Some("team-group".into()),
+        };
+        let _ = call(&mut admin, 3, "setOwner", &chown.encode_to_vec());
+
+        // Non-superuser connects as alice-non-superuser, creates a dir and a file
+        let mut alice = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = alice.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut hello = Vec::new();
+        hello.extend_from_slice(b"hrpc");
+        hello.push(9);
+        hello.push(0);
+        hello.push(0);
+        let mut ctx_frame = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: Some(2),
+            rpc_op: Some(0),
+            call_id: -3,
+            client_id: b"alice-client".to_vec(),
+            retry_count: Some(-1),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut ctx_frame)
+        .unwrap();
+        hdfs_proto::vendor::hadoop::common::IpcConnectionContextProto {
+            user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+                effective_user: Some("alice-non-superuser".into()),
+                real_user: None,
+            }),
+            protocol: Some("org.apache.hadoop.hdfs.protocol.ClientProtocol".into()),
+        }
+        .encode_length_delimited(&mut ctx_frame)
+        .unwrap();
+        hello.extend_from_slice(&(ctx_frame.len() as u32).to_be_bytes());
+        hello.extend_from_slice(&ctx_frame);
+        alice.write_all(&hello).unwrap();
+        alice.flush().unwrap();
+
+        let mk_sub = hdfs_proto::vendor::hadoop::hdfs::MkdirsRequestProto {
+            src: "/work/sub".into(),
+            masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+            create_parent: false,
+            unmasked: None,
+        };
+        let _ = call(&mut alice, 1, "mkdirs", &mk_sub.encode_to_vec());
+
+        let create_req = hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+            src: "/work/sub/file.txt".into(),
+            masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+            client_name: "DFSClient_alice".into(),
+            create_flag: 1,
+            create_parent: false,
+            replication: 1,
+            block_size: 134_217_728,
+            crypto_protocol_version: Vec::new(),
+            unmasked: None,
+            ec_policy_name: None,
+            storage_policy: None,
+        };
+        let _ = call(&mut alice, 2, "create", &create_req.encode_to_vec());
+
+        let complete_req = hdfs_proto::vendor::hadoop::hdfs::CompleteRequestProto {
+            src: "/work/sub/file.txt".into(),
+            client_name: "DFSClient_alice".into(),
+            last: None,
+            file_id: None,
+        };
+        let _ = call(&mut alice, 3, "complete", &complete_req.encode_to_vec());
+
+        // Non-superuser still has write access to overwrite the file it just created!
+        let overwrite_req = hdfs_proto::vendor::hadoop::hdfs::CreateRequestProto {
+            src: "/work/sub/file.txt".into(),
+            masked: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o644 },
+            client_name: "DFSClient_alice2".into(),
+            create_flag: 3, // CREATE | OVERWRITE
+            create_parent: false,
+            replication: 1,
+            block_size: 134_217_728,
+            crypto_protocol_version: Vec::new(),
+            unmasked: None,
+            ec_policy_name: None,
+            storage_policy: None,
+        };
+        let _ = call(&mut alice, 4, "create", &overwrite_req.encode_to_vec());
+        let complete2 = hdfs_proto::vendor::hadoop::hdfs::CompleteRequestProto {
+            src: "/work/sub/file.txt".into(),
+            client_name: "DFSClient_alice2".into(),
+            last: None,
+            file_id: None,
+        };
+        let _ = call(&mut alice, 5, "complete", &complete2.encode_to_vec());
+
+        // Finalize segment via rollEdits, then replay persisted journal edits into a fresh NameNodeProcess
+        let _ = call(&mut admin, 4, "rollEdits", &[]);
+        let mut replayed = crate::process::NameNodeProcess::new();
+        let readable = readable_journals(&dirs, "ns1");
+        let _ = replayed.catch_up_until(&readable, None, 1).unwrap();
+        let sub_id = replayed
+            .namespace()
+            .lookup("/work/sub")
+            .unwrap()
+            .expect("/work/sub");
+        let sub_node = replayed.namespace().node(sub_id).unwrap();
+        assert_eq!(sub_node.user, "alice-non-superuser");
+        assert_eq!(sub_node.group, "team-group");
+        let file_id = replayed
+            .namespace()
+            .lookup("/work/sub/file.txt")
+            .unwrap()
+            .expect("/work/sub/file.txt");
+        let file_node = replayed.namespace().node(file_id).unwrap();
+        assert_eq!(file_node.user, "alice-non-superuser");
+        assert_eq!(file_node.group, "team-group");
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

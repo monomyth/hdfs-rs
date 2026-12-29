@@ -124,10 +124,8 @@ pub(crate) fn handle_ui<C: FailoverController>(
             .clone()
             .filter(|u| !u.is_empty())
             .unwrap_or_else(crate::security::default_web_user);
-        crate::client::set_create_owner(Some(owner));
-        let result = crate::webhdfs::handle_request(stream, service, method, path, query, head);
-        crate::client::set_create_owner(None);
-        return result;
+        let _owner_guard = crate::client::CreateOwnerGuard::for_caller(Some(&owner));
+        return crate::webhdfs::handle_request(stream, service, method, path, query, head);
     }
     if method != "GET" && method != "HEAD" {
         if path.starts_with("/webhdfs/") {
@@ -243,7 +241,7 @@ fn route<C: FailoverController>(
             let mutating = query_param(query, "delete").as_deref() == Some("1")
                 || query_param(query, "move").as_deref() == Some("1");
             if mutating {
-                let auth = match authenticate_http_caller(service, head, method, raw_path, query) {
+                let auth = match authenticate_fsck_caller(service, head, method, raw_path, query) {
                     Ok(a) => a,
                     Err((status, msg)) => {
                         write_resp(stream, status, "text/plain; charset=utf-8", msg.as_bytes())?;
@@ -1735,6 +1733,42 @@ fn require_pqe_http_admin_if_enabled<C: FailoverController>(
     Ok(())
 }
 
+/// Authenticate an /fsck caller: under PQE uses the verified PQE principal;
+/// under SIMPLE reads user.name, falling back to Hadoop DFSck's ugi=
+/// parameter (short user before any comma-separated groups), then dr.who.
+fn authenticate_fsck_caller<C: FailoverController>(
+    service: &RwLock<Service<C>>,
+    head: &str,
+    method: &str,
+    raw_path: &str,
+    query: &str,
+) -> Result<HttpAuthContext, (u16, String)> {
+    let supergroup = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        guard.supergroup.clone()
+    };
+    if let Some(binding) = require_pqe_http_if_enabled(service, head, method, raw_path)? {
+        return Ok(HttpAuthContext {
+            caller: Some(binding.principal.clone()),
+            pqe_binding: Some(binding),
+            supergroup,
+        });
+    }
+    let caller = query_param(query, "user.name")
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            query_param(query, "ugi")
+                .map(|raw| raw.split(',').next().unwrap_or("").trim().to_string())
+                .filter(|u| !u.is_empty())
+        })
+        .or_else(|| Some(crate::security::default_web_user()));
+    Ok(HttpAuthContext {
+        caller,
+        pqe_binding: None,
+        supergroup,
+    })
+}
+
 fn authenticate_http_caller<C: FailoverController>(
     service: &RwLock<Service<C>>,
     head: &str,
@@ -2630,6 +2664,8 @@ mod tests {
             nn.received("dn-a", "s1", bad.id, 9, bad.gen_stamp).unwrap();
         }
         let superuser = crate::security::process_user();
+        let denied_ugi = send("/fsck?path=/data&move=1&ugi=non-superuser-alice");
+        assert!(denied_ugi.contains("superuser required for mutating fsck"), "{denied_ugi}");
         let moved = send(&format!("/fsck?path=/data&move=1&user.name={superuser}"));
         assert!(
             moved.contains("The filesystem under path '/data' is CORRUPT"),
@@ -2643,7 +2679,7 @@ mod tests {
             assert!(nn.path_exists("/lost+found/data/bad").unwrap());
         }
         let deleted = send(&format!(
-            "/fsck?path=/lost%2Bfound&delete=1&user.name={superuser}"
+            "/fsck?path=/lost%2Bfound&delete=1&ugi={superuser},supergroup"
         ));
         assert!(
             deleted.contains("CORRUPT") || deleted.contains("FAILED"),

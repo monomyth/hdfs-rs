@@ -2264,7 +2264,7 @@ storageType=NAME_NODE
             let header = String::from_utf8_lossy(&raw[..at]).to_ascii_lowercase();
             assert!(header.contains("transfer-encoding: chunked"), "{header}");
             assert!(!header.contains("content-length:"));
-            while decode_chunks(&raw[at + 4..]).len() < expect.len() {
+            while !decode_chunks_complete(&raw[at + 4..]) {
                 let n = sock.read(&mut buf).unwrap_or(0);
                 if n == 0 {
                     break;
@@ -2287,6 +2287,22 @@ storageType=NAME_NODE
         assert_eq!(got, super::UploadResult::Success);
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn decode_chunks_complete(buf: &[u8]) -> bool {
+        let mut rest = buf;
+        while let Some(line_end) = rest.windows(2).position(|window| window == b"\r\n") {
+            let line = std::str::from_utf8(&rest[..line_end]).unwrap_or("");
+            let size = usize::from_str_radix(line.trim(), 16).unwrap_or(usize::MAX);
+            if size == usize::MAX || rest.len() < line_end + 2 + size + 2 {
+                return false;
+            }
+            if size == 0 {
+                return true;
+            }
+            rest = &rest[line_end + 2 + size + 2..];
+        }
+        false
     }
 
     fn decode_chunks(buf: &[u8]) -> Vec<u8> {

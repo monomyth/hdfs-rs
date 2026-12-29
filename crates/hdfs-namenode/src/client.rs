@@ -54,6 +54,8 @@ pub(crate) enum LeaseEdit {
         path: String,
         replication: u32,
         blocks: Vec<BlockMeta>,
+        owner: String,
+        group: String,
         mode: u16,
         block_size: u64,
     },
@@ -74,7 +76,8 @@ thread_local! {
     static CREATE_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Owner stamped on inodes created while a WebHDFS request is handled.
+/// Owner stamped on inodes created while an RPC or WebHDFS request is handled.
+#[allow(dead_code)]
 pub(crate) fn set_create_owner(owner: Option<String>) {
     CREATE_OWNER.with(|slot| *slot.borrow_mut() = owner);
 }
@@ -84,7 +87,28 @@ pub(crate) fn create_owner() -> String {
         .with(|slot| slot.borrow().clone())
         .unwrap_or_else(|| OWNER.to_string())
 }
-const GROUP: &str = "supergroup";
+
+/// RAII guard that binds the creating caller's username for the duration of a
+/// single RPC or WebHDFS request, restoring the prior value on drop (including
+/// on error or panic so thread-local state cannot leak across requests).
+pub(crate) struct CreateOwnerGuard {
+    prev_owner: Option<String>,
+}
+
+impl CreateOwnerGuard {
+    pub(crate) fn for_caller(caller: Option<&str>) -> Self {
+        let next_owner = caller.filter(|u| !u.is_empty()).map(str::to_string);
+        let prev_owner =
+            CREATE_OWNER.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), next_owner));
+        Self { prev_owner }
+    }
+}
+
+impl Drop for CreateOwnerGuard {
+    fn drop(&mut self) {
+        CREATE_OWNER.with(|slot| *slot.borrow_mut() = self.prev_owner.take());
+    }
+}
 
 /// Values `getServerDefaults` returns and `create` uses when the client
 /// passes 0 for replication or block size.
@@ -791,7 +815,7 @@ impl ClientNamesystem {
             mtime: now,
             atime: now,
             user: create_owner(),
-            group: GROUP.to_string(),
+            group: self.resolve_create_group(link),
             mode,
         })?;
         Ok((id, now))
@@ -825,8 +849,35 @@ impl ClientNamesystem {
                 .verify_quota(parent, QuotaCounts { ns: 1, ss: 0 }, None)?;
         }
         let id = self.namespace.alloc_inode();
+        let group = self.resolve_create_group(path);
         self.namespace
-            .mkdir(id, path, self.now, &create_owner(), GROUP, mode)
+            .mkdir(id, path, self.now, &create_owner(), &group, mode)
+    }
+
+    /// Hadoop FSDirMkdirOp / FSDirWriteFileOp: a newly created inode inherits
+    /// its parent directory's group (walking up to root if intermediate
+    /// directories do not yet exist).
+    fn resolve_create_group(&self, path: &str) -> String {
+        let mut cursor = path;
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            let dir = if parent.is_empty() { "/" } else { parent };
+            if let Ok(Some(pid)) = self.namespace.lookup(dir) {
+                if let Ok(node) = self.namespace.node(pid) {
+                    return node.group.clone();
+                }
+            }
+            if dir == "/" {
+                break;
+            }
+            cursor = parent;
+        }
+        self.namespace
+            .lookup("/")
+            .ok()
+            .flatten()
+            .and_then(|id| self.namespace.node(id).ok())
+            .map(|node| node.group.clone())
+            .unwrap_or_default()
     }
 
     pub fn create(
@@ -908,7 +959,7 @@ impl ClientNamesystem {
             block_size: self.default_block_size,
             blocks: Vec::new(),
             user: create_owner(),
-            group: GROUP.to_string(),
+            group: self.resolve_create_group(path),
             mode,
             client_name: client.to_string(),
             client_machine: machine.to_string(),
@@ -2165,6 +2216,8 @@ impl ClientNamesystem {
             path: path.to_string(),
             replication: node.replication,
             blocks: node.blocks.clone(),
+            owner: node.user.clone(),
+            group: node.group.clone(),
             mode: node.mode,
             block_size: node.block_size,
         })

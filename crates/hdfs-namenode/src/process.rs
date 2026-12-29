@@ -1888,27 +1888,42 @@ impl NameNodeProcess {
     }
 
     /// `RefreshAuthorizationPolicyProtocol.refreshServiceAcl`.
+    /// Matches Hadoop 3.5.0 NameNodeRpcServer.refreshServiceAcl when
+    /// `hadoop.security.authorization` is disabled.
     pub fn refresh_service_acl(&mut self) -> Result<(), HdfsError> {
         self.service_acl_refreshes = self.service_acl_refreshes.saturating_add(1);
-        Ok(())
+        Err(HdfsError::Remote {
+            class: "java.io.IOException".into(),
+            message: "Service Level Authorization not enabled!".into(),
+        })
     }
 
     /// `RefreshUserMappingsProtocol.refreshUserToGroupsMappings`.
+    /// Clears the NameNode's cached user-to-groups mapping so subsequent
+    /// lookups re-resolve Unix groups from the host.
     pub fn refresh_user_to_groups_mappings(&mut self) -> Result<(), HdfsError> {
         self.user_to_groups_refreshes = self.user_to_groups_refreshes.saturating_add(1);
+        crate::security::clear_group_cache();
         Ok(())
     }
 
     /// `RefreshUserMappingsProtocol.refreshSuperUserGroupsConfiguration`.
+    /// Clears the group cache; when running under HA `Service`, `ha.rs` also
+    /// reloads `dfs.permissions.superusergroup` from the configured site files.
     pub fn refresh_super_user_groups_configuration(&mut self) -> Result<(), HdfsError> {
         self.superuser_groups_refreshes = self.superuser_groups_refreshes.saturating_add(1);
+        crate::security::clear_group_cache();
         Ok(())
     }
 
     /// `RefreshCallQueueProtocol.refreshCallQueue`.
+    /// hdfs-rs does not implement a reloadable Hadoop FairCallQueue.
     pub fn refresh_call_queue(&mut self) -> Result<(), HdfsError> {
         self.call_queue_refreshes = self.call_queue_refreshes.saturating_add(1);
-        Ok(())
+        Err(HdfsError::Remote {
+            class: "java.lang.UnsupportedOperationException".into(),
+            message: "refreshCallQueue is not supported: hdfs-rs does not implement a reloadable call queue".into(),
+        })
     }
 
     /// `GenericRefreshProtocol.refresh`: dispatch by identifier to registered
@@ -1932,30 +1947,26 @@ impl NameNodeProcess {
                     Err(err) => vec![(1, err.to_string(), sender)],
                 }
             }
-            "serviceAcl" => {
-                let _ = self.refresh_service_acl();
-                vec![(
+            "serviceAcl" => match self.refresh_service_acl() {
+                Ok(()) => vec![(0, "Refreshed service-level authorization policy".into(), sender)],
+                Err(err) => vec![(1, err.to_string(), sender)],
+            },
+            "userToGroupsMappings" => match self.refresh_user_to_groups_mappings() {
+                Ok(()) => vec![(0, "Refreshed user-to-groups mappings".into(), sender)],
+                Err(err) => vec![(1, err.to_string(), sender)],
+            },
+            "superUserGroupsConfiguration" => match self.refresh_super_user_groups_configuration() {
+                Ok(()) => vec![(
                     0,
-                    "Refreshed service-level authorization policy".into(),
+                    "Refreshed superuser groups configuration".into(),
                     sender,
-                )]
-            }
-            "userToGroupsMappings" => {
-                let _ = self.refresh_user_to_groups_mappings();
-                vec![(0, "Refreshed user-to-groups mappings".into(), sender)]
-            }
-            "superUserGroupsConfiguration" => {
-                let _ = self.refresh_super_user_groups_configuration();
-                vec![(
-                    0,
-                    "Refreshed superuser proxy groups configuration".into(),
-                    sender,
-                )]
-            }
-            "callQueue" => {
-                let _ = self.refresh_call_queue();
-                vec![(0, "Refreshed call queue".into(), sender)]
-            }
+                )],
+                Err(err) => vec![(1, err.to_string(), sender)],
+            },
+            "callQueue" => match self.refresh_call_queue() {
+                Ok(()) => vec![(0, "Refreshed call queue".into(), sender)],
+                Err(err) => vec![(1, err.to_string(), sender)],
+            },
             other => vec![(
                 -1,
                 format!("Identifier '{other}' is not registered"),
@@ -2641,9 +2652,17 @@ impl NameNodeProcess {
                 self.ns.set_node_acls(&built, inherited_acls.clone())?;
             }
             let id = self.ns.inode_id(&built)?;
+            let created = self.ns.node_by_path(&built)?;
             edits.push(PendingEdit {
                 code: OP_MKDIR,
-                body: mkdir_body_with_acls(id, &built, eff_mode, &inherited_acls),
+                body: mkdir_body_with_acls(
+                    id,
+                    &built,
+                    &created.user,
+                    &created.group,
+                    eff_mode,
+                    &inherited_acls,
+                ),
             });
         }
         Ok(edits)
@@ -2770,12 +2789,15 @@ impl NameNodeProcess {
             .ns
             .get_file_info(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let created_node = self.ns.node_by_path(path)?;
         edits.push(PendingEdit {
             code: OP_ADD,
             body: add_body_with_acls(
                 id,
                 path,
                 stored.replication,
+                &created_node.user,
+                &created_node.group,
                 eff_mode,
                 client,
                 stored.block_size,
@@ -2881,6 +2903,7 @@ impl NameNodeProcess {
             .ns
             .get_file_info(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let closed_node = self.ns.node_by_path(path)?;
         Ok((
             true,
             vec![PendingEdit {
@@ -2889,6 +2912,8 @@ impl NameNodeProcess {
                     path,
                     info.replication,
                     &blocks,
+                    &closed_node.user,
+                    &closed_node.group,
                     info.mode,
                     self.ns.file_block_size(path)?,
                 ),
@@ -3270,6 +3295,8 @@ fn put_acl_edit_entries(body: &mut Vec<u8>, acls: &[crate::namespace::AclRecord]
 fn mkdir_body_with_acls(
     id: u64,
     path: &str,
+    owner: &str,
+    group: &str,
     mode: u16,
     acls: &[crate::namespace::AclRecord],
 ) -> Vec<u8> {
@@ -3278,16 +3305,19 @@ fn mkdir_body_with_acls(
     put_utf8(&mut body, path);
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
-    put_perm(&mut body, mode);
+    put_perm(&mut body, owner, group, mode);
     put_acl_edit_entries(&mut body, acls);
     body.push(0);
     body
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_body_with_acls(
     id: u64,
     path: &str,
     replication: u32,
+    owner: &str,
+    group: &str,
     mode: u16,
     client: &str,
     block_size: u64,
@@ -3301,7 +3331,7 @@ fn add_body_with_acls(
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&block_size.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
-    put_perm(&mut body, mode);
+    put_perm(&mut body, owner, group, mode);
     put_acl_edit_entries(&mut body, acls);
     body.push(0);
     put_utf8(&mut body, client);
@@ -3341,11 +3371,13 @@ fn lease_edit(edit: crate::client::LeaseEdit) -> PendingEdit {
             path,
             replication,
             blocks,
+            owner,
+            group,
             mode,
             block_size,
         } => PendingEdit {
             code: OP_CLOSE,
-            body: close_body(&path, replication, &blocks, mode, block_size),
+            body: close_body(&path, replication, &blocks, &owner, &group, mode, block_size),
         },
     }
 }
@@ -3371,6 +3403,8 @@ fn close_body(
     path: &str,
     replication: u32,
     blocks: &[BlockMeta],
+    owner: &str,
+    group: &str,
     mode: u16,
     block_size: u64,
 ) -> Vec<u8> {
@@ -3387,7 +3421,7 @@ fn close_body(
         body.extend_from_slice(&block.num_bytes.to_be_bytes());
         body.extend_from_slice(&block.gen_stamp.to_be_bytes());
     }
-    put_perm(&mut body, mode);
+    put_perm(&mut body, owner, group, mode);
     body
 }
 
@@ -3430,9 +3464,9 @@ fn put_utf8(body: &mut Vec<u8>, value: &str) {
     body.extend_from_slice(bytes);
 }
 
-fn put_perm(body: &mut Vec<u8>, mode: u16) {
-    put_text(body, &crate::client::create_owner());
-    put_text(body, "supergroup");
+fn put_perm(body: &mut Vec<u8>, owner: &str, group: &str, mode: u16) {
+    put_text(body, owner);
+    put_text(body, group);
     body.extend_from_slice(&mode.to_be_bytes());
 }
 
