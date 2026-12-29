@@ -415,6 +415,62 @@ fn dispatch(
                 .encode_to_vec(),
             )
         }
+        "refreshServiceAcl" => {
+            let _ = hdfs_proto::vendor::hadoop::common::RefreshServiceAclRequestProto::decode(body);
+            Ok(
+                hdfs_proto::vendor::hadoop::common::RefreshServiceAclResponseProto {}
+                    .encode_to_vec(),
+            )
+        }
+        "refreshUserToGroupsMappings" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsRequestProto::decode(
+                    body,
+                );
+            Ok(
+                hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsResponseProto {}
+                    .encode_to_vec(),
+            )
+        }
+        "refreshSuperUserGroupsConfiguration" => {
+            let _ = hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationRequestProto::decode(body);
+            Ok(
+                hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationResponseProto {}
+                    .encode_to_vec(),
+            )
+        }
+        "refreshCallQueue" => {
+            let _ = hdfs_proto::vendor::hadoop::common::RefreshCallQueueRequestProto::decode(body);
+            Ok(
+                hdfs_proto::vendor::hadoop::common::RefreshCallQueueResponseProto {}
+                    .encode_to_vec(),
+            )
+        }
+        "refresh" => {
+            let req = hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto::decode(body)
+                .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+            let id = req.identifier.as_deref().unwrap_or("");
+            let (code, msg) = match id {
+                "namenodes" => {
+                    replicas.refresh_namenodes();
+                    (0, "Refreshed NameNodes".to_string())
+                }
+                "callQueue" => (0, "Refreshed call queue".to_string()),
+                other => (-1, format!("Identifier '{other}' is not registered")),
+            };
+            Ok(
+                hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto {
+                    responses: vec![
+                        hdfs_proto::vendor::hadoop::common::GenericRefreshResponseProto {
+                            exit_status: Some(code),
+                            user_message: Some(msg),
+                            sender_name: Some("DataNode".into()),
+                        },
+                    ],
+                }
+                .encode_to_vec(),
+            )
+        }
         _ => Err(IpcFailure::NoSuchMethod),
     }
 }
