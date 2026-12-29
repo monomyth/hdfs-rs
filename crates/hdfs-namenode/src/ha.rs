@@ -1096,6 +1096,17 @@ pub fn serve_ha_qjournal_with_supergroup<C: FailoverController + Clone + 'static
     )
 }
 
+/// Tiny O(1) read-only RPCs that can run inline on the connection reader thread
+/// without head-of-line blocking other calls on a multiplexed TCP connection.
+/// Multi-entry responses like `getListing` run in `RpcPool` so concurrent
+/// listings execute in parallel while the reader keeps draining frames.
+fn is_inline_readonly_method(method: &str) -> bool {
+    matches!(
+        method,
+        "getFileInfo" | "getServerDefaults" | "getFsStats" | "versionRequest"
+    )
+}
+
 fn is_readonly_namesystem_method(method: &str) -> bool {
     crate::nnrpc::is_readonly_method(method)
 }
@@ -1209,7 +1220,20 @@ fn append_service_edits<C: FailoverController>(
     if edits.is_empty() {
         return Ok(None);
     }
-    let first = guard.namesystem().txid().saturating_add(1);
+    let process = Arc::clone(&guard.process);
+    let mut nn = write_process(&process);
+    append_service_edits_with_nn(guard, &mut nn, edits)
+}
+
+fn append_service_edits_with_nn<C: FailoverController>(
+    guard: &mut Service<C>,
+    nn: &mut crate::process::NameNodeProcess,
+    edits: &[crate::process::PendingEdit],
+) -> Result<Option<u64>, HdfsError> {
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let first = nn.txid().saturating_add(1);
     let last = if let Some(writer) = guard.writer.as_ref() {
         writer.append_edits(edits)?
     } else if let Some(writer) = guard.remote.as_ref() {
@@ -1218,7 +1242,7 @@ fn append_service_edits<C: FailoverController>(
         return Err(HdfsError::Protocol("active writer is not open".into()));
     };
     for txid in first..=last {
-        guard.namesystem().note_applied(txid)?;
+        nn.note_applied(txid)?;
         guard.last_applied = txid;
     }
     Ok(Some(last))
@@ -1226,9 +1250,10 @@ fn append_service_edits<C: FailoverController>(
 
 fn journal_lease_edits<C: FailoverController>(
     guard: &mut Service<C>,
+    nn: &mut crate::process::NameNodeProcess,
     edits: &[crate::process::PendingEdit],
 ) -> Result<Option<(u64, SyncHandle<C>)>, HdfsError> {
-    let Some(last) = append_service_edits(guard, edits)? else {
+    let Some(last) = append_service_edits_with_nn(guard, nn, edits)? else {
         return Ok(None);
     };
     Ok(Some((last, clone_writer(guard)?)))
@@ -1719,20 +1744,22 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
         let pending = {
             let mut guard = write_service(&lease_service, "lease_monitor");
-            if guard.namesystem().lease_monitor_running() {
-                let edits = guard.namesystem().tick_leases();
-                let pending = match journal_lease_edits(&mut guard, &edits) {
+            let process = Arc::clone(&guard.process);
+            let mut nn = write_process(&process);
+            if nn.lease_monitor_running() {
+                let edits = nn.tick_leases();
+                let pending = match journal_lease_edits(&mut guard, &mut nn, &edits) {
                     Ok(pending) => pending,
                     Err(err) => {
                         tracing::warn!(%err, "lease monitor did not sync the edit log");
                         None
                     }
                 };
-                guard.namesystem().redundancy_tick();
+                nn.redundancy_tick();
                 pending
             } else {
                 // Hadoop `HeartbeatManager` is started from `startCommonServices`.
-                guard.namesystem().heartbeat_tick();
+                nn.heartbeat_tick();
                 None
             }
         };
@@ -2299,7 +2326,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             let rest = frame_buf.get(header_end..).unwrap_or_default();
             if let Ok((request_bytes, request_end)) = split_delimited(rest) {
                 if let Ok(request) = RequestHeaderProto::decode(request_bytes) {
-                    if is_readonly_namesystem_method(&request.method_name)
+                    if is_inline_readonly_method(&request.method_name)
                         && !presented_token_is_set(&presented_token)
                     {
                         if let Ok(proc_guard) = process.try_read() {
@@ -2332,11 +2359,12 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
                                 )
                             })
                             .and_then(|()| {
-                                crate::nnrpc::dispatch_readonly(
+                                crate::nnrpc::dispatch_readonly_with_caller(
                                     &request.method_name,
                                     body,
                                     &proc_guard,
                                     peer_ip.as_deref(),
+                                    caller_name.as_deref(),
                                 )
                             });
                             drop(proc_guard);
@@ -2517,8 +2545,19 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         && !promoting_now.load(Ordering::Acquire)
         && !crate::process::published_pending()
     {
+        let caller_name = if request.method_name == "checkAccess" {
+            caller.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        } else {
+            None
+        };
         let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
-        crate::nnrpc::dispatch_readonly(&request.method_name, body, &proc_guard, peer_ip)
+        crate::nnrpc::dispatch_readonly_with_caller(
+            &request.method_name,
+            body,
+            &proc_guard,
+            peer_ip,
+            caller_name.as_deref(),
+        )
     } else {
         let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
         dispatch(
@@ -2845,11 +2884,12 @@ fn dispatch<C: FailoverController + Clone>(
                     if crate::process::published_pending() {
                         guard.namesystem().absorb_published();
                     }
-                    let bytes = crate::nnrpc::dispatch_readonly(
+                    let bytes = crate::nnrpc::dispatch_readonly_with_caller(
                         other,
                         body,
                         &guard.namesystem_read(),
                         peer_ip,
+                        caller,
                     )?;
                     return Ok(bytes);
                 }
@@ -2885,13 +2925,17 @@ fn dispatch<C: FailoverController + Clone>(
                     drop(guard);
                     continue;
                 }
-                guard.namesystem().absorb_published();
-                guard
-                    .namesystem()
-                    .set_rpc_caller(caller.map(str::to_string), None);
-                let (bytes, edits) =
-                    crate::nnrpc::dispatch(other, body, &mut guard.namesystem(), peer_ip)?;
-                let last = append_service_edits(&mut guard, &edits)?;
+                let (bytes, last) = {
+                    let process = Arc::clone(&guard.process);
+                    let mut nn = write_process(&process);
+                    if crate::process::published_pending() {
+                        nn.absorb_published();
+                    }
+                    nn.set_rpc_caller(caller.map(str::to_string), None);
+                    let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut nn, peer_ip)?;
+                    let last = append_service_edits_with_nn(&mut guard, &mut nn, &edits)?;
+                    (bytes, last)
+                };
                 if other == "rollEditLog" || other == "rollEdits" {
                     let mut writer = clone_writer(&guard)?;
                     drop(guard);

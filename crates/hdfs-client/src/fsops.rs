@@ -1,13 +1,20 @@
 use std::io::{Read, Write};
 
 use hdfs_proto::vendor::hadoop::hdfs::{
-    AppendRequestProto, AppendResponseProto, ConcatRequestProto, ConcatResponseProto,
-    CreateRequestProto, CreateResponseProto, GetContentSummaryRequestProto,
-    GetContentSummaryResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    GetQuotaUsageRequestProto, GetQuotaUsageResponseProto, Rename2RequestProto,
-    Rename2ResponseProto, RenameRequestProto, RenameResponseProto, SetOwnerRequestProto,
+    AclEntryProto, AclStatusProto, AppendRequestProto, AppendResponseProto,
+    CheckAccessRequestProto, CheckAccessResponseProto, ConcatRequestProto, ConcatResponseProto,
+    CreateRequestProto, CreateResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
+    GetContentSummaryRequestProto, GetContentSummaryResponseProto, GetFsStatsResponseProto,
+    GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    GetXAttrsRequestProto, GetXAttrsResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
+    ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, RemoveAclEntriesRequestProto,
+    RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
+    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
+    RemoveXAttrResponseProto, Rename2RequestProto, Rename2ResponseProto, RenameRequestProto,
+    RenameResponseProto, SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto,
     SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
-    TruncateRequestProto, TruncateResponseProto,
+    SetTimesRequestProto, SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto,
+    TruncateRequestProto, TruncateResponseProto, XAttrProto,
 };
 use hdfs_proto::{HdfsError, INodeKind};
 
@@ -103,6 +110,180 @@ pub fn set_owner<R: Rpc>(
             src: path,
             username: owner.map(ToOwned::to_owned),
             groupname: group.map(ToOwned::to_owned),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn set_times<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    mtime: i64,
+    atime: i64,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: SetTimesResponseProto = request(
+        names,
+        "setTimes",
+        &SetTimesRequestProto {
+            src: path,
+            mtime: mtime as u64,
+            atime: atime as u64,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn check_access<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    mode: i32,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: CheckAccessResponseProto = request(
+        names,
+        "checkAccess",
+        &CheckAccessRequestProto { path, mode },
+    )?;
+    Ok(())
+}
+
+pub fn get_acl_status<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+) -> Result<AclStatusProto, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: GetAclStatusResponseProto = request(
+        names,
+        "getAclStatus",
+        &GetAclStatusRequestProto { src: path },
+    )?;
+    Ok(response.result)
+}
+
+pub fn modify_acl_entries<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    acl_spec: Vec<AclEntryProto>,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: ModifyAclEntriesResponseProto = request(
+        names,
+        "modifyAclEntries",
+        &ModifyAclEntriesRequestProto {
+            src: path,
+            acl_spec,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn remove_acl_entries<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    acl_spec: Vec<AclEntryProto>,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: RemoveAclEntriesResponseProto = request(
+        names,
+        "removeAclEntries",
+        &RemoveAclEntriesRequestProto {
+            src: path,
+            acl_spec,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn remove_default_acl<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: RemoveDefaultAclResponseProto = request(
+        names,
+        "removeDefaultAcl",
+        &RemoveDefaultAclRequestProto { src: path },
+    )?;
+    Ok(())
+}
+
+pub fn remove_acl<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: RemoveAclResponseProto =
+        request(names, "removeAcl", &RemoveAclRequestProto { src: path })?;
+    Ok(())
+}
+
+pub fn set_acl<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    acl_spec: Vec<AclEntryProto>,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: SetAclResponseProto = request(
+        names,
+        "setAcl",
+        &SetAclRequestProto {
+            src: path,
+            acl_spec,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn set_xattr<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    x_attr: XAttrProto,
+    flag: u32,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: SetXAttrResponseProto = request(
+        names,
+        "setXAttr",
+        &SetXAttrRequestProto {
+            src: path,
+            x_attr: Some(x_attr),
+            flag: Some(flag),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn get_xattrs<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    x_attrs: Vec<XAttrProto>,
+) -> Result<Vec<XAttrProto>, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: GetXAttrsResponseProto = request(
+        names,
+        "getXAttrs",
+        &GetXAttrsRequestProto { src: path, x_attrs },
+    )?;
+    Ok(response.x_attrs)
+}
+
+pub fn list_xattrs<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+) -> Result<Vec<XAttrProto>, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: ListXAttrsResponseProto =
+        request(names, "listXAttrs", &ListXAttrsRequestProto { src: path })?;
+    Ok(response.x_attrs)
+}
+
+pub fn remove_xattr<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    x_attr: XAttrProto,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: RemoveXAttrResponseProto = request(
+        names,
+        "removeXAttr",
+        &RemoveXAttrRequestProto {
+            src: path,
+            x_attr: Some(x_attr),
         },
     )?;
     Ok(())

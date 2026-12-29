@@ -7,6 +7,8 @@
 //! extension holds safe mode after the block count is met.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hdfs_proto::{BlockId, HdfsError};
 
@@ -47,6 +49,10 @@ const DEFAULT_PENDING_MS: u64 = 300_000;
 const DEFAULT_RECHECK_MS: u64 = 300_000;
 /// Default `dfs.heartbeat.interval`, in seconds.
 const DEFAULT_HEARTBEAT_SEC: u64 = 3;
+/// Interval between background safety-net full rescans of the block map.
+const DEFAULT_RESCAN_INTERVAL_MS: u64 = 60_000;
+/// Maximum blocks checked per safety-net rescan slice (keeps lock hold < 0.5 ms).
+const DEFAULT_RESCAN_SLICE_SIZE: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockChange {
@@ -114,13 +120,19 @@ pub struct ReplicaCensus {
     pub stored: usize,
     pub decommissioned: usize,
     pub decommissioning: usize,
+    pub entering_maintenance: usize,
+    pub in_maintenance: usize,
 }
 
 impl ReplicaCensus {
     /// Replicas `NamenodeFsck` counts toward the file's replication.
     #[must_use]
     pub const fn total(self) -> usize {
-        self.live + self.decommissioned + self.decommissioning
+        self.live
+            + self.decommissioned
+            + self.decommissioning
+            + self.entering_maintenance
+            + self.in_maintenance
     }
 }
 
@@ -130,6 +142,8 @@ pub enum AdminState {
     Normal,
     DecommissionInProgress,
     Decommissioned,
+    EnteringMaintenance,
+    InMaintenance,
 }
 
 impl AdminState {
@@ -139,8 +153,33 @@ impl AdminState {
             Self::Normal => 0,
             Self::DecommissionInProgress => 1,
             Self::Decommissioned => 2,
+            Self::EnteringMaintenance => 3,
+            Self::InMaintenance => 4,
         }
     }
+
+    #[must_use]
+    pub const fn jmx_label(self) -> &'static str {
+        match self {
+            Self::Normal => "In Service",
+            Self::DecommissionInProgress => "Decommission In Progress",
+            Self::Decommissioned => "Decommissioned",
+            Self::EnteringMaintenance => "Entering Maintenance",
+            Self::InMaintenance => "In Maintenance",
+        }
+    }
+}
+
+/// DataNode admin state counts for `FSNamesystemState` JMX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdminNodeCounts {
+    pub decom_live: u64,
+    pub decom_dead: u64,
+    pub decommissioning: u64,
+    pub entering_maintenance: u64,
+    pub in_maintenance_live: u64,
+    pub in_maintenance_dead: u64,
+    pub in_service_live: u64,
 }
 
 /// Live block health counters exposed by `FSNamesystem` / `FSNamesystemState`.
@@ -151,6 +190,7 @@ pub struct BlockHealth {
     pub corrupt_blocks: u64,
     pub under_replicated_blocks: u64,
     pub pending_replication_blocks: u64,
+    pub scheduled_replication_blocks: u64,
     pub pending_deletion_blocks: u64,
 }
 
@@ -168,6 +208,8 @@ struct Node {
     alive: bool,
     last: u64,
     admin: AdminState,
+    /// Unix epoch ms when maintenance mode expires (`u64::MAX` = never).
+    maintenance_expire_ms: Option<u64>,
     /// Storages that have completed at least one block report.
     /// `updateRegInfo` does not clear this. Java keeps
     /// `hasReceivedBlockReport` (`DatanodeStorageInfo.java` `receivedBlockReport`).
@@ -194,14 +236,32 @@ pub struct BlockManager {
     threshold: f32,
     min_replicas: u32,
     min_datanodes: u32,
+    /// `dfs.namenode.maintenance.replication.min` (Hadoop default: 1).
+    min_maintenance_replication: u32,
     extension_ms: u64,
     pending_ms: u64,
     recheck_ms: u64,
     heartbeat_sec: u64,
     now_ms: u64,
+    /// Optional fixed wall clock (Unix epoch ms) for deterministic tests.
+    wall_clock_ms: Option<u64>,
     mode: Mode,
     queues_ready: bool,
     blocks: BTreeMap<u64, Tracked>,
+    /// Blocks whose replication state may need `schedule_one`.
+    dirty_blocks: BTreeSet<u64>,
+    /// Blocks that currently have non-empty `pending` transfers.
+    pending_blocks: BTreeSet<u64>,
+    /// Set on global topology/mode transitions so the next `schedule` scans once.
+    all_dirty: bool,
+    /// Minimum interval between safety-net full rescans, in milliseconds.
+    rescan_interval_ms: u64,
+    /// Maximum number of blocks examined in one safety-net rescan slice.
+    rescan_slice_size: usize,
+    /// Next block id to visit during an in-progress safety-net rescan (`None` when idle).
+    rescan_cursor: Option<u64>,
+    /// `now_ms` when the previous safety-net rescan completed.
+    last_rescan_done_ms: u64,
     nodes: BTreeMap<String, Node>,
     errors: Vec<DatanodeError>,
 }
@@ -217,14 +277,23 @@ impl BlockManager {
             threshold: DEFAULT_THRESHOLD,
             min_replicas: DEFAULT_MIN_REPLICAS,
             min_datanodes: DEFAULT_MIN_DATANODES,
+            min_maintenance_replication: 1,
             extension_ms: DEFAULT_EXTENSION_MS,
             pending_ms: DEFAULT_PENDING_MS,
             recheck_ms: DEFAULT_RECHECK_MS,
             heartbeat_sec: DEFAULT_HEARTBEAT_SEC,
             now_ms: 0,
+            wall_clock_ms: None,
             mode: Mode::Unset,
             queues_ready: false,
             blocks: BTreeMap::new(),
+            dirty_blocks: BTreeSet::new(),
+            pending_blocks: BTreeSet::new(),
+            all_dirty: false,
+            rescan_interval_ms: DEFAULT_RESCAN_INTERVAL_MS,
+            rescan_slice_size: DEFAULT_RESCAN_SLICE_SIZE,
+            rescan_cursor: None,
+            last_rescan_done_ms: 0,
             nodes: BTreeMap::new(),
             errors: Vec::new(),
         }
@@ -283,9 +352,50 @@ impl BlockManager {
         self
     }
 
+    /// `dfs.namenode.maintenance.replication.min`.
+    #[must_use]
+    pub fn with_min_maintenance_replication(mut self, min_repl: u32) -> Self {
+        self.min_maintenance_replication = min_repl;
+        self
+    }
+
+    /// Update `dfs.namenode.maintenance.replication.min` in place.
+    pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
+        self.min_maintenance_replication = min_repl;
+        self.all_dirty = true;
+    }
+
+    /// Configure the low-frequency bounded-slice safety-net rescan.
+    pub fn set_rescan_config(&mut self, interval_ms: u64, slice_size: usize) {
+        self.rescan_interval_ms = interval_ms;
+        self.rescan_slice_size = slice_size;
+    }
+
+    #[must_use]
+    pub fn min_maintenance_replication(&self) -> u32 {
+        self.min_maintenance_replication
+    }
+
+    /// Fix the wall clock (Unix epoch ms) for deterministic maintenance expiry tests.
+    pub fn set_wall_clock_ms(&mut self, wall_ms: Option<u64>) {
+        self.wall_clock_ms = wall_ms;
+    }
+
+    fn wall_now_ms(&self) -> u64 {
+        self.wall_clock_ms.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        })
+    }
+
     /// Move the manual clock. The side-by-side sleeps the same amounts in Java.
     pub fn advance_ms(&mut self, ms: u64) {
         self.now_ms = self.now_ms.saturating_add(ms);
+        if let Some(wall) = &mut self.wall_clock_ms {
+            *wall = wall.saturating_add(ms);
+        }
         self.tick();
     }
 
@@ -297,6 +407,7 @@ impl BlockManager {
     /// Install the configured `dfs.replication` after the process loads config.
     pub fn set_default_replication(&mut self, default_replication: u32) {
         self.default_replication = default_replication;
+        self.all_dirty = true;
     }
 
     /// `(long)(total * threshold)` with Java's `float` multiply.
@@ -323,6 +434,7 @@ impl BlockManager {
         } else {
             replication
         };
+        let inserted = !self.blocks.contains_key(&block);
         self.blocks.entry(block).or_insert(Tracked {
             replication,
             bytes,
@@ -332,6 +444,9 @@ impl BlockManager {
             excess: BTreeSet::new(),
             pending: Vec::new(),
         });
+        if inserted {
+            self.dirty_blocks.insert(block);
+        }
     }
 
     /// A block that is still under construction. The redundancy monitor
@@ -353,6 +468,7 @@ impl BlockManager {
             if stamp != 0 {
                 tracked.stamp = stamp;
             }
+            self.dirty_blocks.insert(block);
         }
     }
 
@@ -393,6 +509,7 @@ impl BlockManager {
                 );
             }
         }
+        self.dirty_blocks.insert(block);
     }
 
     /// Drop blocks the namespace no longer owns and invalidate their replicas.
@@ -414,6 +531,8 @@ impl BlockManager {
                 self.queue_invalidate(&uuid, *id);
             }
             self.blocks.remove(id);
+            self.dirty_blocks.remove(id);
+            self.pending_blocks.remove(id);
         }
     }
 
@@ -431,6 +550,7 @@ impl BlockManager {
     pub fn set_block_replication(&mut self, block: u64, replication: u32) {
         if let Some(tracked) = self.blocks.get_mut(&block) {
             tracked.replication = replication;
+            self.dirty_blocks.insert(block);
         }
     }
 
@@ -463,6 +583,9 @@ impl BlockManager {
     /// 1234). The next report diffs those replicas off.
     pub fn register_datanode(&mut self, uuid: &str) {
         if let Some(node) = self.nodes.get_mut(uuid) {
+            if !node.alive {
+                self.all_dirty = true;
+            }
             node.alive = true;
             node.last = self.now_ms;
             node.open_reports.clone_from(&node.reported);
@@ -471,12 +594,14 @@ impl BlockManager {
             }
             return;
         }
+        self.all_dirty = true;
         self.nodes.insert(
             uuid.to_string(),
             Node {
                 alive: true,
                 last: self.now_ms,
                 admin: AdminState::Normal,
+                maintenance_expire_ms: None,
                 reported: BTreeSet::new(),
                 open_reports: BTreeSet::new(),
                 transfers: VecDeque::new(),
@@ -563,6 +688,8 @@ impl BlockManager {
             block.pending.clear();
             block.excess.clear();
         }
+        self.pending_blocks.clear();
+        self.all_dirty = true;
     }
 
     /// `FSNamesystem.stopActiveServices` drops the replication queues.
@@ -574,6 +701,7 @@ impl BlockManager {
     /// `BlockManager.initializeReplQueues`.
     pub fn initialize_repl_queues(&mut self) {
         self.queues_ready = true;
+        self.all_dirty = true;
         self.schedule();
     }
 
@@ -664,6 +792,7 @@ impl BlockManager {
                 if on_storage && !reported.contains(&id) {
                     block.replicas.remove(uuid);
                     block.excess.remove(uuid);
+                    self.dirty_blocks.insert(id);
                 }
             }
             for &(id, bytes, stamp) in blocks {
@@ -702,6 +831,7 @@ impl BlockManager {
                 if let Some(tracked) = self.blocks.get_mut(&block) {
                     tracked.replicas.remove(uuid);
                     tracked.excess.remove(uuid);
+                    self.dirty_blocks.insert(block);
                 }
                 Ok(())
             }
@@ -739,9 +869,64 @@ impl BlockManager {
         if self.in_safemode() {
             return;
         }
-        let ids: Vec<u64> = self.blocks.keys().copied().collect();
-        for id in ids {
+        if self.all_dirty {
+            self.all_dirty = false;
+            self.dirty_blocks.clear();
+            self.rescan_cursor = None;
+            self.last_rescan_done_ms = self.now_ms;
+            let ids: Vec<u64> = self.blocks.keys().copied().collect();
+            for id in ids {
+                self.schedule_one(id);
+            }
+            return;
+        }
+        let dirty = std::mem::take(&mut self.dirty_blocks);
+        for &id in &dirty {
             self.schedule_one(id);
+        }
+        self.rescan_slice(&dirty);
+    }
+
+    /// Low-frequency bounded-slice safety net: sweeps the full block map in
+    /// small slices (`rescan_slice_size`) every `rescan_interval_ms` so any
+    /// block whose dirty mark was missed is still repaired without holding the
+    /// NameNode write lock for a full scan.
+    fn rescan_slice(&mut self, already_scheduled: &BTreeSet<u64>) {
+        if self.rescan_slice_size == 0 || self.blocks.is_empty() {
+            self.rescan_cursor = None;
+            return;
+        }
+        if self.rescan_cursor.is_none() {
+            if self.now_ms.saturating_sub(self.last_rescan_done_ms) < self.rescan_interval_ms {
+                return;
+            }
+            self.rescan_cursor = self.blocks.keys().next().copied();
+        }
+        let Some(start) = self.rescan_cursor else {
+            return;
+        };
+        let slice: Vec<u64> = self
+            .blocks
+            .range(start..)
+            .take(self.rescan_slice_size)
+            .map(|(&id, _)| id)
+            .collect();
+        let next = slice.last().and_then(|&last| {
+            self.blocks
+                .range((Bound::Excluded(last), Bound::Unbounded))
+                .next()
+                .map(|(&id, _)| id)
+        });
+        if let Some(next_id) = next {
+            self.rescan_cursor = Some(next_id);
+        } else {
+            self.rescan_cursor = None;
+            self.last_rescan_done_ms = self.now_ms;
+        }
+        for id in slice {
+            if !already_scheduled.contains(&id) {
+                self.schedule_one(id);
+            }
         }
     }
 
@@ -769,15 +954,20 @@ impl BlockManager {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
-        if node.admin != AdminState::Normal {
+        if matches!(
+            node.admin,
+            AdminState::DecommissionInProgress | AdminState::Decommissioned
+        ) {
             return;
         }
+        node.maintenance_expire_ms = None;
         if !node.alive {
             node.admin = AdminState::Decommissioned;
             tracing::info!(datanode = %uuid, "datanode decommissioned");
             return;
         }
         node.admin = AdminState::DecommissionInProgress;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode decommission in progress");
     }
 
@@ -786,11 +976,128 @@ impl BlockManager {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
-        if node.admin == AdminState::Normal {
+        if !matches!(
+            node.admin,
+            AdminState::DecommissionInProgress | AdminState::Decommissioned
+        ) {
             return;
         }
         node.admin = AdminState::Normal;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode recommissioned");
+    }
+
+    /// `DatanodeAdminManager.startMaintenance`. Updates expiry even when
+    /// already in maintenance. A dead node enters `IN_MAINTENANCE` immediately.
+    pub fn start_maintenance(&mut self, uuid: &str, expire_ms: u64) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        node.maintenance_expire_ms = Some(expire_ms);
+        if matches!(
+            node.admin,
+            AdminState::EnteringMaintenance | AdminState::InMaintenance
+        ) {
+            return;
+        }
+        if !node.alive {
+            node.admin = AdminState::InMaintenance;
+            self.all_dirty = true;
+            tracing::info!(datanode = %uuid, expire_ms, "datanode in maintenance");
+            return;
+        }
+        node.admin = AdminState::EnteringMaintenance;
+        self.all_dirty = true;
+        tracing::info!(datanode = %uuid, expire_ms, "datanode entering maintenance");
+    }
+
+    /// `DatanodeAdminManager.stopMaintenance`. Returns the node to NORMAL.
+    /// If the node died while in maintenance, its preserved replicas are now
+    /// removed so normal reconstruction can replace them.
+    pub fn stop_maintenance(&mut self, uuid: &str) {
+        let drop_dead_replicas = {
+            let Some(node) = self.nodes.get_mut(uuid) else {
+                return;
+            };
+            if !matches!(
+                node.admin,
+                AdminState::EnteringMaintenance | AdminState::InMaintenance
+            ) {
+                return;
+            }
+            node.admin = AdminState::Normal;
+            node.maintenance_expire_ms = None;
+            !node.alive
+        };
+        if drop_dead_replicas {
+            self.remove_node_replicas(uuid);
+        }
+        self.all_dirty = true;
+        tracing::info!(datanode = %uuid, "datanode maintenance stopped");
+    }
+
+    /// Return `maintenanceExpireTimeInMS` if configured for this node.
+    #[must_use]
+    pub fn maintenance_expire_ms(&self, uuid: &str) -> Option<u64> {
+        self.nodes.get(uuid).and_then(|n| n.maintenance_expire_ms)
+    }
+
+    /// Expire maintenance nodes whose `maintenanceExpireTimeInMS` has passed,
+    /// and transition `ENTERING_MAINTENANCE` nodes to `IN_MAINTENANCE` once
+    /// every block they hold has at least `min_maintenance_replication` live
+    /// in-service replicas.
+    pub fn finish_maintenance(&mut self) {
+        let now = self.wall_now_ms();
+        let expired: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.admin,
+                    AdminState::EnteringMaintenance | AdminState::InMaintenance
+                ) && node.maintenance_expire_ms.is_some_and(|exp| exp <= now)
+            })
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        for uuid in expired {
+            tracing::info!(datanode = %uuid, "datanode maintenance expired");
+            self.stop_maintenance(&uuid);
+        }
+
+        let entering: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.admin == AdminState::EnteringMaintenance)
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        for uuid in entering {
+            if self.maintenance_ready(&uuid) {
+                if let Some(node) = self.nodes.get_mut(&uuid) {
+                    node.admin = AdminState::InMaintenance;
+                }
+                self.all_dirty = true;
+                tracing::info!(datanode = %uuid, "datanode in maintenance");
+            }
+        }
+    }
+
+    /// DataNode admin state counts for `FSNamesystemState` JMX.
+    #[must_use]
+    pub fn admin_node_counts(&self) -> AdminNodeCounts {
+        let mut counts = AdminNodeCounts::default();
+        for node in self.nodes.values() {
+            match (node.admin, node.alive) {
+                (AdminState::Normal, true) => counts.in_service_live += 1,
+                (AdminState::DecommissionInProgress, _) => counts.decommissioning += 1,
+                (AdminState::Decommissioned, true) => counts.decom_live += 1,
+                (AdminState::Decommissioned, false) => counts.decom_dead += 1,
+                (AdminState::EnteringMaintenance, _) => counts.entering_maintenance += 1,
+                (AdminState::InMaintenance, true) => counts.in_maintenance_live += 1,
+                (AdminState::InMaintenance, false) => counts.in_maintenance_dead += 1,
+                (AdminState::Normal, false) => {}
+            }
+        }
+        counts
     }
 
     #[must_use]
@@ -853,7 +1160,7 @@ impl BlockManager {
         ids.into_iter()
             .filter(|id| {
                 let block = &self.blocks[id];
-                self.service_replicas(block) + block.pending.len() < block.replication as usize
+                self.is_under_replicated(block)
             })
             .count()
     }
@@ -861,8 +1168,11 @@ impl BlockManager {
     /// Live block health counters matching Hadoop `FSNamesystem` / `FSNamesystemState`.
     #[must_use]
     pub fn block_health(&self) -> BlockHealth {
+        let scheduled_replication_blocks: u64 =
+            self.nodes.values().map(|n| n.transfers.len() as u64).sum();
         let mut health = BlockHealth {
             pending_deletion_blocks: self.pending_deletion_blocks(),
+            scheduled_replication_blocks,
             ..BlockHealth::default()
         };
         for (&id, tracked) in &self.blocks {
@@ -880,9 +1190,7 @@ impl BlockManager {
                         health.missing_repl_one_blocks += 1;
                     }
                 }
-                if self.service_replicas(tracked) + tracked.pending.len()
-                    < tracked.replication as usize
-                {
+                if self.is_under_replicated(tracked) {
                     health.under_replicated_blocks += 1;
                 }
             }
@@ -970,12 +1278,17 @@ impl BlockManager {
                 continue;
             };
             if !node.alive {
+                if node.admin == AdminState::InMaintenance {
+                    census.in_maintenance += 1;
+                }
                 continue;
             }
             match node.admin {
                 AdminState::Normal => census.live += 1,
                 AdminState::DecommissionInProgress => census.decommissioning += 1,
                 AdminState::Decommissioned => census.decommissioned += 1,
+                AdminState::EnteringMaintenance => census.entering_maintenance += 1,
+                AdminState::InMaintenance => census.in_maintenance += 1,
             }
         }
         census
@@ -1000,7 +1313,13 @@ impl BlockManager {
         tracked
             .replicas
             .iter()
-            .filter(|(_, replica)| all_corrupt || !replica.corrupt)
+            .filter(|(uuid, replica)| {
+                (all_corrupt || !replica.corrupt)
+                    && self
+                        .nodes
+                        .get(*uuid)
+                        .is_none_or(|n| n.alive && n.admin != AdminState::InMaintenance)
+            })
             .map(|(uuid, _)| uuid.clone())
             .collect()
     }
@@ -1176,6 +1495,7 @@ impl BlockManager {
             };
             if self.mode == Mode::Off {
                 self.queues_ready = true;
+                self.all_dirty = true;
             }
         }
         if self.mode == Mode::Pending && self.thresholds_met() {
@@ -1184,12 +1504,14 @@ impl BlockManager {
                 self.mode = Mode::Extension(self.now_ms.saturating_add(self.extension_ms));
             } else {
                 self.mode = Mode::Off;
+                self.all_dirty = true;
             }
             self.queues_ready = true;
         }
         if let Mode::Extension(until) = self.mode {
             if self.now_ms >= until && self.thresholds_met() {
                 self.mode = Mode::Off;
+                self.all_dirty = true;
             }
         }
     }
@@ -1217,16 +1539,64 @@ impl BlockManager {
                 corrupt,
             },
         );
+        self.dirty_blocks.insert(id);
+    }
+
+    /// `BlockManager.findAndMarkBlockAsCorrupt`: mark a specific replica on
+    /// `uuid` corrupt (e.g. from `reportBadBlocks`), invalidate it once enough
+    /// good copies exist, or schedule re-replication immediately.
+    pub fn mark_replica_corrupt(&mut self, id: u64, uuid: &str) -> bool {
+        self.tick();
+        let marked = if let Some(block) = self.blocks.get_mut(&id) {
+            if let Some(replica) = block.replicas.get_mut(uuid) {
+                replica.corrupt = true;
+                block.excess.remove(uuid);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !marked {
+            return false;
+        }
+        self.dirty_blocks.insert(id);
+        self.drop_satisfied_corrupt_for(id);
+        if !self.in_safemode() {
+            self.schedule_one(id);
+        }
+        true
     }
 
     fn drop_satisfied_corrupt_for(&mut self, id: u64) {
-        let Some(block) = self.blocks.get_mut(&id) else {
-            return;
+        let corrupt_uuids: Vec<String> = {
+            let Some(block) = self.blocks.get(&id) else {
+                return;
+            };
+            if self.service_replicas(block) < block.replication as usize {
+                return;
+            }
+            block
+                .replicas
+                .iter()
+                .filter(|(_, replica)| replica.corrupt)
+                .map(|(uuid, _)| uuid.clone())
+                .collect()
         };
-        if block.live_count() < block.replication as usize {
+        if corrupt_uuids.is_empty() {
             return;
         }
-        block.replicas.retain(|_, replica| !replica.corrupt);
+        if let Some(block) = self.blocks.get_mut(&id) {
+            for uuid in &corrupt_uuids {
+                block.replicas.remove(uuid);
+                block.excess.remove(uuid);
+            }
+        }
+        for uuid in corrupt_uuids {
+            self.queue_invalidate(&uuid, id);
+        }
+        self.dirty_blocks.insert(id);
     }
 
     /// `DatanodeManager.setDatanodeDead` for a disallowed heartbeat.
@@ -1234,19 +1604,35 @@ impl BlockManager {
         self.kill_node(uuid);
     }
 
-    fn kill_node(&mut self, uuid: &str) {
+    fn remove_node_replicas(&mut self, uuid: &str) {
         let ids: Vec<u64> = self.blocks.keys().copied().collect();
         for id in ids {
             if let Some(block) = self.blocks.get_mut(&id) {
-                block.replicas.remove(uuid);
-                block.excess.remove(uuid);
+                let removed_replica = block.replicas.remove(uuid).is_some();
+                let removed_excess = block.excess.remove(uuid);
+                if removed_replica || removed_excess {
+                    self.dirty_blocks.insert(id);
+                }
             }
+        }
+    }
+
+    fn kill_node(&mut self, uuid: &str) {
+        // Hadoop `HeartbeatManager.removeDeadDatanode`: an `IN_MAINTENANCE`
+        // node keeps its replicas while down so blocks are not re-replicated.
+        let keep_replicas = self
+            .nodes
+            .get(uuid)
+            .is_some_and(|node| node.admin == AdminState::InMaintenance);
+        if !keep_replicas {
+            self.remove_node_replicas(uuid);
         }
         if let Some(node) = self.nodes.get_mut(uuid) {
             node.alive = false;
             node.transfers.clear();
             node.invalidates.clear();
         }
+        self.all_dirty = true;
     }
 
     /// `pendingReconstruction.decrement` when the target reports the block
@@ -1259,6 +1645,9 @@ impl BlockManager {
             return;
         }
         tracked.pending.retain(|pending| pending.target != uuid);
+        if tracked.pending.is_empty() {
+            self.pending_blocks.remove(&block);
+        }
         let block_id = block;
         for node in self.nodes.values_mut() {
             node.transfers.retain(|command| match command {
@@ -1271,12 +1660,30 @@ impl BlockManager {
     }
 
     fn expire_pending(&mut self) {
+        if self.pending_blocks.is_empty() {
+            return;
+        }
         let now = self.now_ms;
         let timeout = self.pending_ms;
-        for block in self.blocks.values_mut() {
-            block
-                .pending
-                .retain(|pending| now.saturating_sub(pending.at) < timeout);
+        let mut finished = Vec::new();
+        for &id in &self.pending_blocks {
+            if let Some(block) = self.blocks.get_mut(&id) {
+                let before = block.pending.len();
+                block
+                    .pending
+                    .retain(|pending| now.saturating_sub(pending.at) < timeout);
+                if block.pending.len() != before {
+                    self.dirty_blocks.insert(id);
+                }
+                if block.pending.is_empty() {
+                    finished.push(id);
+                }
+            } else {
+                finished.push(id);
+            }
+        }
+        for id in finished {
+            self.pending_blocks.remove(&id);
         }
     }
 
@@ -1287,10 +1694,8 @@ impl BlockManager {
         if !block.complete {
             return;
         }
-        let live = self.service_replicas(block);
-        let pending = block.pending.len();
         let replication = block.replication;
-        if live + pending < replication as usize {
+        if self.is_under_replicated(block) {
             if let Some(target) = self.transfer_target(id) {
                 if let Some(source) = self.transfer_source(id) {
                     self.enqueue_transfer(&source, id, &target);
@@ -1306,6 +1711,13 @@ impl BlockManager {
             }
             self.queue_invalidate(&victim, id);
         }
+        if let Some(block) = self.blocks.get(&id) {
+            let still_under = self.is_under_replicated(block);
+            let still_over = self.live_replicas(id) > block.replication as usize;
+            if still_under || still_over {
+                self.dirty_blocks.insert(id);
+            }
+        }
     }
 
     fn transfer_source(&self, id: u64) -> Option<String> {
@@ -1314,7 +1726,12 @@ impl BlockManager {
             .replicas
             .iter()
             .find(|(uuid, replica)| {
-                !replica.corrupt && !block.excess.contains(*uuid) && self.is_alive(uuid)
+                !replica.corrupt
+                    && !block.excess.contains(*uuid)
+                    && self
+                        .nodes
+                        .get(*uuid)
+                        .is_some_and(|n| n.alive && n.admin != AdminState::InMaintenance)
             })
             .map(|(uuid, _)| uuid.clone())
     }
@@ -1371,6 +1788,57 @@ impl BlockManager {
             .count()
     }
 
+    /// Non-corrupt replicas on `ENTERING_MAINTENANCE` (alive) or
+    /// `IN_MAINTENANCE` (alive or dead) nodes.
+    fn maintenance_replicas(&self, block: &Tracked) -> usize {
+        block
+            .replicas
+            .iter()
+            .filter(|(uuid, replica)| {
+                !replica.corrupt
+                    && self.nodes.get(*uuid).is_some_and(|node| {
+                        node.admin == AdminState::InMaintenance
+                            || (node.admin == AdminState::EnteringMaintenance && node.alive)
+                    })
+            })
+            .count()
+    }
+
+    fn min_maintenance_target(&self, block: &Tracked) -> usize {
+        block.replication.min(self.min_maintenance_replication) as usize
+    }
+
+    /// True when the block needs reconstruction, respecting maintenance mode:
+    /// - Always needs at least `min(replication, min_maintenance_replication)` live in-service copies.
+    /// - Otherwise, `live + maintenance + pending >= replication` is sufficient (no re-replication).
+    fn is_under_replicated(&self, block: &Tracked) -> bool {
+        let live = self.service_replicas(block);
+        let pending = block.pending.len();
+        if live + pending < self.min_maintenance_target(block) {
+            return true;
+        }
+        let maint = self.maintenance_replicas(block);
+        live + maint + pending < block.replication as usize
+    }
+
+    fn maintenance_ready(&self, uuid: &str) -> bool {
+        let Some(node) = self.nodes.get(uuid) else {
+            return false;
+        };
+        if !node.check_reported() {
+            return false;
+        }
+        for block in self.blocks.values() {
+            if !block.complete || !block.replicas.contains_key(uuid) {
+                continue;
+            }
+            if self.service_replicas(block) < self.min_maintenance_target(block) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn decommission_ready(&self, uuid: &str) -> bool {
         let Some(node) = self.nodes.get(uuid) else {
             return false;
@@ -1414,6 +1882,7 @@ impl BlockManager {
                 target: target.to_string(),
                 at: now,
             });
+            self.pending_blocks.insert(block);
         }
     }
 
@@ -2568,5 +3037,56 @@ mod tests {
             },
         );
         assert_eq!(blocks.volume_failures_total(), (1, 500_000_000));
+    }
+
+    #[test]
+    fn safety_net_rescan_repairs_unmarked_under_replicated_block_in_bounded_slices() {
+        let mut blocks = BlockManager::new(2).with_safemode(0.0, 0);
+        blocks.set_rescan_config(60_000, 3);
+        blocks.register_datanode("dn1");
+        blocks.register_datanode("dn2");
+        blocks.register_datanode("dn3");
+        blocks.initialize_repl_queues();
+
+        // Blocks 1..=9 are healthy (2 replicas on dn1 and dn2); block 10 is on dn1 only.
+        for id in 1..=10 {
+            blocks.expect_meta(id, 2, 1024, 1000 + id);
+        }
+        let all_ten: Vec<ReportedBlock> = (1..=10).map(|id| (id, 1024, 1000 + id)).collect();
+        let first_nine: Vec<ReportedBlock> = (1..=9).map(|id| (id, 1024, 1000 + id)).collect();
+        blocks.block_report("dn1", "s1", &all_ten).unwrap();
+        blocks.block_report("dn2", "s2", &first_nine).unwrap();
+
+        // Deliberately clear dirty tracking to simulate a missed mutation path.
+        blocks.dirty_blocks.clear();
+        blocks.all_dirty = false;
+
+        // Before the rescan interval elapses, schedule() does not touch unmarked block 10.
+        blocks.advance_ms(30_000);
+        blocks.schedule();
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+
+        // Once the rescan interval elapses, each schedule() checks at most 3 blocks.
+        blocks.advance_ms(30_000);
+        blocks.schedule(); // slice 1: blocks 1, 2, 3
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+        assert_eq!(blocks.rescan_cursor, Some(4));
+
+        blocks.schedule(); // slice 2: blocks 4, 5, 6
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+        assert_eq!(blocks.rescan_cursor, Some(7));
+
+        blocks.schedule(); // slice 3: blocks 7, 8, 9
+        assert!(blocks.send_heartbeat("dn1").unwrap().is_empty());
+        assert_eq!(blocks.rescan_cursor, Some(10));
+
+        blocks.schedule(); // slice 4: block 10 -> repaired!
+        assert_eq!(blocks.rescan_cursor, None);
+        let cmds = blocks.send_heartbeat("dn1").unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            DatanodeCommand::Transfer { block: 10, target } if target == "dn2" || target == "dn3"
+        ));
     }
 }

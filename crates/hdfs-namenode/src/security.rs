@@ -74,7 +74,9 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "sendHeartbeat"
         | "blockReport"
         | "blockReceivedAndDeleted"
-        | "commitBlockSynchronization" => MethodClass::Datanode,
+        | "commitBlockSynchronization"
+        | "reportBadBlocks"
+        | "errorReport" => MethodClass::Datanode,
         "getServerDefaults"
         | "getBlockLocations"
         | "getListing"
@@ -90,7 +92,11 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "getHAServiceState"
         | "getDelegationToken"
         | "renewDelegationToken"
-        | "cancelDelegationToken" => MethodClass::ClientRead,
+        | "cancelDelegationToken"
+        | "getAclStatus"
+        | "getXAttrs"
+        | "listXAttrs"
+        | "checkAccess" => MethodClass::ClientRead,
         "create"
         | "append"
         | "mkdirs"
@@ -110,7 +116,15 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "abandonBlock"
         | "renewLease"
         | "recoverLease"
-        | "fsync" => MethodClass::ClientWrite,
+        | "fsync"
+        | "setTimes"
+        | "modifyAclEntries"
+        | "removeAclEntries"
+        | "removeDefaultAcl"
+        | "removeAcl"
+        | "setAcl"
+        | "setXAttr"
+        | "removeXAttr" => MethodClass::ClientWrite,
         _ => MethodClass::Unknown,
     }
 }
@@ -371,6 +385,61 @@ pub(crate) fn check_client_rpc_permissions(
         "getBlockLocations" => {
             if let Ok(req) = GetBlockLocationsRequestProto::decode(body) {
                 check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "getAclStatus" | "getXAttrs" | "listXAttrs" => {
+            if let Ok(req) = hdfs_proto::vendor::hadoop::hdfs::GetAclStatusRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            } else if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetXAttrsRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            } else if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::ListXAttrsRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "setTimes" | "setXAttr" | "removeXAttr" => {
+            let src = hdfs_proto::vendor::hadoop::hdfs::SetTimesRequestProto::decode(body)
+                .map(|req| req.src)
+                .or_else(|_| {
+                    hdfs_proto::vendor::hadoop::hdfs::SetXAttrRequestProto::decode(body)
+                        .map(|req| req.src)
+                })
+                .or_else(|_| {
+                    hdfs_proto::vendor::hadoop::hdfs::RemoveXAttrRequestProto::decode(body)
+                        .map(|req| req.src)
+                });
+            if let Ok(src) = src {
+                check_path_access(nn, &src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "modifyAclEntries"
+        | "removeAclEntries"
+        | "removeDefaultAcl"
+        | "removeAcl"
+        | "setAcl" => {
+            let src = hdfs_proto::vendor::hadoop::hdfs::SetAclRequestProto::decode(body)
+                .map(|req| req.src)
+                .or_else(|_| {
+                    hdfs_proto::vendor::hadoop::hdfs::ModifyAclEntriesRequestProto::decode(body)
+                        .map(|req| req.src)
+                })
+                .or_else(|_| {
+                    hdfs_proto::vendor::hadoop::hdfs::RemoveAclEntriesRequestProto::decode(body)
+                        .map(|req| req.src)
+                })
+                .or_else(|_| {
+                    hdfs_proto::vendor::hadoop::hdfs::RemoveAclRequestProto::decode(body)
+                        .map(|req| req.src)
+                })
+                .or_else(|_| {
+                    hdfs_proto::vendor::hadoop::hdfs::RemoveDefaultAclRequestProto::decode(body)
+                        .map(|req| req.src)
+                });
+            if let Ok(src) = src {
+                check_path_access(nn, &src, FsAccess::Owner, user, &groups)?;
             }
         }
         "getContentSummary" => {

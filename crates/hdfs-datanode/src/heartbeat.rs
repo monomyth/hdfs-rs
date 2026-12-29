@@ -383,6 +383,22 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
     }
 
+    pub fn report_bad_blocks(
+        &mut self,
+        bad_blocks: &[crate::replica::BadBlockReport],
+    ) -> Result<(), HdfsError> {
+        if bad_blocks.is_empty() {
+            return Ok(());
+        }
+        let request = crate::messages::encode_report_bad_blocks(&self.registration, bad_blocks);
+        crate::messages::decode_report_bad_blocks_ack(&self.rpc.call("reportBadBlocks", &request)?)
+    }
+
+    pub fn error_report(&mut self, error_code: u32, msg: &str) -> Result<(), HdfsError> {
+        let request = crate::messages::encode_error_report(&self.registration, error_code, msg);
+        crate::messages::decode_error_report_ack(&self.rpc.call("errorReport", &request)?)
+    }
+
     pub fn send_incremental(&mut self, events: &[BlockEvent]) -> Result<(), HdfsError> {
         let mine: Vec<BlockEvent> = events
             .iter()

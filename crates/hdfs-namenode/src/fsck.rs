@@ -23,6 +23,7 @@ pub struct FsckQuery {
     pub locations: bool,
     pub racks: bool,
     pub replica_details: bool,
+    pub maintenance: bool,
     pub open_for_write: bool,
     pub list_corrupt: bool,
     pub show_progress: bool,
@@ -58,6 +59,7 @@ impl FsckQuery {
                 "locations" => out.locations = true,
                 "racks" => out.racks = true,
                 "replicadetails" | "replicaDetails" => out.replica_details = true,
+                "maintenance" => out.maintenance = true,
                 "openforwrite" => out.open_for_write = true,
                 "listcorruptfileblocks" => out.list_corrupt = true,
                 "showprogress" => out.show_progress = true,
@@ -107,6 +109,8 @@ struct Counts {
     under_min_replicated: u64,
     decommissioned_replicas: u64,
     decommissioning_replicas: u64,
+    entering_maintenance_replicas: u64,
+    in_maintenance_replicas: u64,
 }
 
 impl Counts {
@@ -184,6 +188,8 @@ pub(crate) fn run(nn: &mut NameNodeProcess, query: &FsckQuery) -> (String, Vec<P
             under_min_replicated: 0,
             decommissioned_replicas: 0,
             decommissioning_replicas: 0,
+            entering_maintenance_replicas: 0,
+            in_maintenance_replicas: 0,
         },
         listing: String::new(),
         notes: Vec::new(),
@@ -294,7 +300,7 @@ fn block_id_report(nn: &NameNodeProcess, query: &FsckQuery) -> String {
         }
         out.push('\n');
         match parse_block_id(raw) {
-            Some(id) => out.push_str(&one_block_id(nn, raw, id)),
+            Some(id) => out.push_str(&one_block_id(nn, raw, id, query.maintenance)),
             None => out.push_str(&format!("Incorrect blockId format: {raw}\n")),
         }
         out.push_str(&format!("{raw}\n"));
@@ -302,7 +308,7 @@ fn block_id_report(nn: &NameNodeProcess, query: &FsckQuery) -> String {
     out
 }
 
-fn one_block_id(nn: &NameNodeProcess, raw: &str, id: u64) -> String {
+fn one_block_id(nn: &NameNodeProcess, raw: &str, id: u64, show_maintenance: bool) -> String {
     let Some(path) = nn.path_for_block(id) else {
         return format!("Block {raw} does not exist\n");
     };
@@ -324,6 +330,12 @@ fn one_block_id(nn: &NameNodeProcess, raw: &str, id: u64) -> String {
         census.decommissioning,
         census.corrupt,
     );
+    if show_maintenance {
+        out.push_str(&format!(
+            "No. of entering maintenance Replica: {}\nNo. of in maintenance Replica: {}\n",
+            census.entering_maintenance, census.in_maintenance
+        ));
+    }
     for uuid in nn.holders(id) {
         let host = nn
             .node(&uuid)
@@ -337,6 +349,10 @@ fn one_block_id(nn: &NameNodeProcess, raw: &str, id: u64) -> String {
             out.push_str("is DECOMMISSIONED\n");
         } else if nn.admin_state(&uuid) == 1 {
             out.push_str("is DECOMMISSIONING\n");
+        } else if show_maintenance && nn.admin_state(&uuid) == 3 {
+            out.push_str("is ENTERING MAINTENANCE\n");
+        } else if show_maintenance && nn.admin_state(&uuid) == 4 {
+            out.push_str("is IN MAINTENANCE\n");
         } else if nn.replica_excess(id, &uuid) {
             out.push_str("is EXCESS\n");
         } else {
@@ -441,6 +457,8 @@ fn check_file(
         walk.counts.expected_replicas += u64::from(target);
         walk.counts.decommissioned_replicas += census.decommissioned as u64;
         walk.counts.decommissioning_replicas += census.decommissioning as u64;
+        walk.counts.entering_maintenance_replicas += census.entering_maintenance as u64;
+        walk.counts.in_maintenance_replicas += census.in_maintenance as u64;
         let corrupt_block = nn.block_corrupt(block.id);
         let missing_block = total == 0 && !corrupt_block;
         if total >= MIN_REPLICATION {
@@ -475,10 +493,21 @@ fn check_file(
             if !walk.query.files {
                 walk.listing.push_str(&format!("\n{path}: "));
             }
-            walk.listing.push_str(&format!(
-                " Under replicated blk_{}. Target Replicas is {target} but found {live} live replica(s), {} decommissioned replica(s), {} decommissioning replica(s).\n",
-                block.id, census.decommissioned, census.decommissioning
-            ));
+            if walk.query.maintenance {
+                walk.listing.push_str(&format!(
+                    " Under replicated blk_{}. Target Replicas is {target} but found {live} live replica(s), {} decommissioned replica(s), {} decommissioning replica(s), {} entering maintenance replica(s) and {} in maintenance replica(s).\n",
+                    block.id,
+                    census.decommissioned,
+                    census.decommissioning,
+                    census.entering_maintenance,
+                    census.in_maintenance
+                ));
+            } else {
+                walk.listing.push_str(&format!(
+                    " Under replicated blk_{}. Target Replicas is {target} but found {live} live replica(s), {} decommissioned replica(s), {} decommissioning replica(s).\n",
+                    block.id, census.decommissioned, census.decommissioning
+                ));
+            }
         }
         if placement_violated(nn, block.id, target) {
             walk.counts.mis_replicated += 1;
@@ -582,6 +611,10 @@ fn replica_info(nn: &NameNodeProcess, block: u64, query: &FsckQuery) -> String {
                 "DECOMMISSIONED"
             } else if nn.admin_state(&uuid) == 1 {
                 "DECOMMISSIONING"
+            } else if query.maintenance && nn.admin_state(&uuid) == 3 {
+                "ENTERING MAINTENANCE"
+            } else if query.maintenance && nn.admin_state(&uuid) == 4 {
+                "IN MAINTENANCE"
             } else if nn.replica_corrupt(block, &uuid) {
                 "CORRUPT"
             } else if nn.replica_excess(block, &uuid) {
@@ -802,6 +835,18 @@ fn replicated_summary(counts: &Counts, default_replication: u32) -> String {
         out.push_str(&format!(
             "\n DecommissioningReplicas:\t{}",
             counts.decommissioning_replicas
+        ));
+    }
+    if counts.entering_maintenance_replicas > 0 {
+        out.push_str(&format!(
+            "\n EnteringMaintenanceReplicas:\t{}",
+            counts.entering_maintenance_replicas
+        ));
+    }
+    if counts.in_maintenance_replicas > 0 {
+        out.push_str(&format!(
+            "\n InMaintenanceReplicas:\t{}",
+            counts.in_maintenance_replicas
         ));
     }
     out.push_str("\n Blocks queued for replication:\t0\n");

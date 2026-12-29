@@ -3,6 +3,7 @@
 //! `hdfs` command line. The binary name is `hdfs` so it can sit on `PATH` in
 //! place of Hadoop's command.
 
+mod acl_cli;
 mod balancer;
 mod connect;
 mod dfs;
@@ -20,6 +21,7 @@ mod namenode_cmd;
 mod oev;
 mod oiv;
 mod version;
+mod xattr_cli;
 
 use std::fs;
 use std::io::{self, Write};

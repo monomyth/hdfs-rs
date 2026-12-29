@@ -89,6 +89,19 @@ struct Queues {
     /// In-flight native RBW replicas whose checksums are still staged in memory.
     /// Each block has its own lock so a packet update does not take the map mutex.
     live_rbw: BTreeMap<u64, Arc<RwLock<LiveRbw>>>,
+    /// Corrupt blocks queued per NameNode actor for `DatanodeProtocol.reportBadBlocks`.
+    bad_blocks_by_actor: BTreeMap<String, Vec<BadBlockReport>>,
+    /// Error reports queued per NameNode actor for `DatanodeProtocol.errorReport`.
+    error_reports_by_actor: BTreeMap<String, Vec<(u32, String)>>,
+}
+
+/// One corrupt block queued by the block scanner or read path for `reportBadBlocks`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BadBlockReport {
+    pub pool_id: String,
+    pub block_id: u64,
+    pub generation_stamp: u64,
+    pub num_bytes: u64,
 }
 
 /// Native RBW replica published while packets are still arriving.
@@ -124,6 +137,8 @@ impl ReplicaSet {
                 deferred_invalidates: BTreeSet::new(),
                 adopting: false,
                 live_rbw: BTreeMap::new(),
+                bad_blocks_by_actor: BTreeMap::new(),
+                error_reports_by_actor: BTreeMap::new(),
             })),
             bandwidth: BalancerBandwidth::default(),
             security: Arc::new(RwLock::new(crate::block_tokens::DataSecurity::default())),
@@ -363,8 +378,75 @@ impl ReplicaSet {
         let (tx, rx) = mpsc::channel();
         let mut queues = self.lock();
         queues.by_actor.entry(actor.to_string()).or_default();
+        queues
+            .bad_blocks_by_actor
+            .entry(actor.to_string())
+            .or_default();
+        queues
+            .error_reports_by_actor
+            .entry(actor.to_string())
+            .or_default();
         queues.wake.push(tx);
         rx
+    }
+
+    /// Queue a corrupt block for every registered NameNode actor to send via `reportBadBlocks`.
+    pub fn note_bad_block(
+        &self,
+        pool_id: &str,
+        block_id: u64,
+        generation_stamp: u64,
+        num_bytes: u64,
+    ) {
+        let report = BadBlockReport {
+            pool_id: pool_id.to_string(),
+            block_id,
+            generation_stamp,
+            num_bytes,
+        };
+        let mut queues = self.lock();
+        for list in queues.bad_blocks_by_actor.values_mut() {
+            if !list.iter().any(|item| item.block_id == block_id) {
+                list.push(report.clone());
+            }
+        }
+        for tx in &queues.wake {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Drain queued bad-block reports for one NameNode actor.
+    #[must_use]
+    pub fn take_bad_blocks(&self, actor: &str) -> Vec<BadBlockReport> {
+        let mut queues = self.lock();
+        queues
+            .bad_blocks_by_actor
+            .get_mut(actor)
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Queue a DataNode `errorReport` for every registered NameNode actor.
+    pub fn note_error_report(&self, error_code: u32, message: impl Into<String>) {
+        let msg = message.into();
+        let mut queues = self.lock();
+        for list in queues.error_reports_by_actor.values_mut() {
+            list.push((error_code, msg.clone()));
+        }
+        for tx in &queues.wake {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Drain queued `errorReport` items for one NameNode actor.
+    #[must_use]
+    pub fn take_error_reports(&self, actor: &str) -> Vec<(u32, String)> {
+        let mut queues = self.lock();
+        queues
+            .error_reports_by_actor
+            .get_mut(actor)
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     pub fn finalized(&self) -> Vec<ReportedBlock> {
