@@ -463,6 +463,7 @@ impl RemoteJournal {
             .ok_or_else(|| ZkfcError::msg(format!("{} did not resolve", self.address)))?;
         let stream = TcpStream::connect_timeout(&addr, self.timeout)
             .map_err(|err| ZkfcError::msg(format!("{}: {err}", self.address)))?;
+        let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(self.timeout))
             .map_err(|err| ZkfcError::msg(err.to_string()))?;
