@@ -506,6 +506,12 @@ impl NameNodeProcess {
         if let Some(val) = extra.get("dfs.namenode.posix.acl.inheritance.enabled") {
             self.posix_acl_inheritance = val.trim().eq_ignore_ascii_case("true");
         }
+        if let Some(val) = extra
+            .get("hadoop.http.staticuser.user")
+            .or_else(|| extra.get("dfs.web.ugi"))
+        {
+            crate::security::set_default_web_user(val);
+        }
         if let Some(val) = extra.get("dfs.permissions.superusergroup") {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
@@ -3381,7 +3387,7 @@ fn put_utf8(body: &mut Vec<u8>, value: &str) {
 }
 
 fn put_perm(body: &mut Vec<u8>, mode: u16) {
-    put_text(body, "hdfs");
+    put_text(body, &crate::client::create_owner());
     put_text(body, "supergroup");
     body.extend_from_slice(&mode.to_be_bytes());
 }

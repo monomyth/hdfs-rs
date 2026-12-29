@@ -27,6 +27,32 @@ use prost::Message;
 pub(crate) const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
 
 static PERMISSIONS_ENABLED: AtomicBool = AtomicBool::new(true);
+static WEB_USER: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn web_user_slot() -> &'static RwLock<String> {
+    WEB_USER.get_or_init(|| RwLock::new("dr.who".to_string()))
+}
+
+/// Hadoop SIMPLE WebHDFS anonymous user.
+/// JspHelper.getUGI uses hadoop.http.staticuser.user (default dr.who).
+/// dfs.web.ugi is the deprecated alias and may be user,group.
+#[must_use]
+pub(crate) fn default_web_user() -> String {
+    web_user_slot()
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+pub fn set_default_web_user(user: &str) {
+    let user = user.split(',').next().unwrap_or(user).trim();
+    if user.is_empty() {
+        return;
+    }
+    *web_user_slot()
+        .write()
+        .unwrap_or_else(|err| err.into_inner()) = user.to_string();
+}
 
 /// Whether POSIX inode permission checks are enforced (Hadoop default: `true`).
 #[must_use]

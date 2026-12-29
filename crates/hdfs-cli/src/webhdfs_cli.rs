@@ -470,9 +470,12 @@ struct HttpResp {
 
 fn build_url_path(path: &str, op: &str, user: &str, extra: &[(&str, &str)]) -> String {
     let mut q = format!("op={op}");
-    if !user.is_empty() {
-        q.push_str(&format!("&user.name={}", url_encode(user)));
-    }
+    let user = if user.is_empty() {
+        hdfs_config::current_user_name()
+    } else {
+        user.to_string()
+    };
+    q.push_str(&format!("&user.name={}", url_encode(&user)));
     for (k, v) in extra {
         q.push_str(&format!("&{k}={}", url_encode(v)));
     }

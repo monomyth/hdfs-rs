@@ -99,7 +99,7 @@ pub(crate) fn handle_ui<C: FailoverController>(
                 write_resp(stream, status, "application/json", msg.as_bytes())?;
                 return Ok(true);
             }
-        } else if let Err((status, msg)) = authorize_webhdfs_read(service, path, &auth) {
+        } else if let Err((status, msg)) = authorize_webhdfs_read(service, path, query, &auth) {
             write_resp(stream, status, "application/json", msg.as_bytes())?;
             return Ok(true);
         }
@@ -119,7 +119,15 @@ pub(crate) fn handle_ui<C: FailoverController>(
         } else {
             query
         };
-        return crate::webhdfs::handle_request(stream, service, method, path, query, head);
+        let owner = auth
+            .caller
+            .clone()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(crate::security::default_web_user);
+        crate::client::set_create_owner(Some(owner));
+        let result = crate::webhdfs::handle_request(stream, service, method, path, query, head);
+        crate::client::set_create_owner(None);
+        return result;
     }
     if method != "GET" && method != "HEAD" {
         if path.starts_with("/webhdfs/") {
@@ -1745,7 +1753,9 @@ fn authenticate_http_caller<C: FailoverController>(
             supergroup,
         });
     }
-    let caller = query_param(query, "user.name").filter(|u| !u.is_empty());
+    let caller = query_param(query, "user.name")
+        .filter(|u| !u.is_empty())
+        .or_else(|| Some(crate::security::default_web_user()));
     Ok(HttpAuthContext {
         caller,
         pqe_binding: None,
@@ -1769,102 +1779,290 @@ fn pqe_bound_webhdfs_query(query: &str, principal: &str) -> String {
     parts.join("&")
 }
 
+fn webhdfs_denied(err: HdfsError) -> (u16, String) {
+    (
+        403,
+        format!(
+            r#"{{"RemoteException":{{"exception":"AccessControlException","message":"{}"}}}}"#,
+            json_escape(&err.to_string())
+        ),
+    )
+}
+
+fn authorize_webhdfs_op<C: FailoverController>(
+    service: &RwLock<Service<C>>,
+    clean_path: &str,
+    query: &str,
+    auth: &HttpAuthContext,
+) -> Result<(), (u16, String)> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        AppendRequestProto, ConcatRequestProto, CreateRequestProto, DeleteRequestProto,
+        FsPermissionProto, GetBlockLocationsRequestProto, GetContentSummaryRequestProto,
+        GetFileInfoRequestProto, GetListingRequestProto, MkdirsRequestProto, RenameRequestProto,
+        SetOwnerRequestProto, SetPermissionRequestProto, SetReplicationRequestProto,
+        SetTimesRequestProto, TruncateRequestProto,
+    };
+    use prost::Message;
+
+    let op = query_param(query, "op")
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let fs_path = webhdfs_path(clean_path);
+    let caller = auth.caller.as_deref();
+    let binding = auth.pqe_binding.as_ref();
+
+    let admin = matches!(op.as_str(), "ALLOWSNAPSHOT" | "DISALLOWSNAPSHOT");
+    if admin {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        let nn = guard.namesystem_read();
+        let _ = nn;
+        return crate::security::check_method_policy(
+            if op == "ALLOWSNAPSHOT" {
+                "allowSnapshot"
+            } else {
+                "disallowSnapshot"
+            },
+            &[],
+            caller,
+            binding,
+            &auth.supergroup,
+            true,
+        )
+        .map_err(webhdfs_denied);
+    }
+
+    let (method, body) = match op.as_str() {
+        "GETFILESTATUS" | "GETFILELINKSTATUS" | "GETLINKTARGET" | "CHECKACCESS" => (
+            "getFileInfo",
+            GetFileInfoRequestProto {
+                src: fs_path.clone(),
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        ),
+        "LISTSTATUS" | "GETSNAPSHOTLIST" | "GETSNAPSHOTTABLEDIRECTORYLIST" => (
+            "getListing",
+            GetListingRequestProto {
+                src: fs_path.clone(),
+                start_after: Vec::new(),
+                need_location: false,
+            }
+            .encode_to_vec(),
+        ),
+        "OPEN"
+        | "GETFILECHECKSUM"
+        | "GET_BLOCK_LOCATIONS"
+        | "GETBLOCKLOCATIONS"
+        | "GETFILEBLOCKLOCATIONS"
+        | "GETACLSTATUS"
+        | "GETXATTRS"
+        | "LISTXATTRS" => (
+            "getBlockLocations",
+            GetBlockLocationsRequestProto {
+                src: fs_path.clone(),
+                offset: 0,
+                length: 0,
+            }
+            .encode_to_vec(),
+        ),
+        "GETCONTENTSUMMARY" | "GETQUOTAUSAGE" => (
+            "getContentSummary",
+            GetContentSummaryRequestProto {
+                path: fs_path.clone(),
+            }
+            .encode_to_vec(),
+        ),
+        "CREATE" | "CREATESYMLINK" => (
+            "create",
+            CreateRequestProto {
+                src: fs_path.clone(),
+                masked: FsPermissionProto { perm: 0o644 },
+                client_name: "webhdfs".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 1,
+                block_size: 1,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+        ),
+        "MKDIRS" => (
+            "mkdirs",
+            MkdirsRequestProto {
+                src: fs_path.clone(),
+                masked: FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+            }
+            .encode_to_vec(),
+        ),
+        "DELETE" => (
+            "delete",
+            DeleteRequestProto {
+                src: fs_path.clone(),
+                recursive: false,
+            }
+            .encode_to_vec(),
+        ),
+        "RENAME" => {
+            let dst = query_param(query, "destination").unwrap_or_default();
+            let dst = if dst.starts_with('/') {
+                dst
+            } else {
+                format!("/{dst}")
+            };
+            (
+                "rename",
+                RenameRequestProto {
+                    src: fs_path.clone(),
+                    dst,
+                }
+                .encode_to_vec(),
+            )
+        }
+        "APPEND" => (
+            "append",
+            AppendRequestProto {
+                src: fs_path.clone(),
+                client_name: "webhdfs".into(),
+                flag: None,
+            }
+            .encode_to_vec(),
+        ),
+        "TRUNCATE" => (
+            "truncate",
+            TruncateRequestProto {
+                src: fs_path.clone(),
+                new_length: 0,
+                client_name: "webhdfs".into(),
+            }
+            .encode_to_vec(),
+        ),
+        "CONCAT" => {
+            let srcs = query_param(query, "sources")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            (
+                "concat",
+                ConcatRequestProto {
+                    trg: fs_path.clone(),
+                    srcs,
+                }
+                .encode_to_vec(),
+            )
+        }
+        "SETPERMISSION" => (
+            "setPermission",
+            SetPermissionRequestProto {
+                src: fs_path.clone(),
+                permission: None,
+            }
+            .encode_to_vec(),
+        ),
+        "SETREPLICATION" => (
+            "setReplication",
+            SetReplicationRequestProto {
+                src: fs_path.clone(),
+                replication: 1,
+            }
+            .encode_to_vec(),
+        ),
+        "SETOWNER" => (
+            "setOwner",
+            SetOwnerRequestProto {
+                src: fs_path.clone(),
+                username: query_param(query, "owner"),
+                groupname: query_param(query, "group"),
+            }
+            .encode_to_vec(),
+        ),
+        "SETTIMES" | "SETXATTR" | "REMOVEXATTR" => (
+            "setTimes",
+            SetTimesRequestProto {
+                src: fs_path.clone(),
+                mtime: 0,
+                atime: 0,
+            }
+            .encode_to_vec(),
+        ),
+        "SETACL" | "MODIFYACLENTRIES" | "REMOVEACLENTRIES" | "REMOVEDEFAULTACL" | "REMOVEACL" => (
+            "setAcl",
+            hdfs_proto::vendor::hadoop::hdfs::SetAclRequestProto {
+                src: fs_path.clone(),
+                acl_spec: Vec::new(),
+            }
+            .encode_to_vec(),
+        ),
+        "CREATESNAPSHOT" | "DELETESNAPSHOT" | "RENAMESNAPSHOT" => (
+            "createSnapshot",
+            hdfs_proto::vendor::hadoop::hdfs::CreateSnapshotRequestProto {
+                snapshot_root: fs_path.clone(),
+                snapshot_name: None,
+            }
+            .encode_to_vec(),
+        ),
+        "GETHOMEDIRECTORY"
+        | "GETTRASHROOT"
+        | "GETTRASHROOTS"
+        | "GETSERVERDEFAULTS"
+        | "GETSTATUS"
+        | "GETALLSTORAGEPOLICY"
+        | "GETSTORAGEPOLICY"
+        | "GETECPOLICY"
+        | "GETECPOLICIES"
+        | "GETECCODECS"
+        | "RENEWDELEGATIONTOKEN"
+        | "CANCELDELEGATIONTOKEN"
+        | "GETSNAPSHOTDIFF"
+        | "GETSNAPSHOTDIFFLISTING" => {
+            return Ok(());
+        }
+        _ => {
+            if !crate::security::permissions_enabled() {
+                return Ok(());
+            }
+            return Err(webhdfs_denied(crate::security::access_denied(format!(
+                "WebHDFS operation {op} is denied by NameNode policy"
+            ))));
+        }
+    };
+
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
+    let nn = guard.namesystem_read();
+    crate::security::check_client_rpc_permissions(
+        &nn,
+        method,
+        &body,
+        caller,
+        binding,
+        &auth.supergroup,
+    )
+    .map_err(webhdfs_denied)
+}
+
 fn authorize_webhdfs_read<C: FailoverController>(
     service: &RwLock<Service<C>>,
     clean_path: &str,
+    query: &str,
     auth: &HttpAuthContext,
 ) -> Result<(), (u16, String)> {
-    if !crate::security::permissions_enabled() {
-        return Ok(());
-    }
-    if crate::security::is_caller_superuser(
-        auth.caller.as_deref(),
-        auth.pqe_binding.as_ref(),
-        &auth.supergroup,
-    ) {
-        return Ok(());
-    }
-    let user = auth.caller.as_deref().unwrap_or("");
-    let groups = crate::security::cached_unix_groups(user);
-    let fs_path = webhdfs_path(clean_path);
-    let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let nn = guard.namesystem_read();
-    crate::security::check_path_access(
-        &nn,
-        &fs_path,
-        crate::security::FsAccess::Read,
-        user,
-        &groups,
-    )
-    .map_err(|err| {
-        (
-            403,
-            format!(
-                r#"{{"RemoteException":{{"exception":"AccessControlException","message":"{}"}}}}"#,
-                json_escape(&err.to_string())
-            ),
-        )
-    })
+    authorize_webhdfs_op(service, clean_path, query, auth)
 }
 
 fn authorize_webhdfs_write<C: FailoverController>(
     service: &RwLock<Service<C>>,
     clean_path: &str,
-    method: &str,
+    _method: &str,
     query: &str,
     auth: &HttpAuthContext,
 ) -> Result<(), (u16, String)> {
-    if !crate::security::permissions_enabled() {
-        return Ok(());
-    }
-    if crate::security::is_caller_superuser(
-        auth.caller.as_deref(),
-        auth.pqe_binding.as_ref(),
-        &auth.supergroup,
-    ) {
-        return Ok(());
-    }
-    // Hadoop WebHDFS in SIMPLE mode uses the process user when user.name is absent.
-    let process_user;
-    let user = match auth.caller.as_deref().filter(|u| !u.is_empty()) {
-        Some(user) => user,
-        None => {
-            process_user = crate::ha::process_user();
-            process_user.as_str()
-        }
-    };
-    let op = query_param(query, "op")
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let fs_path = webhdfs_path(clean_path);
-    let groups = crate::security::cached_unix_groups(user);
-    let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let nn = guard.namesystem_read();
-    let access = match (method, op.as_str()) {
-        ("PUT", "SETPERMISSION") => crate::security::FsAccess::Owner,
-        ("PUT", "SETOWNER") => {
-            if query_param(query, "owner").is_some_and(|o| !o.is_empty()) {
-                return Err((
-                    403,
-                    r#"{"RemoteException":{"exception":"AccessControlException","message":"superuser required to change owner"}}"#.into(),
-                ));
-            }
-            crate::security::FsAccess::SetOwner
-        }
-        ("DELETE", "DELETE") => crate::security::FsAccess::ParentWrite { check_sticky: true },
-        _ => crate::security::FsAccess::ParentWrite {
-            check_sticky: false,
-        },
-    };
-    crate::security::check_path_access(&nn, &fs_path, access, user, &groups).map_err(|err| {
-        (
-            403,
-            format!(
-                r#"{{"RemoteException":{{"exception":"AccessControlException","message":"{}"}}}}"#,
-                json_escape(&err.to_string())
-            ),
-        )
-    })
+    authorize_webhdfs_op(service, clean_path, query, auth)
 }
 
 #[cfg(test)]

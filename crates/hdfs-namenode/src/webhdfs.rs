@@ -89,7 +89,7 @@ fn resolve_caller<C: FailoverController>(
     if let Some(user) = query_param_ci(query, "user.name").filter(|v| !v.is_empty()) {
         return Ok(user);
     }
-    Ok(crate::ha::process_user())
+    Ok(crate::security::default_web_user())
 }
 
 fn handle_get<C: FailoverController>(

@@ -1077,6 +1077,8 @@ dependencies = [
  "hdfs-proto",
  "prost",
  "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
 ]
