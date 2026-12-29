@@ -25,6 +25,8 @@ const OP_SET_PERMISSIONS: u8 = 7;
 const OP_SET_OWNER: u8 = 8;
 const OP_TIMES: u8 = 13;
 const OP_SET_ACL: u8 = 40;
+const OP_SET_XATTR: u8 = 43;
+const OP_REMOVE_XATTR: u8 = 44;
 const OP_RENAME_OLD: u8 = 1;
 const OP_RENAME: u8 = 15;
 const OP_CONCAT_DELETE: u8 = 16;
@@ -112,6 +114,12 @@ pub struct NameNodeProcess {
     /// Superuser name and `dfs.permissions.superusergroup`.
     superuser: String,
     supergroup: String,
+    /// `dfs.namenode.xattrs.enabled` (Hadoop 3.5.0 default: true).
+    xattrs_enabled: bool,
+    /// `dfs.namenode.fs-limits.max-xattrs-per-inode` (Hadoop 3.5.0 default: 32).
+    max_xattrs_per_inode: usize,
+    /// `dfs.namenode.fs-limits.max-xattr-size` (Hadoop 3.5.0 default: 16384).
+    max_xattr_size: usize,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -330,6 +338,9 @@ impl NameNodeProcess {
             posix_acl_inheritance: true,
             superuser: "hdfs".to_string(),
             supergroup: "supergroup".to_string(),
+            xattrs_enabled: true,
+            max_xattrs_per_inode: crate::xattr::DEFAULT_MAX_XATTRS_PER_INODE,
+            max_xattr_size: crate::xattr::DEFAULT_MAX_XATTR_SIZE,
         };
         process.touch_clock();
         process
@@ -450,6 +461,19 @@ impl NameNodeProcess {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 self.supergroup = trimmed.to_string();
+            }
+        }
+        if let Some(val) = extra.get("dfs.namenode.xattrs.enabled") {
+            self.xattrs_enabled = val.trim().eq_ignore_ascii_case("true");
+        }
+        if let Some(val) = extra.get("dfs.namenode.fs-limits.max-xattrs-per-inode") {
+            if let Ok(n) = val.trim().parse::<usize>() {
+                self.max_xattrs_per_inode = n;
+            }
+        }
+        if let Some(val) = extra.get("dfs.namenode.fs-limits.max-xattr-size") {
+            if let Ok(n) = val.trim().parse::<usize>() {
+                self.max_xattr_size = n.min(crate::xattr::HARD_MAX_XATTR_SIZE);
             }
         }
         self.topology
@@ -1324,6 +1348,102 @@ impl NameNodeProcess {
         Ok(vec![PendingEdit {
             code: OP_SET_ACL,
             body: crate::acl::encode_set_acl_edit(path, &full),
+        }])
+    }
+
+    fn require_xattrs_enabled(&self) -> Result<(), HdfsError> {
+        if self.xattrs_enabled {
+            Ok(())
+        } else {
+            Err(crate::xattr::io_error(
+                "The XAttr operation has been rejected. Support for XAttrs has been disabled by setting dfs.namenode.xattrs.enabled to false.",
+            ))
+        }
+    }
+
+    /// `ClientProtocol.setXAttr` (also exposed for WebHDFS).
+    pub fn set_xattr(
+        &mut self,
+        path: &str,
+        xattr: &hdfs_proto::vendor::hadoop::hdfs::XAttrProto,
+        flag: u32,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setXAttr")?;
+        self.require_xattrs_enabled()?;
+        let rec = crate::xattr::proto_to_record(xattr)?;
+        self.ns.set_xattr(
+            path,
+            &rec,
+            flag,
+            self.max_xattrs_per_inode,
+            self.max_xattr_size,
+        )?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_XATTR,
+            body: crate::xattr::encode_xattr_edit(path, &[rec]),
+        }])
+    }
+
+    /// `ClientProtocol.getXAttrs` (also exposed for WebHDFS).
+    pub fn get_xattrs(
+        &self,
+        path: &str,
+        filter: &[hdfs_proto::vendor::hadoop::hdfs::XAttrProto],
+    ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
+        self.require_readable("getXAttrs")?;
+        self.require_xattrs_enabled()?;
+        let node = self.ns.node_by_path(path)?;
+        if filter.is_empty() {
+            return Ok(node
+                .xattrs
+                .iter()
+                .filter(|x| x.namespace != crate::xattr::NS_SYSTEM)
+                .map(|x| crate::xattr::record_to_proto(x, true))
+                .collect());
+        }
+        let mut out = Vec::new();
+        for req in filter {
+            let ns = u8::try_from(req.namespace).unwrap_or(255);
+            if let Some(found) = node
+                .xattrs
+                .iter()
+                .find(|x| x.namespace == ns && x.name == req.name)
+            {
+                out.push(crate::xattr::record_to_proto(found, true));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `ClientProtocol.listXAttrs` (also exposed for WebHDFS).
+    pub fn list_xattrs(
+        &self,
+        path: &str,
+    ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
+        self.require_readable("listXAttrs")?;
+        self.require_xattrs_enabled()?;
+        let node = self.ns.node_by_path(path)?;
+        Ok(node
+            .xattrs
+            .iter()
+            .filter(|x| x.namespace != crate::xattr::NS_SYSTEM)
+            .map(|x| crate::xattr::record_to_proto(x, false))
+            .collect())
+    }
+
+    /// `ClientProtocol.removeXAttr` (also exposed for WebHDFS).
+    pub fn remove_xattr(
+        &mut self,
+        path: &str,
+        xattr: &hdfs_proto::vendor::hadoop::hdfs::XAttrProto,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("removeXAttr")?;
+        self.require_xattrs_enabled()?;
+        let rec = crate::xattr::proto_to_record(xattr)?;
+        self.ns.remove_xattr(path, rec.namespace, &rec.name)?;
+        Ok(vec![PendingEdit {
+            code: OP_REMOVE_XATTR,
+            body: crate::xattr::encode_xattr_edit(path, &[rec]),
         }])
     }
 

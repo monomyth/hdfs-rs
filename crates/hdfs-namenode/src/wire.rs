@@ -7,7 +7,7 @@
 
 use hdfs_proto::HdfsError;
 
-use crate::namespace::{AclRecord, BlockMeta};
+use crate::namespace::{AclRecord, BlockMeta, XAttrRecord};
 
 const MAX_TEXT: usize = 8 * 1024;
 const MAX_BLOCKS: usize = 1_048_576;
@@ -160,15 +160,12 @@ impl<'a> Cursor<'a> {
         Ok(out)
     }
 
-    pub(crate) fn empty_xattrs(&mut self) -> Result<(), HdfsError> {
-        let len = self.varint32()?;
-        if len == 0 {
-            Ok(())
-        } else {
-            Err(HdfsError::Protocol(
-                "edit carries xattrs; this standby does not checkpoint xattrs".into(),
-            ))
-        }
+    /// `EditLogProtos.XAttrEditLogProto` (delimited) in `OP_ADD` / `OP_MKDIR`.
+    pub(crate) fn xattr_entries(&mut self) -> Result<Vec<XAttrRecord>, HdfsError> {
+        let (_src, xattrs, consumed) =
+            crate::xattr::decode_xattr_edit_proto(&self.data[self.pos..])?;
+        self.pos += consumed;
+        Ok(xattrs)
     }
 
     fn varint32(&mut self) -> Result<u32, HdfsError> {

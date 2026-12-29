@@ -20,6 +20,7 @@ use crate::dfs_fmt::{
 };
 use crate::dfs_help::help_text;
 use crate::glob::{component_matches, expand_paths, glob_status};
+use crate::xattr_cli::{getfattr_path, setfattr_path, SetFattrAction, XAttrEncoding};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LsOptions {
@@ -197,6 +198,16 @@ pub enum DfsOp {
         action: SetFaclAction,
         paths: Vec<String>,
     },
+    Getfattr {
+        recursive: bool,
+        name: Option<String>,
+        encoding: XAttrEncoding,
+        paths: Vec<String>,
+    },
+    Setfattr {
+        action: SetFattrAction,
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,6 +271,8 @@ pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
         "-concat" => parse_concat(rest),
         "-getfacl" => parse_getfacl(rest),
         "-setfacl" => parse_setfacl(rest),
+        "-getfattr" => parse_getfattr(rest),
+        "-setfattr" => parse_setfattr(rest),
         other => Err(format!(
             "unknown dfs command {other}; run hdfs dfs -help for the implemented verbs"
         )),
@@ -501,6 +514,31 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
         } => {
             for path in expand_paths(names, paths, false)? {
                 setfacl_path(names, &path, action, *recursive)?;
+            }
+            Ok(DfsOutput::ok(Vec::new()))
+        }
+        DfsOp::Getfattr {
+            recursive,
+            name,
+            encoding,
+            paths,
+        } => {
+            let mut out = String::new();
+            for path in expand_paths(names, paths, false)? {
+                getfattr_path(
+                    names,
+                    &path,
+                    name.as_deref(),
+                    *encoding,
+                    *recursive,
+                    &mut out,
+                )?;
+            }
+            Ok(DfsOutput::ok(out.into_bytes()))
+        }
+        DfsOp::Setfattr { action, paths } => {
+            for path in expand_paths(names, paths, false)? {
+                setfattr_path(names, &path, action)?;
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
@@ -1261,6 +1299,113 @@ fn parse_setfacl(args: &[String]) -> Result<DfsOp, String> {
         action,
         paths,
     })
+}
+
+fn parse_getfattr(args: &[String]) -> Result<DfsOp, String> {
+    let mut recursive = false;
+    let mut dump = false;
+    let mut name: Option<String> = None;
+    let mut encoding = XAttrEncoding::Text;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" if paths.is_empty() => recursive = true,
+            "-d" if paths.is_empty() => dump = true,
+            "-n" if paths.is_empty() => {
+                i += 1;
+                name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "-getfattr -n requires an attribute name".to_string())?
+                        .clone(),
+                );
+            }
+            "-e" if paths.is_empty() => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "-getfattr -e requires text, hex, or base64".to_string())?;
+                encoding = match raw.to_ascii_lowercase().as_str() {
+                    "text" => XAttrEncoding::Text,
+                    "hex" => XAttrEncoding::Hex,
+                    "base64" => XAttrEncoding::Base64,
+                    other => return Err(format!("unknown encoding {other:?} for -getfattr -e")),
+                };
+            }
+            other if other.starts_with('-') && paths.is_empty() => {
+                return Err(format!("unknown option {other} for -getfattr"));
+            }
+            path => paths.push(path.to_string()),
+        }
+        i += 1;
+    }
+    if !dump && name.is_none() {
+        return Err("-getfattr requires either -d or -n <name>".to_string());
+    }
+    if paths.is_empty() {
+        return Err("-getfattr requires at least one path".to_string());
+    }
+    Ok(DfsOp::Getfattr {
+        recursive,
+        name: if dump { None } else { name },
+        encoding,
+        paths,
+    })
+}
+
+fn parse_setfattr(args: &[String]) -> Result<DfsOp, String> {
+    let mut set_name: Option<String> = None;
+    let mut set_value: Option<String> = None;
+    let mut remove_name: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-n" if paths.is_empty() => {
+                i += 1;
+                set_name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "-setfattr -n requires an attribute name".to_string())?
+                        .clone(),
+                );
+            }
+            "-v" if paths.is_empty() => {
+                i += 1;
+                set_value = Some(
+                    args.get(i)
+                        .ok_or_else(|| "-setfattr -v requires a value".to_string())?
+                        .clone(),
+                );
+            }
+            "-x" if paths.is_empty() => {
+                i += 1;
+                remove_name = Some(
+                    args.get(i)
+                        .ok_or_else(|| "-setfattr -x requires an attribute name".to_string())?
+                        .clone(),
+                );
+            }
+            other if other.starts_with('-') && paths.is_empty() => {
+                return Err(format!("unknown option {other} for -setfattr"));
+            }
+            path => paths.push(path.to_string()),
+        }
+        i += 1;
+    }
+    let action = match (set_name, remove_name) {
+        (Some(name), None) => SetFattrAction::Set {
+            name,
+            value: set_value,
+        },
+        (None, Some(name)) => SetFattrAction::Remove { name },
+        _ => {
+            return Err("-setfattr requires either -n <name> [-v <value>] or -x <name>".to_string())
+        }
+    };
+    if paths.is_empty() {
+        return Err("-setfattr requires at least one path".to_string());
+    }
+    Ok(DfsOp::Setfattr { action, paths })
 }
 
 fn rmdir_path<R: Rpc>(

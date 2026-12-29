@@ -51,6 +51,7 @@ mod statecheck;
 mod token;
 mod topology;
 mod wire;
+mod xattr;
 
 use hdfs_config::HdfsSettings;
 use hdfs_proto::HdfsError;

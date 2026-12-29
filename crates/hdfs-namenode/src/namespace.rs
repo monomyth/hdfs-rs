@@ -644,6 +644,82 @@ impl Namespace {
         Ok(())
     }
 
+    pub(crate) fn set_xattr(
+        &mut self,
+        path: &str,
+        xattr: &XAttrRecord,
+        flag: u32,
+        max_per_inode: usize,
+        max_size: usize,
+        allow_system: bool,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        crate::xattr::apply_set_xattr(
+            &mut node.xattrs,
+            xattr,
+            flag,
+            max_per_inode,
+            max_size,
+            allow_system,
+        )
+    }
+
+    pub(crate) fn remove_xattr(
+        &mut self,
+        path: &str,
+        namespace: u8,
+        name: &str,
+        allow_system: bool,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        crate::xattr::apply_remove_xattr(&mut node.xattrs, namespace, name, allow_system)
+    }
+
+    pub(crate) fn apply_set_xattrs_edit(
+        &mut self,
+        path: &str,
+        xattrs: &[XAttrRecord],
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        for xattr in xattrs {
+            if let Some(existing) = node
+                .xattrs
+                .iter_mut()
+                .find(|e| e.namespace == xattr.namespace && e.name == xattr.name)
+            {
+                existing.value = xattr.value.clone();
+            } else {
+                node.xattrs.push(xattr.clone());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_remove_xattrs_edit(
+        &mut self,
+        path: &str,
+        xattrs: &[XAttrRecord],
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        for xattr in xattrs {
+            node.xattrs
+                .retain(|e| !(e.namespace == xattr.namespace && e.name == xattr.name));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_owner(
         &mut self,
         path: &str,

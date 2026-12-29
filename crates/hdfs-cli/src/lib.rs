@@ -21,6 +21,7 @@ mod namenode_cmd;
 mod oev;
 mod oiv;
 mod version;
+mod xattr_cli;
 
 use std::fs;
 use std::io::{self, Write};

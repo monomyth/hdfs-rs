@@ -48,6 +48,16 @@ pub const COMMANDS: &[CommandHelp] = &[
         description: "Sets Access Control Lists (ACLs) of files and directories.",
     },
     CommandHelp {
+        name: "getfattr",
+        usage: "-getfattr [-R] {-n name | -d} [-e en] <path>",
+        description: "Displays the extended attribute names and values for a file or directory.",
+    },
+    CommandHelp {
+        name: "setfattr",
+        usage: "-setfattr {-n name [-v value] | -x name} <path>",
+        description: "Sets an extended attribute name and value for a file or directory.",
+    },
+    CommandHelp {
         name: "concat",
         usage: "-concat <target> <src> ...",
         description: "Concatenate source files into an existing target in the same directory.",
