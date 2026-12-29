@@ -65,6 +65,8 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getContentSummary"
             | "getQuotaUsage"
             | "listCorruptFileBlocks"
+            | "getReconfigurationStatus"
+            | "listReconfigurableProperties"
             | "setQuota"
             | "setReplication"
             | "setPermission"
@@ -136,6 +138,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getContentSummary"
             | "getQuotaUsage"
             | "listCorruptFileBlocks"
+            | "getReconfigurationStatus"
+            | "listReconfigurableProperties"
             | "versionRequest"
             | "getDatanodeReport"
             | "getBlocks"
@@ -389,6 +393,45 @@ pub fn dispatch_readonly_with_caller(
             .encode(&mut out)
             .map_err(proto)?;
             Ok(out)
+        }
+        "getReconfigurationStatus" => {
+            let _ = hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusRequestProto::decode(
+                body,
+            );
+            let (start_time, end_time, changes) = process.reconfiguration_status();
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusResponseProto {
+                    start_time,
+                    end_time,
+                    changes: changes
+                        .iter()
+                        .map(|(name, old_value, new_value, error_message)| {
+                            hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusConfigChangeProto {
+                                name: name.clone(),
+                                old_value: old_value.clone(),
+                                new_value: new_value.clone(),
+                                error_message: error_message.clone(),
+                            }
+                        })
+                        .collect(),
+                }
+                .encode_to_vec(),
+            )
+        }
+        "listReconfigurableProperties" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesRequestProto::decode(
+                    body,
+                );
+            Ok(
+                hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesResponseProto {
+                    name: NameNodeProcess::RECONFIGURABLE_PROPERTIES
+                        .iter()
+                        .map(|s| (*s).to_string())
+                        .collect(),
+                }
+                .encode_to_vec(),
+            )
         }
         "listCorruptFileBlocks" => {
             process.require_readable("listCorruptFileBlocks")?;
@@ -745,7 +788,8 @@ pub fn dispatch(
                         uuids.push(id.datanode_uuid.clone());
                     }
                 }
-                reports.push((lb.b.block_id, uuids));
+                let gen_stamp = (lb.b.generation_stamp != 0).then_some(lb.b.generation_stamp);
+                reports.push((lb.b.block_id, gen_stamp, uuids));
             }
             process.report_bad_blocks(&reports)?;
             let mut out = Vec::new();
@@ -771,6 +815,16 @@ pub fn dispatch(
             process.error_report(&uuid, request.error_code, &request.msg)?;
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "startReconfiguration" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationRequestProto::decode(body);
+            process.start_reconfiguration()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, Vec::new()))
@@ -4409,8 +4463,61 @@ mod tests {
             }],
         }
         .encode_to_vec();
+        // Reporting a stale generation stamp must be ignored (not mark dn-2 corrupt).
+        let stale_req = hdfs_proto::vendor::hadoop::hdfs::ReportBadBlocksRequestProto {
+            blocks: vec![LocatedBlockProto {
+                b: ExtendedBlockProto {
+                    pool_id: process.block_pool().into(),
+                    block_id: bid,
+                    generation_stamp: stamp.saturating_sub(1).max(1),
+                    num_bytes: Some(64),
+                },
+                offset: 0,
+                locs: vec![datanode_with(
+                    "dn-2",
+                    "10.0.0.2",
+                    "dn-2",
+                    50010,
+                    "/default-rack",
+                )],
+                corrupt: true,
+                block_token: hdfs_proto::vendor::hadoop::common::TokenProto {
+                    identifier: Vec::new(),
+                    password: Vec::new(),
+                    kind: String::new(),
+                    service: String::new(),
+                },
+                is_cached: Vec::new(),
+                storage_types: Vec::new(),
+                storage_i_ds: Vec::new(),
+                block_indices: None,
+                block_tokens: Vec::new(),
+            }],
+        }
+        .encode_to_vec();
+        dispatch("reportBadBlocks", &stale_req, &mut process, None).unwrap();
+        assert!(
+            !process.replica_corrupt(bid, "dn-2"),
+            "stale generation stamp must not mark replica corrupt"
+        );
+
         dispatch("reportBadBlocks", &bad_all, &mut process, None).unwrap();
         assert!(process.block_corrupt(bid));
+        // When all replicas are corrupt (0 good live replicas), Hadoop keeps them and queues NO invalidation.
+        let inv_2 = process.take_datanode_commands("dn-2");
+        let inv_3 = process.take_datanode_commands("dn-3");
+        assert!(
+            !inv_2
+                .iter()
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
+            "must not invalidate corrupt replica when no good copy exists: {inv_2:?}"
+        );
+        assert!(
+            !inv_3
+                .iter()
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
+            "must not invalidate corrupt replica when no good copy exists: {inv_3:?}"
+        );
         let (files, _) = process.list_corrupt_file_blocks("/", None).unwrap();
         assert_eq!(files, vec!["/corrupt-test.bin".to_string()]);
         let fsck_q = crate::fsck::FsckQuery::parse("path=/&listcorruptfileblocks=1");
@@ -4466,5 +4573,49 @@ mod tests {
         )
         .unwrap();
         assert!(!process.node_alive("dn-err"));
+    }
+
+    #[test]
+    fn namenode_reconfiguration_rpcs_work() {
+        let mut nn = active_with_dn();
+        let props_bytes = dispatch_readonly(
+            "listReconfigurableProperties",
+            &hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesRequestProto {}
+                .encode_to_vec(),
+            &nn,
+            None,
+        )
+        .unwrap();
+        let props =
+            hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesResponseProto::decode(
+                props_bytes.as_slice(),
+            )
+            .unwrap();
+        assert!(props
+            .name
+            .iter()
+            .any(|p| p == "dfs.namenode.heartbeat.recheck-interval"));
+
+        rpc(
+            "startReconfiguration",
+            &hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let status_bytes = dispatch_readonly(
+            "getReconfigurationStatus",
+            &hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusRequestProto {}
+                .encode_to_vec(),
+            &nn,
+            None,
+        )
+        .unwrap();
+        let status =
+            hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusResponseProto::decode(
+                status_bytes.as_slice(),
+            )
+            .unwrap();
+        assert!(status.start_time > 0);
+        assert!(status.end_time.is_some());
     }
 }
