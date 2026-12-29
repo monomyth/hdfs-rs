@@ -430,6 +430,28 @@ impl ClientNamesystem {
                 keep.insert(block.id);
             }
         }
+        if self.namespace.has_snapshots() {
+            for node in self.namespace.nodes.values() {
+                for snap in &node.snapshots {
+                    for sn in snap.tree.values() {
+                        if sn.kind != Kind::File {
+                            continue;
+                        }
+                        for block in &sn.blocks {
+                            if keep.insert(block.id) {
+                                self.blocks.remember_block(
+                                    block.id,
+                                    sn.replication,
+                                    block.num_bytes,
+                                    block.gen_stamp,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.blocks.retain_blocks(&keep);
     }
 
@@ -894,7 +916,8 @@ impl ClientNamesystem {
             storage_policy: 0,
             under_construction: true,
         })?;
-        self.blocks.forget_blocks(&overwritten);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
+        self.blocks.forget_blocks(&unreferenced);
         self.leases.grant(client, path, self.now)
     }
 
@@ -1633,7 +1656,9 @@ impl ClientNamesystem {
         let snap_blocks = self.namespace.collect_snapshot_block_ids(root, name)?;
         self.namespace.delete_snapshot(root, name)?;
         if !snap_blocks.is_empty() {
-            let unreferenced = self.namespace.filter_unreferenced_blocks(&snap_blocks);
+            let unreferenced = self
+                .namespace
+                .filter_blocks_not_in_live_or_snapshots(&snap_blocks);
             self.blocks.forget_blocks(&unreferenced);
         }
         Ok(())
@@ -2361,7 +2386,11 @@ impl ClientNamesystem {
         }
         let block_size = node.block_size;
         let blocks = node.blocks.clone();
+        let last_in_snapshot = blocks
+            .last()
+            .is_some_and(|last| self.namespace.is_block_in_snapshot(last.id));
         if new_block
+            || last_in_snapshot
             || blocks
                 .last()
                 .is_some_and(|last| last.num_bytes >= block_size)
@@ -2391,7 +2420,7 @@ impl ClientNamesystem {
                     offset,
                     holders: Vec::new(),
                 })
-            } else if last.num_bytes < block_size {
+            } else if last.num_bytes < block_size && !last_in_snapshot {
                 let holders = self.blocks.holders(last.id);
                 Some(AppendBlock {
                     block: last,
@@ -2469,7 +2498,8 @@ impl ClientNamesystem {
         let mtime = self.now;
         self.namespace
             .truncate(path, new_length, mtime, client, machine, None)?;
-        self.blocks.forget_blocks(&dropped);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
+        self.blocks.forget_blocks(&unreferenced);
         Ok(Some(mtime))
     }
 
@@ -2486,6 +2516,11 @@ impl ClientNamesystem {
             return Err(HdfsError::InvalidArgument("No sources given".into()));
         }
         let target_id = self.namespace.file_id_of(target)?;
+        if self.namespace.is_inode_in_snapshot(target_id) {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Concat: the target file {target} is in snapshot"
+            )));
+        }
         let (target_parent, target_block_size, target_repl) = {
             let tnode = self.namespace.node(target_id)?;
             if tnode
@@ -2502,7 +2537,13 @@ impl ClientNamesystem {
         let mut seen_ids = std::collections::BTreeSet::new();
         let mut moved_blocks = Vec::new();
         for src in sources {
+            self.write_allowed(src)?;
             let sid = self.namespace.file_id_of(src)?;
+            if self.namespace.is_inode_in_snapshot(sid) {
+                return Err(crate::snapshot::snapshot_exception(format!(
+                    "Concat: the source file {src} is in snapshot"
+                )));
+            }
             if sid == target_id {
                 return Err(HdfsError::InvalidArgument(format!(
                     "concat: the src file {src} is the same with the target file {target}"
