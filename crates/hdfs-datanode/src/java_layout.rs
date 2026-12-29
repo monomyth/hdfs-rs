@@ -457,9 +457,58 @@ impl JavaVolume {
             if replica.length == new_length && replica.generation == new_generation {
                 return Ok(replica);
             }
-            return Err(HdfsError::Protocol(format!(
-                "refusing to rewrite finalized block {block_id}"
-            )));
+            if self.is_protected(block_id) {
+                return Err(HdfsError::Protocol(format!(
+                    "refusing to rewrite finalized block {block_id}"
+                )));
+            }
+            if new_generation < replica.generation {
+                return Err(HdfsError::Protocol(format!(
+                    "recovery stamp {new_generation} is older than {}",
+                    replica.generation
+                )));
+            }
+            let on_disk_len = fs::metadata(&replica.data)
+                .map(|meta| meta.len())
+                .unwrap_or(replica.length);
+            if new_length > on_disk_len {
+                return Err(HdfsError::Protocol(format!(
+                    "recovery length {new_length} is past the {on_disk_len} bytes on disk"
+                )));
+            }
+            if new_length < on_disk_len {
+                let file = OpenOptions::new()
+                    .write(true)
+                    .open(&replica.data)
+                    .map_err(|err| {
+                        HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
+                    })?;
+                file.set_len(new_length).map_err(|err| {
+                    HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
+                })?;
+                file.sync_all().map_err(|err| {
+                    HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
+                })?;
+                rewrite_meta_checksums(&replica.meta, &replica.data)?;
+            }
+            self.note_generation(block_id, new_generation);
+            let meta_dst = self.finalized_meta(block_id)?;
+            if replica.meta != meta_dst {
+                fs::rename(&replica.meta, &meta_dst).map_err(|err| {
+                    HdfsError::Protocol(format!(
+                        "cannot move {} to {}: {err}",
+                        replica.meta.display(),
+                        meta_dst.display()
+                    ))
+                })?;
+            }
+            if let Some(dir) = meta_dst.parent() {
+                delete_other_metas(dir, block_id, &meta_dst);
+            }
+            self.note_finalized(block_id)?;
+            return self.locate(block_id).ok_or_else(|| {
+                HdfsError::Protocol(format!("recovered replica {block_id} is missing"))
+            });
         }
         if new_generation < replica.generation {
             return Err(HdfsError::Protocol(format!(
@@ -467,13 +516,15 @@ impl JavaVolume {
                 replica.generation
             )));
         }
-        if new_length > replica.length {
+        let on_disk_len = fs::metadata(&replica.data)
+            .map(|meta| meta.len())
+            .unwrap_or(replica.length);
+        if new_length > on_disk_len {
             return Err(HdfsError::Protocol(format!(
-                "recovery length {new_length} is past the {} bytes on disk",
-                replica.length
+                "recovery length {new_length} is past the {on_disk_len} bytes on disk"
             )));
         }
-        if new_length < replica.length {
+        if new_length < on_disk_len {
             let file = OpenOptions::new()
                 .write(true)
                 .open(&replica.data)
@@ -482,8 +533,10 @@ impl JavaVolume {
                 .map_err(|err| HdfsError::Protocol(format!("{}: {err}", replica.data.display())))?;
             file.sync_all()
                 .map_err(|err| HdfsError::Protocol(format!("{}: {err}", replica.data.display())))?;
-            rewrite_meta_checksums(&replica.meta, &replica.data)?;
         }
+        // Always refresh checksums on recovery because a stalled live writer
+        // may still have staged CRCs in memory not yet flushed to `.meta`.
+        rewrite_meta_checksums(&replica.meta, &replica.data)?;
         self.note_generation(block_id, new_generation);
         let data_dst = self.finalized_data(block_id)?;
         let meta_dst = self.finalized_meta(block_id)?;

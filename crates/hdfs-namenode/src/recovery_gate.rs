@@ -429,6 +429,30 @@ fn lease_and_block_recovery_end_to_end() {
 }
 
 fn replica_generation(dn_dir: &Path, block_id: u64) -> u64 {
+    fn find_java_meta_gen(dir: &Path, prefix: &str) -> Option<u64> {
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(gen) = find_java_meta_gen(&path, prefix) {
+                    return Some(gen);
+                }
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if let Some(rest) = name
+                    .strip_prefix(prefix)
+                    .and_then(|s| s.strip_suffix(".meta"))
+                {
+                    if let Ok(gen) = rest.parse::<u64>() {
+                        return Some(gen);
+                    }
+                }
+            }
+        }
+        None
+    }
+    let prefix = format!("blk_{block_id}_");
+    if let Some(gen) = find_java_meta_gen(&dn_dir.join("current"), &prefix) {
+        return gen;
+    }
     let text = fs::read_to_string(dn_dir.join("blocks").join(format!("{block_id}.chk"))).unwrap();
     text.lines()
         .find_map(|line| line.strip_prefix("gen="))
