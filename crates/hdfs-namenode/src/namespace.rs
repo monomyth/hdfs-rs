@@ -568,6 +568,7 @@ impl Namespace {
         let id = self
             .find(src)?
             .ok_or_else(|| HdfsError::NotFound(src.to_string()))?;
+        self.check_not_in_any_snapshot_subtree(id, src)?;
         if let Some(dest) = self.find(dst)? {
             if !overwrite {
                 return Err(HdfsError::AlreadyExists(dst.to_string()));
@@ -713,6 +714,64 @@ impl Namespace {
     }
 
     #[must_use]
+    pub(crate) fn is_block_in_snapshot(&self, block_id: u64) -> bool {
+        if !self.has_snapshots() {
+            return false;
+        }
+        self.nodes.values().any(|node| {
+            node.snapshots.iter().any(|snap| {
+                snap.tree
+                    .values()
+                    .any(|sn| sn.blocks.iter().any(|b| b.id == block_id))
+            })
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn is_inode_in_snapshot(&self, inode_id: u64) -> bool {
+        if !self.has_snapshots() {
+            return false;
+        }
+        self.nodes.values().any(|node| {
+            node.snapshots
+                .iter()
+                .any(|snap| snap.tree.values().any(|sn| sn.id == inode_id))
+        })
+    }
+
+    pub(crate) fn check_not_in_any_snapshot_subtree(
+        &self,
+        root_id: u64,
+        path: &str,
+    ) -> Result<(), HdfsError> {
+        if !self.has_snapshots() {
+            return Ok(());
+        }
+        let mut snap_inodes = std::collections::HashSet::new();
+        for node in self.nodes.values() {
+            for snap in &node.snapshots {
+                for sn in snap.tree.values() {
+                    snap_inodes.insert(sn.id);
+                }
+            }
+        }
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            if snap_inodes.contains(&id) {
+                return Err(crate::snapshot::snapshot_exception(format!(
+                    "Cannot rename {path}: inode {id} is referenced by a snapshot (INodeReference renames are not supported)"
+                )));
+            }
+            if let Some(node) = self.nodes.get(&id) {
+                if node.kind == Kind::Directory {
+                    stack.extend(node.child_ids.iter().copied());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[must_use]
     pub(crate) fn has_snapshots(&self) -> bool {
         self.snapshot_counter > 0 && self.nodes.values().any(|n| !n.snapshots.is_empty())
     }
@@ -739,12 +798,22 @@ impl Namespace {
         Ok(())
     }
 
-    /// Return the subset of `block_ids` that are no longer referenced by any
-    /// live inode or any snapshot. Fast path: O(1) when no snapshots exist.
+    /// Return the subset of `block_ids` (already dropped from the live tree)
+    /// that are not referenced by any snapshot. Fast path: O(1) when no snapshots exist.
     #[must_use]
     pub(crate) fn filter_unreferenced_blocks(&self, block_ids: &[u64]) -> Vec<u64> {
         if block_ids.is_empty() || !self.has_snapshots() {
             return block_ids.to_vec();
+        }
+        self.filter_blocks_not_in_live_or_snapshots(block_ids)
+    }
+
+    /// Return the subset of `block_ids` (e.g. from a deleted snapshot) that are
+    /// no longer referenced by any live inode or any remaining snapshot.
+    #[must_use]
+    pub(crate) fn filter_blocks_not_in_live_or_snapshots(&self, block_ids: &[u64]) -> Vec<u64> {
+        if block_ids.is_empty() {
+            return Vec::new();
         }
         let mut referenced = std::collections::HashSet::new();
         for node in self.nodes.values() {

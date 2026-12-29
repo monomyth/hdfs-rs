@@ -1238,7 +1238,8 @@ pub fn dispatch(
             let request = CreateRequestProto::decode(body).map_err(proto)?;
             let mode = request.masked.perm as u16;
             let machine = peer_ip.unwrap_or("127.0.0.1");
-            let edits = process.create_with_machine(
+            let overwrite = (request.create_flag & CreateFlagProto::Overwrite as u32) != 0;
+            let edits = process.create_with_options(
                 &request.src,
                 &request.client_name,
                 request.replication,
@@ -1246,6 +1247,7 @@ pub fn dispatch(
                 request.create_parent,
                 request.block_size,
                 machine,
+                overwrite,
             )?;
             let info = process
                 .get_file_info(&request.src)?
