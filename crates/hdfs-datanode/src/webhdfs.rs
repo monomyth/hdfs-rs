@@ -51,9 +51,21 @@ const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
 static WEBHDFS_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn webhdfs_process_nonce() -> u64 {
+    static NONCE: OnceLock<u64> = OnceLock::new();
+    *NONCE.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        nanos ^ u64::from(std::process::id()).rotate_left(32)
+    })
+}
+
 fn next_webhdfs_client_name(uuid: &str) -> String {
     let seq = WEBHDFS_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("WebHDFS_DN_{uuid}_{seq}")
+    let nonce = webhdfs_process_nonce();
+    format!("WebHDFS_DN_{uuid}_{nonce:x}_{seq}")
 }
 
 pub(crate) fn handle_request(
@@ -188,6 +200,7 @@ fn on_create(
     ];
     let mut previous: Option<ExtendedBlockProto> = None;
     let mut active_block: Option<ExtendedBlockProto> = None;
+    let mut add_block_failed = false;
 
     let upload_res: Result<(), HdfsError> = (|| {
         loop {
@@ -196,7 +209,7 @@ fn on_create(
             if peek_n == 0 {
                 break;
             }
-            let added: AddBlockResponseProto = rpc_call(
+            let added: AddBlockResponseProto = match rpc_call(
                 &mut conn.client,
                 "addBlock",
                 &AddBlockRequestProto {
@@ -208,13 +221,19 @@ fn on_create(
                     favored_nodes: Vec::new(),
                     flags: Vec::new(),
                 },
-            )?;
+            ) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    add_block_failed = true;
+                    return Err(err);
+                }
+            };
             let lb = added.block;
+            active_block = Some(lb.b.clone());
             let nodes = transfer_nodes_from_located(&lb);
             if nodes.is_empty() {
                 return Err(HdfsError::Protocol("addBlock returned no DataNodes".into()));
             }
-            active_block = Some(lb.b.clone());
             set_transfer_token(non_empty_token(&lb.block_token));
             let block_written = client_stream_block(
                 &client_name,
@@ -247,8 +266,9 @@ fn on_create(
     drop(body_reader);
 
     if let Err(err) = upload_res {
+        let mut abandoned_ok = true;
         if let Some(blk) = active_block {
-            let _: Result<AbandonBlockResponseProto, _> = rpc_call(
+            let abandon_res: Result<AbandonBlockResponseProto, _> = rpc_call(
                 &mut conn.client,
                 "abandonBlock",
                 &AbandonBlockRequestProto {
@@ -258,20 +278,24 @@ fn on_create(
                     file_id,
                 },
             );
+            abandoned_ok = abandon_res.is_ok();
         }
-        // Release only this request's lease (matching Hadoop WebHdfsHandler / DFSOutputStream):
-        // NameNode complete() enforces the unique lease holder, so it cannot affect a file
-        // overwritten by another client at the same path.
-        let _: Result<CompleteResponseProto, _> = rpc_call(
-            &mut conn.client,
-            "complete",
-            &CompleteRequestProto {
-                src: fs_path.to_string(),
-                client_name,
-                last: previous,
-                file_id,
-            },
-        );
+        // Only close via complete() if addBlock did not fail and any active block was
+        // cleanly abandoned (NameNode complete ignores last-block id and uses only the
+        // length). NameNode complete() enforces the unique lease holder, so it cannot
+        // affect a file overwritten by another client at the same path.
+        if !add_block_failed && abandoned_ok {
+            let _: Result<CompleteResponseProto, _> = rpc_call(
+                &mut conn.client,
+                "complete",
+                &CompleteRequestProto {
+                    src: fs_path.to_string(),
+                    client_name,
+                    last: previous,
+                    file_id,
+                },
+            );
+        }
         return Err(err);
     }
 
@@ -406,11 +430,11 @@ fn on_append(
                 },
             )?;
             let lb = added.block;
+            active_block = Some(lb.b.clone());
             let nodes = transfer_nodes_from_located(&lb);
             if nodes.is_empty() {
                 return Err(HdfsError::Protocol("addBlock returned no DataNodes".into()));
             }
-            active_block = Some(lb.b.clone());
             set_transfer_token(non_empty_token(&lb.block_token));
             let block_written = client_stream_block(
                 &client_name,
