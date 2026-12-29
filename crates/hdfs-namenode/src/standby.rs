@@ -1826,9 +1826,9 @@ storageType=NAME_NODE
 
     #[test]
     fn an_unknown_opcode_does_not_publish_an_image() {
-        // ACL, xattr, snapshot, and erasure-coding policy.
+        // Erasure-coding policy opcodes and an unknown opcode are still unsupported.
         // Each one must refuse the checkpoint and leave the previous image.
-        for opcode in [26_u8, 40, 43, 49] {
+        for opcode in [49_u8, 50, 51, 52, 250] {
             let scratch = Scratch::new(&format!("unknown-{opcode}"));
             let dir = scratch.0.join("jn");
             let mut bytes = header();
