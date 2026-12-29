@@ -101,12 +101,12 @@ pub static REPLICA_CHECKSUM_REUSES: AtomicUsize = AtomicUsize::new(0);
 static PEER_READ_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PEER_READ_MAX_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-const STAGE_APPEND: i32 = 0;
+pub(crate) const STAGE_APPEND: i32 = 0;
 const STAGE_APPEND_RECOVERY: i32 = 1;
 const STAGE_STREAMING_RECOVERY: i32 = 3;
 const STAGE_CLOSE: i32 = 4;
 const STAGE_CLOSE_RECOVERY: i32 = 5;
-const STAGE_CREATE: i32 = 6;
+pub(crate) const STAGE_CREATE: i32 = 6;
 const STAGE_TRANSFER_RBW: i32 = 7;
 const STAGE_TRANSFER_FINALIZED: i32 = 8;
 
@@ -504,10 +504,7 @@ fn write_block(
                 // hflush keeps a short chunk, and the next packet (or a retry, or
                 // close) starts again at that chunk boundary and repeats the tail.
                 let starts_mid_chunk = chunk > 1 && packet.offset_in_block % chunk != 0;
-                if packet.offset_in_block > on_disk
-                    || end > block_size
-                    || (starts_mid_chunk && data_len > chunk)
-                {
+                if packet.offset_in_block > on_disk || end > block_size {
                     write_buf.flush_to(&file)?;
                     if !transfer {
                         write_ack(upstream, packet.seqno, &[Status::Error as i32])?;
@@ -2331,6 +2328,18 @@ pub fn client_append_block(
         .map_err(transfer_io)?;
     writer.set_offset(existing);
     let mut offset = 0usize;
+    let bpc = u64::from(bytes_per_checksum.max(1));
+    let rem = existing % bpc;
+    if rem != 0 && !data.is_empty() {
+        let first_len = usize::try_from(bpc - rem)
+            .unwrap_or(data.len())
+            .min(data.len());
+        writer
+            .write_from(&mut io::Cursor::new(&data[..first_len]))
+            .map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        offset = first_len;
+    }
     while offset < data.len() {
         let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
         writer
@@ -2341,6 +2350,396 @@ pub fn client_append_block(
     }
     writer.finish(false).map_err(transfer_io)?;
     expect_success(&mut acks, block_id)
+}
+
+/// Read up to `buf.len()` bytes from `reader`, looping on short reads until full or EOF.
+fn read_full_chunk(reader: &mut (impl Read + ?Sized), buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
+/// Stream up to `max_bytes` from `initial` followed by `reader` into a new block
+/// (when `stage == STAGE_CREATE`) or an existing block at `existing` (when
+/// `stage == STAGE_APPEND`), using pipelined packet ACKs when more than one
+/// packet is sent. Returns the number of bytes written to this block.
+#[allow(clippy::too_many_arguments)]
+pub fn client_stream_block(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    bytes_per_checksum: u32,
+    nodes: &[TransferNode],
+    stage: i32,
+    existing: u64,
+    max_bytes: u64,
+    initial: &[u8],
+    reader: &mut dyn Read,
+) -> Result<u64, HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    if bytes_per_checksum == 0 {
+        return Err(HdfsError::InvalidArgument(
+            "bytes per checksum must be non-zero".into(),
+        ));
+    }
+    let mut op = write_request(
+        client_name,
+        pool_id,
+        block_id,
+        generation,
+        existing,
+        bytes_per_checksum,
+        nodes,
+    );
+    op.stage = stage;
+    op.min_bytes_rcvd = existing;
+    op.max_bytes_rcvd = existing;
+
+    let mut stream = connect_transfer(&nodes[0])?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_WRITE_BLOCK]).map_err(transfer_io)?;
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let status = read_response_status(&mut stream).map_err(transfer_io)?;
+    if status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "write block {block_id} status {status}"
+        )));
+    }
+
+    let mut acks = stream.try_clone().map_err(transfer_io)?;
+    let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
+        .map_err(transfer_io)?;
+    if existing > 0 {
+        writer.set_offset(existing);
+    }
+
+    let bpc = u64::from(bytes_per_checksum.max(1));
+    let mut remaining = max_bytes;
+    let mut written = 0u64;
+    let mut init_pos = 0usize;
+
+    // Helper closure to pull up to `want` bytes from `initial` then `reader`.
+    let pull = |want: usize,
+                init_pos: &mut usize,
+                reader: &mut dyn Read,
+                out: &mut [u8]|
+     -> io::Result<usize> {
+        let mut got = 0usize;
+        if *init_pos < initial.len() && got < want {
+            let take = (initial.len() - *init_pos).min(want - got);
+            out[..take].copy_from_slice(&initial[*init_pos..*init_pos + take]);
+            *init_pos += take;
+            got += take;
+        }
+        if got < want {
+            let n = read_full_chunk(reader, &mut out[got..want])?;
+            got += n;
+        }
+        Ok(got)
+    };
+
+    let mut buf = vec![0u8; DEFAULT_PACKET_DATA];
+
+    // If appending mid-chunk, align the first packet to the next checksum boundary
+    // so all subsequent packets are chunk-aligned (works with both Rust & Java DNs).
+    let rem = existing % bpc;
+    if rem != 0 && remaining > 0 {
+        let first_cap = usize::try_from((bpc - rem).min(remaining))
+            .unwrap_or(DEFAULT_PACKET_DATA)
+            .min(DEFAULT_PACKET_DATA);
+        let n = pull(first_cap, &mut init_pos, reader, &mut buf).map_err(transfer_io)?;
+        if n > 0 {
+            writer
+                .write_from(&mut io::Cursor::new(&buf[..n]))
+                .map_err(transfer_io)?;
+            expect_success(&mut acks, block_id)?;
+            written += n as u64;
+            remaining -= n as u64;
+            if n < first_cap {
+                writer.finish(false).map_err(transfer_io)?;
+                expect_success(&mut acks, block_id)?;
+                return Ok(written);
+            }
+        } else {
+            writer.finish(false).map_err(transfer_io)?;
+            expect_success(&mut acks, block_id)?;
+            return Ok(written);
+        }
+    }
+
+    // Read the first full packet. If it's the only packet (EOF or block full),
+    // send synchronously with zero thread-spawn overhead (fast path for small files).
+    if remaining == 0 {
+        writer.finish(false).map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        return Ok(written);
+    }
+    let first_want = usize::try_from(remaining)
+        .unwrap_or(DEFAULT_PACKET_DATA)
+        .min(DEFAULT_PACKET_DATA);
+    let first_n = pull(first_want, &mut init_pos, reader, &mut buf).map_err(transfer_io)?;
+    if first_n == 0 {
+        writer.finish(false).map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        return Ok(written);
+    }
+    if first_n < first_want || (first_n as u64) == remaining {
+        writer
+            .write_from(&mut io::Cursor::new(&buf[..first_n]))
+            .map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        written += first_n as u64;
+        writer.finish(false).map_err(transfer_io)?;
+        expect_success(&mut acks, block_id)?;
+        return Ok(written);
+    }
+
+    // Multi-packet stream: pipeline up to 16 in-flight packets (1 MiB) using a
+    // scoped ACK-reader thread so HTTP receive overlaps with pipeline replication.
+    const MAX_IN_FLIGHT: usize = 16;
+    let shutdown_handle = acks.try_clone().map_err(transfer_io)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(MAX_IN_FLIGHT);
+    std::thread::scope(|scope| -> Result<u64, HdfsError> {
+        let ack_handle = scope.spawn(move || -> Result<(), HdfsError> {
+            while rx.recv().is_ok() {
+                expect_success(&mut acks, block_id)?;
+            }
+            Ok(())
+        });
+
+        let send_result: Result<u64, HdfsError> = (|| {
+            // Send the already-read first packet.
+            tx.send(())
+                .map_err(|_| HdfsError::Protocol("pipeline ack reader stopped".into()))?;
+            writer
+                .write_from(&mut io::Cursor::new(&buf[..first_n]))
+                .map_err(transfer_io)?;
+            written += first_n as u64;
+            remaining -= first_n as u64;
+
+            while remaining > 0 {
+                let want = usize::try_from(remaining)
+                    .unwrap_or(DEFAULT_PACKET_DATA)
+                    .min(DEFAULT_PACKET_DATA);
+                let n = pull(want, &mut init_pos, reader, &mut buf).map_err(transfer_io)?;
+                if n == 0 {
+                    break;
+                }
+                tx.send(())
+                    .map_err(|_| HdfsError::Protocol("pipeline ack reader stopped".into()))?;
+                writer
+                    .write_from(&mut io::Cursor::new(&buf[..n]))
+                    .map_err(transfer_io)?;
+                written += n as u64;
+                remaining -= n as u64;
+                if n < want {
+                    break;
+                }
+            }
+            tx.send(())
+                .map_err(|_| HdfsError::Protocol("pipeline ack reader stopped".into()))?;
+            writer.finish(false).map_err(transfer_io)?;
+            Ok(written)
+        })();
+
+        drop(tx);
+        if send_result.is_err() {
+            // Unblock ack_handle immediately instead of waiting for read_timeout.
+            let _ = shutdown_handle.shutdown(std::net::Shutdown::Both);
+        }
+        let ack_result = ack_handle
+            .join()
+            .unwrap_or_else(|_| Err(HdfsError::Protocol("pipeline ack thread panicked".into())));
+        let sent = send_result?;
+        ack_result?;
+        Ok(sent)
+    })
+}
+
+/// Stream a local finalized replica directly to `out` with bounded 64 KiB RAM
+/// and full CRC verification against the stored `.meta` checksums.
+/// Returns `Ok(None)` if the replica is not finalized locally with matching
+/// pool/generation, so callers can fall back to `client_read_block_to_writer`.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_local_block(
+    replicas: &ReplicaSet,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    offset: u64,
+    length: u64,
+    out: &mut impl Write,
+) -> Result<Option<u64>, HdfsError> {
+    if length == 0 {
+        return Ok(Some(0));
+    }
+    let Some(located) = replicas.locate(block_id) else {
+        return Ok(None);
+    };
+    let Some(meta) = replica::read_sidecar(&located.meta) else {
+        return Ok(None);
+    };
+    let native = located.meta.extension().and_then(|ext| ext.to_str()) != Some("meta");
+    if native && (located.block_pool_id.is_empty() || located.block_pool_id != pool_id) {
+        return Ok(None);
+    }
+    if meta.generation != generation {
+        return Ok(None);
+    }
+    let mut file = match replica::open_read_nofollow(&located.data) {
+        Ok(f) => f,
+        Err(_) => return Ok(None),
+    };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let end = offset.saturating_add(length);
+    if offset > file_len || end > file_len {
+        return Ok(None);
+    }
+    let bpc = u64::from(meta.bpc.max(1));
+    let chunk_offset = offset - (offset % bpc);
+    let mut lead = usize::try_from(offset - chunk_offset).unwrap_or(0);
+    let aligned_end = end.div_ceil(bpc).saturating_mul(bpc).min(file_len);
+    let mut aligned_rem = aligned_end.saturating_sub(chunk_offset);
+    let mut to_emit = length;
+    let mut crc_idx = usize::try_from((chunk_offset / bpc).saturating_mul(4)).unwrap_or(usize::MAX);
+    if meta.kind != ChecksumKind::Null {
+        let chunks = aligned_rem.div_ceil(bpc);
+        let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
+        if meta.crcs.len() < crc_idx.saturating_add(need) {
+            return Ok(None);
+        }
+    }
+    file.seek(SeekFrom::Start(chunk_offset))
+        .map_err(transfer_io)?;
+    // Buffer is a multiple of bpc (64 KiB for default 512 B chunks).
+    let bpc_usize = usize::try_from(bpc).unwrap_or(512).max(1);
+    let buf_cap = (64 * 1024 / bpc_usize).max(1) * bpc_usize;
+    let mut buf = vec![0u8; buf_cap];
+    let mut emitted = 0u64;
+    while aligned_rem > 0 && to_emit > 0 {
+        let want = usize::try_from(aligned_rem).unwrap_or(buf_cap).min(buf_cap);
+        let n = read_full_chunk(&mut file, &mut buf[..want]).map_err(transfer_io)?;
+        if n == 0 {
+            return Err(HdfsError::Protocol(format!(
+                "unexpected EOF reading local block {block_id}"
+            )));
+        }
+        if meta.kind != ChecksumKind::Null {
+            let mut pos = 0usize;
+            while pos < n {
+                let cend = (pos + bpc_usize).min(n);
+                let expected = meta.crcs.get(crc_idx..crc_idx + 4);
+                let actual = meta.kind.of_chunk(&buf[pos..cend]).to_be_bytes();
+                if expected != Some(actual.as_slice()) {
+                    replicas.note_bad_block(pool_id, block_id, generation, file_len);
+                    return Err(HdfsError::Protocol(format!(
+                        "checksum mismatch on local block {block_id}"
+                    )));
+                }
+                crc_idx += 4;
+                pos = cend;
+            }
+        }
+        let slice_start = lead.min(n);
+        let avail = n - slice_start;
+        let emit_now = usize::try_from(to_emit).unwrap_or(avail).min(avail);
+        if emit_now > 0 {
+            out.write_all(&buf[slice_start..slice_start + emit_now])
+                .map_err(transfer_io)?;
+            emitted += emit_now as u64;
+            to_emit -= emit_now as u64;
+        }
+        lead = 0;
+        aligned_rem = aligned_rem.saturating_sub(n as u64);
+    }
+    Ok(Some(emitted))
+}
+
+/// Stream a remote block read directly into `out` with O(64 KiB) RAM (zero full-block buffering).
+#[allow(clippy::too_many_arguments)]
+pub fn client_read_block_to_writer(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    nodes: &[TransferNode],
+    offset: u64,
+    length: u64,
+    out: &mut impl Write,
+) -> Result<u64, HdfsError> {
+    if nodes.is_empty() {
+        return Err(HdfsError::InvalidArgument("block has no datanode".into()));
+    }
+    if length == 0 {
+        return Ok(0);
+    }
+    let _guard = PeerReadGuard::enter();
+    let op = read_block_op(client_name, pool_id, block_id, generation, length);
+    let op = OpReadBlockProto {
+        offset,
+        len: length,
+        ..op
+    };
+    let mut stream = connect_transfer(&nodes[0])?;
+    stream
+        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+        .map_err(transfer_io)?;
+    stream.write_all(&[OP_READ_BLOCK]).map_err(transfer_io)?;
+    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
+    let resp = BlockOpResponseProto::decode(bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if resp.status != Status::Success as i32 {
+        return Err(HdfsError::Protocol(format!(
+            "read block {block_id} status {}",
+            resp.status
+        )));
+    }
+    let info = resp.read_op_checksum_info.ok_or_else(|| {
+        HdfsError::Protocol(format!("read block {block_id} omitted checksum info"))
+    })?;
+    let kind = kind_of(info.checksum.r#type);
+    let bpc = info.checksum.bytes_per_checksum.max(1);
+    let mut reader = PacketReader::new(&mut stream, kind, bpc).map_err(transfer_io)?;
+    let mut skip = usize::try_from(offset.saturating_sub(info.chunk_offset))
+        .map_err(|_| HdfsError::Protocol("read offset does not fit this platform".into()))?;
+    let mut remaining = length;
+    let mut emitted = 0u64;
+    while let Some(packet) = reader.read_packet().map_err(transfer_io)? {
+        if packet.seqno != -1 && remaining > 0 {
+            let data = packet.data();
+            if skip >= data.len() {
+                skip -= data.len();
+            } else {
+                let slice = &data[skip..];
+                skip = 0;
+                let take = usize::try_from(remaining)
+                    .unwrap_or(slice.len())
+                    .min(slice.len());
+                if take > 0 {
+                    out.write_all(&slice[..take]).map_err(transfer_io)?;
+                    emitted += take as u64;
+                    remaining -= take as u64;
+                }
+            }
+        }
+        if packet.last_in_block {
+            break;
+        }
+    }
+    Ok(emitted)
 }
 
 /// Ask `source` to stream one replica with `COPY_BLOCK`.
@@ -5939,6 +6338,234 @@ mod tests {
             "2 MiB replica kept {med_alloc} allocated bytes after finalize"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn mid_chunk_append_over_512_bytes_preserves_data_and_crcs() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-dn-mid-chunk-append-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 6);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-mid".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let block_id = 910_001u64;
+        let mut expected = vec![0xABu8];
+        client_write_block(
+            "c",
+            "BP",
+            block_id,
+            1000,
+            512,
+            std::slice::from_ref(&node),
+            &expected,
+        )
+        .unwrap();
+
+        // Append 513, 1024, 4096, and 65536 bytes starting from non-512-aligned lengths.
+        let mut gen = 1001u64;
+        for (i, add_len) in [513usize, 1024, 4096, 65536].into_iter().enumerate() {
+            let chunk: Vec<u8> = (0..add_len).map(|j| ((i * 37 + j) & 0xff) as u8).collect();
+            let existing = expected.len() as u64;
+            if i == 0 {
+                // Send a single unaligned >512B packet directly to verify the DataNode receiver accepts it.
+                let mut stream = connect_transfer(&node).unwrap();
+                let mut op = write_request(
+                    "c",
+                    "BP",
+                    block_id,
+                    gen,
+                    existing + add_len as u64,
+                    512,
+                    std::slice::from_ref(&node),
+                );
+                op.stage = STAGE_APPEND;
+                op.min_bytes_rcvd = existing;
+                op.max_bytes_rcvd = existing + add_len as u64;
+                stream
+                    .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+                    .unwrap();
+                stream.write_all(&[OP_WRITE_BLOCK]).unwrap();
+                write_delimited(&mut stream, &op.encode_to_vec()).unwrap();
+                assert_eq!(
+                    read_response_status(&mut stream).unwrap(),
+                    Status::Success as i32
+                );
+                let mut acks = stream.try_clone().unwrap();
+                let mut w = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, 512).unwrap();
+                w.set_offset(existing);
+                w.write_from(&mut io::Cursor::new(&chunk)).unwrap();
+                super::expect_success(&mut acks, block_id).unwrap();
+                w.finish(false).unwrap();
+                super::expect_success(&mut acks, block_id).unwrap();
+            } else {
+                let mut cur = io::Cursor::new(&chunk);
+                let written = client_stream_block(
+                    "c",
+                    "BP",
+                    block_id,
+                    gen,
+                    512,
+                    std::slice::from_ref(&node),
+                    STAGE_APPEND,
+                    existing,
+                    16 * 1024 * 1024 - existing,
+                    &[],
+                    &mut cur,
+                )
+                .unwrap();
+                assert_eq!(written, add_len as u64);
+            }
+            expected.extend_from_slice(&chunk);
+            gen += 1;
+        }
+        let final_gen = gen - 1;
+
+        // Verify full block via local streaming fast path (checks every 512B CRC against .meta).
+        let storage = BlockStorage::open(dir.to_string_lossy().into_owned(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        let mut local_out = Vec::new();
+        let local_n = stream_local_block(
+            &replicas,
+            "BP",
+            block_id,
+            final_gen,
+            0,
+            expected.len() as u64,
+            &mut local_out,
+        )
+        .unwrap()
+        .expect("replica should be finalized locally");
+        assert_eq!(local_n, expected.len() as u64);
+        assert_eq!(local_out, expected);
+
+        // Also verify unaligned slice via remote streaming reader.
+        let mut remote_out = Vec::new();
+        let remote_n = client_read_block_to_writer(
+            "c",
+            "BP",
+            block_id,
+            final_gen,
+            &[node],
+            17,
+            2000,
+            &mut remote_out,
+        )
+        .unwrap();
+        assert_eq!(remote_n, 2000);
+        assert_eq!(remote_out, expected[17..2017]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_multi_packet_write_and_local_read_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("hdfs-dn-stream-mp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 1);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-mp".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload: Vec<u8> = (0usize..(512 * 1024 + 333))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let mut cursor = io::Cursor::new(&payload[1000..]);
+        let written = client_stream_block(
+            "c",
+            "BP",
+            910_002,
+            2000,
+            512,
+            &[node],
+            STAGE_CREATE,
+            0,
+            16 * 1024 * 1024,
+            &payload[..1000],
+            &mut cursor,
+        )
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+
+        let storage = BlockStorage::open(dir.to_string_lossy().into_owned(), "CRC32C");
+        let replicas = ReplicaSet::new(storage);
+        let mut out = Vec::new();
+        let read_n = stream_local_block(
+            &replicas,
+            "BP",
+            910_002,
+            2000,
+            777,
+            payload.len() as u64 - 777,
+            &mut out,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(read_n, payload.len() as u64 - 777);
+        assert_eq!(out, payload[777..]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_stream_block_aborts_promptly_on_reader_error() {
+        struct FailAfter {
+            left: usize,
+        }
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.left == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "client disconnected mid-upload",
+                    ));
+                }
+                let take = self.left.min(buf.len());
+                buf[..take].fill(0x42);
+                self.left -= take;
+                Ok(take)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("hdfs-dn-stream-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 1);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-abort".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let started = std::time::Instant::now();
+        let mut reader = FailAfter { left: 200 * 1024 };
+        let res = client_stream_block(
+            "c",
+            "BP",
+            910_003,
+            2001,
+            512,
+            &[node],
+            STAGE_CREATE,
+            0,
+            16 * 1024 * 1024,
+            &[0x42u8; 1024],
+            &mut reader,
+        );
+        assert!(res.is_err(), "expected error on mid-stream disconnect");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "abort stalled for {:?}",
+            started.elapsed()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

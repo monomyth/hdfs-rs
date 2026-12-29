@@ -415,8 +415,9 @@ fn serve_latest_fsimage<C: FailoverController>(
         return Ok(true);
     };
     let bytes = std::fs::read(&path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let conn = http_connection_header();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Image-TxId: {txid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Image-TxId: {txid}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         bytes.len()
     );
     stream
@@ -430,9 +431,22 @@ fn serve_latest_fsimage<C: FailoverController>(
     Ok(true)
 }
 
+thread_local! {
+    static HTTP_KEEP_ALIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn set_http_keep_alive(enabled: bool) {
+    HTTP_KEEP_ALIVE.with(|cell| cell.set(enabled));
+}
+
+pub(crate) fn http_connection_header() -> &'static str {
+    HTTP_KEEP_ALIVE.with(|cell| if cell.get() { "keep-alive" } else { "close" })
+}
+
 fn write_redirect(stream: &mut TcpStream, location: &str) -> Result<(), HdfsError> {
+    let conn = http_connection_header();
     let header = format!(
-        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n"
     );
     stream
         .write_all(header.as_bytes())
@@ -456,13 +470,16 @@ pub(crate) fn write_resp(
         500 => "Internal Server Error",
         _ => "Error",
     };
+    let conn = http_connection_header();
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
+    let mut combined = Vec::with_capacity(header.len() + body.len());
+    combined.extend_from_slice(header.as_bytes());
+    combined.extend_from_slice(body);
     stream
-        .write_all(header.as_bytes())
-        .and_then(|()| stream.write_all(body))
+        .write_all(&combined)
         .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 

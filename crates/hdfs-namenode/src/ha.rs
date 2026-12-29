@@ -3388,24 +3388,104 @@ impl FailoverController for FailoverLease {
     }
 }
 
-/// Idle browser sockets must not occupy a worker. Boards have 483 MB RAM, so
-/// both the pending set and the worker pool stay small.
+/// Idle browser/keep-alive sockets stay off the worker threads in the nonblocking
+/// poll set. Worker count scales with CPUs (8..=32) so 512 MB CHIP boards stay
+/// bounded (8 x 256 KiB = 2 MiB stack) while multi-core hosts handle bursts.
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const HTTP_MAX_CONNECTIONS: usize = 32;
-const HTTP_WORKERS: usize = 4;
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_HEADER_LIMIT: usize = 64 * 1024;
 const HTTP_WORKER_STACK: usize = 256 * 1024;
+
+fn nn_http_workers() -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
+
+fn nn_http_max_connections() -> usize {
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus <= 2 {
+        64
+    } else {
+        256
+    }
+}
 
 struct PendingHttp {
     stream: TcpStream,
     buf: Vec<u8>,
     last_activity: Instant,
+    header_started: Option<Instant>,
+    keep_alive: bool,
 }
 
 struct HttpJob {
     stream: TcpStream,
     head: String,
     rest: Vec<u8>,
+}
+
+fn request_wants_keep_alive(head: &str) -> bool {
+    let first_line = head.lines().next().unwrap_or("");
+    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+    if first_line.starts_with("PUT ") && path.starts_with("/imagetransfer") {
+        return false;
+    }
+    if header_value(head, "Transfer-Encoding").is_some() {
+        return false;
+    }
+    let mut cl_count = 0usize;
+    for line in head.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                cl_count += 1;
+                if cl_count > 1 || v.trim().parse::<u64>().unwrap_or(1) > 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    let is_http11 = first_line.contains("HTTP/1.1");
+    if let Some(conn) = header_value(head, "Connection") {
+        let lower = conn.to_ascii_lowercase();
+        if lower.contains("close") {
+            return false;
+        }
+        if lower.contains("keep-alive") {
+            return true;
+        }
+    }
+    is_http11
+}
+
+#[cfg(target_os = "linux")]
+fn make_wake_fd() -> Option<std::fs::File> {
+    use rustix::event::{eventfd, EventfdFlags};
+    eventfd(0, EventfdFlags::NONBLOCK | EventfdFlags::CLOEXEC)
+        .ok()
+        .map(std::fs::File::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_wake_fd() -> Option<std::fs::File> {
+    None
+}
+
+fn signal_wake(wake: Option<&std::fs::File>) {
+    if let Some(mut f) = wake {
+        let _ = f.write(&1u64.to_ne_bytes());
+    }
+}
+
+fn drain_wake(wake: Option<&std::fs::File>) {
+    if let Some(mut f) = wake {
+        let mut buf = [0u8; 8];
+        while f.read(&mut buf).is_ok() {}
+    }
 }
 
 fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<RwLock<Service<C>>>) {
@@ -3421,11 +3501,16 @@ fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<RwLock<S
         jobs: Mutex::new(VecDeque::new()),
         ready: Condvar::new(),
     });
+    let returned: Arc<Mutex<Vec<PendingHttp>>> = Arc::new(Mutex::new(Vec::new()));
+    let wake_fd = make_wake_fd().map(Arc::new);
     let in_flight = Arc::new(AtomicUsize::new(0));
-    for index in 0..HTTP_WORKERS {
+    let workers = nn_http_workers();
+    for index in 0..workers {
         let pool = Arc::clone(&pool);
         let service = Arc::clone(&service);
         let in_flight = Arc::clone(&in_flight);
+        let returned = Arc::clone(&returned);
+        let wake_fd = wake_fd.clone();
         let spawned = thread::Builder::new()
             .name(format!("nn-http-{index}"))
             .stack_size(HTTP_WORKER_STACK)
@@ -3444,20 +3529,51 @@ fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<RwLock<S
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(HTTP_READ_TIMEOUT));
-                let _ = handle_http_ready(&mut stream, &service, &job.head, job.rest);
-                in_flight.fetch_sub(1, Ordering::SeqCst);
+                let keep_alive = job.rest.is_empty() && request_wants_keep_alive(&job.head);
+                crate::http::set_http_keep_alive(keep_alive);
+                let res = handle_http_ready(&mut stream, &service, &job.head, job.rest);
+                crate::http::set_http_keep_alive(false);
+                if keep_alive && res.is_ok() && stream.set_nonblocking(true).is_ok() {
+                    let mut ret = returned.lock().unwrap_or_else(|err| err.into_inner());
+                    ret.push(PendingHttp {
+                        stream,
+                        buf: Vec::new(),
+                        last_activity: Instant::now(),
+                        header_started: None,
+                        keep_alive: true,
+                    });
+                    drop(ret);
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    signal_wake(wake_fd.as_deref());
+                } else {
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    signal_wake(wake_fd.as_deref());
+                }
             });
         if spawned.is_err() {
             tracing::error!(%addr, "namenode http worker did not start");
             return;
         }
     }
+    let max_connections = nn_http_max_connections();
     let mut pending: Vec<PendingHttp> = Vec::new();
     let mut ready: Vec<HttpJob> = Vec::new();
     loop {
+        drain_wake(wake_fd.as_deref());
         let mut progressed = false;
-        while pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < HTTP_MAX_CONNECTIONS
         {
+            let mut ret = returned.lock().unwrap_or_else(|err| err.into_inner());
+            if !ret.is_empty() {
+                pending.append(&mut ret);
+                progressed = true;
+            }
+        }
+        if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) >= max_connections
+            && drop_idle_pending(&mut pending)
+        {
+            progressed = true;
+        }
+        while pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < max_connections {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
@@ -3466,6 +3582,8 @@ fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<RwLock<S
                         stream,
                         buf: Vec::new(),
                         last_activity: Instant::now(),
+                        header_started: None,
+                        keep_alive: false,
                     });
                     progressed = true;
                 }
@@ -3473,30 +3591,17 @@ fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<RwLock<S
                 Err(_) => break,
             }
         }
-        if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) >= HTTP_MAX_CONNECTIONS {
-            drop_idle_pending(&mut pending);
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst)
-                        < HTTP_MAX_CONNECTIONS
-                    {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_nonblocking(true);
-                        pending.push(PendingHttp {
-                            stream,
-                            buf: Vec::new(),
-                            last_activity: Instant::now(),
-                        });
-                        progressed = true;
-                    }
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => {}
-            }
-        }
         let mut still = Vec::new();
         for mut conn in pending.drain(..) {
-            if conn.last_activity.elapsed() > HTTP_READ_TIMEOUT {
+            let timeout = if conn.keep_alive && conn.buf.is_empty() {
+                HTTP_KEEP_ALIVE_TIMEOUT
+            } else {
+                HTTP_READ_TIMEOUT
+            };
+            let header_expired = conn
+                .header_started
+                .is_some_and(|t| t.elapsed() > HTTP_HEADER_TIMEOUT);
+            if conn.last_activity.elapsed() > timeout || header_expired {
                 progressed = true;
                 continue;
             }
@@ -3527,15 +3632,60 @@ fn serve_http<C: FailoverController + 'static>(addr: &str, service: Arc<RwLock<S
             progressed = true;
         }
         if !progressed {
-            thread::sleep(Duration::from_millis(10));
+            let can_accept =
+                pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < max_connections;
+            wait_http_events(&listener, wake_fd.as_deref(), &pending, can_accept);
         }
     }
 }
 
-fn drop_idle_pending(pending: &mut Vec<PendingHttp>) {
-    if let Some(index) = pending.iter().position(|conn| conn.buf.is_empty()) {
-        pending.remove(index);
+fn wait_http_events(
+    listener: &TcpListener,
+    wake_fd: Option<&std::fs::File>,
+    pending: &[PendingHttp],
+    can_accept: bool,
+) {
+    #[cfg(unix)]
+    {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let mut fds = Vec::with_capacity(pending.len() + 2);
+        if can_accept {
+            fds.push(PollFd::new(listener, PollFlags::IN));
+        }
+        if let Some(w) = wake_fd {
+            fds.push(PollFd::new(w, PollFlags::IN));
+        }
+        for conn in pending {
+            fds.push(PollFd::new(&conn.stream, PollFlags::IN));
+        }
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+        let _ = poll(&mut fds, Some(&timeout));
     }
+    #[cfg(not(unix))]
+    {
+        let _ = (listener, wake_fd, pending, can_accept);
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn drop_idle_pending(pending: &mut Vec<PendingHttp>) -> bool {
+    if let Some(index) = pending
+        .iter()
+        .position(|conn| conn.keep_alive && conn.buf.is_empty())
+    {
+        pending.remove(index);
+        return true;
+    }
+    if let Some(index) = pending.iter().position(|conn| {
+        conn.buf.is_empty() && conn.last_activity.elapsed() > Duration::from_secs(1)
+    }) {
+        pending.remove(index);
+        return true;
+    }
+    false
 }
 
 enum PendingRead {
@@ -3551,6 +3701,9 @@ fn read_pending_http(conn: &mut PendingHttp) -> PendingRead {
         match conn.stream.read(&mut tmp) {
             Ok(0) => return PendingRead::Closed,
             Ok(n) => {
+                if conn.header_started.is_none() {
+                    conn.header_started = Some(Instant::now());
+                }
                 conn.buf.extend_from_slice(&tmp[..n]);
                 conn.last_activity = Instant::now();
                 progressed = true;
@@ -3598,7 +3751,7 @@ fn dispatch_ready(pool: &HttpPool, ready: &mut Vec<HttpJob>, in_flight: &AtomicU
     }
     let mut jobs = pool.jobs.lock().unwrap_or_else(|err| err.into_inner());
     while !ready.is_empty() {
-        if jobs.len() >= HTTP_MAX_CONNECTIONS {
+        if jobs.len() >= nn_http_max_connections() {
             break;
         }
         jobs.push_back(ready.remove(0));
@@ -3930,8 +4083,9 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 fn write_http(stream: &mut std::net::TcpStream, status: u16, body: &[u8]) -> Result<(), HdfsError> {
+    let conn = crate::http::http_connection_header();
     let header = format!(
-        "HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} \r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
     stream
@@ -6336,7 +6490,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         client
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .unwrap();
         let mut response = String::new();
         client
@@ -7501,5 +7658,18 @@ mod tests {
         assert_eq!(file_node.user, "alice-non-superuser");
         assert_eq!(file_node.group, "team-group");
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn keep_alive_disabled_for_duplicate_content_length() {
+        assert!(request_wants_keep_alive(
+            "GET /webhdfs/v1/?op=LISTSTATUS HTTP/1.1\r\nHost: nn"
+        ));
+        assert!(!request_wants_keep_alive(
+            "GET /webhdfs/v1/?op=LISTSTATUS HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 50"
+        ));
+        assert!(!request_wants_keep_alive(
+            "PUT /webhdfs/v1/x?op=CREATE HTTP/1.1\r\nTransfer-Encoding: chunked"
+        ));
     }
 }

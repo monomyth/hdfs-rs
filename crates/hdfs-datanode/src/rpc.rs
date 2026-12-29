@@ -106,6 +106,34 @@ impl<S> RpcClient<S> {
     }
 }
 
+impl RpcClient<std::net::TcpStream> {
+    /// Returns true if an idle pooled TCP RPC socket has no pending EOF, error,
+    /// or unexpected unread bytes.
+    pub(crate) fn is_socket_healthy(&self) -> bool {
+        let ClientStream::Plain(stream) = &self.stream else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
+            let mut fds = [PollFd::new(
+                stream,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            matches!(poll(&mut fds, Some(&zero)), Ok(0))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = stream;
+            true
+        }
+    }
+}
+
 impl<S: Read + Write> RpcClient<S> {
     /// Write the connection header and the SIMPLE connection context.
     ///
@@ -153,20 +181,27 @@ impl<S: Read + Write> RpcClient<S> {
         security: &hdfs_pqe::RpcSecurity,
     ) -> Result<Self, HdfsError> {
         let protocol_name = protocol_name.into();
+        let context = connection_context_frame(user, &protocol_name, &client_id)?;
         let mut stream = if security.requires_pqe() {
             hdfs_pqe::write_pqe_preamble(&mut stream)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
             let wrapped = hdfs_pqe::client_handshake(stream, security)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-            ClientStream::Pqe(wrapped)
+            let mut s = ClientStream::Pqe(wrapped);
+            write_frame(&mut s, &context)?;
+            s
         } else {
-            stream
-                .write_all(&connection_preamble(AuthMode::Simple))
-                .map_err(io_err)?;
+            let len = u32::try_from(context.len()).map_err(|_| {
+                HdfsError::Protocol(format!("RPC frame is {} bytes", context.len()))
+            })?;
+            let preamble = connection_preamble(AuthMode::Simple);
+            let mut combined = Vec::with_capacity(preamble.len() + 4 + context.len());
+            combined.extend_from_slice(&preamble);
+            combined.extend_from_slice(&len.to_be_bytes());
+            combined.extend_from_slice(&context);
+            stream.write_all(&combined).map_err(io_err)?;
             ClientStream::Plain(stream)
         };
-        let context = connection_context_frame(user, &protocol_name, &client_id)?;
-        write_frame(&mut stream, &context)?;
         stream.flush().map_err(io_err)?;
         Ok(Self {
             stream,
@@ -311,8 +346,10 @@ pub(crate) fn write_frame(out: &mut impl Write, payload: &[u8]) -> Result<(), Hd
             payload.len()
         )));
     }
-    out.write_all(&len.to_be_bytes()).map_err(io_err)?;
-    out.write_all(payload).map_err(io_err)?;
+    let mut combined = Vec::with_capacity(4 + payload.len());
+    combined.extend_from_slice(&len.to_be_bytes());
+    combined.extend_from_slice(payload);
+    out.write_all(&combined).map_err(io_err)?;
     Ok(())
 }
 

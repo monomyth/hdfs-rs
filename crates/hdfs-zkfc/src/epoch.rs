@@ -62,16 +62,39 @@ pub fn majority(len: usize) -> usize {
 /// `Ok` means a demoted writer at every previously promised epoch can no
 /// longer get a quorum of journals to accept `journal`. `Err` means that
 /// writer might still be able to.
-pub fn fence_epoch<J: PromisedJournal>(journals: &mut [J]) -> Result<u64, ZkfcError> {
+pub fn fence_epoch<J: PromisedJournal + Send + Sync>(journals: &mut [J]) -> Result<u64, ZkfcError> {
     if journals.is_empty() {
         return Err(ZkfcError::msg(
             "no journals for the epoch fence; refusing to become active",
         ));
     }
     let need = majority(journals.len());
+    // Phase 1: query getJournalState across all journals in parallel, then wait
+    // for all phase-1 results before choosing `next` (strict phase barrier).
+    let phase1: Vec<Result<u64, ZkfcError>> = if journals.len() <= 1 {
+        journals
+            .iter()
+            .map(PromisedJournal::last_promised_epoch)
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = journals
+                .iter()
+                .map(|journal| scope.spawn(|| journal.last_promised_epoch()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(ZkfcError::msg("epoch fence query thread panicked"))
+                    })
+                })
+                .collect()
+        })
+    };
     let mut seen = Vec::with_capacity(journals.len());
-    for journal in journals.iter() {
-        match journal.last_promised_epoch() {
+    for res in phase1 {
+        match res {
             Ok(epoch) => seen.push(epoch),
             Err(err) => tracing::warn!(error = %err, "getJournalState failed during epoch fence"),
         }
@@ -89,9 +112,28 @@ pub fn fence_epoch<J: PromisedJournal>(journals: &mut [J]) -> Result<u64, ZkfcEr
             "journal epoch {highest} cannot increase; refusing to become active"
         ))
     })?;
+    // Phase 2: promise `next` across all journals in parallel.
+    let phase2: Vec<Result<(), ZkfcError>> = if journals.len() <= 1 {
+        journals.iter_mut().map(|j| j.promise(next)).collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = journals
+                .iter_mut()
+                .map(|journal| scope.spawn(move || journal.promise(next)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(ZkfcError::msg("epoch fence promise thread panicked"))
+                    })
+                })
+                .collect()
+        })
+    };
     let mut stored = 0usize;
-    for journal in journals.iter_mut() {
-        match journal.promise(next) {
+    for res in phase2 {
+        match res {
             Ok(()) => stored += 1,
             Err(err) => {
                 tracing::warn!(error = %err, epoch = next, "newEpoch rejected during epoch fence")
