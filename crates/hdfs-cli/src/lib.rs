@@ -405,7 +405,9 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
         }
         "-refreshNamenodes" => {
             let target = args.get(1).ok_or_else(|| {
-                CliError::Usage("usage: hdfs dfsadmin -refreshNamenodes <datanode_host:ipc_port>".into())
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -refreshNamenodes <datanode_host:ipc_port>".into(),
+                )
             })?;
             let mut rpc = dial_datanode(target)?;
             let _ = hdfs_client::Rpc::call(
@@ -439,7 +441,8 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
         "-shutdownDatanode" => {
             let target = args.get(1).ok_or_else(|| {
                 CliError::Usage(
-                    "usage: hdfs dfsadmin -shutdownDatanode <datanode_host:ipc_port> [upgrade]".into(),
+                    "usage: hdfs dfsadmin -shutdownDatanode <datanode_host:ipc_port> [upgrade]"
+                        .into(),
                 )
             })?;
             let for_upgrade = args.get(2).map(String::as_str) == Some("upgrade");
@@ -450,12 +453,16 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
                 &hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeRequestProto { for_upgrade }
                     .encode_to_vec(),
             )?;
-            print_text(&format!("Submitted a shutdown request for datanode {target}\n"))?;
+            print_text(&format!(
+                "Submitted a shutdown request for datanode {target}\n"
+            ))?;
             Ok(Some(()))
         }
         "-evictWriters" => {
             let target = args.get(1).ok_or_else(|| {
-                CliError::Usage("usage: hdfs dfsadmin -evictWriters <datanode_host:ipc_port>".into())
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -evictWriters <datanode_host:ipc_port>".into(),
+                )
             })?;
             let mut rpc = dial_datanode(target)?;
             let _ = hdfs_client::Rpc::call(
@@ -468,7 +475,9 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
         }
         "-getDatanodeInfo" => {
             let target = args.get(1).ok_or_else(|| {
-                CliError::Usage("usage: hdfs dfsadmin -getDatanodeInfo <datanode_host:ipc_port>".into())
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -getDatanodeInfo <datanode_host:ipc_port>".into(),
+                )
             })?;
             let mut rpc = dial_datanode(target)?;
             let body = hdfs_client::Rpc::call(
@@ -553,7 +562,6 @@ fn dial_datanode(target: &str) -> Result<impl hdfs_client::Rpc, CliError> {
         "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
         1,
     )
-
 }
 
 fn reconfig_command(args: &[String]) -> Result<(), CliError> {
@@ -582,7 +590,9 @@ fn reconfig_command(args: &[String]) -> Result<(), CliError> {
                 &hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationRequestProto {}
                     .encode_to_vec(),
             )?;
-            print_text(&format!("Started reconfiguration task on node [{target}]\n"))
+            print_text(&format!(
+                "Started reconfiguration task on node [{target}]\n"
+            ))
         }
         "status" => {
             let body = hdfs_client::Rpc::call(

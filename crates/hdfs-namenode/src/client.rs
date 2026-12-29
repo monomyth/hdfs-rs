@@ -2404,7 +2404,8 @@ impl ClientNamesystem {
         self.blocks.set_now_ms(self.now);
         for (block_id, gen_stamp, uuids) in reports {
             for uuid in uuids {
-                self.blocks.mark_replica_corrupt(*block_id, uuid, *gen_stamp);
+                self.blocks
+                    .mark_replica_corrupt(*block_id, uuid, *gen_stamp);
             }
         }
     }

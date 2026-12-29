@@ -506,9 +506,7 @@ impl ReplicaSet {
         let targets: Vec<String> = queues
             .by_actor
             .keys()
-            .filter(|addr| {
-                nn_address.is_none_or(|want| want.is_empty() || addr.as_str() == want)
-            })
+            .filter(|addr| nn_address.is_none_or(|want| want.is_empty() || addr.as_str() == want))
             .cloned()
             .collect();
         for addr in targets {
@@ -523,7 +521,10 @@ impl ReplicaSet {
     #[must_use]
     pub fn take_triggered_report(&self, actor: &str) -> Option<bool> {
         let mut queues = self.lock();
-        queues.triggered_reports.get_mut(actor).and_then(Option::take)
+        queues
+            .triggered_reports
+            .get_mut(actor)
+            .and_then(Option::take)
     }
 
     /// `ClientDatanodeProtocol.shutdownDatanode`.
@@ -565,10 +566,10 @@ impl ReplicaSet {
             return Err("block pool id must not be empty".into());
         }
         if !force {
-            let has_blocks = self
-                .finalized()
-                .iter()
-                .any(|b| self.locate(b.block_id).is_some_and(|loc| loc.block_pool_id == pool_id));
+            let has_blocks = self.finalized().iter().any(|b| {
+                self.locate(b.block_id)
+                    .is_some_and(|loc| loc.block_pool_id == pool_id)
+            });
             if has_blocks {
                 return Err(format!(
                     "Block pool {pool_id} is not empty; pass force=true to delete"

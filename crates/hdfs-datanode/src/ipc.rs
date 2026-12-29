@@ -316,7 +316,9 @@ fn dispatch(
         }
         "deleteBlockPool" => {
             let req = hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolRequestProto::decode(body)
-                .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
+                .map_err(|err| {
+                IpcFailure::application("java.io.IOException", err.to_string())
+            })?;
             if !identity.block_pool_id.is_empty() && req.block_pool == identity.block_pool_id {
                 return Err(IpcFailure::application(
                     "java.io.IOException",
@@ -329,11 +331,8 @@ fn dispatch(
             Ok(hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolResponseProto {}.encode_to_vec())
         }
         "shutdownDatanode" => {
-            let req =
-                hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeRequestProto::decode(body)
-                    .map_err(|err| {
-                        IpcFailure::application("java.io.IOException", err.to_string())
-                    })?;
+            let req = hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeRequestProto::decode(body)
+                .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
             replicas.request_shutdown(req.for_upgrade);
             Ok(hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeResponseProto {}.encode_to_vec())
         }
@@ -1462,10 +1461,7 @@ mod tests {
             "hdfs",
         )
         .unwrap();
-        assert_eq!(
-            replicas.take_triggered_report("127.0.0.1:8020"),
-            Some(true)
-        );
+        assert_eq!(replicas.take_triggered_report("127.0.0.1:8020"), Some(true));
         assert_eq!(replicas.take_triggered_report("127.0.0.1:8020"), None);
 
         // refreshNamenodes & evictWriters
@@ -1504,7 +1500,10 @@ mod tests {
                 props_out.as_slice(),
             )
             .unwrap();
-        assert!(props.name.iter().any(|p| p == "dfs.datanode.balance.bandwidthPerSec"));
+        assert!(props
+            .name
+            .iter()
+            .any(|p| p == "dfs.datanode.balance.bandwidthPerSec"));
 
         dispatch(
             "startReconfiguration",
@@ -1549,7 +1548,7 @@ mod tests {
             )
             .unwrap_err();
             assert!(
-                err.message.contains("still active"),
+                format!("{err:?}").contains("still active"),
                 "expected active pool refusal (force={force}), got {err:?}"
             );
         }

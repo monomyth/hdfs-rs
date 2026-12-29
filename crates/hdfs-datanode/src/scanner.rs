@@ -82,11 +82,6 @@ impl BlockScannerState {
             last_verified: BTreeMap::new(),
         }
     }
-
-    #[must_use]
-    pub fn config(&self) -> BlockScannerConfig {
-        self.config
-    }
 }
 
 struct ThrottledReader<R> {
@@ -406,7 +401,8 @@ pub fn verify_block_checksums_throttled(
     corrupt
 }
 
-/// Unthrottled one-shot checksum verification (for tests and on-demand checks).
+/// Unthrottled one-shot checksum verification (for tests).
+#[cfg(test)]
 pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
     let mut state = BlockScannerState::new(BlockScannerConfig {
         bytes_per_second: u64::MAX,
@@ -627,7 +623,10 @@ mod tests {
         assert_eq!(def.bytes_per_second, 1_048_576);
         assert_eq!(def.scan_period, Duration::from_secs(504 * 3600));
 
-        extra.insert("dfs.block.scanner.volume.bytes.per.second".into(), "0".into());
+        extra.insert(
+            "dfs.block.scanner.volume.bytes.per.second".into(),
+            "0".into(),
+        );
         assert_eq!(block_scanner_config_from_extra(&extra).bytes_per_second, 0);
 
         extra.insert(
@@ -654,20 +653,31 @@ mod tests {
             .unwrap();
         let blocks_dir = storage.root().join("blocks");
         fs::create_dir_all(&blocks_dir).unwrap();
-        fs::write(blocks_dir.join("3001"), b"corrupt-data").unwrap();
+        let payload = b"healthy-data";
+        let crcs = crate::checksum::checksum_reader(
+            std::io::Cursor::new(payload),
+            crate::checksum::ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap();
+        fs::write(blocks_dir.join("3001"), payload).unwrap();
         write_sidecar(
             &blocks_dir.join("3001.chk"),
             &Sidecar {
                 generation: 7,
                 kind: crate::checksum::ChecksumKind::Crc32c,
                 bpc: 512,
-                len: 12,
-                crcs: vec![0, 0, 0, 0],
+                len: payload.len() as u64,
+                crcs,
                 block_pool_id: "BP-TEST".into(),
             },
         )
         .unwrap();
         let replicas = ReplicaSet::new(storage);
+        // Populate finalized replica cache, then introduce bit-rot on disk.
+        assert_eq!(replicas.finalized().len(), 1);
+        fs::write(blocks_dir.join("3001"), b"corrupt-data").unwrap();
+
         let mut disabled = BlockScannerState::new(BlockScannerConfig {
             bytes_per_second: 0,
             scan_period: Duration::from_secs(3600),
@@ -679,7 +689,10 @@ mod tests {
             bytes_per_second: 1_048_576,
             scan_period: Duration::from_secs(504 * 3600),
         });
-        assert_eq!(verify_block_checksums_throttled(&replicas, &mut state), vec![3001]);
+        assert_eq!(
+            verify_block_checksums_throttled(&replicas, &mut state),
+            vec![3001]
+        );
         assert!(
             verify_block_checksums_throttled(&replicas, &mut state).is_empty(),
             "block already verified within 504h scan period must be skipped"

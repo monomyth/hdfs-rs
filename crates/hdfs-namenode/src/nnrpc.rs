@@ -65,8 +65,8 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getContentSummary"
             | "getQuotaUsage"
             | "listCorruptFileBlocks"
-        | "getReconfigurationStatus"
-        | "listReconfigurableProperties"
+            | "getReconfigurationStatus"
+            | "listReconfigurableProperties"
             | "setQuota"
             | "setReplication"
             | "setPermission"
@@ -138,8 +138,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getContentSummary"
             | "getQuotaUsage"
             | "listCorruptFileBlocks"
-        | "getReconfigurationStatus"
-        | "listReconfigurableProperties"
+            | "getReconfigurationStatus"
+            | "listReconfigurableProperties"
             | "versionRequest"
             | "getDatanodeReport"
             | "getBlocks"
@@ -4507,11 +4507,15 @@ mod tests {
         let inv_2 = process.take_datanode_commands("dn-2");
         let inv_3 = process.take_datanode_commands("dn-3");
         assert!(
-            !inv_2.iter().any(|c| matches!(c, DatanodeCommand::Invalidate(ids) if ids.contains(&bid))),
+            !inv_2
+                .iter()
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
             "must not invalidate corrupt replica when no good copy exists: {inv_2:?}"
         );
         assert!(
-            !inv_3.iter().any(|c| matches!(c, DatanodeCommand::Invalidate(ids) if ids.contains(&bid))),
+            !inv_3
+                .iter()
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
             "must not invalidate corrupt replica when no good copy exists: {inv_3:?}"
         );
         let (files, _) = process.list_corrupt_file_blocks("/", None).unwrap();
@@ -4587,7 +4591,10 @@ mod tests {
                 props_bytes.as_slice(),
             )
             .unwrap();
-        assert!(props.name.iter().any(|p| p == "dfs.namenode.heartbeat.recheck-interval"));
+        assert!(props
+            .name
+            .iter()
+            .any(|p| p == "dfs.namenode.heartbeat.recheck-interval"));
 
         rpc(
             "startReconfiguration",
