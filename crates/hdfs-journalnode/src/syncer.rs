@@ -755,7 +755,11 @@ fn download_and_install(
 
 fn validate_downloaded(path: &Path, start: u64, end: u64) -> Result<(), HdfsError> {
     let mut file = File::open(path).map_err(|err| storage::io_err(path, &err))?;
-    let scan = segment::scan_file(&mut file, false)?;
+    // Hadoop `JournalNodeSyncer.downloadMissingLogSegment` does not scan the
+    // downloaded file; `Journal.moveTmpSegmentToCurrent` only checks that the
+    // end txid is committed. Finalized segments keep their 0xff preallocation
+    // padding, so accept a padding tail here as the other scans do.
+    let scan = segment::scan_file(&mut file, true)?;
     if scan.header_len == 0 || !layout_is_supported(scan.layout) {
         return Err(HdfsError::Protocol(format!(
             "downloaded segment {} has no edit-log header",

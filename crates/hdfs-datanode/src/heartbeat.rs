@@ -154,6 +154,18 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         self.status.set_cluster_id(&self.registration.cluster_id);
         self.ensure_adopted_volume()?;
         self.refuse_copied_uuid()?;
+        if let Some(replicas) = replicas {
+            if replicas.storage().is_java() {
+                replicas.storage().format_java(
+                    &self.registration.uuid,
+                    &self.registration.storage_uuid,
+                    &self.registration.cluster_id,
+                    self.registration.namespace_id as i32,
+                    &self.registration.block_pool_id,
+                    self.registration.ctime as i64,
+                )?;
+            }
+        }
         // Register before any peer read. The NameNode's expiry clock starts
         // at registration, and untagged adoption waits until after the first
         // heartbeat so this call cannot walk the cluster.

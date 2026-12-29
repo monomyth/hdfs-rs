@@ -820,6 +820,7 @@ fn update_recovery(
                 IpcFailure::application("java.io.IOException", err.to_string())
             }
         })?;
+    replicas.clear_live_rbw(block.block_id);
     Ok(UpdateReplicaUnderRecoveryResponse {
         storage_uuid: Some(identity.storage_uuid.clone()),
     }

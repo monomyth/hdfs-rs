@@ -41,7 +41,7 @@ systemctl disable hdfs@datanode
 systemctl is-enabled hdfs-rs-datanode hdfs@datanode
 ```
 
-Use `deploy/example-empty/...` instead when the data directory is empty.
+Use `deploy/example-empty/...` instead when the data directory is empty. Fresh directories are formatted in the Hadoop 3.5.0 Java layout (`current/VERSION` and `current/BP-*/current/VERSION`) on the first NameNode handshake, so rollback to `hdfs@datanode` works on both adopted and freshly formatted directories.
 After `daemon-reload`, `systemctl is-enabled` should print `enabled` and
 then `disabled`.
 

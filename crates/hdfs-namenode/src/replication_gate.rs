@@ -189,9 +189,7 @@ fn replication_and_decommission_end_to_end() {
         let log = fs::read_to_string(root.join("nn.log")).unwrap_or_default();
         let live_files = nodes
             .iter()
-            .filter(|(id, dir, _)| {
-                id != &victim && dir.join("blocks").join(block_id.to_string()).is_file()
-            })
+            .filter(|(id, dir, _)| id != &victim && has_block_file(dir, block_id))
             .count();
         if log.contains("datanode dead") && log.contains("DNA_TRANSFER queued") && live_files >= 2 {
             restored = true;
@@ -210,9 +208,7 @@ fn replication_and_decommission_end_to_end() {
     );
     let survivor = nodes
         .iter()
-        .find(|(id, dir, _)| {
-            id != &victim && dir.join("blocks").join(block_id.to_string()).is_file()
-        })
+        .find(|(id, dir, _)| id != &victim && has_block_file(dir, block_id))
         .expect("a surviving replica");
     let bytes = client_read_block(
         "reader",
@@ -274,16 +270,12 @@ fn replication_and_decommission_end_to_end() {
     )
     .unwrap();
     assert!(
-        stray.1.join("blocks").join(stray_id.to_string()).is_file(),
+        has_block_file(&stray.1, stray_id),
         "stray block was not written"
     );
-    let storage = fs::read_to_string(stray.1.join("dnid"))
-        .ok()
-        .and_then(|text| text.lines().nth(1).map(|line| line.trim().to_string()))
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| format!("ds-{}", stray.0));
+    let storage = storage_uuid_from_dir(&stray.1, &stray.0);
     let mut reported = vec![0, 0];
-    if stray.1.join("blocks").join(block_id.to_string()).is_file() {
+    if has_block_file(&stray.1, block_id) {
         reported[0] += 1;
         reported.extend([block_id, payload.len() as u64, stamp]);
     }
@@ -396,7 +388,7 @@ fn replication_and_decommission_end_to_end() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut stray_gone = false;
     while Instant::now() < deadline {
-        if !stray.1.join("blocks").join(stray_id.to_string()).exists() {
+        if !has_block_file(&stray.1, stray_id) {
             stray_gone = true;
             break;
         }
@@ -460,9 +452,7 @@ fn replication_and_decommission_end_to_end() {
     assert!(done, "decommission did not finish");
     let reader = nodes
         .iter()
-        .find(|(id, dir, _)| {
-            id != &decom && id != &victim && dir.join("blocks").join(block_id.to_string()).is_file()
-        })
+        .find(|(id, dir, _)| id != &decom && id != &victim && has_block_file(dir, block_id))
         .expect("replica off the decommissioned node");
     let bytes = client_read_block(
         "reader",
@@ -648,7 +638,7 @@ fn admin_state(rpc: &mut TcpStream, uuid: &str) -> i32 {
 fn on_disk(nodes: &[(String, PathBuf, TransferNode)], block_id: u64) -> Vec<String> {
     nodes
         .iter()
-        .filter(|(_, dir, _)| dir.join("blocks").join(block_id.to_string()).is_file())
+        .filter(|(_, dir, _)| has_block_file(dir, block_id))
         .map(|(id, _, _)| id.clone())
         .collect()
 }
@@ -1068,4 +1058,46 @@ impl Drop for KillOnDrop<'_> {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
+}
+
+fn has_block_file(dn_dir: &Path, block_id: u64) -> bool {
+    fn find_file(dir: &Path, target: &str) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if find_file(&path, target) {
+                    return true;
+                }
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(target) {
+                return true;
+            }
+        }
+        false
+    }
+    let java_name = format!("blk_{block_id}");
+    if find_file(&dn_dir.join("current"), &java_name) {
+        return true;
+    }
+    dn_dir.join("blocks").join(block_id.to_string()).is_file()
+}
+
+fn storage_uuid_from_dir(dn_dir: &Path, fallback_uuid: &str) -> String {
+    if let Ok(text) = fs::read_to_string(dn_dir.join("current").join("VERSION")) {
+        if let Some(id) = text
+            .lines()
+            .find_map(|line| line.strip_prefix("storageID="))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return id.to_string();
+        }
+    }
+    fs::read_to_string(dn_dir.join("dnid"))
+        .ok()
+        .and_then(|text| text.lines().nth(1).map(|line| line.trim().to_string()))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("ds-{fallback_uuid}"))
 }
