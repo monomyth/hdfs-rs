@@ -4155,6 +4155,16 @@ mod tests {
             let storage = BlockStorage::open(dir_bg.to_string_lossy().to_string(), "CRC32")
                 .prepare()
                 .unwrap();
+            storage
+                .format_java(
+                    "other-dn",
+                    "DS-00000000-0000-4000-8000-000000000001",
+                    "CID-test",
+                    1,
+                    &pool_bg,
+                    0,
+                )
+                .unwrap();
             let replicas = ReplicaSet::new(storage);
             let metrics = DnMetrics::new();
             let ident = Registration {

@@ -437,27 +437,23 @@ fn write_block(
         block_pool_id: op.header.base_header.block.pool_id.clone(),
     });
 
-    let live_rbw = if replicas.storage().is_java() {
-        None
-    } else {
-        Some(
-            replicas.register_live_rbw(crate::replica::LiveRbwUpdate {
-                block_id,
-                generation,
-                len: on_disk,
-                pool: &op.header.base_header.block.pool_id,
-                data: io_path(replicas.storage().rbw_file(block_id))?,
-                meta: meta
-                    .as_ref()
-                    .expect("rbw meta stays open until the last packet")
-                    .path()
-                    .to_path_buf(),
-                kind,
-                bpc,
-                sums: &sums,
-            }),
-        )
-    };
+    let live_rbw = Some(
+        replicas.register_live_rbw(crate::replica::LiveRbwUpdate {
+            block_id,
+            generation,
+            len: on_disk,
+            pool: &op.header.base_header.block.pool_id,
+            data: io_path(replicas.storage().rbw_file(block_id))?,
+            meta: meta
+                .as_ref()
+                .expect("rbw meta stays open until the last packet")
+                .path()
+                .to_path_buf(),
+            kind,
+            bpc,
+            sums: &sums,
+        }),
+    );
     if let Some(live) = live_rbw.as_ref() {
         reserve_live_rbw(live, crc_cap);
     }
@@ -660,7 +656,14 @@ fn write_block(
                         block_pool_id: op.header.base_header.block.pool_id.clone(),
                     });
                 } else if !heartbeat {
-                    drop(meta.take());
+                    if let Some(open_meta) = meta.take() {
+                        let meta_path = open_meta.path().to_path_buf();
+                        drop(open_meta);
+                        replicas
+                            .storage()
+                            .retarget_rbw(block_id, meta_path, generation, on_disk);
+                    }
+                    replicas.clear_live_rbw(block_id);
                 }
                 if !heartbeat {
                     metrics.add_bytes_written(on_disk);
@@ -726,6 +729,14 @@ fn write_block(
     if loop_result.is_err() {
         let _ = write_buf.flush_to(&file);
         let _ = write_buf.release_excess_preallocation(&file, on_disk);
+    }
+    if let Some(open_meta) = meta.take() {
+        let meta_path = open_meta.path().to_path_buf();
+        drop(open_meta);
+        replicas
+            .storage()
+            .retarget_rbw(block_id, meta_path, generation, on_disk);
+        replicas.clear_live_rbw(block_id);
     }
     loop_result?;
     if let Some(pipe) = ack_pipe.take() {
@@ -1023,7 +1034,7 @@ fn finalize_replica(
         let _ = fs::rename(&data_dst, &data_src);
         return Err(err);
     }
-    if storage.is_java() {
+    if storage.is_java() && !reuse_meta {
         if let Some(rbw_dir) = data_src.parent() {
             remove_block_metas_in(rbw_dir, block_id, &meta_dst);
         }
@@ -1111,6 +1122,7 @@ fn open_rbw_meta(setup: RbwSetup<'_>) -> io::Result<RbwMeta> {
     let len = setup.len;
     let pool = setup.pool;
     let _guard = replicas.storage().lock_disk();
+    let had_prior_meta = replicas.storage().current_meta(block_id).is_some();
     let path = io_path(replicas.storage().rbw_sidecar(block_id))?;
     let meta = RbwMeta::open(RbwMetaOpen {
         path: &path,
@@ -1123,9 +1135,12 @@ fn open_rbw_meta(setup: RbwSetup<'_>) -> io::Result<RbwMeta> {
         create: setup.create,
     })?;
     // A new generation stamp is a new filename. Java refuses a directory
-    // that still has the previous `blk_<id>_<stamp>.meta`.
-    if let Some(dir) = path.parent() {
-        remove_block_metas_in(dir, block_id, &path);
+    // that still has the previous `blk_<id>_<stamp>.meta`. Skip the directory
+    // scan on a fresh create that has no prior replica on this volume.
+    if !setup.create || had_prior_meta {
+        if let Some(dir) = path.parent() {
+            remove_block_metas_in(dir, block_id, &path);
+        }
     }
     let data = io_path(replicas.storage().rbw_file(block_id))?;
     replicas

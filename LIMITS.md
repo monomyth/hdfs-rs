@@ -34,6 +34,8 @@ mint a UUID unless `HDFS_RS_DATANODE_UUID` is set to the Java id, or
 `HDFS_RS_NEW_DATANODE=1` is set for an address that is not already a
 DataNode.
 
+Fresh data directories format in the Hadoop 3.5.0 Java layout by default. Existing legacy native directories (`dnid` / `blocks/` without `current/VERSION`) remain on the legacy native layout without automatic live-data migration.
+
 Authentication is Hadoop `SIMPLE`. Kerberos is not implemented.
 
 ## JournalNode

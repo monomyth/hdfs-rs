@@ -69,8 +69,12 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
             cluster_id = %identity.cluster_id,
             layout_version = identity.layout_version,
             block_pools = identity.block_pools.len(),
-            "adopted Java DataNode storage; HDFS_RS_NEW_DATANODE is not used"
+            "opened Java DataNode storage; HDFS_RS_NEW_DATANODE is not used"
         );
+    } else if storage.is_java() {
+        info!("fresh Java DataNode storage; will format current/VERSION on NameNode handshake");
+    } else {
+        info!("opened legacy native DataNode storage");
     }
     let (dn_uuid, storage_uuid) = load_or_create_ids(&storage)?;
     let namenode_rpc = endpoints
@@ -738,6 +742,27 @@ fn load_or_create_ids(storage: &BlockStorage) -> Result<(String, String), HdfsEr
             }
         }
         return Ok((identity.datanode_uuid, identity.storage_id));
+    }
+    if storage.is_java() {
+        // Fresh unformatted Java volume: do not write legacy `dnid`; the
+        // chosen datanodeUuid and Hadoop-compatible DS-<uuid> storageID are
+        // persisted to `current/VERSION` during the NameNode handshake.
+        if let Ok(uuid) = std::env::var("HDFS_RS_DATANODE_UUID") {
+            let uuid = uuid.trim();
+            if uuid.is_empty() {
+                return Err(HdfsError::Protocol("HDFS_RS_DATANODE_UUID is empty".into()));
+            }
+            return Ok((uuid.to_string(), crate::java_layout::generate_storage_id()));
+        }
+        if std::env::var("HDFS_RS_NEW_DATANODE").ok().as_deref() != Some("1") {
+            return Err(HdfsError::Protocol(
+                "refusing to register a new DataNode UUID. A new UUID at an existing transfer address makes the NameNode removeDatanode and wipe that node's replicas. Set HDFS_RS_DATANODE_UUID to the Java datanodeUuid, or HDFS_RS_NEW_DATANODE=1 only when this address is not already a DataNode.".into(),
+            ));
+        }
+        return Ok((
+            crate::java_layout::generate_uuid_v4(),
+            crate::java_layout::generate_storage_id(),
+        ));
     }
     let root = storage.root();
     let path = root.join("dnid");

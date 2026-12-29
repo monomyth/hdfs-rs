@@ -49,7 +49,7 @@ The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applie
 
 ### DataNode
 
-The DataNode registers with each configured NameNode, sends heartbeats and block reports, and serves block reads, pipeline writes, and block checksums. Packet bodies are streamed. A directory that already has Java's `current/VERSION` is used in place, including `blk_<id>` and `.meta` files. A directory without that file still uses the earlier `blocks/` layout.
+The DataNode registers with each configured NameNode, sends heartbeats and block reports, and serves block reads, pipeline writes, and block checksums. Packet bodies are streamed. Fresh data directories and existing Java directories (`current/VERSION`) use the Hadoop 3.5.0 on-disk layout (`current/VERSION`, `current/BP-*/current/VERSION`, `finalized/subdirN/subdirN/blk_<id>`, `.meta`, `rbw/`, `tmp/`) by default, so a Rust DataNode can be stopped and replaced in place by a Java 3.5.0 DataNode. Existing legacy native directories (`dnid`, `blocks/`, or `rbw/` without `current/VERSION`) stay on the legacy native layout without migrating live data.
 
 Heartbeat commands that this process carries out: transfer a block to another DataNode, delete an invalidated block, recover a replica, re-register, and shut down. The inter-DataNode port answers `getReplicaVisibleLength`, `initReplicaRecovery`, and `updateReplicaUnderRecovery`.
 

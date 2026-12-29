@@ -444,7 +444,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         let storage = BlockStorage::open(root.to_string_lossy().to_string(), "CRC32C")
-            .prepare()
+            .prepare_native()
             .unwrap();
         let blocks_dir = storage.root().join("blocks");
         fs::create_dir_all(&blocks_dir).unwrap();
@@ -569,31 +569,20 @@ mod tests {
         let storage = BlockStorage::open(root.to_string_lossy().to_string(), "CRC32C")
             .prepare()
             .unwrap();
-        let blocks_dir = storage.root().join("blocks");
-        fs::create_dir_all(&blocks_dir).unwrap();
+        storage
+            .format_java(
+                "dn-bitrot",
+                "DS-00000000-0000-4000-8000-000000000002",
+                "CID-test",
+                1,
+                "BP-TEST",
+                0,
+            )
+            .unwrap();
 
         let data = b"good payload for crc32c verification";
-        let crcs = crate::checksum::checksum_reader(
-            std::io::Cursor::new(data),
-            crate::checksum::ChecksumKind::Crc32c,
-            512,
-        )
-        .unwrap();
-        let b_path = blocks_dir.join("2001");
-        let m_path = blocks_dir.join("2001.chk");
-        fs::write(&b_path, data).unwrap();
-        write_sidecar(
-            &m_path,
-            &Sidecar {
-                generation: 42,
-                kind: crate::checksum::ChecksumKind::Crc32c,
-                bpc: 512,
-                len: data.len() as u64,
-                crcs,
-                block_pool_id: "BP-TEST".into(),
-            },
-        )
-        .unwrap();
+        storage.write_new_block(2001, 42, data).unwrap();
+        let b_path = storage.block_file(2001).unwrap();
 
         let replicas = ReplicaSet::new(storage);
         let _rx = replicas.register_actor("nn-1");
@@ -651,32 +640,23 @@ mod tests {
         let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
             .prepare()
             .unwrap();
-        let blocks_dir = storage.root().join("blocks");
-        fs::create_dir_all(&blocks_dir).unwrap();
+        storage
+            .format_java(
+                "dn-throttle",
+                "DS-00000000-0000-4000-8000-000000000003",
+                "CID-test",
+                1,
+                "BP-TEST",
+                0,
+            )
+            .unwrap();
         let payload = b"healthy-data";
-        let crcs = crate::checksum::checksum_reader(
-            std::io::Cursor::new(payload),
-            crate::checksum::ChecksumKind::Crc32c,
-            512,
-        )
-        .unwrap();
-        fs::write(blocks_dir.join("3001"), payload).unwrap();
-        write_sidecar(
-            &blocks_dir.join("3001.chk"),
-            &Sidecar {
-                generation: 7,
-                kind: crate::checksum::ChecksumKind::Crc32c,
-                bpc: 512,
-                len: payload.len() as u64,
-                crcs,
-                block_pool_id: "BP-TEST".into(),
-            },
-        )
-        .unwrap();
+        storage.write_new_block(3001, 7, payload).unwrap();
+        let b_path = storage.block_file(3001).unwrap();
         let replicas = ReplicaSet::new(storage);
         // Populate finalized replica cache, then introduce bit-rot on disk.
         assert_eq!(replicas.finalized().len(), 1);
-        fs::write(blocks_dir.join("3001"), b"corrupt-data").unwrap();
+        fs::write(&b_path, b"corrupt-data").unwrap();
 
         let mut disabled = BlockScannerState::new(BlockScannerConfig {
             bytes_per_second: 0,

@@ -1,7 +1,9 @@
 //! Local block storage.
 //!
-//! A directory with `current/VERSION` is adopted in place (`java_layout`).
-//! Anything else keeps the phase-1 `blocks/` and `.chk` files. The Java
+//! Fresh directories and directories with `current/VERSION` use the Hadoop 3.5.0
+//! Java DataNode layout (`java_layout`). Existing legacy native directories
+//! (containing `dnid`, `blocks/`, or `rbw/` without `current/VERSION`) stay on
+//! the legacy native layout so existing data is never migrated or lost. The Java
 //! directory `/var/lib/hadoop-hdfs/data` is still refused unless it already
 //! has that VERSION file, including paths that only look different until
 //! they are canonicalized.
@@ -49,15 +51,23 @@ impl BlockStorage {
         }
     }
 
-    /// Create the directory, resolve symlinks, and adopt `current/VERSION`
-    /// when it is already there. A Java data directory without that file is
-    /// refused and is not created.
+    /// Create the directory, resolve symlinks, and select the on-disk layout:
+    /// - `current/VERSION` exists: open existing Hadoop 3.5.0 Java volume.
+    /// - Legacy native markers (`dnid`, `blocks/`, or `rbw/`) exist: stay on
+    ///   legacy native layout without migrating live data.
+    /// - Fresh / empty directory: default to the Hadoop 3.5.0 Java layout
+    ///   (formatted once the NameNode handshake supplies namespace info).
+    ///
+    /// A Java data directory (`/var/lib/hadoop-hdfs/data`) without
+    /// `current/VERSION` is still refused and is not created.
     pub fn prepare(&self) -> Result<Self, HdfsError> {
         let root = prepare_data_root(&self.data_dir)?;
         let layout = if root.join("current").join("VERSION").is_file() {
             Layout::Java(JavaVolume::open(&root)?)
-        } else {
+        } else if is_existing_native_dir(&root) {
             Layout::Native
+        } else {
+            Layout::Java(JavaVolume::open_unformatted(&root)?)
         };
         Ok(Self {
             data_dir: root.display().to_string(),
@@ -67,6 +77,54 @@ impl BlockStorage {
             disk: self.disk.clone(),
             epoch: self.epoch.clone(),
         })
+    }
+
+    /// Explicitly prepare a directory using the legacy native layout.
+    /// Used by tests that exercise legacy native-layout compatibility.
+    #[cfg(test)]
+    pub fn prepare_native(&self) -> Result<Self, HdfsError> {
+        let root = prepare_data_root(&self.data_dir)?;
+        Ok(Self {
+            data_dir: root.display().to_string(),
+            checksum: self.checksum.clone(),
+            root,
+            layout: Layout::Native,
+            disk: self.disk.clone(),
+            epoch: self.epoch.clone(),
+        })
+    }
+
+    /// Format a fresh Java volume (or validate an already-formatted one) using
+    /// the NameNode handshake fields. No-op on legacy native volumes.
+    pub fn format_java(
+        &self,
+        datanode_uuid: &str,
+        storage_id: &str,
+        cluster_id: &str,
+        namespace_id: i32,
+        block_pool_id: &str,
+        c_time: i64,
+    ) -> Result<(), HdfsError> {
+        if let Layout::Java(volume) = &self.layout {
+            volume.format_for_namespace(
+                datanode_uuid,
+                storage_id,
+                cluster_id,
+                namespace_id,
+                block_pool_id,
+                c_time,
+            )?;
+            self.bump_epoch();
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn is_java_formatted(&self) -> bool {
+        match &self.layout {
+            Layout::Java(volume) => volume.is_formatted(),
+            Layout::Native => false,
+        }
     }
 
     pub fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -92,7 +150,7 @@ impl BlockStorage {
     }
 
     pub const fn note() -> &'static str {
-        "phase-1 blocks/ layout, or an adopted Java current/BP-* volume"
+        "Hadoop 3.5.0 current/BP-* layout by default (legacy blocks/ kept for existing native directories)"
     }
 
     #[must_use]
@@ -103,7 +161,7 @@ impl BlockStorage {
     #[must_use]
     pub fn java_identity(&self) -> Option<JavaIdentity> {
         match &self.layout {
-            Layout::Java(volume) => Some(volume.identity()),
+            Layout::Java(volume) => volume.identity(),
             Layout::Native => None,
         }
     }
@@ -280,6 +338,10 @@ impl BlockStorage {
     }
 }
 
+fn is_existing_native_dir(root: &Path) -> bool {
+    root.join("dnid").exists() || root.join("blocks").is_dir() || root.join("rbw").is_dir()
+}
+
 fn native_locate(storage: &BlockStorage, block_id: u64) -> Option<StoredReplica> {
     crate::replica::locate_native(&storage.root, block_id)
 }
@@ -409,6 +471,119 @@ mod tests {
                 assert!(prepared.is_err());
             }
         }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn empty_dir_defaults_to_java_layout_and_formats_on_handshake() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-rs-default-java-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&scratch);
+        let storage = BlockStorage::open(scratch.display().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        assert!(storage.is_java());
+        assert!(!storage.is_java_formatted());
+        assert!(storage.java_identity().is_none());
+
+        let sid = crate::java_layout::generate_storage_id();
+        assert!(sid.starts_with("DS-"));
+        assert_eq!(sid.len(), 39);
+        let uuid = crate::java_layout::generate_uuid_v4();
+        assert_eq!(uuid.len(), 36);
+
+        storage
+            .format_java(
+                &uuid,
+                &sid,
+                "CID-fresh",
+                42,
+                "BP-12345-127.0.0.1-1000",
+                987654321,
+            )
+            .unwrap();
+        assert!(storage.is_java_formatted());
+        let id = storage.java_identity().unwrap();
+        assert_eq!(id.datanode_uuid, uuid);
+        assert_eq!(id.storage_id, sid);
+        assert_eq!(id.cluster_id, "CID-fresh");
+        assert_eq!(id.layout_version, -57);
+        assert_eq!(id.block_pools.len(), 1);
+        assert_eq!(id.block_pools[0].block_pool_id, "BP-12345-127.0.0.1-1000");
+        assert_eq!(id.block_pools[0].namespace_id, Some(42));
+        assert_eq!(id.block_pools[0].c_time, Some(987654321));
+
+        // Verify Hadoop 3.5.0 directory structure on disk
+        assert!(scratch.join("current/VERSION").is_file());
+        assert!(scratch
+            .join("current/BP-12345-127.0.0.1-1000/current/VERSION")
+            .is_file());
+        assert!(scratch
+            .join("current/BP-12345-127.0.0.1-1000/current/finalized")
+            .is_dir());
+        assert!(scratch
+            .join("current/BP-12345-127.0.0.1-1000/current/rbw")
+            .is_dir());
+        assert!(scratch.join("current/BP-12345-127.0.0.1-1000/tmp").is_dir());
+        assert!(!scratch.join("dnid").exists());
+        assert!(!scratch.join("blocks").exists());
+
+        // Verify cTime=0 in DataStorage current/VERSION (Hadoop DataStorage.format)
+        let top_ver = fs::read_to_string(scratch.join("current/VERSION")).unwrap();
+        assert!(top_ver.contains("cTime=0\n"), "top_ver={top_ver}");
+        assert!(top_ver.contains("storageType=DATA_NODE\n"));
+        assert!(top_ver.contains("layoutVersion=-57\n"));
+
+        // Write a block, drop storage (releasing in_use.lock), and reopen to verify restart stability
+        storage
+            .write_new_block(1073741825, 1001, b"hello hadoop 3.5.0")
+            .unwrap();
+        drop(storage);
+
+        let reopened = BlockStorage::open(scratch.display().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        assert!(reopened.is_java());
+        assert!(reopened.is_java_formatted());
+        let id2 = reopened.java_identity().unwrap();
+        assert_eq!(id2.datanode_uuid, uuid);
+        assert_eq!(id2.storage_id, sid);
+        assert_eq!(id2.cluster_id, "CID-fresh");
+        assert!(reopened.locate(1073741825).is_some());
+
+        drop(reopened);
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn existing_native_dir_stays_native_without_migration() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-rs-legacy-native-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(scratch.join("blocks")).unwrap();
+        fs::write(scratch.join("dnid"), "old-dn-uuid\nds-old-dn-uuid\n").unwrap();
+        fs::write(scratch.join("blocks/42"), b"legacy-data").unwrap();
+
+        let storage = BlockStorage::open(scratch.display().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        assert!(!storage.is_java());
+        assert!(storage.java_identity().is_none());
+        assert!(!scratch.join("current/VERSION").exists());
+        assert_eq!(fs::read(scratch.join("blocks/42")).unwrap(), b"legacy-data");
+
         let _ = fs::remove_dir_all(&scratch);
     }
 }

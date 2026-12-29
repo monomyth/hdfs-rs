@@ -31,9 +31,9 @@
 //! A directory without `current/VERSION` stays on the phase-1 `blocks/` and
 //! `.chk` layout.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +56,9 @@ const TYPE_CRC32C: u8 = 2;
 pub const META_HEADER_LEN: usize = 7;
 
 /// Layout that places a block by id in a 32 by 32 `subdir` tree.
+/// Matches Hadoop 3.5.0 `DataNodeLayoutVersion.Feature.BLOCKID_BASED_LAYOUT_32_by_32`.
 const LAYOUT_32_BY_32: i32 = -57;
+pub const CURRENT_LAYOUT_VERSION: i32 = LAYOUT_32_BY_32;
 /// Layout that places a block by id in a 64 by 64 tree.
 const LAYOUT_BLOCK_ID: i32 = -56;
 
@@ -129,14 +131,42 @@ struct Pool {
     current: PathBuf,
 }
 
+#[derive(Clone, Debug, Default)]
+struct BlockSlot {
+    finalized: Option<StoredReplica>,
+    rbw: Option<StoredReplica>,
+}
+
+impl BlockSlot {
+    fn preferred(&self) -> Option<&StoredReplica> {
+        self.finalized.as_ref().or(self.rbw.as_ref())
+    }
+
+    fn by_state(&self, state: ReplicaState) -> Option<&StoredReplica> {
+        match state {
+            ReplicaState::Finalized => self.finalized.as_ref(),
+            ReplicaState::Rbw => self.rbw.as_ref(),
+        }
+    }
+
+    fn set(&mut self, replica: StoredReplica) {
+        match replica.state {
+            ReplicaState::Finalized => self.finalized = Some(replica),
+            ReplicaState::Rbw => self.rbw = Some(replica),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Inner {
+    root: PathBuf,
+    formatted: bool,
     datanode_uuid: String,
     storage_id: String,
     cluster_id: String,
     layout_version: i32,
     pools: Vec<Pool>,
-    replicas: Vec<StoredReplica>,
+    replicas: HashMap<u64, BlockSlot>,
     protected_ids: BTreeSet<u64>,
     pending_generation: BTreeMap<u64, u64>,
 }
@@ -164,15 +194,21 @@ impl JavaVolume {
                 root.display()
             )));
         }
-        let mut replicas = Vec::new();
+        let mut scanned = Vec::new();
         let mut protected_ids = BTreeSet::new();
         for pool in &pools {
-            scan_pool(pool, &mut replicas, &mut protected_ids)?;
+            scan_pool(pool, &mut scanned, &mut protected_ids)?;
             remove_replica_cache(&pool.current);
+        }
+        let mut replicas: HashMap<u64, BlockSlot> = HashMap::with_capacity(scanned.len());
+        for replica in scanned {
+            replicas.entry(replica.block_id).or_default().set(replica);
         }
         Ok(Self {
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
+                    root: root.to_path_buf(),
+                    formatted: true,
                     datanode_uuid,
                     storage_id,
                     cluster_id,
@@ -187,9 +223,130 @@ impl JavaVolume {
         })
     }
 
-    pub fn identity(&self) -> JavaIdentity {
+    /// Lock a fresh data directory for the Hadoop 3.5.0 layout.
+    ///
+    /// `current/VERSION` and `current/<bpid>/current/VERSION` are written once
+    /// the NameNode `versionRequest` handshake supplies `clusterID`,
+    /// `namespaceID`, `blockpoolID`, and `cTime` via
+    /// [`Self::format_for_namespace`].
+    pub fn open_unformatted(root: &Path) -> Result<Self, HdfsError> {
+        let lock_file = lock_storage(root)?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                inner: Mutex::new(Inner {
+                    root: root.to_path_buf(),
+                    formatted: false,
+                    datanode_uuid: String::new(),
+                    storage_id: String::new(),
+                    cluster_id: String::new(),
+                    layout_version: CURRENT_LAYOUT_VERSION,
+                    pools: Vec::new(),
+                    replicas: HashMap::new(),
+                    protected_ids: BTreeSet::new(),
+                    pending_generation: BTreeMap::new(),
+                }),
+                _lock: lock_file,
+            }),
+        })
+    }
+
+    pub fn is_formatted(&self) -> bool {
+        self.lock().formatted
+    }
+
+    /// Format a fresh Java volume (or validate an already-formatted one) using
+    /// the NameNode handshake fields, matching Hadoop 3.5.0 `DataStorage.format`
+    /// and `BlockPoolSliceStorage.format`.
+    pub fn format_for_namespace(
+        &self,
+        datanode_uuid: &str,
+        storage_id: &str,
+        cluster_id: &str,
+        namespace_id: i32,
+        block_pool_id: &str,
+        c_time: i64,
+    ) -> Result<(), HdfsError> {
+        if datanode_uuid.is_empty() || storage_id.is_empty() {
+            return Err(HdfsError::Protocol(
+                "cannot format Java DataNode storage without datanodeUuid and storageID".into(),
+            ));
+        }
+        if cluster_id.is_empty() || block_pool_id.is_empty() {
+            return Err(HdfsError::Protocol(
+                "cannot format Java DataNode storage without clusterID and blockpoolID".into(),
+            ));
+        }
+        let mut inner = self.lock();
+        if inner.formatted {
+            if inner.cluster_id != cluster_id {
+                return Err(HdfsError::Protocol(format!(
+                    "formatted clusterID {} does not match NameNode clusterID {cluster_id}",
+                    inner.cluster_id
+                )));
+            }
+            if inner
+                .pools
+                .iter()
+                .any(|pool| pool.block_pool_id == block_pool_id)
+            {
+                return Ok(());
+            }
+            return Err(HdfsError::Protocol(format!(
+                "formatted block pools do not include NameNode block pool {block_pool_id}"
+            )));
+        }
+
+        let current_dir = inner.root.join("current");
+        let bp_dir = current_dir.join(block_pool_id);
+        let bp_current = bp_dir.join("current");
+        let finalized_dir = bp_current.join("finalized");
+        let rbw_dir = bp_current.join("rbw");
+        let tmp_dir = bp_dir.join("tmp");
+        for dir in [
+            &current_dir,
+            &bp_current,
+            &finalized_dir,
+            &rbw_dir,
+            &tmp_dir,
+        ] {
+            fs::create_dir_all(dir).map_err(|err| {
+                HdfsError::Protocol(format!("cannot create {}: {err}", dir.display()))
+            })?;
+        }
+
+        // Hadoop 3.5.0 DataStorage.format sets cTime=0 in current/VERSION,
+        // while BlockPoolSliceStorage.format sets cTime=nsInfo.getCTime().
+        let storage_version = format!(
+            "storageID={storage_id}\nclusterID={cluster_id}\ncTime=0\ndatanodeUuid={datanode_uuid}\nstorageType=DATA_NODE\nlayoutVersion={CURRENT_LAYOUT_VERSION}\n"
+        );
+        write_version_atomic(&current_dir.join("VERSION"), storage_version.as_bytes())?;
+
+        let pool_version = format!(
+            "namespaceID={namespace_id}\ncTime={c_time}\nblockpoolID={block_pool_id}\nlayoutVersion={CURRENT_LAYOUT_VERSION}\n"
+        );
+        write_version_atomic(&bp_current.join("VERSION"), pool_version.as_bytes())?;
+
+        inner.datanode_uuid = datanode_uuid.to_string();
+        inner.storage_id = storage_id.to_string();
+        inner.cluster_id = cluster_id.to_string();
+        inner.layout_version = CURRENT_LAYOUT_VERSION;
+        inner.pools.push(Pool {
+            block_pool_id: block_pool_id.to_string(),
+            layout_version: CURRENT_LAYOUT_VERSION,
+            namespace_id: Some(namespace_id),
+            c_time: Some(c_time),
+            current: bp_current,
+        });
+        inner.formatted = true;
+        Ok(())
+    }
+
+    pub fn identity(&self) -> Option<JavaIdentity> {
         let inner = self.lock();
-        JavaIdentity {
+        if !inner.formatted {
+            return None;
+        }
+        Some(JavaIdentity {
             datanode_uuid: inner.datanode_uuid.clone(),
             storage_id: inner.storage_id.clone(),
             cluster_id: inner.cluster_id.clone(),
@@ -204,24 +361,32 @@ impl JavaVolume {
                     c_time: pool.c_time,
                 })
                 .collect(),
-        }
+        })
     }
 
     pub fn replicas(&self) -> Vec<StoredReplica> {
-        self.lock().replicas.clone()
+        let inner = self.lock();
+        let mut out = Vec::with_capacity(inner.replicas.len());
+        for slot in inner.replicas.values() {
+            if let Some(fin) = &slot.finalized {
+                out.push(fin.clone());
+            }
+            if let Some(rbw) = &slot.rbw {
+                out.push(rbw.clone());
+            }
+        }
+        out
     }
 
     /// Record a block file that is already on disk. Does not rewrite its bytes.
     pub fn index_linked(&self, replica: StoredReplica) {
         let mut inner = self.lock();
         inner.protected_ids.insert(replica.block_id);
-        if let Some(slot) = inner.replicas.iter_mut().find(|existing| {
-            existing.block_id == replica.block_id && existing.state == replica.state
-        }) {
-            *slot = replica;
-        } else {
-            inner.replicas.push(replica);
-        }
+        inner
+            .replicas
+            .entry(replica.block_id)
+            .or_default()
+            .set(replica);
     }
 
     pub fn is_protected(&self, block_id: u64) -> bool {
@@ -257,15 +422,7 @@ impl JavaVolume {
             meta,
         };
         let mut inner = self.lock();
-        if let Some(slot) = inner
-            .replicas
-            .iter_mut()
-            .find(|existing| existing.block_id == block_id && existing.state == ReplicaState::Rbw)
-        {
-            *slot = replica;
-        } else {
-            inner.replicas.push(replica);
-        }
+        inner.replicas.entry(block_id).or_default().set(replica);
     }
 
     /// Point an in-memory RBW replica at the meta file just written.
@@ -273,8 +430,8 @@ impl JavaVolume {
         let mut inner = self.lock();
         if let Some(slot) = inner
             .replicas
-            .iter_mut()
-            .find(|replica| replica.block_id == block_id && replica.state == ReplicaState::Rbw)
+            .get_mut(&block_id)
+            .and_then(|slot| slot.rbw.as_mut())
         {
             slot.meta = meta;
             slot.generation = generation;
@@ -378,25 +535,25 @@ impl JavaVolume {
     }
 
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
-        let inner = self.lock();
-        let mut found: Vec<&StoredReplica> = inner
+        self.lock()
             .replicas
-            .iter()
-            .filter(|replica| replica.block_id == block_id)
-            .collect();
-        found.sort_by_key(|replica| match replica.state {
-            ReplicaState::Finalized => 0,
-            ReplicaState::Rbw => 1,
-        });
-        found.first().map(|replica| (*replica).clone())
+            .get(&block_id)
+            .and_then(BlockSlot::preferred)
+            .cloned()
     }
 
     pub fn data_files(&self) -> Vec<PathBuf> {
-        self.lock()
-            .replicas
-            .iter()
-            .map(|replica| replica.data.clone())
-            .collect()
+        let inner = self.lock();
+        let mut out = Vec::with_capacity(inner.replicas.len());
+        for slot in inner.replicas.values() {
+            if let Some(fin) = &slot.finalized {
+                out.push(fin.data.clone());
+            }
+            if let Some(rbw) = &slot.rbw {
+                out.push(rbw.data.clone());
+            }
+        }
+        out
     }
 
     pub fn rbw_data(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
@@ -487,15 +644,19 @@ impl JavaVolume {
             let _ = fs::remove_file(&data_path);
             return Err(err);
         }
-        self.lock().replicas.push(StoredReplica {
-            block_id,
-            generation,
-            length: u64::try_from(data.len()).unwrap_or(u64::MAX),
-            state: ReplicaState::Finalized,
-            block_pool_id: pool.block_pool_id,
-            data: data_path,
-            meta: meta_path,
-        });
+        self.lock()
+            .replicas
+            .entry(block_id)
+            .or_default()
+            .set(StoredReplica {
+                block_id,
+                generation,
+                length: u64::try_from(data.len()).unwrap_or(u64::MAX),
+                state: ReplicaState::Finalized,
+                block_pool_id: pool.block_pool_id,
+                data: data_path,
+                meta: meta_path,
+            });
         Ok(())
     }
 
@@ -521,21 +682,17 @@ impl JavaVolume {
             if inner.protected_ids.contains(&block_id) {
                 return Ok(());
             }
-            let stale: Vec<PathBuf> = inner
-                .replicas
-                .iter()
-                .filter(|existing| existing.block_id == block_id && existing.meta != meta)
-                .map(|existing| existing.meta.clone())
-                .collect();
-            inner.replicas.retain(|existing| {
-                !(existing.block_id == block_id && existing.state == ReplicaState::Rbw)
-            });
-            if let Some(slot) = inner.replicas.iter_mut().find(|existing| {
-                existing.block_id == block_id && existing.state == ReplicaState::Finalized
-            }) {
-                *slot = replica;
-            } else {
-                inner.replicas.push(replica);
+            let mut stale = Vec::new();
+            let slot = inner.replicas.entry(block_id).or_default();
+            if let Some(old_rbw) = slot.rbw.take() {
+                if old_rbw.meta != meta {
+                    stale.push(old_rbw.meta);
+                }
+            }
+            if let Some(old_fin) = slot.finalized.replace(replica) {
+                if old_fin.meta != meta {
+                    stale.push(old_fin.meta);
+                }
             }
             stale
         };
@@ -550,9 +707,7 @@ impl JavaVolume {
         if inner.protected_ids.contains(&block_id) {
             return;
         }
-        inner
-            .replicas
-            .retain(|replica| replica.block_id != block_id);
+        inner.replicas.remove(&block_id);
         inner.pending_generation.remove(&block_id);
     }
 
@@ -565,15 +720,19 @@ impl JavaVolume {
     }
 
     fn locate_state(&self, block_id: u64, state: ReplicaState) -> Option<PathBuf> {
-        self.lock().replicas.iter().find_map(|replica| {
-            (replica.block_id == block_id && replica.state == state).then(|| replica.data.clone())
-        })
+        self.lock()
+            .replicas
+            .get(&block_id)
+            .and_then(|slot| slot.by_state(state))
+            .map(|replica| replica.data.clone())
     }
 
     fn locate_meta(&self, block_id: u64, state: ReplicaState) -> Option<PathBuf> {
-        self.lock().replicas.iter().find_map(|replica| {
-            (replica.block_id == block_id && replica.state == state).then(|| replica.meta.clone())
-        })
+        self.lock()
+            .replicas
+            .get(&block_id)
+            .and_then(|slot| slot.by_state(state))
+            .map(|replica| replica.meta.clone())
     }
 
     fn finalized_dir(&self, block_id: u64) -> Result<PathBuf, HdfsError> {
@@ -588,11 +747,7 @@ impl JavaVolume {
 
     fn pool_for(&self, block_id: u64) -> Result<Pool, HdfsError> {
         let inner = self.lock();
-        if let Some(replica) = inner
-            .replicas
-            .iter()
-            .find(|replica| replica.block_id == block_id)
-        {
+        if let Some(replica) = inner.replicas.get(&block_id).and_then(BlockSlot::preferred) {
             return inner
                 .pools
                 .iter()
@@ -693,6 +848,66 @@ fn remove_replica_cache(current: &Path) {
             let _ = fs::remove_file(&path);
         }
     }
+}
+
+/// Generate a random RFC 4122 v4 UUID string (lowercase `8-4-4-4-12`).
+pub fn generate_uuid_v4() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut bytes);
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes = nanos.to_le_bytes();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Generate a Hadoop 3.5.0 compatible DataNode storage ID (`DS-<uuid>`).
+/// Matches `DatanodeStorage.generateUuid()` and passes `DatanodeStorage.isValidStorageId()`.
+pub fn generate_storage_id() -> String {
+    format!("DS-{}", generate_uuid_v4())
+}
+
+fn write_version_atomic(path: &Path, bytes: &[u8]) -> Result<(), HdfsError> {
+    let parent = path.parent().ok_or_else(|| {
+        HdfsError::Protocol(format!("{} has no parent directory", path.display()))
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|err| HdfsError::Protocol(format!("cannot create {}: {err}", parent.display())))?;
+    let tmp = parent.join(format!(".VERSION.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|err| HdfsError::Protocol(format!("cannot create {}: {err}", tmp.display())))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            HdfsError::Protocol(format!("cannot write {}: {err}", tmp.display()))
+        })?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        HdfsError::Protocol(format!(
+            "cannot rename {} to {}: {err}",
+            tmp.display(),
+            path.display()
+        ))
+    })
 }
 
 fn lock_storage(root: &Path) -> Result<File, HdfsError> {
@@ -1393,7 +1608,7 @@ mod tests {
         let dir = scratch("adopt");
         let sample = write_sample_volume(&dir);
         let volume = JavaVolume::open(&sample.root).unwrap();
-        let identity = volume.identity();
+        let identity = volume.identity().expect("formatted Java volume identity");
         assert_eq!(identity.datanode_uuid, sample.uuid);
         assert_eq!(identity.storage_id, sample.storage_id);
         assert_eq!(identity.cluster_id, sample.cluster_id);
