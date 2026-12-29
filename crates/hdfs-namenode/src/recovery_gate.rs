@@ -240,7 +240,7 @@ fn lease_and_block_recovery_end_to_end() {
     rpc.write_all(b"hrpc").unwrap();
     rpc.write_all(&[9, 0, 0]).unwrap();
     {
-        let user = crate::security::process_user();
+        let user = "hdfs".to_string();
         let mut ctx = Vec::new();
         RpcRequestHeaderProto {
             rpc_kind: None,
