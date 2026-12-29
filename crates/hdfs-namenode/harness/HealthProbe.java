@@ -26,6 +26,7 @@ public final class HealthProbe {
             out.write("hrpc".getBytes(StandardCharsets.US_ASCII));
             out.write(new byte[] {9, 0, 0});
             out.flush();
+            sendContext(out);
             Header status = call(out, in, 1, "getServiceStatus");
             if (status.status != 0) {
                 System.out.println("HEALTH NOT_RESPONDING");
@@ -42,6 +43,36 @@ public final class HealthProbe {
                 System.out.println("HEALTH NOT_RESPONDING");
             }
         }
+    }
+
+    private static void sendContext(DataOutputStream out) throws Exception {
+        String user = System.getenv("HADOOP_USER_NAME");
+        if (user == null || user.isEmpty()) {
+            user = System.getProperty("user.name", "hdfs");
+        }
+        ByteArrayOutputStream header = new ByteArrayOutputStream();
+        writeKey(header, 3, 0);
+        writeVarint(header, (-3 << 1) ^ (-3 >> 31));
+        writeKey(header, 4, 2);
+        writeVarint(header, 16);
+        header.write(new byte[16], 0, 16);
+        writeKey(header, 5, 0);
+        writeVarint(header, (-1 << 1) ^ (-1 >> 31));
+        ByteArrayOutputStream userInfo = new ByteArrayOutputStream();
+        writeKey(userInfo, 1, 2);
+        writeString(userInfo, user);
+        ByteArrayOutputStream context = new ByteArrayOutputStream();
+        writeKey(context, 1, 2);
+        writeVarint(context, userInfo.size());
+        context.write(userInfo.toByteArray(), 0, userInfo.size());
+        writeKey(context, 2, 2);
+        writeString(context, "org.apache.hadoop.ha.HAServiceProtocol");
+        ByteArrayOutputStream payload = new ByteArrayOutputStream();
+        writeDelimited(payload, header.toByteArray());
+        writeDelimited(payload, context.toByteArray());
+        out.writeInt(payload.size());
+        out.write(payload.toByteArray());
+        out.flush();
     }
 
     private static Header call(DataOutputStream out, DataInputStream in, int id, String method)
