@@ -92,7 +92,9 @@ pub struct NameNodeProcess {
     exclude_file: Option<PathBuf>,
     topology: crate::topology::TopologyResolver,
     include_file: Option<PathBuf>,
-    includes: Vec<crate::hosts::HostEntry>,
+    /// `dfs.namenode.hosts.provider.classname`: forces JSON combined hosts parsing when set to `CombinedHostFileManager`.
+    hosts_provider: Option<String>,
+    includes: crate::hosts::LoadedHosts,
     /// `dfs.hosts` is set and the file could not be read. Fail closed.
     include_unreadable: bool,
     disallowed: BTreeSet<String>,
@@ -212,6 +214,28 @@ pub fn set_served_include_file(path: PathBuf) {
         .set_include_file(path);
 }
 
+/// `dfs.namenode.hosts.provider.classname` (e.g. `CombinedHostFileManager`).
+pub fn set_served_hosts_provider(classname: String) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_hosts_provider(classname);
+}
+
+/// `dfs.namenode.maintenance.replication.min`.
+pub fn set_served_min_maintenance_replication(min_repl: u32) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_min_maintenance_replication(min_repl);
+}
+
 /// Heartbeat recheck, interval, and pending-reconstruction timeout.
 pub fn set_served_replication_timing(recheck_ms: u64, heartbeat_sec: u64, pending_ms: u64) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
@@ -287,7 +311,8 @@ impl NameNodeProcess {
             exclude_file: None,
             topology: crate::topology::TopologyResolver::unconfigured(),
             include_file: None,
-            includes: Vec::new(),
+            hosts_provider: None,
+            includes: crate::hosts::LoadedHosts::default(),
             include_unreadable: false,
             disallowed: BTreeSet::new(),
             balancer_bandwidth: BTreeMap::new(),
@@ -1222,6 +1247,34 @@ impl NameNodeProcess {
         let _ = self.reload_includes();
     }
 
+    pub fn set_hosts_provider(&mut self, classname: String) {
+        self.hosts_provider = Some(classname);
+        if self.include_file.is_some() {
+            let _ = self.reload_includes();
+        }
+    }
+
+    pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
+        self.ns.set_min_maintenance_replication(min_repl);
+    }
+
+    pub fn set_wall_clock_ms(&mut self, wall_ms: Option<u64>) {
+        self.ns.set_wall_clock_ms(wall_ms);
+    }
+
+    #[must_use]
+    pub fn admin_node_counts(&self) -> crate::blockmap::AdminNodeCounts {
+        self.ns.admin_node_counts()
+    }
+
+    #[must_use]
+    pub fn node_upgrade_domain(&self, uuid: &str) -> Option<String> {
+        let addr = self.nodes.get(uuid)?;
+        self.includes
+            .upgrade_domain_for(&addr.host, &addr.ip, addr.xfer)
+            .map(ToString::to_string)
+    }
+
     /// Re-read `dfs.hosts.exclude` the way `HostsFileReader.readFileToSet`
     /// does: split on whitespace, and a `#` token starts a comment.
     pub fn exclude_hosts(&self) -> Result<Vec<String>, HdfsError> {
@@ -1234,18 +1287,19 @@ impl NameNodeProcess {
     /// Re-read `dfs.hosts`. An unset path leaves the include set empty.
     pub fn reload_includes(&mut self) -> Result<(), HdfsError> {
         let Some(path) = &self.include_file else {
-            self.includes.clear();
+            self.includes = crate::hosts::LoadedHosts::default();
             self.include_unreadable = false;
             return Ok(());
         };
-        match crate::hosts::read_hosts_file(path) {
-            Ok(tokens) => {
-                self.includes = crate::hosts::parse_entries(&tokens);
+        let force_json = crate::hosts::is_combined_provider(self.hosts_provider.as_deref());
+        match crate::hosts::load_hosts_file(path, force_json) {
+            Ok(loaded) => {
+                self.includes = loaded;
                 self.include_unreadable = false;
                 Ok(())
             }
             Err(err) => {
-                self.includes.clear();
+                self.includes = crate::hosts::LoadedHosts::default();
                 self.include_unreadable = true;
                 Err(err)
             }
@@ -1257,6 +1311,7 @@ impl NameNodeProcess {
         self.reload_includes()?;
         let uuids: Vec<String> = self.nodes.keys().cloned().collect();
         let mut matched = Vec::new();
+        let mut maintenance = Vec::new();
         let mut allowed = Vec::new();
         for uuid in &uuids {
             if !self.node_is_included(uuid) {
@@ -1265,15 +1320,26 @@ impl NameNodeProcess {
             }
             allowed.push(uuid.clone());
             let addr = self.nodes.get(uuid);
-            let listed = exclude.iter().any(|item| {
+            let listed_exclude = exclude.iter().any(|item| {
                 let host = item.split(':').next().unwrap_or(item);
                 host == uuid || addr.is_some_and(|addr| host == addr.host || host == addr.ip)
             });
-            if listed {
+            let combined_admin = addr.and_then(|a| self.includes.admin_for(&a.host, &a.ip, a.xfer));
+            if listed_exclude
+                || matches!(
+                    combined_admin,
+                    Some((crate::hosts::ConfiguredAdminState::Decommissioned, _))
+                )
+            {
                 matched.push(uuid.clone());
+            } else if let Some((crate::hosts::ConfiguredAdminState::InMaintenance, exp)) =
+                combined_admin
+            {
+                maintenance.push((uuid.clone(), exp));
             }
         }
-        self.ns.refresh_nodes_for(&allowed, &matched);
+        self.ns
+            .refresh_nodes_with_maintenance(&allowed, &matched, &maintenance);
         Ok(())
     }
 
@@ -1300,7 +1366,7 @@ impl NameNodeProcess {
         if self.include_unreadable {
             return false;
         }
-        crate::hosts::is_included(&self.includes, uuid, uuid, 0)
+        self.includes.is_included(uuid, uuid, 0)
     }
 
     fn addr_is_included(&self, host: &str, ip: &str, xfer: u32) -> bool {
@@ -1310,7 +1376,7 @@ impl NameNodeProcess {
         if self.include_unreadable {
             return false;
         }
-        crate::hosts::is_included(&self.includes, host, ip, xfer)
+        self.includes.is_included(host, ip, xfer)
     }
 
     pub fn admin_state(&self, uuid: &str) -> i32 {

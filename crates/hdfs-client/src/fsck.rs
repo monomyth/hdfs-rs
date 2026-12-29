@@ -20,6 +20,7 @@ pub struct FsckOptions {
     pub locations: bool,
     pub racks: bool,
     pub replica_details: bool,
+    pub maintenance: bool,
     pub open_for_write: bool,
     pub list_corrupt: bool,
     pub show_progress: bool,
@@ -37,6 +38,7 @@ impl Default for FsckOptions {
             locations: false,
             racks: false,
             replica_details: false,
+            maintenance: false,
             open_for_write: false,
             list_corrupt: false,
             show_progress: false,
@@ -74,6 +76,9 @@ pub fn fsck_query(options: &FsckOptions, user: &str) -> String {
     }
     if options.replica_details {
         query.push_str("&replicadetails=1");
+    }
+    if options.maintenance {
+        query.push_str("&maintenance=1");
     }
     if options.show_progress {
         query.push_str("&showprogress=1");
@@ -344,6 +349,7 @@ mod tests {
             locations: true,
             racks: true,
             replica_details: true,
+            maintenance: true,
             open_for_write: true,
             list_corrupt: true,
             show_progress: true,

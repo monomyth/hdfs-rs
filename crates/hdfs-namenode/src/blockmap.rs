@@ -7,6 +7,7 @@
 //! extension holds safe mode after the block count is met.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hdfs_proto::{BlockId, HdfsError};
 
@@ -114,13 +115,19 @@ pub struct ReplicaCensus {
     pub stored: usize,
     pub decommissioned: usize,
     pub decommissioning: usize,
+    pub entering_maintenance: usize,
+    pub in_maintenance: usize,
 }
 
 impl ReplicaCensus {
     /// Replicas `NamenodeFsck` counts toward the file's replication.
     #[must_use]
     pub const fn total(self) -> usize {
-        self.live + self.decommissioned + self.decommissioning
+        self.live
+            + self.decommissioned
+            + self.decommissioning
+            + self.entering_maintenance
+            + self.in_maintenance
     }
 }
 
@@ -130,6 +137,8 @@ pub enum AdminState {
     Normal,
     DecommissionInProgress,
     Decommissioned,
+    EnteringMaintenance,
+    InMaintenance,
 }
 
 impl AdminState {
@@ -139,8 +148,33 @@ impl AdminState {
             Self::Normal => 0,
             Self::DecommissionInProgress => 1,
             Self::Decommissioned => 2,
+            Self::EnteringMaintenance => 3,
+            Self::InMaintenance => 4,
         }
     }
+
+    #[must_use]
+    pub const fn jmx_label(self) -> &'static str {
+        match self {
+            Self::Normal => "In Service",
+            Self::DecommissionInProgress => "Decommission In Progress",
+            Self::Decommissioned => "Decommissioned",
+            Self::EnteringMaintenance => "Entering Maintenance",
+            Self::InMaintenance => "In Maintenance",
+        }
+    }
+}
+
+/// DataNode admin state counts for `FSNamesystemState` JMX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdminNodeCounts {
+    pub decom_live: u64,
+    pub decom_dead: u64,
+    pub decommissioning: u64,
+    pub entering_maintenance: u64,
+    pub in_maintenance_live: u64,
+    pub in_maintenance_dead: u64,
+    pub in_service_live: u64,
 }
 
 /// Live block health counters exposed by `FSNamesystem` / `FSNamesystemState`.
@@ -168,6 +202,8 @@ struct Node {
     alive: bool,
     last: u64,
     admin: AdminState,
+    /// Unix epoch ms when maintenance mode expires (`u64::MAX` = never).
+    maintenance_expire_ms: Option<u64>,
     /// Storages that have completed at least one block report.
     /// `updateRegInfo` does not clear this. Java keeps
     /// `hasReceivedBlockReport` (`DatanodeStorageInfo.java` `receivedBlockReport`).
@@ -194,11 +230,15 @@ pub struct BlockManager {
     threshold: f32,
     min_replicas: u32,
     min_datanodes: u32,
+    /// `dfs.namenode.maintenance.replication.min` (Hadoop default: 1).
+    min_maintenance_replication: u32,
     extension_ms: u64,
     pending_ms: u64,
     recheck_ms: u64,
     heartbeat_sec: u64,
     now_ms: u64,
+    /// Optional fixed wall clock (Unix epoch ms) for deterministic tests.
+    wall_clock_ms: Option<u64>,
     mode: Mode,
     queues_ready: bool,
     blocks: BTreeMap<u64, Tracked>,
@@ -217,11 +257,13 @@ impl BlockManager {
             threshold: DEFAULT_THRESHOLD,
             min_replicas: DEFAULT_MIN_REPLICAS,
             min_datanodes: DEFAULT_MIN_DATANODES,
+            min_maintenance_replication: 1,
             extension_ms: DEFAULT_EXTENSION_MS,
             pending_ms: DEFAULT_PENDING_MS,
             recheck_ms: DEFAULT_RECHECK_MS,
             heartbeat_sec: DEFAULT_HEARTBEAT_SEC,
             now_ms: 0,
+            wall_clock_ms: None,
             mode: Mode::Unset,
             queues_ready: false,
             blocks: BTreeMap::new(),
@@ -283,9 +325,43 @@ impl BlockManager {
         self
     }
 
+    /// `dfs.namenode.maintenance.replication.min`.
+    #[must_use]
+    pub fn with_min_maintenance_replication(mut self, min_repl: u32) -> Self {
+        self.min_maintenance_replication = min_repl;
+        self
+    }
+
+    /// Update `dfs.namenode.maintenance.replication.min` in place.
+    pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
+        self.min_maintenance_replication = min_repl;
+    }
+
+    #[must_use]
+    pub fn min_maintenance_replication(&self) -> u32 {
+        self.min_maintenance_replication
+    }
+
+    /// Fix the wall clock (Unix epoch ms) for deterministic maintenance expiry tests.
+    pub fn set_wall_clock_ms(&mut self, wall_ms: Option<u64>) {
+        self.wall_clock_ms = wall_ms;
+    }
+
+    fn wall_now_ms(&self) -> u64 {
+        self.wall_clock_ms.unwrap_or_else(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        })
+    }
+
     /// Move the manual clock. The side-by-side sleeps the same amounts in Java.
     pub fn advance_ms(&mut self, ms: u64) {
         self.now_ms = self.now_ms.saturating_add(ms);
+        if let Some(wall) = &mut self.wall_clock_ms {
+            *wall = wall.saturating_add(ms);
+        }
         self.tick();
     }
 
@@ -477,6 +553,7 @@ impl BlockManager {
                 alive: true,
                 last: self.now_ms,
                 admin: AdminState::Normal,
+                maintenance_expire_ms: None,
                 reported: BTreeSet::new(),
                 open_reports: BTreeSet::new(),
                 transfers: VecDeque::new(),
@@ -769,9 +846,13 @@ impl BlockManager {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
-        if node.admin != AdminState::Normal {
+        if matches!(
+            node.admin,
+            AdminState::DecommissionInProgress | AdminState::Decommissioned
+        ) {
             return;
         }
+        node.maintenance_expire_ms = None;
         if !node.alive {
             node.admin = AdminState::Decommissioned;
             tracing::info!(datanode = %uuid, "datanode decommissioned");
@@ -786,11 +867,123 @@ impl BlockManager {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
-        if node.admin == AdminState::Normal {
+        if !matches!(
+            node.admin,
+            AdminState::DecommissionInProgress | AdminState::Decommissioned
+        ) {
             return;
         }
         node.admin = AdminState::Normal;
         tracing::info!(datanode = %uuid, "datanode recommissioned");
+    }
+
+    /// `DatanodeAdminManager.startMaintenance`. Updates expiry even when
+    /// already in maintenance. A dead node enters `IN_MAINTENANCE` immediately.
+    pub fn start_maintenance(&mut self, uuid: &str, expire_ms: u64) {
+        let Some(node) = self.nodes.get_mut(uuid) else {
+            return;
+        };
+        node.maintenance_expire_ms = Some(expire_ms);
+        if matches!(
+            node.admin,
+            AdminState::EnteringMaintenance | AdminState::InMaintenance
+        ) {
+            return;
+        }
+        if !node.alive {
+            node.admin = AdminState::InMaintenance;
+            tracing::info!(datanode = %uuid, expire_ms, "datanode in maintenance");
+            return;
+        }
+        node.admin = AdminState::EnteringMaintenance;
+        tracing::info!(datanode = %uuid, expire_ms, "datanode entering maintenance");
+    }
+
+    /// `DatanodeAdminManager.stopMaintenance`. Returns the node to NORMAL.
+    /// If the node died while in maintenance, its preserved replicas are now
+    /// removed so normal reconstruction can replace them.
+    pub fn stop_maintenance(&mut self, uuid: &str) {
+        let drop_dead_replicas = {
+            let Some(node) = self.nodes.get_mut(uuid) else {
+                return;
+            };
+            if !matches!(
+                node.admin,
+                AdminState::EnteringMaintenance | AdminState::InMaintenance
+            ) {
+                return;
+            }
+            node.admin = AdminState::Normal;
+            node.maintenance_expire_ms = None;
+            !node.alive
+        };
+        if drop_dead_replicas {
+            self.remove_node_replicas(uuid);
+        }
+        tracing::info!(datanode = %uuid, "datanode maintenance stopped");
+    }
+
+    /// Return `maintenanceExpireTimeInMS` if configured for this node.
+    #[must_use]
+    pub fn maintenance_expire_ms(&self, uuid: &str) -> Option<u64> {
+        self.nodes.get(uuid).and_then(|n| n.maintenance_expire_ms)
+    }
+
+    /// Expire maintenance nodes whose `maintenanceExpireTimeInMS` has passed,
+    /// and transition `ENTERING_MAINTENANCE` nodes to `IN_MAINTENANCE` once
+    /// every block they hold has at least `min_maintenance_replication` live
+    /// in-service replicas.
+    pub fn finish_maintenance(&mut self) {
+        let now = self.wall_now_ms();
+        let expired: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                matches!(
+                    node.admin,
+                    AdminState::EnteringMaintenance | AdminState::InMaintenance
+                ) && node.maintenance_expire_ms.is_some_and(|exp| exp <= now)
+            })
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        for uuid in expired {
+            tracing::info!(datanode = %uuid, "datanode maintenance expired");
+            self.stop_maintenance(&uuid);
+        }
+
+        let entering: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.admin == AdminState::EnteringMaintenance)
+            .map(|(uuid, _)| uuid.clone())
+            .collect();
+        for uuid in entering {
+            if self.maintenance_ready(&uuid) {
+                if let Some(node) = self.nodes.get_mut(&uuid) {
+                    node.admin = AdminState::InMaintenance;
+                }
+                tracing::info!(datanode = %uuid, "datanode in maintenance");
+            }
+        }
+    }
+
+    /// DataNode admin state counts for `FSNamesystemState` JMX.
+    #[must_use]
+    pub fn admin_node_counts(&self) -> AdminNodeCounts {
+        let mut counts = AdminNodeCounts::default();
+        for node in self.nodes.values() {
+            match (node.admin, node.alive) {
+                (AdminState::Normal, true) => counts.in_service_live += 1,
+                (AdminState::DecommissionInProgress, _) => counts.decommissioning += 1,
+                (AdminState::Decommissioned, true) => counts.decom_live += 1,
+                (AdminState::Decommissioned, false) => counts.decom_dead += 1,
+                (AdminState::EnteringMaintenance, _) => counts.entering_maintenance += 1,
+                (AdminState::InMaintenance, true) => counts.in_maintenance_live += 1,
+                (AdminState::InMaintenance, false) => counts.in_maintenance_dead += 1,
+                (AdminState::Normal, false) => {}
+            }
+        }
+        counts
     }
 
     #[must_use]
@@ -853,7 +1046,7 @@ impl BlockManager {
         ids.into_iter()
             .filter(|id| {
                 let block = &self.blocks[id];
-                self.service_replicas(block) + block.pending.len() < block.replication as usize
+                self.is_under_replicated(block)
             })
             .count()
     }
@@ -880,9 +1073,7 @@ impl BlockManager {
                         health.missing_repl_one_blocks += 1;
                     }
                 }
-                if self.service_replicas(tracked) + tracked.pending.len()
-                    < tracked.replication as usize
-                {
+                if self.is_under_replicated(tracked) {
                     health.under_replicated_blocks += 1;
                 }
             }
@@ -970,12 +1161,17 @@ impl BlockManager {
                 continue;
             };
             if !node.alive {
+                if node.admin == AdminState::InMaintenance {
+                    census.in_maintenance += 1;
+                }
                 continue;
             }
             match node.admin {
                 AdminState::Normal => census.live += 1,
                 AdminState::DecommissionInProgress => census.decommissioning += 1,
                 AdminState::Decommissioned => census.decommissioned += 1,
+                AdminState::EnteringMaintenance => census.entering_maintenance += 1,
+                AdminState::InMaintenance => census.in_maintenance += 1,
             }
         }
         census
@@ -1000,7 +1196,13 @@ impl BlockManager {
         tracked
             .replicas
             .iter()
-            .filter(|(_, replica)| all_corrupt || !replica.corrupt)
+            .filter(|(uuid, replica)| {
+                (all_corrupt || !replica.corrupt)
+                    && self
+                        .nodes
+                        .get(*uuid)
+                        .is_none_or(|n| n.alive && n.admin != AdminState::InMaintenance)
+            })
             .map(|(uuid, _)| uuid.clone())
             .collect()
     }
@@ -1234,13 +1436,25 @@ impl BlockManager {
         self.kill_node(uuid);
     }
 
-    fn kill_node(&mut self, uuid: &str) {
+    fn remove_node_replicas(&mut self, uuid: &str) {
         let ids: Vec<u64> = self.blocks.keys().copied().collect();
         for id in ids {
             if let Some(block) = self.blocks.get_mut(&id) {
                 block.replicas.remove(uuid);
                 block.excess.remove(uuid);
             }
+        }
+    }
+
+    fn kill_node(&mut self, uuid: &str) {
+        // Hadoop `HeartbeatManager.removeDeadDatanode`: an `IN_MAINTENANCE`
+        // node keeps its replicas while down so blocks are not re-replicated.
+        let keep_replicas = self
+            .nodes
+            .get(uuid)
+            .is_some_and(|node| node.admin == AdminState::InMaintenance);
+        if !keep_replicas {
+            self.remove_node_replicas(uuid);
         }
         if let Some(node) = self.nodes.get_mut(uuid) {
             node.alive = false;
@@ -1287,10 +1501,8 @@ impl BlockManager {
         if !block.complete {
             return;
         }
-        let live = self.service_replicas(block);
-        let pending = block.pending.len();
         let replication = block.replication;
-        if live + pending < replication as usize {
+        if self.is_under_replicated(block) {
             if let Some(target) = self.transfer_target(id) {
                 if let Some(source) = self.transfer_source(id) {
                     self.enqueue_transfer(&source, id, &target);
@@ -1314,7 +1526,12 @@ impl BlockManager {
             .replicas
             .iter()
             .find(|(uuid, replica)| {
-                !replica.corrupt && !block.excess.contains(*uuid) && self.is_alive(uuid)
+                !replica.corrupt
+                    && !block.excess.contains(*uuid)
+                    && self
+                        .nodes
+                        .get(*uuid)
+                        .is_some_and(|n| n.alive && n.admin != AdminState::InMaintenance)
             })
             .map(|(uuid, _)| uuid.clone())
     }
@@ -1369,6 +1586,57 @@ impl BlockManager {
                         .is_some_and(|node| node.alive && node.admin == AdminState::Normal)
             })
             .count()
+    }
+
+    /// Non-corrupt replicas on `ENTERING_MAINTENANCE` (alive) or
+    /// `IN_MAINTENANCE` (alive or dead) nodes.
+    fn maintenance_replicas(&self, block: &Tracked) -> usize {
+        block
+            .replicas
+            .iter()
+            .filter(|(uuid, replica)| {
+                !replica.corrupt
+                    && self.nodes.get(*uuid).is_some_and(|node| {
+                        node.admin == AdminState::InMaintenance
+                            || (node.admin == AdminState::EnteringMaintenance && node.alive)
+                    })
+            })
+            .count()
+    }
+
+    fn min_maintenance_target(&self, block: &Tracked) -> usize {
+        block.replication.min(self.min_maintenance_replication) as usize
+    }
+
+    /// True when the block needs reconstruction, respecting maintenance mode:
+    /// - Always needs at least `min(replication, min_maintenance_replication)` live in-service copies.
+    /// - Otherwise, `live + maintenance + pending >= replication` is sufficient (no re-replication).
+    fn is_under_replicated(&self, block: &Tracked) -> bool {
+        let live = self.service_replicas(block);
+        let pending = block.pending.len();
+        if live + pending < self.min_maintenance_target(block) {
+            return true;
+        }
+        let maint = self.maintenance_replicas(block);
+        live + maint + pending < block.replication as usize
+    }
+
+    fn maintenance_ready(&self, uuid: &str) -> bool {
+        let Some(node) = self.nodes.get(uuid) else {
+            return false;
+        };
+        if !node.check_reported() {
+            return false;
+        }
+        for block in self.blocks.values() {
+            if !block.complete || !block.replicas.contains_key(uuid) {
+                continue;
+            }
+            if self.service_replicas(block) < self.min_maintenance_target(block) {
+                return false;
+            }
+        }
+        true
     }
 
     fn decommission_ready(&self, uuid: &str) -> bool {
