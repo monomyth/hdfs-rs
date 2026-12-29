@@ -1,3 +1,10 @@
+//! `ClientDatanodeProtocol` and `InterDatanodeProtocol` on this one port.
+//! The connection header is `hrpc` version 9. Auth byte 0 is SIMPLE with no
+//! SASL. Auth byte -33 is the SASL header a stock client sends when its
+//! ticket holds a token. A simple-only server answers that negotiate with
+//! SASL `SUCCESS`, and the client continues with ordinary RPC.
+
+
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -76,17 +83,11 @@ fn is_datanode_admin_method(method: &str) -> bool {
     )
 }
 
-//! Hadoop RPC v9 server on `dfs.datanode.ipc.address`.
-//!
-//! A reader of an open file calls `getReplicaVisibleLength`. Lease recovery
-//! calls `initReplicaRecovery` and `updateReplicaUnderRecovery`. Local
-//! short-circuit clients call `getBlockLocalPathInfo`. Both use
-//! `ClientDatanodeProtocol` and `InterDatanodeProtocol` on this one port.
-//! The connection header is `hrpc` version 9. Auth byte 0 is SIMPLE with no
-//! SASL. Auth byte -33 is the SASL header a stock client sends when its
-//! ticket holds a token. A simple-only server answers that negotiate with
-//! SASL `SUCCESS`, and the client continues with ordinary RPC.
-
+// Hadoop RPC v9 server on `dfs.datanode.ipc.address`.
+//
+// A reader of an open file calls `getReplicaVisibleLength`. Lease recovery
+// calls `initReplicaRecovery` and `updateReplicaUnderRecovery`. Local
+// short-circuit clients call `getBlockLocalPathInfo`. Both use
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::thread;
