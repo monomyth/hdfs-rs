@@ -124,6 +124,18 @@ pub struct NameNodeProcess {
     includes: crate::hosts::LoadedHosts,
     /// `dfs.hosts` is set and the file could not be read. Fail closed.
     include_unreadable: bool,
+    /// Dynamic reconfiguration status (`ReconfigurationProtocol`).
+    reconfig_start_ms: i64,
+    reconfig_end_ms: Option<i64>,
+    reconfig_changes: Vec<(String, String, Option<String>, Option<String>)>,
+    /// Runtime refresh counters (`RefreshAuthorizationPolicyProtocol`,
+    /// `RefreshUserMappingsProtocol`, `RefreshCallQueueProtocol`,
+    /// `GenericRefreshProtocol`).
+    service_acl_refreshes: u64,
+    user_to_groups_refreshes: u64,
+    superuser_groups_refreshes: u64,
+    call_queue_refreshes: u64,
+    generic_refreshes: u64,
     disallowed: BTreeSet<String>,
     /// Pending `BalancerBandwidthCommand` values, keyed by DataNode uuid.
     /// Hadoop clears the stored value after the heartbeat command is issued.
@@ -354,6 +366,14 @@ impl NameNodeProcess {
             hosts_provider: None,
             includes: crate::hosts::LoadedHosts::default(),
             include_unreadable: false,
+            reconfig_start_ms: 0,
+            reconfig_end_ms: None,
+            reconfig_changes: Vec::new(),
+            service_acl_refreshes: 0,
+            user_to_groups_refreshes: 0,
+            superuser_groups_refreshes: 0,
+            call_queue_refreshes: 0,
+            generic_refreshes: 0,
             disallowed: BTreeSet::new(),
             balancer_bandwidth: BTreeMap::new(),
             tokens: crate::token::TokenRuntime::default(),
@@ -1784,7 +1804,10 @@ impl NameNodeProcess {
     }
 
     /// `ClientProtocol.reportBadBlocks` and `DatanodeProtocol.reportBadBlocks`.
-    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) -> Result<(), HdfsError> {
+    pub fn report_bad_blocks(
+        &mut self,
+        reports: &[(u64, Option<u64>, Vec<String>)],
+    ) -> Result<(), HdfsError> {
         self.require_active("reportBadBlocks")?;
         self.touch_clock();
         self.ns.report_bad_blocks(reports);
@@ -1797,6 +1820,140 @@ impl NameNodeProcess {
         self.touch_clock();
         self.ns.error_report(uuid, code, message);
         Ok(())
+    }
+
+    /// Hadoop 3.5.0 NameNode reconfigurable properties supported by hdfs-rs.
+    pub const RECONFIGURABLE_PROPERTIES: &'static [&'static str] = &[
+        "dfs.heartbeat.interval",
+        "dfs.namenode.heartbeat.recheck-interval",
+        "dfs.namenode.reconstruction.pending.timeout-sec",
+        "dfs.namenode.maintenance.replication.min",
+        "dfs.namenode.safemode.min.datanodes",
+    ];
+
+    /// `ReconfigurationProtocol.startReconfiguration`.
+    pub fn start_reconfiguration(&mut self) -> Result<(), HdfsError> {
+        let now = wall_ms() as i64;
+        self.reconfig_start_ms = now;
+        self.reconfig_changes.clear();
+        // Reload hosts file if configured as part of reconfiguration.
+        if self.include_file.is_some() {
+            if let Err(err) = self.reload_includes() {
+                self.reconfig_changes.push((
+                    "dfs.hosts".into(),
+                    String::new(),
+                    None,
+                    Some(err.to_string()),
+                ));
+            }
+        }
+        self.reconfig_end_ms = Some(wall_ms() as i64);
+        Ok(())
+    }
+
+    /// `ReconfigurationProtocol.getReconfigurationStatus`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn reconfiguration_status(
+        &self,
+    ) -> (
+        i64,
+        Option<i64>,
+        &[(String, String, Option<String>, Option<String>)],
+    ) {
+        (
+            self.reconfig_start_ms,
+            self.reconfig_end_ms,
+            &self.reconfig_changes,
+        )
+    }
+
+    /// `RefreshAuthorizationPolicyProtocol.refreshServiceAcl`.
+    pub fn refresh_service_acl(&mut self) -> Result<(), HdfsError> {
+        self.service_acl_refreshes = self.service_acl_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `RefreshUserMappingsProtocol.refreshUserToGroupsMappings`.
+    pub fn refresh_user_to_groups_mappings(&mut self) -> Result<(), HdfsError> {
+        self.user_to_groups_refreshes = self.user_to_groups_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `RefreshUserMappingsProtocol.refreshSuperUserGroupsConfiguration`.
+    pub fn refresh_super_user_groups_configuration(&mut self) -> Result<(), HdfsError> {
+        self.superuser_groups_refreshes = self.superuser_groups_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `RefreshCallQueueProtocol.refreshCallQueue`.
+    pub fn refresh_call_queue(&mut self) -> Result<(), HdfsError> {
+        self.call_queue_refreshes = self.call_queue_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `GenericRefreshProtocol.refresh`: dispatch by identifier to registered
+    /// NameNode refresh handlers, matching Hadoop 3.5.0 `RefreshRegistry`.
+    pub fn generic_refresh(
+        &mut self,
+        identifier: &str,
+        _args: &[String],
+    ) -> Vec<(i32, String, String)> {
+        self.generic_refreshes = self.generic_refreshes.saturating_add(1);
+        let sender = "NameNode".to_string();
+        match identifier {
+            "dfs.hosts" | "hosts" => {
+                let inc = if self.include_file.is_some() {
+                    self.reload_includes()
+                } else {
+                    Ok(())
+                };
+                match inc {
+                    Ok(()) => vec![(0, "Reloaded hosts configuration".into(), sender)],
+                    Err(err) => vec![(1, err.to_string(), sender)],
+                }
+            }
+            "serviceAcl" => {
+                let _ = self.refresh_service_acl();
+                vec![(
+                    0,
+                    "Refreshed service-level authorization policy".into(),
+                    sender,
+                )]
+            }
+            "userToGroupsMappings" => {
+                let _ = self.refresh_user_to_groups_mappings();
+                vec![(0, "Refreshed user-to-groups mappings".into(), sender)]
+            }
+            "superUserGroupsConfiguration" => {
+                let _ = self.refresh_super_user_groups_configuration();
+                vec![(
+                    0,
+                    "Refreshed superuser proxy groups configuration".into(),
+                    sender,
+                )]
+            }
+            "callQueue" => {
+                let _ = self.refresh_call_queue();
+                vec![(0, "Refreshed call queue".into(), sender)]
+            }
+            other => vec![(
+                -1,
+                format!("Identifier '{other}' is not registered"),
+                sender,
+            )],
+        }
+    }
+
+    #[must_use]
+    pub fn runtime_refresh_counts(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.service_acl_refreshes,
+            self.user_to_groups_refreshes,
+            self.superuser_groups_refreshes,
+            self.call_queue_refreshes,
+            self.generic_refreshes,
+        )
     }
 
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {

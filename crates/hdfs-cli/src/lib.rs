@@ -270,8 +270,8 @@ pub fn run() -> Result<(), CliError> {
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_journalnode(&args),
         Command::Dfsadmin { args } => {
-            if args.first().map(String::as_str) == Some("-getBalancerBandwidth") {
-                return get_balancer_bandwidth_command(&args);
+            if maybe_direct_dfsadmin_command(&args)?.is_some() {
+                return Ok(());
             }
             if args.first().map(String::as_str) == Some("-fetchImage") {
                 return Err(CliError::Usage(
@@ -402,6 +402,394 @@ fn run_fsck(args: &[String]) -> Result<(), CliError> {
     match fsck_exit_code(&text, false) {
         0 => Ok(()),
         _ => Err(CliError::FsckCorrupt),
+    }
+}
+
+fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(None);
+    };
+    match cmd {
+        "-getBalancerBandwidth" => {
+            get_balancer_bandwidth_command(args)?;
+            Ok(Some(()))
+        }
+        "-refreshNamenodes" => {
+            let target = args.get(1).ok_or_else(|| {
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -refreshNamenodes <datanode_host:ipc_port>".into(),
+                )
+            })?;
+            let mut rpc = dial_datanode(target)?;
+            let _ = hdfs_client::Rpc::call(
+                &mut rpc,
+                "refreshNamenodes",
+                &hdfs_proto::vendor::hadoop::hdfs::RefreshNamenodesRequestProto {}.encode_to_vec(),
+            )?;
+            print_text(&format!("Refresh namenodes successful for {target}\n"))?;
+            Ok(Some(()))
+        }
+        "-deleteBlockPool" => {
+            let (Some(target), Some(bpid)) = (args.get(1), args.get(2)) else {
+                return Err(CliError::Usage(
+                    "usage: hdfs dfsadmin -deleteBlockPool <datanode_host:ipc_port> <blockpool_id> [force]".into(),
+                ));
+            };
+            let force = args.get(3).map(String::as_str) == Some("force");
+            let mut rpc = dial_datanode(target)?;
+            let _ = hdfs_client::Rpc::call(
+                &mut rpc,
+                "deleteBlockPool",
+                &hdfs_proto::vendor::hadoop::hdfs::DeleteBlockPoolRequestProto {
+                    block_pool: bpid.clone(),
+                    force,
+                }
+                .encode_to_vec(),
+            )?;
+            print_text(&format!("Deleted block pool {bpid} on {target}\n"))?;
+            Ok(Some(()))
+        }
+        "-shutdownDatanode" => {
+            let target = args.get(1).ok_or_else(|| {
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -shutdownDatanode <datanode_host:ipc_port> [upgrade]"
+                        .into(),
+                )
+            })?;
+            let for_upgrade = args.get(2).map(String::as_str) == Some("upgrade");
+            let mut rpc = dial_datanode(target)?;
+            let _ = hdfs_client::Rpc::call(
+                &mut rpc,
+                "shutdownDatanode",
+                &hdfs_proto::vendor::hadoop::hdfs::ShutdownDatanodeRequestProto { for_upgrade }
+                    .encode_to_vec(),
+            )?;
+            print_text(&format!(
+                "Submitted a shutdown request for datanode {target}\n"
+            ))?;
+            Ok(Some(()))
+        }
+        "-evictWriters" => {
+            let target = args.get(1).ok_or_else(|| {
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -evictWriters <datanode_host:ipc_port>".into(),
+                )
+            })?;
+            let mut rpc = dial_datanode(target)?;
+            let _ = hdfs_client::Rpc::call(
+                &mut rpc,
+                "evictWriters",
+                &hdfs_proto::vendor::hadoop::hdfs::EvictWritersRequestProto {}.encode_to_vec(),
+            )?;
+            print_text(&format!("Evict writers request sent to {target}\n"))?;
+            Ok(Some(()))
+        }
+        "-getDatanodeInfo" => {
+            let target = args.get(1).ok_or_else(|| {
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -getDatanodeInfo <datanode_host:ipc_port>".into(),
+                )
+            })?;
+            let mut rpc = dial_datanode(target)?;
+            let body = hdfs_client::Rpc::call(
+                &mut rpc,
+                "getDatanodeInfo",
+                &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeInfoRequestProto {}.encode_to_vec(),
+            )?;
+            let resp = hdfs_proto::vendor::hadoop::hdfs::GetDatanodeInfoResponseProto::decode(
+                body.as_slice(),
+            )
+            .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+            let info = resp.local_info;
+            print_text(&format!(
+                "Datanode reachable.\nSoftware version: {}\nConfig version: {}\nUptime: {} s\n",
+                info.software_version, info.config_version, info.uptime
+            ))?;
+            Ok(Some(()))
+        }
+        "-triggerBlockReport" => {
+            let mut incremental = false;
+            let mut target: Option<String> = None;
+            let mut nn_address: Option<String> = None;
+            let mut i = 1usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-incremental" => {
+                        incremental = true;
+                        i += 1;
+                    }
+                    "-namenode" => {
+                        let Some(addr) = args.get(i + 1) else {
+                            return Err(CliError::Usage("-namenode requires <host:port>".into()));
+                        };
+                        nn_address = Some(addr.clone());
+                        i += 2;
+                    }
+                    other if !other.starts_with('-') && target.is_none() => {
+                        target = Some(other.to_string());
+                        i += 1;
+                    }
+                    other => {
+                        return Err(CliError::Usage(format!(
+                            "unexpected -triggerBlockReport argument {other}"
+                        )));
+                    }
+                }
+            }
+            let target = target.ok_or_else(|| {
+                CliError::Usage(
+                    "usage: hdfs dfsadmin -triggerBlockReport [-incremental] <datanode_host:ipc_port> [-namenode <nn_host:port>]".into(),
+                )
+            })?;
+            let mut rpc = dial_datanode(&target)?;
+            let _ = hdfs_client::Rpc::call(
+                &mut rpc,
+                "triggerBlockReport",
+                &hdfs_proto::vendor::hadoop::hdfs::TriggerBlockReportRequestProto {
+                    incremental,
+                    nn_address,
+                }
+                .encode_to_vec(),
+            )?;
+            print_text(&format!(
+                "Triggering a {} block report on {target}\n",
+                if incremental { "incremental" } else { "full" }
+            ))?;
+            Ok(Some(()))
+        }
+        "-reconfig" => {
+            reconfig_command(args)?;
+            Ok(Some(()))
+        }
+        "-refreshServiceAcl" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.security.authorize.RefreshAuthorizationPolicyProtocol",
+                "refreshServiceAcl",
+                &hdfs_proto::vendor::hadoop::common::RefreshServiceAclRequestProto {}
+                    .encode_to_vec(),
+                "Refresh service ACL",
+            )?;
+            Ok(Some(()))
+        }
+        "-refreshUserToGroupsMappings" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.security.RefreshUserMappingsProtocol",
+                "refreshUserToGroupsMappings",
+                &hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsRequestProto {}
+                    .encode_to_vec(),
+                "Refresh user to groups mappings",
+            )?;
+            Ok(Some(()))
+        }
+        "-refreshSuperUserGroupsConfiguration" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.security.RefreshUserMappingsProtocol",
+                "refreshSuperUserGroupsConfiguration",
+                &hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationRequestProto {}
+                    .encode_to_vec(),
+                "Refresh super user groups configuration",
+            )?;
+            Ok(Some(()))
+        }
+        "-refreshCallQueue" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.ipc.RefreshCallQueueProtocol",
+                "refreshCallQueue",
+                &hdfs_proto::vendor::hadoop::common::RefreshCallQueueRequestProto {}
+                    .encode_to_vec(),
+                "Refresh call queue",
+            )?;
+            Ok(Some(()))
+        }
+        "-refresh" => {
+            let (Some(target), Some(identifier)) = (args.get(1), args.get(2)) else {
+                return Err(CliError::Usage(
+                    "usage: hdfs dfsadmin -refresh <host:ipc_port> <resource_identifier> [arg1..argn]"
+                        .into(),
+                ));
+            };
+            let refresh_args = args[3..].to_vec();
+            let user = ha_login_user();
+            let mut rpc = connect::dial(
+                target,
+                &user,
+                "org.apache.hadoop.ipc.GenericRefreshProtocol",
+                1,
+            )?;
+            let body = hdfs_client::Rpc::call(
+                &mut rpc,
+                "refresh",
+                &hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto {
+                    identifier: Some(identifier.clone()),
+                    args: refresh_args,
+                }
+                .encode_to_vec(),
+            )?;
+            let resp =
+                hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto::decode(
+                    body.as_slice(),
+                )
+                .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+            let mut failed = false;
+            let mut out = String::new();
+            for item in &resp.responses {
+                let status = item.exit_status.unwrap_or(0);
+                if status != 0 {
+                    failed = true;
+                }
+                out.push_str(&format!(
+                    "Refresh on {}: {} (exit {}: {})
+",
+                    target,
+                    item.sender_name.as_deref().unwrap_or("daemon"),
+                    status,
+                    item.user_message.as_deref().unwrap_or("")
+                ));
+            }
+            print_text(&out)?;
+            if failed {
+                return Err(CliError::Hdfs(HdfsError::Protocol(format!(
+                    "Generic refresh '{identifier}' on {target} returned non-zero exit status"
+                ))));
+            }
+            Ok(Some(()))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn dial_datanode(target: &str) -> Result<impl hdfs_client::Rpc, CliError> {
+    let user = ha_login_user();
+    connect::dial(
+        target,
+        &user,
+        "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+        1,
+    )
+}
+
+fn run_namenode_refresh(
+    protocol: &str,
+    method: &str,
+    body: &[u8],
+    label: &str,
+) -> Result<(), CliError> {
+    let (_nameservice, endpoints) = client_config()?;
+    let user = ha_login_user();
+    let mut last_err = None;
+    let mut succeeded = 0usize;
+    for ep in &endpoints {
+        match connect::dial(&ep.rpc_address, &user, protocol, 1).and_then(|mut rpc| {
+            hdfs_client::Rpc::call(&mut rpc, method, body).map_err(CliError::Hdfs)
+        }) {
+            Ok(_) => {
+                print_text(&format!(
+                    "{label} successful for {}
+",
+                    ep.rpc_address
+                ))?;
+                succeeded += 1;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if succeeded == 0 {
+        return Err(
+            last_err.unwrap_or_else(|| CliError::Usage("no NameNode endpoints configured".into()))
+        );
+    }
+    Ok(())
+}
+
+fn reconfig_command(args: &[String]) -> Result<(), CliError> {
+    let (Some(node_type), Some(target), Some(op)) = (args.get(1), args.get(2), args.get(3)) else {
+        return Err(CliError::Usage(
+            "usage: hdfs dfsadmin -reconfig datanode|namenode <host:port> start|status|properties"
+                .into(),
+        ));
+    };
+    let protocol = match node_type.as_str() {
+        "datanode" => "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+        "namenode" => "org.apache.hadoop.hdfs.protocol.ReconfigurationProtocol",
+        other => {
+            return Err(CliError::Usage(format!(
+                "unknown -reconfig node type {other}; expected datanode or namenode"
+            )));
+        }
+    };
+    let user = ha_login_user();
+    let mut rpc = connect::dial(target, &user, protocol, 1)?;
+    match op.as_str() {
+        "start" => {
+            let _ = hdfs_client::Rpc::call(
+                &mut rpc,
+                "startReconfiguration",
+                &hdfs_proto::vendor::hadoop::hdfs::StartReconfigurationRequestProto {}
+                    .encode_to_vec(),
+            )?;
+            print_text(&format!(
+                "Started reconfiguration task on node [{target}]\n"
+            ))
+        }
+        "status" => {
+            let body = hdfs_client::Rpc::call(
+                &mut rpc,
+                "getReconfigurationStatus",
+                &hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusRequestProto {}
+                    .encode_to_vec(),
+            )?;
+            let resp =
+                hdfs_proto::vendor::hadoop::hdfs::GetReconfigurationStatusResponseProto::decode(
+                    body.as_slice(),
+                )
+                .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+            let mut out = format!(
+                "Reconfiguring status for node [{target}]: started at {} ms",
+                resp.start_time
+            );
+            if let Some(end) = resp.end_time {
+                out.push_str(&format!(" and finished at {end} ms.\n"));
+            } else {
+                out.push_str(" (in progress).\n");
+            }
+            for change in &resp.changes {
+                if let Some(err) = &change.error_message {
+                    out.push_str(&format!("FAILED: {} ({err})\n", change.name));
+                } else {
+                    out.push_str(&format!(
+                        "SUCCESS: Changed property {} from '{}' to '{}'\n",
+                        change.name,
+                        change.old_value,
+                        change.new_value.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+            print_text(&out)
+        }
+        "properties" => {
+            let body = hdfs_client::Rpc::call(
+                &mut rpc,
+                "listReconfigurableProperties",
+                &hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesRequestProto {}
+                    .encode_to_vec(),
+            )?;
+            let resp =
+                hdfs_proto::vendor::hadoop::hdfs::ListReconfigurablePropertiesResponseProto::decode(
+                    body.as_slice(),
+                )
+                .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+            let mut out = format!("Node [{target}] Reconfigurable properties:\n");
+            for prop in &resp.name {
+                out.push_str(prop);
+                out.push('\n');
+            }
+            print_text(&out)
+        }
+        other => Err(CliError::Usage(format!(
+            "unknown -reconfig operation {other}; expected start, status, or properties"
+        ))),
     }
 }
 

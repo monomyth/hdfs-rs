@@ -6,8 +6,9 @@
 //! - Records scan statistics and volume health into DnMetrics for /jmx and /prom.
 //! - Never deletes block files or metadata files automatically.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,6 +19,105 @@ use crate::replica::{self, ReplicaSet};
 
 /// DFSConfigKeys.DFS_DATANODE_DIRECTORYSCAN_INTERVAL_DEFAULT (6 hours).
 pub const DEFAULT_SCAN_INTERVAL_SECS: i64 = 21_600;
+
+/// DFSConfigKeys.DFS_DATANODE_SCAN_PERIOD_HOURS_DEFAULT (504 hours = 21 days).
+pub const DEFAULT_BLOCK_SCAN_PERIOD_HOURS: i64 = 504;
+
+/// DFSConfigKeys.DFS_BLOCK_SCANNER_VOLUME_BYTES_PER_SECOND_DEFAULT (1 MiB/s).
+pub const DEFAULT_BLOCK_SCAN_BYTES_PER_SECOND: u64 = 1_048_576;
+
+/// Hadoop 3.5.0 `VolumeScanner` throttling and period settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockScannerConfig {
+    /// `dfs.block.scanner.volume.bytes.per.second`. `0` disables block scanning.
+    pub bytes_per_second: u64,
+    /// `dfs.datanode.scan.period.hours`. Zero disables block scanning.
+    pub scan_period: Duration,
+}
+
+impl Default for BlockScannerConfig {
+    fn default() -> Self {
+        Self {
+            bytes_per_second: DEFAULT_BLOCK_SCAN_BYTES_PER_SECOND,
+            scan_period: Duration::from_secs(DEFAULT_BLOCK_SCAN_PERIOD_HOURS as u64 * 3600),
+        }
+    }
+}
+
+/// Parse Hadoop 3.5.0 block scanner throttling settings from config extras.
+#[must_use]
+pub fn block_scanner_config_from_extra(extra: &BTreeMap<String, String>) -> BlockScannerConfig {
+    let bytes_per_second = extra
+        .get("dfs.block.scanner.volume.bytes.per.second")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| if v <= 0 { 0 } else { v as u64 })
+        .unwrap_or(DEFAULT_BLOCK_SCAN_BYTES_PER_SECOND);
+    let hours = extra
+        .get("dfs.datanode.scan.period.hours")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .unwrap_or(DEFAULT_BLOCK_SCAN_PERIOD_HOURS);
+    let scan_period = if hours <= 0 {
+        Duration::ZERO
+    } else {
+        Duration::from_secs((hours as u64).saturating_mul(3600))
+    };
+    BlockScannerConfig {
+        bytes_per_second,
+        scan_period,
+    }
+}
+
+/// Per-volume state tracking when each block was last checksum-verified.
+#[derive(Debug)]
+pub struct BlockScannerState {
+    config: BlockScannerConfig,
+    last_verified: BTreeMap<u64, Instant>,
+}
+
+impl BlockScannerState {
+    #[must_use]
+    pub fn new(config: BlockScannerConfig) -> Self {
+        Self {
+            config,
+            last_verified: BTreeMap::new(),
+        }
+    }
+}
+
+struct ThrottledReader<R> {
+    inner: R,
+    bytes_per_second: u64,
+    started: Instant,
+    bytes_read: u64,
+}
+
+impl<R> ThrottledReader<R> {
+    fn new(inner: R, bytes_per_second: u64) -> Self {
+        Self {
+            inner,
+            bytes_per_second,
+            started: Instant::now(),
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for ThrottledReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cap = buf.len().min(65_536);
+        let n = self.inner.read(&mut buf[..cap])?;
+        if n > 0 && self.bytes_per_second > 0 && self.bytes_per_second < u64::MAX {
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+            let target_secs = self.bytes_read as f64 / self.bytes_per_second as f64;
+            let target = Duration::from_secs_f64(target_secs);
+            let elapsed = self.started.elapsed();
+            if target > elapsed {
+                std::thread::sleep(target - elapsed);
+            }
+        }
+        Ok(n)
+    }
+}
 
 /// Result of one directory scan + volume health check.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,13 +321,28 @@ pub fn scan_once(replicas: &ReplicaSet, metrics: &DnMetrics) -> ScanReport {
 }
 
 /// Verify on-disk block data checksums against stored checksum metadata
-/// (Hadoop `VolumeScanner` / block scanner). Any block whose data fails
-/// CRC verification is queued via `replicas.note_bad_block` for `reportBadBlocks`.
-/// Strictly read-only: never deletes block files.
-pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
+/// (Hadoop `VolumeScanner` / block scanner), enforcing `bytes_per_second`
+/// read throttling and `scan_period` deduplication so low-RAM boards are not
+/// overloaded. Strictly read-only: never deletes block files.
+pub fn verify_block_checksums_throttled(
+    replicas: &ReplicaSet,
+    state: &mut BlockScannerState,
+) -> Vec<u64> {
+    if state.config.bytes_per_second == 0 || state.config.scan_period.is_zero() {
+        return Vec::new();
+    }
     let mut corrupt = Vec::new();
     let finalized = replicas.finalized();
+    let live_ids: BTreeSet<u64> = finalized.iter().map(|b| b.block_id).collect();
+    state.last_verified.retain(|id, _| live_ids.contains(id));
+
     for block in finalized {
+        let now = Instant::now();
+        if let Some(prev) = state.last_verified.get(&block.block_id) {
+            if now.saturating_duration_since(*prev) < state.config.scan_period {
+                continue;
+            }
+        }
         let (located, sidecar) = if let Some((loc, sc)) =
             replica::locate_native_sidecar_for_read(&replicas.storage().root(), block.block_id)
         {
@@ -241,6 +356,7 @@ pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
                     block.generation,
                     block.len,
                 );
+                state.last_verified.insert(block.block_id, Instant::now());
                 continue;
             };
             (loc, sc)
@@ -248,6 +364,7 @@ pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
             continue;
         };
         if sidecar.kind == crate::checksum::ChecksumKind::Null {
+            state.last_verified.insert(block.block_id, Instant::now());
             continue;
         }
         let Ok(file) = replica::open_read_nofollow(&located.data) else {
@@ -258,9 +375,11 @@ pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
                 sidecar.generation,
                 block.len,
             );
+            state.last_verified.insert(block.block_id, Instant::now());
             continue;
         };
-        match crate::checksum::checksum_reader(file, sidecar.kind, sidecar.bpc) {
+        let reader = ThrottledReader::new(file, state.config.bytes_per_second);
+        match crate::checksum::checksum_reader(reader, sidecar.kind, sidecar.bpc) {
             Ok(computed) if computed == sidecar.crcs => {}
             _ => {
                 warn!(
@@ -277,15 +396,32 @@ pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
                 );
             }
         }
+        state.last_verified.insert(block.block_id, Instant::now());
     }
     corrupt
 }
 
-/// Periodic background directory + block checksum scanner loop.
-pub fn scanner_loop(replicas: ReplicaSet, metrics: DnMetrics, interval: Duration) {
+/// Unthrottled one-shot checksum verification (for tests).
+#[cfg(test)]
+pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
+    let mut state = BlockScannerState::new(BlockScannerConfig {
+        bytes_per_second: u64::MAX,
+        scan_period: Duration::from_secs(1),
+    });
+    verify_block_checksums_throttled(replicas, &mut state)
+}
+
+/// Periodic background directory + throttled block checksum scanner loop.
+pub fn scanner_loop(
+    replicas: ReplicaSet,
+    metrics: DnMetrics,
+    interval: Duration,
+    block_scanner_config: BlockScannerConfig,
+) {
+    let mut state = BlockScannerState::new(block_scanner_config);
     loop {
         let _ = scan_once(&replicas, &metrics);
-        let _ = verify_block_checksums_once(&replicas);
+        let _ = verify_block_checksums_throttled(&replicas, &mut state);
         std::thread::sleep(interval);
     }
 }
@@ -478,5 +614,89 @@ mod tests {
         assert_eq!(queued[0].generation_stamp, 42);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn block_scanner_config_matches_hadoop_defaults_and_respects_period_and_disable() {
+        let mut extra = BTreeMap::new();
+        let def = block_scanner_config_from_extra(&extra);
+        assert_eq!(def.bytes_per_second, 1_048_576);
+        assert_eq!(def.scan_period, Duration::from_secs(504 * 3600));
+
+        extra.insert(
+            "dfs.block.scanner.volume.bytes.per.second".into(),
+            "0".into(),
+        );
+        assert_eq!(block_scanner_config_from_extra(&extra).bytes_per_second, 0);
+
+        extra.insert(
+            "dfs.block.scanner.volume.bytes.per.second".into(),
+            "2097152".into(),
+        );
+        extra.insert("dfs.datanode.scan.period.hours".into(), "0".into());
+        let zero_period = block_scanner_config_from_extra(&extra);
+        assert_eq!(zero_period.bytes_per_second, 2_097_152);
+        assert_eq!(zero_period.scan_period, Duration::ZERO);
+
+        // Disabled scanner skips checksum verification completely.
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-dn-throttle-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let blocks_dir = storage.root().join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+        let payload = b"healthy-data";
+        let crcs = crate::checksum::checksum_reader(
+            std::io::Cursor::new(payload),
+            crate::checksum::ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap();
+        fs::write(blocks_dir.join("3001"), payload).unwrap();
+        write_sidecar(
+            &blocks_dir.join("3001.chk"),
+            &Sidecar {
+                generation: 7,
+                kind: crate::checksum::ChecksumKind::Crc32c,
+                bpc: 512,
+                len: payload.len() as u64,
+                crcs,
+                block_pool_id: "BP-TEST".into(),
+            },
+        )
+        .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        // Populate finalized replica cache, then introduce bit-rot on disk.
+        assert_eq!(replicas.finalized().len(), 1);
+        fs::write(blocks_dir.join("3001"), b"corrupt-data").unwrap();
+
+        let mut disabled = BlockScannerState::new(BlockScannerConfig {
+            bytes_per_second: 0,
+            scan_period: Duration::from_secs(3600),
+        });
+        assert!(verify_block_checksums_throttled(&replicas, &mut disabled).is_empty());
+
+        // Enabled scanner checks once, then skips within scan_period.
+        let mut state = BlockScannerState::new(BlockScannerConfig {
+            bytes_per_second: 1_048_576,
+            scan_period: Duration::from_secs(504 * 3600),
+        });
+        assert_eq!(
+            verify_block_checksums_throttled(&replicas, &mut state),
+            vec![3001]
+        );
+        assert!(
+            verify_block_checksums_throttled(&replicas, &mut state).is_empty(),
+            "block already verified within 504h scan period must be skipped"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

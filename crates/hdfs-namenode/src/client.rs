@@ -2517,12 +2517,13 @@ impl ClientNamesystem {
     }
 
     /// `FSNamesystem.reportBadBlocks`: mark reported replicas corrupt and
-    /// schedule re-replication or invalidation.
-    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) {
+    /// schedule re-replication or invalidation. Stale generation stamps are ignored.
+    pub fn report_bad_blocks(&mut self, reports: &[(u64, Option<u64>, Vec<String>)]) {
         self.blocks.set_now_ms(self.now);
-        for (block_id, uuids) in reports {
+        for (block_id, gen_stamp, uuids) in reports {
             for uuid in uuids {
-                self.blocks.mark_replica_corrupt(*block_id, uuid);
+                self.blocks
+                    .mark_replica_corrupt(*block_id, uuid, *gen_stamp);
             }
         }
     }
