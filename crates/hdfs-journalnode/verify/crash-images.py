@@ -170,6 +170,8 @@ def classify(line: str, watch: str, watched: set[int]) -> tuple[bool, bool]:
     if ") =" not in body or "(" not in body:
         return False, False
     call, result = body.rsplit(") =", 1)
+    if "(" not in call:
+        return False, False
     name, args = call.split("(", 1)
     name = name.strip()
     try:
