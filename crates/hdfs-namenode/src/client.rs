@@ -2425,6 +2425,119 @@ impl ClientNamesystem {
         self.blocks.set_wall_clock_ms(wall_ms);
     }
 
+    /// `FSNamesystem.listOpenFiles`: return up to 1,000 open files with
+    /// `inode_id > prev_id`, optionally filtered by path prefix and/or
+    /// `BLOCKING_DECOMMISSION`.
+    #[must_use]
+    pub fn list_open_files(
+        &self,
+        prev_id: i64,
+        blocking_decommission: bool,
+        path_prefix: Option<&str>,
+    ) -> (Vec<(i64, String, String, String)>, bool) {
+        const BATCH_SIZE: usize = 1000;
+        let prefix = path_prefix
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "/");
+        let mut entries: Vec<(i64, String, String, String)> = Vec::new();
+        for (path, holder) in self.leases.all_leases() {
+            if let Some(pref) = prefix {
+                let norm = pref.trim_end_matches('/');
+                if path != norm && !path.starts_with(&format!("{norm}/")) {
+                    continue;
+                }
+            }
+            let Ok(id) = self.namespace.file_id_of(&path) else {
+                continue;
+            };
+            let inode_id = id as i64;
+            if inode_id <= prev_id {
+                continue;
+            }
+            let Ok(node) = self.namespace.node(id) else {
+                continue;
+            };
+            if blocking_decommission {
+                let blocks_decomm = node.blocks.iter().any(|b| {
+                    self.blocks.holders(b.id).into_iter().any(|uuid| {
+                        let st = self.blocks.admin_state(&uuid);
+                        st == crate::blockmap::AdminState::DecommissionInProgress
+                            || st == crate::blockmap::AdminState::EnteringMaintenance
+                    })
+                });
+                if !blocks_decomm {
+                    continue;
+                }
+            }
+            let client_name = node
+                .client_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(holder);
+            let client_machine = node.client_machine.clone().unwrap_or_default();
+            entries.push((inode_id, path, client_name, client_machine));
+        }
+        entries.sort_by_key(|(id, _, _, _)| *id);
+        let has_more = entries.len() > BATCH_SIZE;
+        if has_more {
+            entries.truncate(BATCH_SIZE);
+        }
+        (entries, has_more)
+    }
+
+    /// Format a Hadoop 3.5.0 `FSNamesystem.metaSave` report.
+    #[must_use]
+    pub fn meta_save_report(&self) -> String {
+        let health = self.blocks.block_health();
+        let admin = self.blocks.admin_node_counts();
+        let leases = self.leases.all_leases();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{} files and directories, {} blocks = {} total\n",
+            self.namespace.inode_count(),
+            self.namespace.block_count(),
+            self.namespace.inode_count() + self.namespace.block_count()
+        ));
+        out.push_str(&format!(
+            "Live Datanodes: {} (In Service: {}, Decommissioning: {}, Decommissioned: {}, Entering Maintenance: {}, In Maintenance: {})\n",
+            admin.in_service_live + admin.decom_live + admin.in_maintenance_live,
+            admin.in_service_live,
+            admin.decommissioning,
+            admin.decom_live,
+            admin.entering_maintenance,
+            admin.in_maintenance_live
+        ));
+        out.push_str(&format!(
+            "Dead Datanodes (Decommissioned: {}, In Maintenance: {})\n",
+            admin.decom_dead, admin.in_maintenance_dead
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks waiting for reconstruction: {}\n",
+            health.under_replicated_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks currently being reconstructed: {}\n",
+            health.pending_replication_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks waiting deletion: {}\n",
+            health.pending_deletion_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Corrupt blocks: {}\n",
+            health.corrupt_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Missing blocks: {}\n",
+            health.missing_blocks
+        ));
+        out.push_str(&format!("Metasave: Open files: {}\n", leases.len()));
+        for (path, holder) in leases {
+            out.push_str(&format!("  {path} (holder={holder})\n"));
+        }
+        out
+    }
+
     #[must_use]
     pub fn admin_node_counts(&self) -> crate::blockmap::AdminNodeCounts {
         self.blocks.admin_node_counts()

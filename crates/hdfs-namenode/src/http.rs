@@ -137,6 +137,7 @@ fn route<C: FailoverController>(
             write_text(stream, "text/plain; version=0.0.4", &body, head_only)
         }
         "/conf" => write_text(stream, "text/xml; charset=utf-8", &conf_xml(), head_only),
+        "/imagetransfer" => serve_latest_fsimage(stream, service, query, head_only),
         "/startupProgress" => {
             let body = startup_json(service);
             write_text(stream, "application/json; charset=utf-8", &body, head_only)
@@ -229,6 +230,67 @@ fn write_text(
         write_resp(stream, 200, content_type, b"")?;
     } else {
         write_resp(stream, 200, content_type, body.as_bytes())?;
+    }
+    Ok(true)
+}
+
+fn serve_latest_fsimage<C: FailoverController>(
+    stream: &mut TcpStream,
+    service: &RwLock<Service<C>>,
+    query: &str,
+    head_only: bool,
+) -> Result<bool, HdfsError> {
+    if query_param(query, "getimage").as_deref() != Some("1") {
+        write_resp(stream, 400, "text/plain", b"getimage=1 is required\n")?;
+        return Ok(true);
+    }
+    let name_dir = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        let dir = guard
+            .namesystem_read()
+            .name_dir()
+            .map(std::path::Path::to_path_buf);
+        dir
+    };
+    let Some(name_dir) = name_dir else {
+        write_resp(stream, 404, "text/plain", b"name directory is not set\n")?;
+        return Ok(true);
+    };
+    let current = name_dir.join("current");
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&current) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(rest) = name_str.strip_prefix("fsimage_") {
+                if !rest.contains('.') {
+                    if let Ok(txid) = rest.parse::<u64>() {
+                        if best.as_ref().is_none_or(|(b, _)| txid > *b) {
+                            best = Some((txid, entry.path()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some((txid, path)) = best else {
+        write_resp(stream, 404, "text/plain", b"no fsimage found\n")?;
+        return Ok(true);
+    };
+    let bytes = std::fs::read(&path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Image-TxId: {txid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if !head_only {
+        stream
+            .write_all(&bytes)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     }
     Ok(true)
 }
