@@ -75,9 +75,45 @@ needed RPC or feature:
 - `-appendToFile` of a directory source
 - `-moveToLocal` is implemented as get plus remote delete; Java 3.5.0 itself still prints "Not implemented yet"
 
-`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-delete` removes only closed corrupt files. `-move` relocates those files under `/lost+found`. Storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
+`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-includeSnapshots`, `-openforwrite`, `-list-corruptfileblocks`, `-showprogress`, `-blockId`, `-delete` (closed corrupt files only), and `-move` (to `/lost+found`) are implemented. Storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
 
-`hdfs dfsadmin` implements `-report` (with live/dead/decommissioning/maintenance filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
+`hdfs dfsadmin` implements `-report` (with `-live`, `-dead`, `-decommissioning`, `-enteringmaintenance`, `-inmaintenance` filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`, `-setBalancerBandwidth`, `-getBalancerBandwidth`, `-refreshNamenodes`, `-deleteBlockPool`, `-shutdownDatanode`, `-evictWriters`, `-getDatanodeInfo`, `-triggerBlockReport`, `-reconfig datanode|namenode`, `-refreshServiceAcl`, `-refreshUserToGroupsMappings`, `-refreshSuperUserGroupsConfiguration`, `-refreshCallQueue`, `-refresh`, `-listOpenFiles`, `-metasave`, `-fetchImage`, `-allowSnapshot`, and `-disallowSnapshot`.
+
+## WebHDFS
+
+NameNode and DataNode serve `/webhdfs/v1/` with Hadoop 3.5.0 `RemoteException`
+JSON (including `javaClassName` and `ExceptionHandler` status codes), 307
+Temporary Redirects (and `noredirect=true`) to DataNodes for `CREATE`,
+`APPEND`, `OPEN`, and `GETFILECHECKSUM`, and `hdfs dfs` `webhdfs://` URI
+dispatch.
+
+Implemented WebHDFS operations (49 of 65 Hadoop 3.5.0 ops):
+- GET (26 of 30): `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
+  `LISTSTATUS_BATCH`, `GETCONTENTSUMMARY`, `GETQUOTAUSAGE`,
+  `GETFILECHECKSUM`, `GETHOMEDIRECTORY`, `GETDELEGATIONTOKEN`,
+  `GET_BLOCK_LOCATIONS`, `GETFILEBLOCKLOCATIONS`, `GETACLSTATUS`,
+  `CHECKACCESS`, `GETXATTRS`, `LISTXATTRS`, `GETTRASHROOT`,
+  `GETTRASHROOTS`, `GETALLSTORAGEPOLICY`, `GETSTORAGEPOLICY`,
+  `GETECPOLICY`, `GETECPOLICIES`, `GETECCODECS`, `GETSERVERDEFAULTS`,
+  `GETLINKTARGET`, `GETSTATUS`.
+- PUT (19 of 28): `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
+  `renameoptions`), `SETREPLICATION`, `SETOWNER`, `SETPERMISSION`,
+  `SETTIMES`, `RENEWDELEGATIONTOKEN`, `CANCELDELEGATIONTOKEN`, `SETACL`,
+  `MODIFYACLENTRIES`, `REMOVEACLENTRIES`, `REMOVEDEFAULTACL`, `REMOVEACL`,
+  `SETXATTR`, `REMOVEXATTR`, `SETQUOTA`, `SETQUOTABYSTORAGETYPE`.
+- POST (3 of 5): `APPEND`, `CONCAT`, `TRUNCATE`.
+- DELETE (1 of 2): `DELETE`.
+
+Remaining WebHDFS operations (16 of 65) return 400 `UnsupportedOperationException`
+until their NameNode server-side features land:
+- Snapshots: `ALLOWSNAPSHOT`, `DISALLOWSNAPSHOT`, `CREATESNAPSHOT`,
+  `RENAMESNAPSHOT`, `DELETESNAPSHOT`, `GETSNAPSHOTDIFF`,
+  `GETSNAPSHOTDIFFLISTING`, `GETSNAPSHOTTABLEDIRECTORYLIST`,
+  `GETSNAPSHOTLIST`.
+- Storage policy writes: `SETSTORAGEPOLICY`, `UNSETSTORAGEPOLICY`,
+  `SATISFYSTORAGEPOLICY`.
+- Erasure coding writes: `ENABLEECPOLICY`, `DISABLEECPOLICY`, `SETECPOLICY`,
+  `UNSETECPOLICY`.
 
 ## What this repository is not
 

@@ -346,7 +346,7 @@ fn unknown_dfsadmin_command_still_fails_before_a_connection() {
         .unwrap();
     assert_eq!(fetch.status.code(), Some(2));
     let err = String::from_utf8(fetch.stderr).unwrap();
-    assert!(err.contains("/imagetransfer"), "{err}");
+    assert!(err.contains("no namenode address"), "{err}");
 
     let help = hdfs().args(["dfsadmin", "-help"]).output().unwrap();
     assert!(help.status.success());

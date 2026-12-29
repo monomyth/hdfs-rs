@@ -93,6 +93,13 @@ pub enum AdminAction {
     DisallowSnapshot {
         path: String,
     },
+    ListOpenFiles {
+        blocking_decommission: bool,
+        path: Option<String>,
+    },
+    MetaSave {
+        filename: String,
+    },
 }
 
 /// One block `NamenodeProtocol.getBlocks` returned for a DataNode.
@@ -198,13 +205,65 @@ pub fn admin_text<R: Rpc>(
             crate::fsops::disallow_snapshot(names, &path)?;
             Ok(format!("Disallowing snapshot on {path} succeeded\n"))
         }
+        AdminAction::ListOpenFiles {
+            blocking_decommission,
+            path,
+        } => list_open_files_report(names, blocking_decommission, path.as_deref()),
+        AdminAction::MetaSave { filename } => {
+            let _: hdfs_proto::vendor::hadoop::hdfs::MetaSaveResponseProto = request(
+                names,
+                "metaSave",
+                &hdfs_proto::vendor::hadoop::hdfs::MetaSaveRequestProto {
+                    filename: filename.clone(),
+                },
+            )?;
+            Ok(format!(
+                "Created metasave file {filename} in the log directory of namenode\n"
+            ))
+        }
     }
 }
 
 /// Hadoop 3.5.0 `dfsadmin` usage for commands this client implements.
 #[must_use]
 pub fn dfsadmin_usage() -> String {
-    "usage: hdfs dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance] | -safemode get|enter|leave|wait|forceExit | -saveNamespace [-beforeShutdown] [-timeWindow <seconds>] [-txGap <n>] | -rollEdits | -refreshNodes | -printTopology | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode> | -refreshNamenodes <datanode> | -deleteBlockPool <datanode> <bpid> [force] | -shutdownDatanode <datanode> [upgrade] | -evictWriters <datanode> | -getDatanodeInfo <datanode> | -triggerBlockReport [-incremental] <datanode> [-namenode <nn>] | -reconfig datanode|namenode <addr> start|status|properties | -refreshServiceAcl | -refreshUserToGroupsMappings | -refreshSuperUserGroupsConfiguration | -refreshCallQueue | -refresh <host:ipc_port> <identifier> [arg...]\n".into()
+    "usage: hdfs dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance] | -safemode get|enter|leave|wait|forceExit | -saveNamespace [-beforeShutdown] [-timeWindow <seconds>] [-txGap <n>] | -rollEdits | -refreshNodes | -printTopology | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode> | -refreshNamenodes <datanode> | -deleteBlockPool <datanode> <bpid> [force] | -shutdownDatanode <datanode> [upgrade] | -evictWriters <datanode> | -getDatanodeInfo <datanode> | -triggerBlockReport [-incremental] <datanode> [-namenode <nn>] | -reconfig datanode|namenode <addr> start|status|properties | -refreshServiceAcl | -refreshUserToGroupsMappings | -refreshSuperUserGroupsConfiguration | -refreshCallQueue | -refresh <host:ipc_port> <identifier> [arg...] | -listOpenFiles [-blockingDecommission] [-path <path>] | -metasave <filename> | -fetchImage <local_dir>\n".into()
+}
+
+fn list_open_files_report<R: Rpc>(
+    names: &mut Names<'_, R>,
+    blocking_decommission: bool,
+    path: Option<&str>,
+) -> Result<String, HdfsError> {
+    let types = if blocking_decommission {
+        vec![hdfs_proto::vendor::hadoop::hdfs::OpenFilesTypeProto::BlockingDecommission as i32]
+    } else {
+        vec![hdfs_proto::vendor::hadoop::hdfs::OpenFilesTypeProto::AllOpenFiles as i32]
+    };
+    let mut prev_id = 0i64;
+    let mut out = String::from("Client Host\tClient Name\tOpen File Path\n");
+    loop {
+        let resp: hdfs_proto::vendor::hadoop::hdfs::ListOpenFilesResponseProto = request(
+            names,
+            "listOpenFiles",
+            &hdfs_proto::vendor::hadoop::hdfs::ListOpenFilesRequestProto {
+                id: prev_id,
+                types: types.clone(),
+                path: path.map(str::to_string),
+            },
+        )?;
+        for entry in &resp.entries {
+            out.push_str(&format!(
+                "{}\t{}\t{}\n",
+                entry.client_machine, entry.client_name, entry.path
+            ));
+            prev_id = entry.id;
+        }
+        if !resp.has_more || resp.entries.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 fn set_quotas<R: Rpc>(

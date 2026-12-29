@@ -44,6 +44,7 @@ const OP_ADD_BLOCK: u8 = 33;
 const OP_TRUNCATE: u8 = 46;
 const OP_APPEND: u8 = 47;
 const OP_SET_QUOTA: u8 = 14;
+const OP_SYMLINK: u8 = 17;
 const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
 
 /// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
@@ -1954,6 +1955,48 @@ impl NameNodeProcess {
         )
     }
 
+    /// `ClientProtocol.listOpenFiles`.
+    #[allow(clippy::type_complexity)]
+    pub fn list_open_files(
+        &self,
+        prev_id: i64,
+        blocking_decommission: bool,
+        path_prefix: Option<&str>,
+    ) -> Result<(Vec<(i64, String, String, String)>, bool), HdfsError> {
+        self.require_readable("listOpenFiles")?;
+        Ok(self
+            .ns
+            .list_open_files(prev_id, blocking_decommission, path_prefix))
+    }
+
+    /// `ClientProtocol.metaSave`: write a metadata diagnostic snapshot into
+    /// `HADOOP_LOG_DIR` (or `name_dir` / temp dir fallback). Rejects path
+    /// separators and `..` to prevent directory traversal.
+    pub fn meta_save(&self, filename: &str) -> Result<PathBuf, HdfsError> {
+        self.require_active("metaSave")?;
+        let trimmed = filename.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+        {
+            return Err(HdfsError::Protocol(format!(
+                "invalid metasave filename: {filename:?}"
+            )));
+        }
+        let dir = std::env::var("HADOOP_LOG_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.name_dir.clone())
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&dir).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let path = dir.join(trimmed);
+        let report = self.ns.meta_save_report();
+        std::fs::write(&path, report).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        Ok(path)
+    }
+
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
         self.ns.set_min_maintenance_replication(min_repl);
     }
@@ -2939,6 +2982,92 @@ impl NameNodeProcess {
         self.ns.ui_listing(path)
     }
 
+    pub fn ui_listing_batch(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<crate::client::UiStatus>, usize), HdfsError> {
+        self.ns.ui_listing_batch(path, start_after, limit)
+    }
+
+    pub fn create_symlink(
+        &mut self,
+        target: &str,
+        link: &str,
+        mode: u16,
+        create_parent: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("createSymlink")?;
+        self.touch_clock();
+        let (inode_id, now) = self.ns.create_symlink(target, link, mode, create_parent)?;
+        let mut body = Vec::new();
+        body.extend_from_slice(&inode_id.to_be_bytes());
+        put_utf8(&mut body, link);
+        put_utf8(&mut body, target);
+        body.extend_from_slice(&now.to_be_bytes());
+        body.extend_from_slice(&now.to_be_bytes());
+        put_utf8(&mut body, "hdfs");
+        put_utf8(&mut body, "supergroup");
+        body.extend_from_slice(&mode.to_be_bytes());
+        put_absent_rpc_ids(&mut body);
+        Ok(vec![PendingEdit {
+            code: OP_SYMLINK,
+            body,
+        }])
+    }
+
+    pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {
+        self.ns.get_link_target(path)
+    }
+
+    pub fn storage_policy_of(&self, path: &str) -> Result<u8, HdfsError> {
+        self.ns.storage_policy_of(path)
+    }
+
+    /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND.
+    pub fn choose_webhdfs_datanode_for_write(&self, excluded: &[String]) -> Option<(String, u32)> {
+        let live = self.ns.in_service_nodes();
+        for uuid in live {
+            if let Some(addr) = self.nodes.get(&uuid) {
+                if !is_excluded_dn(addr, excluded) {
+                    return Some((addr.host.clone(), addr.info));
+                }
+            }
+        }
+        None
+    }
+
+    /// Choose a live DataNode HTTP (host, info_port) holding the block at
+    /// `offset` (or the first/last block if `offset` is `None`), falling back
+    /// to any live in-service DataNode for empty files.
+    pub fn choose_webhdfs_datanode(
+        &self,
+        path: &str,
+        offset: Option<u64>,
+        excluded: &[String],
+    ) -> Option<(String, u32)> {
+        if let Ok(located) = self.ns.get_block_locations(path) {
+            let chosen_block = match offset {
+                Some(off) => located
+                    .iter()
+                    .find(|b| off >= b.offset && off < b.offset.saturating_add(b.len))
+                    .or_else(|| located.first()),
+                None => located.last(),
+            };
+            if let Some(block) = chosen_block {
+                for uuid in &block.dns {
+                    if let Some(addr) = self.nodes.get(uuid) {
+                        if !is_excluded_dn(addr, excluded) {
+                            return Some((addr.host.clone(), addr.info));
+                        }
+                    }
+                }
+            }
+        }
+        self.choose_webhdfs_datanode_for_write(excluded)
+    }
+
     #[must_use]
     pub fn inode_count(&self) -> u64 {
         self.ns.inode_count()
@@ -3484,6 +3613,17 @@ fn push(lines: &mut Vec<String>, step: &mut usize, seed: i32, kind: &str, detail
 
 fn bump(coverage: &mut std::collections::BTreeMap<&str, u32>, name: &'static str) {
     *coverage.entry(name).or_insert(0) += 1;
+}
+
+fn is_excluded_dn(addr: &NodeAddr, excluded: &[String]) -> bool {
+    excluded.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && (e.eq_ignore_ascii_case(&addr.host)
+                || e == addr.ip
+                || e.eq_ignore_ascii_case(&format!("{}:{}", addr.host, addr.xfer))
+                || e == format!("{}:{}", addr.ip, addr.xfer))
+    })
 }
 
 #[cfg(test)]

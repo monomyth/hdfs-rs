@@ -107,6 +107,9 @@ pub struct UiStatus {
     pub atime: u64,
     pub file_id: u64,
     pub children: u64,
+    pub storage_policy: u8,
+    pub symlink: Option<String>,
+    pub has_acl: bool,
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -677,7 +680,104 @@ impl ClientNamesystem {
             atime: node.atime,
             file_id: node.id,
             children,
+            storage_policy: node.storage_policy as u8,
+            symlink: if node.kind == Kind::Symlink {
+                Some(node.target.clone())
+            } else {
+                None
+            },
+            has_acl: !node.acls.is_empty(),
         })
+    }
+
+    pub fn ui_listing_batch(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<UiStatus>, usize), HdfsError> {
+        let Some(status) = self.ui_status(path)? else {
+            return Err(HdfsError::NotFound(format!("File {path} does not exist.")));
+        };
+        if status.kind != "DIRECTORY" {
+            let mut single = status;
+            single.path_suffix.clear();
+            return Ok((vec![single], 0));
+        }
+        let names = self.namespace.list_names(path)?;
+        let start_str = std::str::from_utf8(start_after).unwrap_or("");
+        let filtered: Vec<String> = if start_str.is_empty() {
+            names
+        } else {
+            names
+                .into_iter()
+                .filter(|n| n.as_str() > start_str)
+                .collect()
+        };
+        let total = filtered.len();
+        let take = total.min(limit.max(1));
+        let remaining = total.saturating_sub(take);
+        let mut out = Vec::with_capacity(take);
+        for name in filtered.into_iter().take(take) {
+            let child = join_path(path, &name);
+            if let Some(st) = self.ui_status(&child)? {
+                out.push(st);
+            }
+        }
+        Ok((out, remaining))
+    }
+
+    pub fn create_symlink(
+        &mut self,
+        target: &str,
+        link: &str,
+        mode: u16,
+        create_parent: bool,
+    ) -> Result<(u64, u64), HdfsError> {
+        self.write_allowed(link)?;
+        if create_parent {
+            if let Some((parent, _)) = link.rsplit_once('/') {
+                if !parent.is_empty() && self.namespace.lookup(parent)?.is_none() {
+                    self.mkdirs(parent, 0o755)?;
+                }
+            }
+        }
+        let parent_id = self.namespace.parent_path_id(link)?;
+        self.namespace
+            .verify_quota(parent_id, QuotaCounts { ns: 1, ss: 0 }, None)?;
+        let id = self.namespace.alloc_inode();
+        let now = self.now;
+        self.namespace.symlink(crate::namespace::Symlink {
+            inode_id: id,
+            path: link.to_string(),
+            target: target.to_string(),
+            mtime: now,
+            atime: now,
+            user: OWNER.to_string(),
+            group: GROUP.to_string(),
+            mode,
+        })?;
+        Ok((id, now))
+    }
+
+    pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+        };
+        let node = self.namespace.node(id)?;
+        if node.kind != Kind::Symlink {
+            return Err(HdfsError::Protocol(format!(
+                "Path {path} is not a symbolic link"
+            )));
+        }
+        Ok(node.target.clone())
+    }
+
+    pub fn storage_policy_of(&self, path: &str) -> Result<u8, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+        };
+        Ok(self.namespace.node(id)?.storage_policy as u8)
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -2541,6 +2641,119 @@ impl ClientNamesystem {
 
     pub fn set_wall_clock_ms(&mut self, wall_ms: Option<u64>) {
         self.blocks.set_wall_clock_ms(wall_ms);
+    }
+
+    /// `FSNamesystem.listOpenFiles`: return up to 1,000 open files with
+    /// `inode_id > prev_id`, optionally filtered by path prefix and/or
+    /// `BLOCKING_DECOMMISSION`.
+    #[must_use]
+    pub fn list_open_files(
+        &self,
+        prev_id: i64,
+        blocking_decommission: bool,
+        path_prefix: Option<&str>,
+    ) -> (Vec<(i64, String, String, String)>, bool) {
+        const BATCH_SIZE: usize = 1000;
+        let prefix = path_prefix
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "/");
+        let mut entries: Vec<(i64, String, String, String)> = Vec::new();
+        for (path, holder) in self.leases.all_leases() {
+            if let Some(pref) = prefix {
+                let norm = pref.trim_end_matches('/');
+                if path != norm && !path.starts_with(&format!("{norm}/")) {
+                    continue;
+                }
+            }
+            let Ok(id) = self.namespace.file_id_of(&path) else {
+                continue;
+            };
+            let inode_id = id as i64;
+            if inode_id <= prev_id {
+                continue;
+            }
+            let Ok(node) = self.namespace.node(id) else {
+                continue;
+            };
+            if blocking_decommission {
+                let blocks_decomm = node.blocks.iter().any(|b| {
+                    self.blocks.holders(b.id).into_iter().any(|uuid| {
+                        let st = self.blocks.admin_state(&uuid);
+                        st == crate::blockmap::AdminState::DecommissionInProgress
+                            || st == crate::blockmap::AdminState::EnteringMaintenance
+                    })
+                });
+                if !blocks_decomm {
+                    continue;
+                }
+            }
+            let client_name = node
+                .client_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(holder);
+            let client_machine = node.client_machine.clone().unwrap_or_default();
+            entries.push((inode_id, path, client_name, client_machine));
+        }
+        entries.sort_by_key(|(id, _, _, _)| *id);
+        let has_more = entries.len() > BATCH_SIZE;
+        if has_more {
+            entries.truncate(BATCH_SIZE);
+        }
+        (entries, has_more)
+    }
+
+    /// Format a Hadoop 3.5.0 `FSNamesystem.metaSave` report.
+    #[must_use]
+    pub fn meta_save_report(&self) -> String {
+        let health = self.blocks.block_health();
+        let admin = self.blocks.admin_node_counts();
+        let leases = self.leases.all_leases();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{} files and directories, {} blocks = {} total\n",
+            self.namespace.inode_count(),
+            self.namespace.block_count(),
+            self.namespace.inode_count() + self.namespace.block_count()
+        ));
+        out.push_str(&format!(
+            "Live Datanodes: {} (In Service: {}, Decommissioning: {}, Decommissioned: {}, Entering Maintenance: {}, In Maintenance: {})\n",
+            admin.in_service_live + admin.decom_live + admin.in_maintenance_live,
+            admin.in_service_live,
+            admin.decommissioning,
+            admin.decom_live,
+            admin.entering_maintenance,
+            admin.in_maintenance_live
+        ));
+        out.push_str(&format!(
+            "Dead Datanodes (Decommissioned: {}, In Maintenance: {})\n",
+            admin.decom_dead, admin.in_maintenance_dead
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks waiting for reconstruction: {}\n",
+            health.under_replicated_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks currently being reconstructed: {}\n",
+            health.pending_replication_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks waiting deletion: {}\n",
+            health.pending_deletion_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Corrupt blocks: {}\n",
+            health.corrupt_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Missing blocks: {}\n",
+            health.missing_blocks
+        ));
+        out.push_str(&format!("Metasave: Open files: {}\n", leases.len()));
+        for (path, holder) in leases {
+            out.push_str(&format!("  {path} (holder={holder})\n"));
+        }
+        out
     }
 
     #[must_use]
