@@ -123,7 +123,20 @@ fn connect(port: u16, client_sec: &RpcSecurity) -> RpcClient<TcpStream> {
     .unwrap()
 }
 
+fn install_promotion_proof() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static GEN: AtomicU32 = AtomicU32::new(1);
+    let generation = GEN.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "hdfs-nn-promotion-{}-{generation}",
+        std::process::id()
+    ));
+    std::fs::write(&path, format!("{generation} 42\n")).unwrap();
+    std::env::set_var("HDFS_NN_PROMOTION_TOKEN", &path);
+}
+
 fn promote(port: u16, client_sec: &RpcSecurity) {
+    install_promotion_proof();
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))

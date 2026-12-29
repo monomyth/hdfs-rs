@@ -681,7 +681,11 @@ fn consumed_promotions() -> &'static Mutex<HashSet<(u32, i64)>> {
     USED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Under PQE, verify a single-use ZooKeeper election promotion proof when configured.
+/// Under PQE, require a single-use ZooKeeper election promotion proof.
+///
+/// The proof file is the one ZKFC writes immediately before transitionToActive.
+/// Its path is HDFS_NN_PROMOTION_TOKEN. An unset path denies promotion under PQE.
+/// SIMPLE authentication does not use this proof.
 pub(crate) fn verify_pqe_promotion_proof(
     pqe_binding: Option<&PeerBinding>,
 ) -> Result<(), HdfsError> {
@@ -695,10 +699,14 @@ pub(crate) fn verify_pqe_promotion_proof(
         )));
     }
     let Ok(path) = std::env::var("HDFS_NN_PROMOTION_TOKEN") else {
-        return Ok(());
+        return Err(access_denied(
+            "PQE promotion requires HDFS_NN_PROMOTION_TOKEN",
+        ));
     };
     if path.trim().is_empty() {
-        return Ok(());
+        return Err(access_denied(
+            "PQE promotion requires HDFS_NN_PROMOTION_TOKEN",
+        ));
     }
     let text = std::fs::read_to_string(&path).map_err(|err| {
         access_denied(format!(

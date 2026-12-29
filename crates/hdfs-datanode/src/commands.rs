@@ -24,6 +24,17 @@ impl CommandHandler {
 
     #[must_use]
     pub fn dispatch(&self, cmd: &DatanodeCommandProto, block_count: u64) -> CommandEffect {
+        self.dispatch_for_pool(cmd, block_count, "")
+    }
+
+    /// Apply a command that arrived on the heartbeat or block report for pool_id.
+    /// KeyUpdateCommand carries no pool id, so the pool is the one that sent the response.
+    pub fn dispatch_for_pool(
+        &self,
+        cmd: &DatanodeCommandProto,
+        block_count: u64,
+        pool_id: &str,
+    ) -> CommandEffect {
         let Ok(kind) = datanode_command_proto::Type::try_from(cmd.cmd_type) else {
             return CommandEffect::Noted { action: "unknown" };
         };
@@ -43,7 +54,11 @@ impl CommandHandler {
             }
             datanode_command_proto::Type::KeyUpdateCommand => {
                 if let Some(update) = cmd.key_update_cmd.as_ref() {
-                    crate::block_tokens::install_exported_keys(&update.keys);
+                    if pool_id.is_empty() {
+                        crate::block_tokens::install_exported_keys(&update.keys);
+                    } else {
+                        crate::block_tokens::install_exported_keys_for_pool(pool_id, &update.keys);
+                    }
                 }
                 CommandEffect::Noted {
                     action: "KeyUpdateCommand",
