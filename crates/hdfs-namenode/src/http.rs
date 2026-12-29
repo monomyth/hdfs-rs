@@ -1833,7 +1833,6 @@ fn authorize_webhdfs_op<C: FailoverController>(
             "getFileInfo",
             GetFileInfoRequestProto {
                 src: fs_path.clone(),
-                ..Default::default()
             }
             .encode_to_vec(),
         ),
