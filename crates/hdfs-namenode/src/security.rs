@@ -2,6 +2,7 @@
 //! PQE role/UUID binding, and single-use HA promotion proof verification.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -198,18 +199,10 @@ pub(crate) fn check_method_policy(
             "method {method} is denied by NameNode RPC policy"
         )));
     }
-    // Require RPC connection context before mutating, admin, or key-export calls
-    // unless authenticated via PQE (which binds identity at handshake).
-    if !context_seen
-        && pqe_binding.is_none()
-        && matches!(
-            class,
-            MethodClass::AdminSuperuser
-                | MethodClass::HaTransition
-                | MethodClass::BlockKeys
-                | MethodClass::ClientWrite
-        )
-    {
+    // Hadoop Server.processOneRpc rejects a normal RPC before the connection
+    // context (Server.java: Connection context not established).
+    // PQE binds identity at handshake, so it does not need that header.
+    if !context_seen && pqe_binding.is_none() {
         return Err(access_denied(format!(
             "RPC connection context is required before calling {method}"
         )));
@@ -676,6 +669,80 @@ fn strict_ancestors(clean: &str) -> Vec<String> {
     out
 }
 
+
+fn promotion_proof_path() -> Option<String> {
+    if let Ok(path) = std::env::var("HDFS_NN_PROMOTION_TOKEN") {
+        let path = path.trim().to_string();
+        if !path.is_empty() {
+            return Some(path);
+        }
+    }
+    if let Some(path) = configured_promotion_path() {
+        return Some(path);
+    }
+    default_promotion_proof_path()
+}
+
+fn configured_promotion_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: OnceLock<std::sync::Mutex<Option<String>>> = OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Remember dfs.ha.zkfc.promotion-token so the NameNode reads the same file ZKFC writes.
+pub fn set_promotion_token_path(path: Option<String>) {
+    *configured_promotion_slot()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = path.filter(|value| !value.trim().is_empty());
+}
+
+fn configured_promotion_path() -> Option<String> {
+    configured_promotion_slot()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+/// Default ZKFC promotion file: private directory, name includes nameservice and id.
+/// When those ids are not known here, use the newest promotion file in that directory.
+fn default_promotion_proof_path() -> Option<String> {
+    let owner = process_user();
+    let owner = if owner.trim().is_empty() {
+        "hdfs".to_string()
+    } else {
+        owner
+    };
+    let mut bases = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(runtime));
+    }
+    bases.push(std::env::temp_dir());
+    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+    for base in bases {
+        let dir = base.join(format!("hdfs-zkfc-private-{owner}"));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("hdfs-zkfc-") || !name.ends_with(".promotion") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if newest.as_ref().is_none_or(|(at, _)| modified >= *at) {
+                newest = Some((modified, path));
+            }
+        }
+    }
+    newest.map(|(_, path)| path.to_string_lossy().into_owned())
+}
+
 fn consumed_promotions() -> &'static Mutex<HashSet<(u32, i64)>> {
     static USED: OnceLock<Mutex<HashSet<(u32, i64)>>> = OnceLock::new();
     USED.get_or_init(|| Mutex::new(HashSet::new()))
@@ -698,16 +765,9 @@ pub(crate) fn verify_pqe_promotion_proof(
             binding.principal
         )));
     }
-    let Ok(path) = std::env::var("HDFS_NN_PROMOTION_TOKEN") else {
-        return Err(access_denied(
-            "PQE promotion requires HDFS_NN_PROMOTION_TOKEN",
-        ));
-    };
-    if path.trim().is_empty() {
-        return Err(access_denied(
-            "PQE promotion requires HDFS_NN_PROMOTION_TOKEN",
-        ));
-    }
+    let path = promotion_proof_path().ok_or_else(|| {
+        access_denied("missing ZooKeeper promotion proof")
+    })?;
     let text = std::fs::read_to_string(&path).map_err(|err| {
         access_denied(format!(
             "missing ZooKeeper promotion proof at {path}: {err}"

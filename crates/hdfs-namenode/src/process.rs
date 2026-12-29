@@ -169,6 +169,11 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
 
 /// Install Hadoop topology mapping on the served process.
 pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
+    let configured = extra
+        .get("dfs.ha.zkfc.promotion-token")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    crate::security::set_promotion_token_path(configured);
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
     };

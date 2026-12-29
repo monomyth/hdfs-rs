@@ -751,11 +751,16 @@ pub(crate) fn lookup_unix_groups(user: &str) -> Vec<String> {
     unix_groups(user)
 }
 
-/// `ok` or `AccessControlException`. An absent or empty caller is never mapped
-/// to the NameNode process user.
+/// In-process HA model. An absent caller is the process user, matching
+/// Hadoop NameNode.getRemoteUser when there is no RPC call.
 pub(crate) fn superuser_code(caller: Option<&str>, supergroup: &str) -> &'static str {
-    let Some(user) = caller.filter(|u| !u.is_empty()) else {
-        return "AccessControlException";
+    let owned;
+    let user = match caller.filter(|u| !u.is_empty()) {
+        Some(user) => user,
+        None => {
+            owned = process_user();
+            owned.as_str()
+        }
     };
     let groups = crate::security::cached_unix_groups(user);
     let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
@@ -2268,6 +2273,17 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
                         Err(_) => break,
                     }
                 }
+            }
+            if pqe_binding.is_none()
+                && caller
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .as_deref()
+                    .is_none_or(|user| user.is_empty())
+            {
+                // SIMPLE context with no user: Hadoop leaves the connection user
+                // unset, and NameNode.getRemoteUser falls back to the process user.
+                *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(process_user());
             }
             continue;
         }
@@ -4200,9 +4216,8 @@ mod tests {
         let err = require_superuser(Some("alice"), SUPERGROUP, "monitorHealth").unwrap_err();
         assert!(err.to_string().contains("AccessControlException"), "{err}");
         assert!(err.to_string().contains("operation monitorHealth"), "{err}");
-        assert!(
-            require_superuser(None, SUPERGROUP, "monitorHealth").is_err(),
-            "absent caller must never map to process user"
+        require_superuser(None, SUPERGROUP, "monitorHealth").expect(
+            "in-process absent caller is the process user",
         );
         require_superuser(Some(owner.as_str()), SUPERGROUP, "monitorHealth").unwrap();
     }

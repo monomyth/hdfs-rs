@@ -89,7 +89,7 @@ pub use process::{
 };
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
-pub use security::{permissions_enabled, set_permissions_enabled};
+pub use security::{permissions_enabled, set_permissions_enabled, set_promotion_token_path};
 pub use standby::{
     checkpoint, checkpoint_qjournal, checkpoint_with, format_name_dirs, image_transfer_timeout,
     load_namespace_for_serve, local_name_dir, local_name_dirs, write_fresh_name_dir, Checkpoint,
