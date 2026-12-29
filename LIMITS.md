@@ -120,3 +120,7 @@ until their NameNode server-side features land:
 It is not a full Hadoop distribution. There is no YARN, no router-based
 federation, and no claim that every Hadoop feature has a Rust path.
 Rollback of a DataNode is the Java unit, described in the README.
+
+## Snapshots
+
+Renames of files or directories currently referenced by a snapshot (which require `INodeReference` records) are refused with `SnapshotException`, and loading an fsimage with a non-empty `INODE_REFERENCE` section fails closed.

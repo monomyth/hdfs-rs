@@ -2660,6 +2660,30 @@ impl NameNodeProcess {
         block_size: u64,
         machine: &str,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.create_with_options(
+            path,
+            client,
+            replication,
+            mode,
+            create_parent,
+            block_size,
+            machine,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_options(
+        &mut self,
+        path: &str,
+        client: &str,
+        replication: u32,
+        mode: u16,
+        create_parent: bool,
+        block_size: u64,
+        machine: &str,
+        overwrite: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.touch_clock();
         self.require_active("create")?;
         let mut edits = Vec::new();
@@ -2704,8 +2728,19 @@ impl NameNodeProcess {
         } else {
             (mode, Vec::new())
         };
+        let existed = overwrite && self.ns.path_exists(path)?;
         self.ns
-            .open_file(path, client, machine, replication, eff_mode, false)?;
+            .open_file(path, client, machine, replication, eff_mode, overwrite)?;
+        if existed {
+            let mut del_body = Vec::new();
+            put_utf8(&mut del_body, path);
+            del_body.extend_from_slice(&0u64.to_be_bytes());
+            put_absent_rpc_ids(&mut del_body);
+            edits.push(PendingEdit {
+                code: OP_DELETE,
+                body: del_body,
+            });
+        }
         if !inherited_acls.is_empty() {
             self.ns.set_node_acls(path, inherited_acls.clone())?;
         }

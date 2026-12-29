@@ -174,8 +174,20 @@ pub fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
             }
             "INODE_DIR" => {}
             "FILES_UNDERCONSTRUCTION" => {}
-            "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "INODE_REFERENCE"
-            | "SECRET_MANAGER" => {}
+            "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "SECRET_MANAGER" => {}
+            "INODE_REFERENCE" => {
+                if section_len > 0 {
+                    tracing::error!(
+                        section = name,
+                        bytes = section_len,
+                        "refusing to load fsimage with non-empty INODE_REFERENCE section"
+                    );
+                    return Err(HdfsError::Protocol(format!(
+                        "{} has a non-empty INODE_REFERENCE section ({section_len} bytes) which is not supported; refusing to load",
+                        path.display()
+                    )));
+                }
+            }
             "CACHE_MANAGER" => load_cache(&mut file, &mut namespace, offset, section_len)?,
             "INODE_SUB" | "INODE_DIR_SUB" | "INODE_REFERENCE_SUB" | "EXTENDED_ACL" => {
                 tracing::error!(
@@ -2668,7 +2680,63 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "driven by Java 3.5.0 bidirectional fsimage interop check"]
+    fn non_empty_inode_reference_section_fails_closed() {
+        let mut ns = Namespace::new();
+        let img =
+            std::env::temp_dir().join(format!("hdfs-rs-inode-ref-fail-{}.img", std::process::id()));
+        // Write a valid image first, then rewrite it with 4 non-zero bytes in INODE_REFERENCE
+        {
+            let mut f = File::create(&img).unwrap();
+            f.write_all(MAGIC).unwrap();
+            let mut sections = Vec::new();
+            save_name_system(&ns, &mut f, &mut sections).unwrap();
+            save_erasure_coding(&ns, &mut f, &mut sections).unwrap();
+            let strings = StringIds::from_namespace(&ns).unwrap();
+            let empty_plan = SnapshotImagePlan {
+                extra_inodes: BTreeMap::new(),
+                dir_diffs: Vec::new(),
+                file_diffs: Vec::new(),
+                has_rich_diffs: false,
+            };
+            save_inodes(
+                &ns,
+                &empty_plan.extra_inodes,
+                &strings,
+                &mut f,
+                &mut sections,
+            )
+            .unwrap();
+            save_directories(&ns, &empty_plan.extra_inodes, &mut f, &mut sections).unwrap();
+            save_under_construction(&ns, &mut f, &mut sections).unwrap();
+            save_snapshot(&ns, &empty_plan, &strings, &mut f, &mut sections).unwrap();
+            let ref_start = position(&mut f).unwrap();
+            f.write_all(&[1, 2, 3, 4]).unwrap();
+            commit(&mut f, &mut sections, "INODE_REFERENCE", ref_start).unwrap();
+            save_secret_manager(&ns, &mut f, &mut sections).unwrap();
+            save_cache_manager(&ns, &mut f, &mut sections).unwrap();
+            save_strings(&strings, &mut f, &mut sections).unwrap();
+            let summary = FileSummary {
+                ondisk_version: FILE_VERSION,
+                layout_version: LAYOUT_VERSION as u32,
+                codec: None,
+                sections,
+            };
+            let delimited = delimited_bytes(&summary).unwrap();
+            f.write_all(&delimited).unwrap();
+            f.write_all(&(delimited.len() as u32).to_be_bytes())
+                .unwrap();
+        }
+        let err = read_image(&img).unwrap_err();
+        let _ = std::fs::remove_file(&img);
+        assert!(
+            err.to_string().contains("INODE_REFERENCE"),
+            "expected INODE_REFERENCE fail-closed error, got: {err}"
+        );
+        let _ = &mut ns;
+    }
+
+    #[test]
+    #[ignore = "driven by Java 3.5.0 bidirectional fsimage + edit-log interop check"]
     fn java_350_fsimage_acl_xattr_snapshot_interop() {
         use crate::process::NameNodeProcess;
         use crate::snapshot::{resolve_snapshot_path, ResolvedSnapshot};
@@ -2679,9 +2747,13 @@ mod tests {
         if let Ok(out_path) = std::env::var("HDFS_RUST_WRITE_IMG") {
             let mut proc = NameNodeProcess::new();
             proc.become_active(1).unwrap();
-            let _ = proc.mkdirs("/data", 0o755).unwrap();
-            let _ = proc
-                .modify_acl_entries(
+            proc.register("dn1");
+            proc.heartbeat("dn1", 1_000_000_000, 0, 1_000_000_000);
+            let mut all_edits = Vec::new();
+
+            all_edits.extend(proc.mkdirs("/data/sub", 0o755).unwrap());
+            all_edits.extend(
+                proc.modify_acl_entries(
                     "/data",
                     &[
                         AclEntryProto {
@@ -2698,9 +2770,10 @@ mod tests {
                         },
                     ],
                 )
-                .unwrap();
-            let _ = proc
-                .set_xattr(
+                .unwrap(),
+            );
+            all_edits.extend(
+                proc.set_xattr(
                     "/data",
                     &XAttrProto {
                         namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
@@ -2709,16 +2782,27 @@ mod tests {
                     },
                     1,
                 )
-                .unwrap();
-            let _ = proc.allow_snapshot("/data").unwrap();
+                .unwrap(),
+            );
+            all_edits.extend(proc.allow_snapshot("/data").unwrap());
 
-            let _ = proc
-                .create("/data/pre.txt", "c1", 1, 0o644, false, 134_217_728)
+            // 1. Nested file /data/sub/deep.txt with a real 128-byte block, ACL, and xattr
+            all_edits.extend(
+                proc.create("/data/sub/deep.txt", "c1", 1, 0o644, false, 1024)
+                    .unwrap(),
+            );
+            let (b_deep, _, eb) = proc
+                .add_block("/data/sub/deep.txt", "c1", None, &[])
                 .unwrap();
-            let _ = proc.complete("/data/pre.txt", "c1", Some(0)).unwrap();
-            let _ = proc
-                .modify_acl_entries(
-                    "/data/pre.txt",
+            all_edits.extend(eb);
+            let _ = proc.received("dn1", "s1", b_deep.id, 128, b_deep.gen_stamp);
+            let (_, ec) = proc
+                .complete("/data/sub/deep.txt", "c1", Some(128))
+                .unwrap();
+            all_edits.extend(ec);
+            all_edits.extend(
+                proc.modify_acl_entries(
+                    "/data/sub/deep.txt",
                     &[AclEntryProto {
                         r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
                         scope: acl_entry_proto::AclEntryScopeProto::Access as i32,
@@ -2726,10 +2810,11 @@ mod tests {
                         name: Some("alice".into()),
                     }],
                 )
-                .unwrap();
-            let _ = proc
-                .set_xattr(
-                    "/data/pre.txt",
+                .unwrap(),
+            );
+            all_edits.extend(
+                proc.set_xattr(
+                    "/data/sub/deep.txt",
                     &XAttrProto {
                         namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
                         name: "tag".into(),
@@ -2737,55 +2822,141 @@ mod tests {
                     },
                     1,
                 )
-                .unwrap();
+                .unwrap(),
+            );
 
-            let _ = proc.create_snapshot("/data", Some("s1")).unwrap();
-            let _ = proc.delete("/data/pre.txt", false).unwrap();
+            // 2. File /data/mod.txt with a real 100-byte block (will be chmod + appended after s1)
+            all_edits.extend(
+                proc.create("/data/mod.txt", "c1", 1, 0o644, false, 1024)
+                    .unwrap(),
+            );
+            let (b_mod1, _, eb) = proc.add_block("/data/mod.txt", "c1", None, &[]).unwrap();
+            all_edits.extend(eb);
+            let _ = proc.received("dn1", "s1", b_mod1.id, 100, b_mod1.gen_stamp);
+            let (_, ec) = proc.complete("/data/mod.txt", "c1", Some(100)).unwrap();
+            all_edits.extend(ec);
 
-            let _ = proc
-                .create("/data/post.txt", "c1", 1, 0o644, false, 134_217_728)
+            // Snapshot s1
+            let (_, es1) = proc.create_snapshot("/data", Some("s1")).unwrap();
+            all_edits.extend(es1);
+
+            // Delete /data/sub/deep.txt, create /data/sub/added.txt (64-byte block), chmod + append /data/mod.txt (+50-byte block)
+            let (_, edel) = proc.delete("/data/sub/deep.txt", false).unwrap();
+            all_edits.extend(edel);
+
+            all_edits.extend(
+                proc.create("/data/sub/added.txt", "c1", 1, 0o644, false, 1024)
+                    .unwrap(),
+            );
+            let (b_add, _, eb) = proc
+                .add_block("/data/sub/added.txt", "c1", None, &[])
                 .unwrap();
-            let _ = proc.complete("/data/post.txt", "c1", Some(0)).unwrap();
-            let _ = proc
-                .modify_acl_entries(
-                    "/data/post.txt",
-                    &[AclEntryProto {
-                        r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
-                        scope: acl_entry_proto::AclEntryScopeProto::Access as i32,
-                        permissions: acl_entry_proto::FsActionProto::ReadWrite as i32,
-                        name: Some("charlie".into()),
-                    }],
-                )
+            all_edits.extend(eb);
+            let _ = proc.received("dn1", "s1", b_add.id, 64, b_add.gen_stamp);
+            let (_, ec) = proc
+                .complete("/data/sub/added.txt", "c1", Some(64))
                 .unwrap();
-            let _ = proc
-                .set_xattr(
-                    "/data/post.txt",
-                    &XAttrProto {
-                        namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
-                        name: "tag".into(),
-                        value: Some(b"v2".to_vec()),
-                    },
-                    1,
-                )
+            all_edits.extend(ec);
+
+            all_edits.extend(proc.set_permission("/data/mod.txt", 0o600).unwrap());
+            let (_, _, eap) = proc
+                .append("/data/mod.txt", "c2", "127.0.0.1", false)
                 .unwrap();
+            all_edits.extend(eap);
+            let (b_mod2, _, eb) = proc.add_block("/data/mod.txt", "c2", None, &[]).unwrap();
+            all_edits.extend(eb);
+            let _ = proc.received("dn1", "s1", b_mod2.id, 50, b_mod2.gen_stamp);
+            let (_, ec) = proc.complete("/data/mod.txt", "c2", Some(50)).unwrap();
+            all_edits.extend(ec);
+
+            // Snapshot s2
+            let (_, es2) = proc.create_snapshot("/data", Some("s2")).unwrap();
+            all_edits.extend(es2);
 
             let mut ns = proc.namespace().clone();
             if let Ok(ns_id) = std::env::var("HDFS_RUST_NAMESPACE_ID") {
                 ns.namespace_id = ns_id.parse().unwrap();
             }
-            ns.txid = 10;
+            ns.txid = 100;
             let mut f = File::create(&out_path).unwrap();
             write_image(&ns, &mut f).unwrap();
+
+            // Optionally write a Rust edit-log segment containing ACL, xattr, and snapshot opcodes for Java oev verification
+            if let Ok(edits_path) = std::env::var("HDFS_RUST_WRITE_EDITS") {
+                let mut raw = Vec::new();
+                // Hadoop 3.5.0 edit-log header: layoutVersion (-67) + flags (0)
+                raw.extend_from_slice(&LAYOUT_VERSION.to_be_bytes());
+                raw.extend_from_slice(&0i32.to_be_bytes());
+                let mut txid = 1u64;
+                let push_frame = |buf: &mut Vec<u8>, code: u8, tid: u64, body: &[u8]| {
+                    buf.extend(hdfs_journalnode::encode_edit(code, tid, body).unwrap());
+                };
+                // OP_START_LOG_SEGMENT (24)
+                push_frame(&mut raw, hdfs_journalnode::OP_START_LOG_SEGMENT, txid, &[]);
+                txid += 1;
+                for e in &all_edits {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                // Exercise rename/delete/removeXAttr/disallow opcodes too on a scratch dir
+                let mut scratch_proc = NameNodeProcess::new();
+                scratch_proc.become_active(1).unwrap();
+                for e in scratch_proc.mkdirs("/tmp_snap", 0o755).unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                let tx_xattr = XAttrProto {
+                    namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
+                    name: "rm".into(),
+                    value: Some(b"1".to_vec()),
+                };
+                for e in scratch_proc.set_xattr("/tmp_snap", &tx_xattr, 1).unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                for e in scratch_proc.remove_xattr("/tmp_snap", &tx_xattr).unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                for e in scratch_proc.allow_snapshot("/tmp_snap").unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                for e in scratch_proc
+                    .create_snapshot("/tmp_snap", Some("a"))
+                    .unwrap()
+                    .1
+                {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                for e in scratch_proc.rename_snapshot("/tmp_snap", "a", "b").unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                for e in scratch_proc.delete_snapshot("/tmp_snap", "b").unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                for e in scratch_proc.disallow_snapshot("/tmp_snap").unwrap() {
+                    push_frame(&mut raw, e.code, txid, &e.body);
+                    txid += 1;
+                }
+                // OP_END_LOG_SEGMENT (25)
+                push_frame(&mut raw, hdfs_journalnode::OP_END_LOG_SEGMENT, txid, &[]);
+                std::fs::write(&edits_path, &raw).unwrap();
+            }
         }
 
         if let Ok(in_path) = std::env::var("HDFS_JAVA_READ_IMG") {
             let loaded = read_image(Path::new(&in_path)).unwrap();
-            assert!(loaded.lookup("/data/pre.txt").unwrap().is_none());
-            assert!(loaded.lookup("/data/post.txt").unwrap().is_none());
+            // Live tree: /data/sub/deep.txt and /data/sub/added.txt deleted; /data/after_s3.txt present with ACL+xattr
+            assert!(loaded.lookup("/data/sub/deep.txt").unwrap().is_none());
+            assert!(loaded.lookup("/data/sub/added.txt").unwrap().is_none());
             let after_id = loaded
-                .lookup("/data/after_s2.txt")
+                .lookup("/data/after_s3.txt")
                 .unwrap()
-                .expect("/data/after_s2.txt in live tree");
+                .expect("/data/after_s3.txt in live tree");
             let after_node = loaded.node(after_id).unwrap();
             assert!(after_node.acls.iter().any(|a| a.name == "dave"));
             assert!(after_node
@@ -2793,39 +2964,84 @@ mod tests {
                 .iter()
                 .any(|x| x.name == "origin" && x.value == b"java350"));
 
-            let Some(ResolvedSnapshot::Node(s1_pre)) =
-                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/pre.txt").unwrap()
+            // Snapshot s1: nested /data/sub/deep.txt has 128-byte block, ACL, xattr; /data/mod.txt has 100-byte block & mode 0o644
+            let Some(ResolvedSnapshot::Node(s1_deep)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/sub/deep.txt").unwrap()
             else {
-                panic!("missing /data/.snapshot/s1/pre.txt");
+                panic!("missing /data/.snapshot/s1/sub/deep.txt");
             };
-            assert!(s1_pre.acls.iter().any(|a| a.name == "alice"));
-            assert!(s1_pre
+            assert_eq!(s1_deep.blocks.len(), 1);
+            assert_eq!(s1_deep.blocks[0].num_bytes, 128);
+            assert!(s1_deep.acls.iter().any(|a| a.name == "alice"));
+            assert!(s1_deep
                 .xattrs
                 .iter()
                 .any(|x| x.name == "tag" && x.value == b"v1"));
             assert!(
-                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/sub/added.txt")
                     .unwrap()
                     .is_none()
             );
 
-            let Some(ResolvedSnapshot::Node(s2_post)) =
-                resolve_snapshot_path(&loaded, "/data/.snapshot/s2/post.txt").unwrap()
+            let Some(ResolvedSnapshot::Node(s1_mod)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/mod.txt").unwrap()
             else {
-                panic!("missing /data/.snapshot/s2/post.txt");
+                panic!("missing /data/.snapshot/s1/mod.txt");
             };
-            assert!(s2_post.acls.iter().any(|a| a.name == "charlie"));
-            assert!(s2_post
+            assert_eq!(s1_mod.file_len(), 100);
+            assert_eq!(s1_mod.mode & 0o777, 0o644);
+
+            // Snapshot s2: /data/sub/added.txt has 64-byte block; /data/mod.txt has 150 bytes (2 blocks) & mode 0o600
+            let Some(ResolvedSnapshot::Node(s2_add)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s2/sub/added.txt").unwrap()
+            else {
+                panic!("missing /data/.snapshot/s2/sub/added.txt");
+            };
+            assert_eq!(s2_add.blocks.len(), 1);
+            assert_eq!(s2_add.blocks[0].num_bytes, 64);
+
+            let Some(ResolvedSnapshot::Node(s2_mod)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s2/mod.txt").unwrap()
+            else {
+                panic!("missing /data/.snapshot/s2/mod.txt");
+            };
+            assert_eq!(s2_mod.file_len(), 150);
+            assert_eq!(s2_mod.mode & 0o777, 0o600);
+
+            // Snapshot s3 (created by Java 3.5.0): has /data/sub/added.txt (64 B) and /data/mod.txt (150 B)
+            let Some(ResolvedSnapshot::Node(s3_add)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s3/sub/added.txt").unwrap()
+            else {
+                panic!("missing /data/.snapshot/s3/sub/added.txt");
+            };
+            assert_eq!(s3_add.blocks[0].num_bytes, 64);
+        }
+
+        // Verify Rust replays a Java 3.5.0-written edit-log segment containing ACL/xattr/snapshot ops
+        if let (Ok(base_img), Ok(java_edits)) = (
+            std::env::var("HDFS_JAVA_BASE_IMG"),
+            std::env::var("HDFS_JAVA_READ_EDITS"),
+        ) {
+            let mut ns = read_image(Path::new(&base_img)).unwrap();
+            let raw = std::fs::read(&java_edits).unwrap();
+            let frames = hdfs_journalnode::read_frames(&raw).unwrap();
+            for frame in &frames {
+                crate::edits::apply(&mut ns, frame.code, &frame.body).unwrap();
+            }
+            let after_id = ns
+                .lookup("/data/after_s3.txt")
+                .unwrap()
+                .expect("/data/after_s3.txt after replaying Java edits");
+            let after_node = ns.node(after_id).unwrap();
+            assert!(after_node.acls.iter().any(|a| a.name == "dave"));
+            assert!(after_node
                 .xattrs
                 .iter()
-                .any(|x| x.name == "tag" && x.value == b"v2"));
-            assert!(resolve_snapshot_path(&loaded, "/data/.snapshot/s2/pre.txt")
-                .unwrap()
-                .is_none());
+                .any(|x| x.name == "origin" && x.value == b"java350"));
             assert!(
-                resolve_snapshot_path(&loaded, "/data/.snapshot/s2/after_s2.txt")
+                resolve_snapshot_path(&ns, "/data/.snapshot/s3/sub/added.txt")
                     .unwrap()
-                    .is_none()
+                    .is_some()
             );
         }
     }
