@@ -5045,13 +5045,20 @@ mod tests {
     #[test]
     fn namenode_runtime_refresh_rpcs_work_on_standby_and_active() {
         let mut nn = NameNodeProcess::new();
-        // Runtime refresh RPCs work even while Standby (matching Hadoop 3.5.0).
-        rpc(
+        // Runtime refresh RPCs work even while Standby (matching Hadoop 3.5.0):
+        // refreshServiceAcl returns Hadoop's error when authorization is disabled,
+        // refreshCallQueue returns UnsupportedOperationException, and the two
+        // group/superuser refreshes clear the group cache and succeed.
+        let acl_err = rpc(
             "refreshServiceAcl",
             &hdfs_proto::vendor::hadoop::common::RefreshServiceAclRequestProto {}.encode_to_vec(),
             &mut nn,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            acl_err.to_string().contains("Service Level Authorization not enabled"),
+            "{acl_err}"
+        );
         rpc(
             "refreshUserToGroupsMappings",
             &hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsRequestProto {}
@@ -5066,18 +5073,22 @@ mod tests {
             &mut nn,
         )
         .unwrap();
-        rpc(
+        let cq_err = rpc(
             "refreshCallQueue",
             &hdfs_proto::vendor::hadoop::common::RefreshCallQueueRequestProto {}.encode_to_vec(),
             &mut nn,
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            cq_err.to_string().contains("refreshCallQueue is not supported"),
+            "{cq_err}"
+        );
 
-        // GenericRefreshProtocol: known handler succeeds with exit_status 0
+        // GenericRefreshProtocol: userToGroupsMappings succeeds with exit_status 0
         let (ok_bytes, _) = rpc(
             "refresh",
             &hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto {
-                identifier: Some("callQueue".into()),
+                identifier: Some("userToGroupsMappings".into()),
                 args: Vec::new(),
             }
             .encode_to_vec(),
@@ -5111,7 +5122,7 @@ mod tests {
         assert_eq!(unk_resp.responses.len(), 1);
         assert_eq!(unk_resp.responses[0].exit_status, Some(-1));
 
-        assert_eq!(nn.runtime_refresh_counts(), (1, 1, 1, 2, 2));
+        assert_eq!(nn.runtime_refresh_counts(), (1, 2, 1, 1, 2));
     }
 
     #[test]

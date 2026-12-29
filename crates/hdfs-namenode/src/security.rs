@@ -226,6 +226,14 @@ pub(crate) fn cached_unix_groups(user: &str) -> Vec<String> {
     groups
 }
 
+/// Clear the cached user-to-groups mapping (used by refreshUserToGroupsMappings
+/// and refreshSuperUserGroupsConfiguration).
+pub(crate) fn clear_group_cache() {
+    if let Ok(mut guard) = group_cache().write() {
+        guard.clear();
+    }
+}
+
 /// True when the caller is a NameNode superuser.
 ///
 /// Under PQE, superuser status comes exclusively from `PeerRole::Admin`.
@@ -992,6 +1000,15 @@ pub(crate) fn verify_pqe_promotion_proof(
 mod tests {
     use super::*;
     use hdfs_pqe::TrustDomain;
+
+    #[test]
+    fn clear_group_cache_evicts_entries() {
+        let user = process_user();
+        let _ = cached_unix_groups(&user);
+        assert!(group_cache().read().unwrap().contains_key(&user));
+        clear_group_cache();
+        assert!(group_cache().read().unwrap().is_empty());
+    }
 
     #[test]
     fn absent_caller_never_maps_to_superuser() {
