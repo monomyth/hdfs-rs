@@ -255,8 +255,7 @@ fn handle_frame(
                 | "refreshCallQueue"
                 | "refresh"
         );
-        if namenode_admin
-            && !(binding.has_role(hdfs_pqe::PeerRole::NameNode) || binding.is_admin())
+        if namenode_admin && !(binding.has_role(hdfs_pqe::PeerRole::NameNode) || binding.is_admin())
         {
             return write_failure(
                 stream,

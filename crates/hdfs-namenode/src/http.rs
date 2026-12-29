@@ -94,7 +94,8 @@ pub(crate) fn handle_ui<C: FailoverController>(
             }
         };
         if method == "PUT" || method == "POST" || method == "DELETE" {
-            if let Err((status, msg)) = authorize_webhdfs_write(service, path, method, query, &auth) {
+            if let Err((status, msg)) = authorize_webhdfs_write(service, path, method, query, &auth)
+            {
                 write_resp(stream, status, "application/json", msg.as_bytes())?;
                 return Ok(true);
             }
