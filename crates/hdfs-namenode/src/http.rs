@@ -2020,7 +2020,18 @@ fn authorize_webhdfs_op<C: FailoverController>(
         | "GETSNAPSHOTDIFFLISTING" => {
             return Ok(());
         }
+        "SETQUOTA" | "SETQUOTABYSTORAGETYPE" => {
+            if crate::security::is_caller_superuser(caller, binding, &auth.supergroup) {
+                return Ok(());
+            }
+            return Err(webhdfs_denied(crate::security::access_denied(
+                "superuser privilege is required to set quota",
+            )));
+        }
         _ => {
+            if crate::security::is_caller_superuser(caller, binding, &auth.supergroup) {
+                return Ok(());
+            }
             if !crate::security::permissions_enabled() {
                 return Ok(());
             }
