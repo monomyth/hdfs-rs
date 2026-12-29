@@ -106,6 +106,34 @@ impl<S> RpcClient<S> {
     }
 }
 
+impl RpcClient<std::net::TcpStream> {
+    /// Returns true if an idle pooled TCP RPC socket has no pending EOF, error,
+    /// or unexpected unread bytes.
+    pub(crate) fn is_socket_healthy(&self) -> bool {
+        let ClientStream::Plain(stream) = &self.stream else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use rustix::event::{poll, PollFd, PollFlags, Timespec};
+            let mut fds = [PollFd::new(
+                stream,
+                PollFlags::IN | PollFlags::HUP | PollFlags::ERR,
+            )];
+            let zero = Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            matches!(poll(&mut fds, Some(&zero)), Ok(0))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = stream;
+            true
+        }
+    }
+}
+
 impl<S: Read + Write> RpcClient<S> {
     /// Write the connection header and the SIMPLE connection context.
     ///

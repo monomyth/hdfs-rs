@@ -2509,6 +2509,7 @@ pub fn client_stream_block(
     // Multi-packet stream: pipeline up to 16 in-flight packets (1 MiB) using a
     // scoped ACK-reader thread so HTTP receive overlaps with pipeline replication.
     const MAX_IN_FLIGHT: usize = 16;
+    let shutdown_handle = acks.try_clone().map_err(transfer_io)?;
     let (tx, rx) = std::sync::mpsc::sync_channel::<()>(MAX_IN_FLIGHT);
     std::thread::scope(|scope| -> Result<u64, HdfsError> {
         let ack_handle = scope.spawn(move || -> Result<(), HdfsError> {
@@ -2554,6 +2555,10 @@ pub fn client_stream_block(
         })();
 
         drop(tx);
+        if send_result.is_err() {
+            // Unblock ack_handle immediately instead of waiting for read_timeout.
+            let _ = shutdown_handle.shutdown(std::net::Shutdown::Both);
+        }
         let ack_result = ack_handle
             .join()
             .unwrap_or_else(|_| Err(HdfsError::Protocol("pipeline ack thread panicked".into())));
@@ -6498,6 +6503,60 @@ mod tests {
         .unwrap();
         assert_eq!(read_n, payload.len() as u64 - 777);
         assert_eq!(out, payload[777..]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_stream_block_aborts_promptly_on_reader_error() {
+        struct FailAfter {
+            left: usize,
+        }
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.left == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "client disconnected mid-upload",
+                    ));
+                }
+                let take = self.left.min(buf.len());
+                buf[..take].fill(0x42);
+                self.left -= take;
+                Ok(take)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("hdfs-dn-stream-abort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let port = serve_n(&dir, 1);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-abort".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let started = std::time::Instant::now();
+        let mut reader = FailAfter { left: 200 * 1024 };
+        let res = client_stream_block(
+            "c",
+            "BP",
+            910_003,
+            2001,
+            512,
+            &[node],
+            STAGE_CREATE,
+            0,
+            16 * 1024 * 1024,
+            &[0x42u8; 1024],
+            &mut reader,
+        );
+        assert!(res.is_err(), "expected error on mid-stream disconnect");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "abort stalled for {:?}",
+            started.elapsed()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

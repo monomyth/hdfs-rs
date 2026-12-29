@@ -29,16 +29,21 @@ const LOG_LEVEL_HTML: &str = "<!DOCTYPE html><html lang=\"en\"><head><meta chars
 /// Worker count scales with CPUs (8..=32) so 512 MB CHIP boards stay bounded
 /// (8 x 256 KiB = 2 MiB stack) while multi-core hosts handle bursts.
 const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
-const HTTP_MAX_CONNECTIONS: usize = 128;
 const HTTP_HEADER_LIMIT: usize = 16 * 1024;
 const HTTP_WORKER_STACK: usize = 256 * 1024;
 
 fn dn_http_workers() -> usize {
     thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(8)
-        .clamp(8, 32)
+        .unwrap_or(4)
+        .clamp(4, 16)
+}
+
+fn dn_http_max_connections() -> usize {
+    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    if cpus <= 2 { 64 } else { 128 }
 }
 
 thread_local! {
@@ -57,23 +62,52 @@ pub(crate) fn is_http_keep_alive() -> bool {
     DN_HTTP_KEEP_ALIVE.with(std::cell::Cell::get)
 }
 
-fn dn_request_wants_keep_alive(head: &str) -> bool {
+fn dn_request_wants_keep_alive(head: &str, rest: &[u8]) -> bool {
     let first_line = head.lines().next().unwrap_or("");
-    let is_http11 = first_line.contains("HTTP/1.1");
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_path = parts.next().unwrap_or("/");
+    let (path, _) = split_query(raw_path);
+    let consumes_body =
+        path.starts_with("/webhdfs/v1") && matches!(method, "PUT" | "POST");
+
+    let mut content_length_count = 0usize;
+    let mut has_nonzero_cl = false;
+    let mut has_te = false;
+    let mut explicit_conn: Option<bool> = None;
+
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("connection") {
-                let lower = v.trim().to_ascii_lowercase();
-                if lower.contains("close") {
-                    return false;
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length_count += 1;
+                if val.parse::<u64>().unwrap_or(1) > 0 {
+                    has_nonzero_cl = true;
                 }
-                if lower.contains("keep-alive") {
-                    return true;
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                has_te = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                let lower = val.to_ascii_lowercase();
+                if lower.contains("close") {
+                    explicit_conn = Some(false);
+                } else if lower.contains("keep-alive") && explicit_conn.is_none() {
+                    explicit_conn = Some(true);
                 }
             }
         }
     }
-    is_http11
+
+    if content_length_count > 1 {
+        return false;
+    }
+    if !consumes_body && (!rest.is_empty() || has_nonzero_cl || has_te) {
+        return false;
+    }
+    match explicit_conn {
+        Some(v) => v,
+        None => first_line.contains("HTTP/1.1"),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -120,6 +154,7 @@ struct PendingHttp {
     stream: TcpStream,
     buf: Vec<u8>,
     last_activity: Instant,
+    header_started: Option<Instant>,
     keep_alive: bool,
 }
 
@@ -173,7 +208,7 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
                 let _ = job.stream.set_nonblocking(false);
                 let _ = job.stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
                 let _ = job.stream.set_write_timeout(Some(HTTP_READ_TIMEOUT));
-                let wants_ka = dn_request_wants_keep_alive(&job.head);
+                let wants_ka = dn_request_wants_keep_alive(&job.head, &job.rest);
                 set_http_keep_alive(wants_ka);
                 handle_request(&mut job.stream, &state, &job.head, &job.rest);
                 let keep_alive = is_http_keep_alive();
@@ -184,6 +219,7 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
                         stream: job.stream,
                         buf: Vec::new(),
                         last_activity: Instant::now(),
+                        header_started: None,
                         keep_alive: true,
                     });
                     drop(ret);
@@ -196,6 +232,7 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
             return;
         }
     }
+    let max_connections = dn_http_max_connections();
     let mut pending: Vec<PendingHttp> = Vec::new();
     let mut ready: Vec<HttpJob> = Vec::new();
     loop {
@@ -208,13 +245,12 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
                 progressed = true;
             }
         }
-        if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) >= HTTP_MAX_CONNECTIONS
+        if pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) >= max_connections
             && drop_idle_pending(&mut pending)
         {
             progressed = true;
         }
-        while pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < HTTP_MAX_CONNECTIONS
-        {
+        while pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < max_connections {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nodelay(true);
@@ -223,6 +259,7 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
                         stream,
                         buf: Vec::new(),
                         last_activity: Instant::now(),
+                        header_started: None,
                         keep_alive: false,
                     });
                     progressed = true;
@@ -238,7 +275,10 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
             } else {
                 HTTP_READ_TIMEOUT
             };
-            if conn.last_activity.elapsed() > timeout {
+            let header_expired = conn
+                .header_started
+                .is_some_and(|t| t.elapsed() > HTTP_HEADER_TIMEOUT);
+            if conn.last_activity.elapsed() > timeout || header_expired {
                 progressed = true;
                 continue;
             }
@@ -269,8 +309,8 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
             progressed = true;
         }
         if !progressed {
-            let can_accept = pending.len() + ready.len() + in_flight.load(Ordering::SeqCst)
-                < HTTP_MAX_CONNECTIONS;
+            let can_accept =
+                pending.len() + ready.len() + in_flight.load(Ordering::SeqCst) < max_connections;
             wait_http_events(&listener, wake_fd.as_deref(), &pending, can_accept);
         }
     }
@@ -338,6 +378,9 @@ fn read_pending_http(conn: &mut PendingHttp) -> PendingRead {
         match conn.stream.read(&mut tmp) {
             Ok(0) => return PendingRead::Closed,
             Ok(n) => {
+                if conn.header_started.is_none() {
+                    conn.header_started = Some(Instant::now());
+                }
                 conn.buf.extend_from_slice(&tmp[..n]);
                 conn.last_activity = Instant::now();
                 progressed = true;
@@ -380,7 +423,7 @@ fn dispatch_ready(pool: &HttpPool, ready: &mut Vec<HttpJob>, in_flight: &AtomicU
     }
     let mut jobs = pool.jobs.lock().unwrap_or_else(|err| err.into_inner());
     while !ready.is_empty() {
-        if jobs.len() >= HTTP_MAX_CONNECTIONS {
+        if jobs.len() >= dn_http_max_connections() {
             break;
         }
         jobs.push_back(ready.remove(0));
@@ -659,7 +702,11 @@ fn write_http(
     let mut combined = Vec::with_capacity(header.len() + payload.len());
     combined.extend_from_slice(header.as_bytes());
     combined.extend_from_slice(payload);
-    stream.write_all(&combined)
+    let res = stream.write_all(&combined);
+    if res.is_err() {
+        set_http_keep_alive(false);
+    }
+    res
 }
 
 fn write_redirect(stream: &mut TcpStream, location: &str) -> std::io::Result<()> {
@@ -667,7 +714,11 @@ fn write_redirect(stream: &mut TcpStream, location: &str) -> std::io::Result<()>
     let header = format!(
         "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n"
     );
-    stream.write_all(header.as_bytes())
+    let res = stream.write_all(header.as_bytes());
+    if res.is_err() {
+        set_http_keep_alive(false);
+    }
+    res
 }
 
 fn split_query(raw: &str) -> (&str, &str) {
@@ -917,7 +968,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         client
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
             .unwrap();
         let mut response = String::new();
         client
@@ -1007,5 +1058,37 @@ mod tests {
         );
         drop(slow);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_alive_disabled_for_unread_bodies_and_duplicate_cl() {
+        assert!(dn_request_wants_keep_alive(
+            "GET /jmx HTTP/1.1\r\nHost: localhost",
+            b""
+        ));
+        assert!(!dn_request_wants_keep_alive(
+            "POST /jmx HTTP/1.1\r\nContent-Length: 50",
+            b""
+        ));
+        assert!(!dn_request_wants_keep_alive(
+            "GET /jmx HTTP/1.1\r\nTransfer-Encoding: chunked",
+            b""
+        ));
+        assert!(!dn_request_wants_keep_alive(
+            "GET /webhdfs/v1/f?op=OPEN HTTP/1.1\r\nHost: localhost",
+            b"GET /jmx HTTP/1.1\r\n"
+        ));
+        assert!(!dn_request_wants_keep_alive(
+            "GET /jmx HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 10",
+            b""
+        ));
+        assert!(dn_request_wants_keep_alive(
+            "PUT /webhdfs/v1/f?op=CREATE HTTP/1.1\r\nContent-Length: 100",
+            b"hello"
+        ));
+        assert!(!dn_request_wants_keep_alive(
+            "PUT /webhdfs/v1/f?op=CREATE HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 10",
+            b""
+        ));
     }
 }
