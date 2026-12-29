@@ -198,7 +198,11 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         self.started = true;
         let mut effects = Vec::new();
         if let Some(cmd) = response.cmd {
-            effects.push(CommandHandler::new().dispatch_for_pool(&cmd, 0, &self.registration.block_pool_id));
+            effects.push(CommandHandler::new().dispatch_for_pool(
+                &cmd,
+                0,
+                &self.registration.block_pool_id,
+            ));
             if effects.last() == Some(&CommandEffect::Reregister) {
                 self.register()?;
             }
@@ -226,7 +230,11 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         tracing::info!(blocks = reported.len(), "full block report sent");
         let mut effects = Vec::new();
         if let Some(cmd) = response.cmd {
-            effects.push(CommandHandler::new().dispatch_for_pool(&cmd, reported.len() as u64, &self.registration.block_pool_id));
+            effects.push(CommandHandler::new().dispatch_for_pool(
+                &cmd,
+                reported.len() as u64,
+                &self.registration.block_pool_id,
+            ));
         }
         Ok(self.beat(effects))
     }
@@ -338,7 +346,8 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         let mut effects = Vec::with_capacity(response.cmds.len());
         let mut reregister = false;
         for cmd in &response.cmds {
-            let effect = handler.dispatch_for_pool(cmd, stats.blocks, &self.registration.block_pool_id);
+            let effect =
+                handler.dispatch_for_pool(cmd, stats.blocks, &self.registration.block_pool_id);
             if effect == CommandEffect::Reregister {
                 reregister = true;
             }
