@@ -413,7 +413,7 @@ pub fn execute_webhdfs(
             let cap = st["capacity"].as_u64().unwrap_or(0);
             let used = st["used"].as_u64().unwrap_or(0);
             let rem = st["remaining"].as_u64().unwrap_or(0);
-            let pct = if cap > 0 { (used * 100) / cap } else { 0 };
+            let pct = (used * 100).checked_div(cap).unwrap_or(0);
             let _ = writeln!(out, "Filesystem\tSize\tUsed\tAvailable\tUse%");
             let _ = writeln!(
                 out,

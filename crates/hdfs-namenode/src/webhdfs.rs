@@ -689,7 +689,12 @@ fn handle_get<C: FailoverController>(
                         items.push(serde_json::json!({ "name": name, "value": val }));
                     }
                     let body = serde_json::json!({ "XAttrs": items }).to_string();
-                    write_resp_head(stream, 200, "application/json", body.as_bytes(), head_only)?;
+                    write_resp(
+                        stream,
+                        200,
+                        "application/json",
+                        if head_only { b"" } else { body.as_bytes() },
+                    )?;
                     Ok(true)
                 }
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
@@ -707,7 +712,12 @@ fn handle_get<C: FailoverController>(
                     let names_json =
                         serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
                     let body = serde_json::json!({ "XAttrNames": names_json }).to_string();
-                    write_resp_head(stream, 200, "application/json", body.as_bytes(), head_only)?;
+                    write_resp(
+                        stream,
+                        200,
+                        "application/json",
+                        if head_only { b"" } else { body.as_bytes() },
+                    )?;
                     Ok(true)
                 }
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
@@ -2364,8 +2374,8 @@ fn query_params_all_ci(query: &str, key: &str) -> Vec<String> {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode(k).eq_ignore_ascii_case(key) {
-            out.push(percent_decode(v));
+        if url_decode(k).eq_ignore_ascii_case(key) {
+            out.push(url_decode(v));
         }
     }
     out
@@ -2405,7 +2415,7 @@ fn format_xattr_prefixed_name(namespace: i32, name: &str) -> String {
 
 fn decode_xattr_value(raw: &str) -> Result<Vec<u8>, String> {
     if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
-        return Ok(raw[1..raw.len() - 1].as_bytes().to_vec());
+        return Ok(raw.as_bytes()[1..raw.len() - 1].to_vec());
     }
     if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
         if !hex.len().is_multiple_of(2) {
@@ -2920,8 +2930,10 @@ mod tests {
 
     #[test]
     fn xattr_ops_roundtrip_and_encodings() {
-        let dir = tempfile::tempdir().unwrap();
-        let service = make_test_service(dir.path());
+        let dir = std::env::temp_dir().join(format!("hdfs-webhdfs-xattr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ha::test_active_service(&dir);
         let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/xdir?op=MKDIRS");
         assert!(h.contains("200 OK"), "{h}");
 
@@ -2944,8 +2956,7 @@ mod tests {
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/xdir?op=LISTXATTRS");
         assert!(h.contains("200 OK"), "{h} {b}");
         let j: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let names: Vec<String> =
-            serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
+        let names: Vec<String> = serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
         assert!(names.contains(&"user.greeting".to_string()), "{names:?}");
         assert!(names.contains(&"user.bin".to_string()), "{names:?}");
 
@@ -2978,8 +2989,8 @@ mod tests {
         assert!(h.contains("200 OK"), "{h} {b}");
         let (_, b) = send_req(&service, "GET", "/webhdfs/v1/xdir?op=LISTXATTRS");
         let j: serde_json::Value = serde_json::from_str(&b).unwrap();
-        let names: Vec<String> =
-            serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
+        let names: Vec<String> = serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
         assert_eq!(names, vec!["user.greeting"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
