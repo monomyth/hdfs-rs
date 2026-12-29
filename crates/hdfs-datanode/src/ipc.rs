@@ -4,8 +4,6 @@
 //! ticket holds a token. A simple-only server answers that negotiate with
 //! SASL `SUCCESS`, and the client continues with ordinary RPC.
 
-
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
@@ -36,7 +34,11 @@ fn dn_supergroup() -> String {
 }
 
 fn dn_user_groups(user: &str) -> Vec<String> {
-    let Ok(output) = std::process::Command::new("id").arg("-Gn").arg(user).output() else {
+    let Ok(output) = std::process::Command::new("id")
+        .arg("-Gn")
+        .arg(user)
+        .output()
+    else {
         return Vec::new();
     };
     String::from_utf8_lossy(&output.stdout)

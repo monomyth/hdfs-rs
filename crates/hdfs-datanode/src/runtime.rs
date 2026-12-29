@@ -35,7 +35,10 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         .unwrap_or(true);
     crate::ipc::set_datanode_permission_policy(
         permissions,
-        loaded.extra.get("dfs.permissions.superusergroup").map(String::as_str),
+        loaded
+            .extra
+            .get("dfs.permissions.superusergroup")
+            .map(String::as_str),
     );
     let settings = &loaded.settings;
     let storage = BlockStorage::open(&settings.dfs_datanode_data_dir, &settings.dfs_checksum_type)
