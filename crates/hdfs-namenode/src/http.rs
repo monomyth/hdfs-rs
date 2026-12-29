@@ -1850,6 +1850,14 @@ fn authorize_webhdfs_op<C: FailoverController>(
     let binding = auth.pqe_binding.as_ref();
 
     let admin = matches!(op.as_str(), "ALLOWSNAPSHOT" | "DISALLOWSNAPSHOT");
+    if classify_webhdfs_op(&op) == WebHdfsOpClass::Unclassified
+        && !crate::security::is_caller_superuser(caller, binding, &auth.supergroup)
+        && crate::security::permissions_enabled()
+    {
+        return Err(webhdfs_denied(crate::security::access_denied(format!(
+            "WebHDFS operation {op} is denied by NameNode policy"
+        ))));
+    }
     if admin {
         return crate::security::check_method_policy(
             if op == "ALLOWSNAPSHOT" {
