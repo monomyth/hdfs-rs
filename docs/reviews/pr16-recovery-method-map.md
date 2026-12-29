@@ -137,7 +137,7 @@ tarball name hadoop-3.5.0.tar.gz
 | `Journal.scanStorageForLatestEdits` | 221 | crates/hdfs-journalnode/src/segment.rs:880 |
 | `Journal.setTriedJournalSyncerStartedwithnsId` | 189 | NOT_PORTED: the JournalNode syncer thread is not part of this port |
 | `Journal.startLogSegment` | 568 | crates/hdfs-journalnode/src/journal.rs:457 |
-| `Journal.syncLog` | 1001 | crates/hdfs-journalnode/src/http.rs:78 |
+| `Journal.syncLog` | 1001 | crates/hdfs-journalnode/src/http.rs:90 |
 | `Journal.txnRange` | 988 | crates/hdfs-journalnode/src/service.rs:1007 |
 | `Journal.updateHighestWrittenTxId` | 320 | crates/hdfs-journalnode/src/journal.rs:544 |
 | `Journal.updateLastPromisedEpoch` | 367 | crates/hdfs-journalnode/src/journal.rs:433 |

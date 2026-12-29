@@ -1492,7 +1492,9 @@ static PROMOTE_START_TXID: std::sync::atomic::AtomicU64 =
 
 #[cfg(test)]
 fn is_promote_test_target(journals: &[std::path::PathBuf], qjournal: Option<&str>) -> bool {
-    let guard = PROMOTE_TEST_DIR.lock().unwrap_or_else(|err| err.into_inner());
+    let guard = PROMOTE_TEST_DIR
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
     let Some(target) = guard.as_deref() else {
         return false;
     };
@@ -1543,9 +1545,14 @@ fn wait_until_promotion_paused(after_fence: bool) {
     }
 }
 
-fn fail_after_fence_test(_journals: &[std::path::PathBuf], _qjournal: Option<&str>) -> Result<(), HdfsError> {
+fn fail_after_fence_test(
+    _journals: &[std::path::PathBuf],
+    _qjournal: Option<&str>,
+) -> Result<(), HdfsError> {
     #[cfg(test)]
-    if is_promote_test_target(_journals, _qjournal) && PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst) {
+    if is_promote_test_target(_journals, _qjournal)
+        && PROMOTE_FAIL_AFTER_FENCE.load(Ordering::SeqCst)
+    {
         return Err(HdfsError::Protocol(
             "injected promotion failure after the fence".into(),
         ));
@@ -5673,7 +5680,9 @@ mod tests {
 
     impl Drop for PromoteTestGuard {
         fn drop(&mut self) {
-            *PROMOTE_TEST_DIR.lock().unwrap_or_else(|err| err.into_inner()) = None;
+            *PROMOTE_TEST_DIR
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = None;
             PROMOTE_PAUSE.store(false, Ordering::SeqCst);
             PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
             PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);
@@ -5684,8 +5693,9 @@ mod tests {
 
     fn promote_test_guard(scratch: &std::path::Path) -> PromoteTestGuard {
         let lock = PROMOTE_TEST.lock().unwrap_or_else(|err| err.into_inner());
-        *PROMOTE_TEST_DIR.lock().unwrap_or_else(|err| err.into_inner()) =
-            Some(scratch.to_path_buf());
+        *PROMOTE_TEST_DIR
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(scratch.to_path_buf());
         PROMOTE_PAUSE.store(false, Ordering::SeqCst);
         PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
         PROMOTE_FAIL_AFTER_FENCE.store(false, Ordering::SeqCst);

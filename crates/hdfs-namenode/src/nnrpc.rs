@@ -5056,7 +5056,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            acl_err.to_string().contains("Service Level Authorization not enabled"),
+            acl_err
+                .to_string()
+                .contains("Service Level Authorization not enabled"),
             "{acl_err}"
         );
         rpc(
@@ -5080,7 +5082,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            cq_err.to_string().contains("refreshCallQueue is not supported"),
+            cq_err
+                .to_string()
+                .contains("refreshCallQueue is not supported"),
             "{cq_err}"
         );
 

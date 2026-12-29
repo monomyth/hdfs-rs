@@ -2665,7 +2665,10 @@ mod tests {
         }
         let superuser = crate::security::process_user();
         let denied_ugi = send("/fsck?path=/data&move=1&ugi=non-superuser-alice");
-        assert!(denied_ugi.contains("superuser required for mutating fsck"), "{denied_ugi}");
+        assert!(
+            denied_ugi.contains("superuser required for mutating fsck"),
+            "{denied_ugi}"
+        );
         let moved = send(&format!("/fsck?path=/data&move=1&user.name={superuser}"));
         assert!(
             moved.contains("The filesystem under path '/data' is CORRUPT"),

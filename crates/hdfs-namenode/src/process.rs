@@ -1948,21 +1948,23 @@ impl NameNodeProcess {
                 }
             }
             "serviceAcl" => match self.refresh_service_acl() {
-                Ok(()) => vec![(0, "Refreshed service-level authorization policy".into(), sender)],
+                Ok(()) => vec![(
+                    0,
+                    "Refreshed service-level authorization policy".into(),
+                    sender,
+                )],
                 Err(err) => vec![(1, err.to_string(), sender)],
             },
             "userToGroupsMappings" => match self.refresh_user_to_groups_mappings() {
                 Ok(()) => vec![(0, "Refreshed user-to-groups mappings".into(), sender)],
                 Err(err) => vec![(1, err.to_string(), sender)],
             },
-            "superUserGroupsConfiguration" => match self.refresh_super_user_groups_configuration() {
-                Ok(()) => vec![(
-                    0,
-                    "Refreshed superuser groups configuration".into(),
-                    sender,
-                )],
-                Err(err) => vec![(1, err.to_string(), sender)],
-            },
+            "superUserGroupsConfiguration" => {
+                match self.refresh_super_user_groups_configuration() {
+                    Ok(()) => vec![(0, "Refreshed superuser groups configuration".into(), sender)],
+                    Err(err) => vec![(1, err.to_string(), sender)],
+                }
+            }
             "callQueue" => match self.refresh_call_queue() {
                 Ok(()) => vec![(0, "Refreshed call queue".into(), sender)],
                 Err(err) => vec![(1, err.to_string(), sender)],
@@ -3377,7 +3379,15 @@ fn lease_edit(edit: crate::client::LeaseEdit) -> PendingEdit {
             block_size,
         } => PendingEdit {
             code: OP_CLOSE,
-            body: close_body(&path, replication, &blocks, &owner, &group, mode, block_size),
+            body: close_body(
+                &path,
+                replication,
+                &blocks,
+                &owner,
+                &group,
+                mode,
+                block_size,
+            ),
         },
     }
 }
