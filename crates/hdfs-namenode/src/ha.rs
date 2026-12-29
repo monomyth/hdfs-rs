@@ -4260,9 +4260,8 @@ mod tests {
         let err = require_superuser(Some("alice"), SUPERGROUP, "monitorHealth").unwrap_err();
         assert!(err.to_string().contains("AccessControlException"), "{err}");
         assert!(err.to_string().contains("operation monitorHealth"), "{err}");
-        require_superuser(None, SUPERGROUP, "monitorHealth").expect(
-            "in-process absent caller is the process user",
-        );
+        require_superuser(None, SUPERGROUP, "monitorHealth")
+            .expect("in-process absent caller is the process user");
         require_superuser(Some(owner.as_str()), SUPERGROUP, "monitorHealth").unwrap();
     }
 

@@ -388,7 +388,9 @@ pub(crate) fn check_client_rpc_permissions(
             }
         }
         "getAclStatus" | "getXAttrs" | "listXAttrs" => {
-            if let Ok(req) = hdfs_proto::vendor::hadoop::hdfs::GetAclStatusRequestProto::decode(body) {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetAclStatusRequestProto::decode(body)
+            {
                 check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
             } else if let Ok(req) =
                 hdfs_proto::vendor::hadoop::hdfs::GetXAttrsRequestProto::decode(body)
@@ -415,11 +417,7 @@ pub(crate) fn check_client_rpc_permissions(
                 check_path_access(nn, &src, FsAccess::FileWrite, user, &groups)?;
             }
         }
-        "modifyAclEntries"
-        | "removeAclEntries"
-        | "removeDefaultAcl"
-        | "removeAcl"
-        | "setAcl" => {
+        "modifyAclEntries" | "removeAclEntries" | "removeDefaultAcl" | "removeAcl" | "setAcl" => {
             let src = hdfs_proto::vendor::hadoop::hdfs::SetAclRequestProto::decode(body)
                 .map(|req| req.src)
                 .or_else(|_| {
@@ -738,7 +736,6 @@ fn strict_ancestors(clean: &str) -> Vec<String> {
     out
 }
 
-
 fn promotion_proof_path() -> Option<String> {
     if let Ok(path) = std::env::var("HDFS_NN_PROMOTION_TOKEN") {
         let path = path.trim().to_string();
@@ -834,9 +831,8 @@ pub(crate) fn verify_pqe_promotion_proof(
             binding.principal
         )));
     }
-    let path = promotion_proof_path().ok_or_else(|| {
-        access_denied("missing ZooKeeper promotion proof")
-    })?;
+    let path =
+        promotion_proof_path().ok_or_else(|| access_denied("missing ZooKeeper promotion proof"))?;
     let text = std::fs::read_to_string(&path).map_err(|err| {
         access_denied(format!(
             "missing ZooKeeper promotion proof at {path}: {err}"
