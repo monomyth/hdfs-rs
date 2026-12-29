@@ -627,3 +627,209 @@ impl Drop for KillOnDrop<'_> {
         let _ = self.0.wait();
     }
 }
+
+#[test]
+fn maintenance_mode_combined_json_min_repl_expiry_and_fsck() {
+    use crate::blockmap::{AdminState, DatanodeCommand};
+
+    let hosts_file = includes_file(
+        "maint",
+        r#"[
+            {"hostName": "dn-a", "port": 50010},
+            {"hostName": "dn-b", "port": 50010},
+            {"hostName": "dn-c", "port": 50010, "upgradeDomain": "ud-c"}
+        ]"#,
+    );
+    let root = hosts_file.parent().unwrap().to_path_buf();
+
+    let mut process = NameNodeProcess::new();
+    process.become_active_logged().unwrap();
+    process.set_min_maintenance_replication(1);
+    process.set_wall_clock_ms(Some(1_700_000_000_000));
+    process.set_hosts_provider(
+        "org.apache.hadoop.hdfs.server.blockmanagement.CombinedHostFileManager".into(),
+    );
+    process.set_include_file(hosts_file.clone());
+
+    for (uuid, host, ip) in [
+        ("dn-a", "dn-a", "10.0.0.1"),
+        ("dn-b", "dn-b", "10.0.0.2"),
+        ("dn-c", "dn-c", "10.0.0.3"),
+    ] {
+        process.register_addr(uuid, ip, host, 50010);
+        process.heartbeat(uuid, 1000, 0, 1000);
+    }
+    assert_eq!(process.node_upgrade_domain("dn-c").as_deref(), Some("ud-c"));
+
+    // Create a file with replication 3 and report block on all 3 nodes.
+    let _ = process
+        .create("/data.bin", "hdfs", 3, 0o644, false, 1024)
+        .unwrap();
+    let (block, _, _) = process.add_block("/data.bin", "hdfs", None, &[]).unwrap();
+    let bid = block.id;
+    let stamp = block.gen_stamp;
+    for uuid in ["dn-a", "dn-b", "dn-c"] {
+        process
+            .full_report(uuid, &format!("stor-{uuid}"), &[(bid, 100, stamp)])
+            .unwrap();
+    }
+    process.complete("/data.bin", "hdfs", Some(100)).unwrap();
+
+    // Put dn-c into IN_MAINTENANCE with expiry at +60s.
+    let expire_at = 1_700_000_060_000u64;
+    fs::write(
+        &hosts_file,
+        format!(
+            r#"[
+                {{"hostName": "dn-a", "port": 50010}},
+                {{"hostName": "dn-b", "port": 50010}},
+                {{"hostName": "dn-c", "port": 50010, "adminState": "IN_MAINTENANCE", "maintenanceExpireTimeInMS": {expire_at}}}
+            ]"#
+        ),
+    )
+    .unwrap();
+    process.refresh_nodes(&[]).unwrap();
+
+    // 2 live replicas >= min_maintenance_replication (1), so dn-c transitions straight to IN_MAINTENANCE.
+    assert_eq!(
+        process.admin_state("dn-c"),
+        AdminState::InMaintenance.proto()
+    );
+    assert_eq!(process.block_health().under_replicated_blocks, 0);
+    // No re-replication should be queued onto dn-a or dn-b.
+    let cmds_a = process.take_datanode_commands("dn-a");
+    let cmds_b = process.take_datanode_commands("dn-b");
+    assert!(
+        !cmds_a
+            .iter()
+            .chain(cmds_b.iter())
+            .any(|c| matches!(c, DatanodeCommand::Transfer { .. })),
+        "maintenance must not trigger re-replication when live >= min_maintenance_replication"
+    );
+
+    // fsck -maintenance reports InMaintenanceReplicas and healthy status.
+    let query = crate::fsck::FsckQuery::parse(
+        "path=/&files=1&blocks=1&locations=1&replicadetails=1&maintenance=1",
+    );
+    let (fsck_out, _) = crate::fsck::run(&mut process, &query);
+    assert!(fsck_out.contains("InMaintenanceReplicas:\t1"), "{fsck_out}");
+    assert!(fsck_out.contains("(IN MAINTENANCE)"), "{fsck_out}");
+    assert!(fsck_out.contains("is HEALTHY"), "{fsck_out}");
+
+    // Admin node counts reflect 1 live in-maintenance node and 2 in-service nodes.
+    let counts = process.admin_node_counts();
+    assert_eq!(counts.in_service_live, 2);
+    assert_eq!(counts.in_maintenance_live, 1);
+
+    // Simulate dn-c going dead while IN_MAINTENANCE: replicas are preserved, still no re-replication.
+    process.advance_ms(700_000);
+    process.set_wall_clock_ms(Some(1_700_000_010_000));
+    process.heartbeat("dn-a", 1000, 0, 1000);
+    process.heartbeat("dn-b", 1000, 0, 1000);
+    process.redundancy_tick();
+    assert!(!process.node_alive("dn-c"));
+    assert_eq!(
+        process.admin_state("dn-c"),
+        AdminState::InMaintenance.proto()
+    );
+    assert_eq!(process.admin_node_counts().in_maintenance_dead, 1);
+    assert_eq!(
+        process.block_health().under_replicated_blocks,
+        0,
+        "dead IN_MAINTENANCE node must preserve replica accounting"
+    );
+
+    // Advance wall clock past maintenanceExpireTimeInMS -> expires to NORMAL, dead replicas dropped,
+    // block becomes under-replicated.
+    process.set_wall_clock_ms(Some(expire_at + 1));
+    process.redundancy_tick();
+    assert_eq!(process.admin_state("dn-c"), AdminState::Normal.proto());
+    assert_eq!(
+        process.block_health().under_replicated_blocks,
+        1,
+        "expired dead maintenance node must drop replicas and trigger re-replication"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn maintenance_mode_min_replication_forces_entering_until_replicated() {
+    use crate::blockmap::{AdminState, DatanodeCommand};
+
+    let hosts_file = includes_file(
+        "maint-min",
+        r#"[
+            {"hostName": "dn-a"},
+            {"hostName": "dn-b"},
+            {"hostName": "dn-c"}
+        ]"#,
+    );
+    let root = hosts_file.parent().unwrap().to_path_buf();
+
+    let mut process = NameNodeProcess::new();
+    process.become_active_logged().unwrap();
+    process.set_min_maintenance_replication(2);
+    process.set_wall_clock_ms(Some(1_700_000_000_000));
+    process.set_include_file(hosts_file.clone());
+
+    for (uuid, ip) in [
+        ("dn-a", "10.0.1.1"),
+        ("dn-b", "10.0.1.2"),
+        ("dn-c", "10.0.1.3"),
+    ] {
+        process.register_addr(uuid, ip, uuid, 50010);
+        process.heartbeat(uuid, 1000, 0, 1000);
+    }
+
+    // Create a 2-replica block on dn-a and dn-b (dn-c has no copy yet).
+    let _ = process
+        .create("/min.bin", "hdfs", 2, 0o644, false, 1024)
+        .unwrap();
+    let (block, _, _) = process.add_block("/min.bin", "hdfs", None, &[]).unwrap();
+    let (bid, stamp) = (block.id, block.gen_stamp);
+    for uuid in ["dn-a", "dn-b"] {
+        process
+            .full_report(uuid, &format!("stor-{uuid}"), &[(bid, 64, stamp)])
+            .unwrap();
+    }
+    process.complete("/min.bin", "hdfs", Some(64)).unwrap();
+
+    // Put dn-b into maintenance. Only 1 live replica (dn-a) < min_maintenance_replication (2).
+    // Must stay ENTERING_MAINTENANCE and schedule a transfer to dn-c!
+    fs::write(
+        &hosts_file,
+        r#"[
+            {"hostName": "dn-a"},
+            {"hostName": "dn-b", "adminState": "IN_MAINTENANCE"},
+            {"hostName": "dn-c"}
+        ]"#,
+    )
+    .unwrap();
+    process.refresh_nodes(&[]).unwrap();
+    assert_eq!(
+        process.admin_state("dn-b"),
+        AdminState::EnteringMaintenance.proto()
+    );
+    let cmds_a = process.take_datanode_commands("dn-a");
+    let cmds_b = process.take_datanode_commands("dn-b");
+    assert!(
+        cmds_a
+            .iter()
+            .chain(cmds_b.iter())
+            .any(|c| matches!(c, DatanodeCommand::Transfer { block, target } if *block == bid && target == "dn-c")),
+        "must replicate up to min_maintenance_replication before entering IN_MAINTENANCE"
+    );
+
+    // Once dn-c receives the copy, dn-b transitions to IN_MAINTENANCE.
+    process
+        .full_report("dn-c", "stor-dn-c", &[(bid, 64, stamp)])
+        .unwrap();
+    process.redundancy_tick();
+    assert_eq!(
+        process.admin_state("dn-b"),
+        AdminState::InMaintenance.proto()
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

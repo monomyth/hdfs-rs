@@ -42,9 +42,11 @@ pub use fsck::{
     fsck_exit_code, fsck_http, fsck_query, fsck_text, namenode_http_is_active, FsckOptions,
 };
 pub use fsops::{
-    append_bytes, concat_files, content_summary, create_empty, file_checksum, file_stat, fs_stats,
-    put_bytes, quota_usage, read_local, read_range, rename, set_owner, set_permission,
-    truncate_file, write_local, ContentSummary, FileChecksum, FsStats, QuotaUsage,
+    append_bytes, check_access, concat_files, content_summary, create_empty, file_checksum,
+    file_stat, fs_stats, get_acl_status, get_xattrs, list_xattrs, modify_acl_entries, put_bytes,
+    quota_usage, read_local, read_range, remove_acl, remove_acl_entries, remove_default_acl,
+    remove_xattr, rename, set_acl, set_owner, set_permission, set_times, set_xattr, truncate_file,
+    write_local, ContentSummary, FileChecksum, FsStats, QuotaUsage,
 };
 pub use ha::{ha_text, zkfc_graceful_failover, HaAction};
 pub use rpc::{

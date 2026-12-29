@@ -2298,11 +2298,17 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
                             // and errors so RPC metrics cover the fast path.
                             crate::metrics::nn_metrics().record_rpc_queue(Duration::ZERO);
                             let proc_started = Instant::now();
-                            let reply_res = crate::nnrpc::dispatch_readonly(
+                            let caller_name = if request.method_name == "checkAccess" {
+                                caller.lock().unwrap_or_else(|err| err.into_inner()).clone()
+                            } else {
+                                None
+                            };
+                            let reply_res = crate::nnrpc::dispatch_readonly_with_caller(
                                 &request.method_name,
                                 body,
                                 &proc_guard,
                                 peer_ip.as_deref(),
+                                caller_name.as_deref(),
                             );
                             drop(proc_guard);
                             crate::metrics::nn_metrics()
@@ -2453,8 +2459,19 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         && !promoting_now.load(Ordering::Acquire)
         && !crate::process::published_pending()
     {
+        let caller_name = if request.method_name == "checkAccess" {
+            caller.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        } else {
+            None
+        };
         let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
-        crate::nnrpc::dispatch_readonly(&request.method_name, body, &proc_guard, peer_ip)
+        crate::nnrpc::dispatch_readonly_with_caller(
+            &request.method_name,
+            body,
+            &proc_guard,
+            peer_ip,
+            caller_name.as_deref(),
+        )
     } else {
         let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
         dispatch(
@@ -2780,11 +2797,12 @@ fn dispatch<C: FailoverController + Clone>(
                     if crate::process::published_pending() {
                         guard.namesystem().absorb_published();
                     }
-                    let bytes = crate::nnrpc::dispatch_readonly(
+                    let bytes = crate::nnrpc::dispatch_readonly_with_caller(
                         other,
                         body,
                         &guard.namesystem_read(),
                         peer_ip,
+                        caller,
                     )?;
                     return Ok(bytes);
                 }

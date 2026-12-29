@@ -38,6 +38,26 @@ pub const COMMANDS: &[CommandHelp] = &[
         description: "Change the owner of files.",
     },
     CommandHelp {
+        name: "getfacl",
+        usage: "-getfacl [-R] <path> ...",
+        description: "Displays the Access Control Lists (ACLs) of files and directories.",
+    },
+    CommandHelp {
+        name: "setfacl",
+        usage: "-setfacl [-R] [{-b|-k} {-m|-x <acl_spec>} <path>]|[--set <acl_spec> <path>]",
+        description: "Sets Access Control Lists (ACLs) of files and directories.",
+    },
+    CommandHelp {
+        name: "getfattr",
+        usage: "-getfattr [-R] {-n name | -d} [-e en] <path>",
+        description: "Displays the extended attribute names and values for a file or directory.",
+    },
+    CommandHelp {
+        name: "setfattr",
+        usage: "-setfattr {-n name [-v value] | -x name} <path>",
+        description: "Sets an extended attribute name and value for a file or directory.",
+    },
+    CommandHelp {
         name: "concat",
         usage: "-concat <target> <src> ...",
         description: "Concatenate source files into an existing target in the same directory.",
@@ -165,7 +185,7 @@ pub const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "touch",
         usage: "-touch [-c] <path> ...",
-        description: "Create a zero-length file when it does not exist. Timestamp updates need `setTimes`, which the NameNode does not serve.",
+        description: "Create a zero-length file when it does not exist, and update access/modification timestamps via NameNode `setTimes`.",
     },
     CommandHelp {
         name: "touchz",
