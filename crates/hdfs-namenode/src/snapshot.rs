@@ -802,13 +802,20 @@ mod tests {
             .any(|x| x.name == "tag" && x.value.as_deref() == Some(b"v1".as_slice())));
 
         // .snapshot paths are strictly read-only (SnapshotException)
-        let err = proc.delete("/data/.snapshot/s1/pre.txt", false).unwrap_err();
+        let err = proc
+            .delete("/data/.snapshot/s1/pre.txt", false)
+            .unwrap_err();
         assert!(
             matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
             "{err:?}"
         );
         let err = proc
-            .rename("/data/post.txt", "/data/.snapshot/s1/post.txt", false, false)
+            .rename(
+                "/data/post.txt",
+                "/data/.snapshot/s1/post.txt",
+                false,
+                false,
+            )
             .unwrap_err();
         assert!(
             matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
@@ -863,9 +870,11 @@ mod tests {
             .xattrs
             .iter()
             .any(|x| x.name == "tag" && x.value == b"v1"));
-        assert!(resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
-            .unwrap()
-            .is_none());
+        assert!(
+            resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
+                .unwrap()
+                .is_none()
+        );
 
         // Deleting snapshot s1 releases the now-unreferenced block from BlockMap
         let _ = proc.delete_snapshot("/data", "s1").unwrap();

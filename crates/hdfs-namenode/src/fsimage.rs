@@ -74,7 +74,13 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
     save_erasure_coding(namespace, file, &mut sections)?;
     let strings = StringIds::from_namespace(namespace)?;
     let snap_plan = build_snapshot_image_plan(namespace, &strings)?;
-    save_inodes(namespace, &snap_plan.extra_inodes, &strings, file, &mut sections)?;
+    save_inodes(
+        namespace,
+        &snap_plan.extra_inodes,
+        &strings,
+        file,
+        &mut sections,
+    )?;
     save_directories(namespace, &snap_plan.extra_inodes, file, &mut sections)?;
     save_under_construction(namespace, file, &mut sections)?;
     save_snapshot(namespace, &snap_plan, &strings, file, &mut sections)?;
@@ -344,9 +350,11 @@ fn save_under_construction(
     commit(file, sections, "FILES_UNDERCONSTRUCTION", start)
 }
 
+type PlannedDirDiff = (DirectoryDiff, Vec<Vec<u8>>);
+
 struct SnapshotImagePlan {
     extra_inodes: BTreeMap<u64, Node>,
-    dir_diffs: Vec<(u64, Vec<(DirectoryDiff, Vec<Vec<u8>>)>)>,
+    dir_diffs: Vec<(u64, Vec<PlannedDirDiff>)>,
     file_diffs: Vec<(u64, Vec<FileDiff>)>,
     has_rich_diffs: bool,
 }
@@ -373,7 +381,7 @@ fn build_snapshot_image_plan(
         .collect();
     dirs.sort_unstable();
 
-    let mut dir_diff_map: BTreeMap<u64, Vec<(DirectoryDiff, Vec<Vec<u8>>)>> = BTreeMap::new();
+    let mut dir_diff_map: BTreeMap<u64, Vec<PlannedDirDiff>> = BTreeMap::new();
     let mut file_diff_map: BTreeMap<u64, Vec<FileDiff>> = BTreeMap::new();
 
     for root_id in dirs {
@@ -1586,7 +1594,9 @@ fn load_snapshots(
                 // Remove children created after this snapshot.
                 if !d.created.is_empty() {
                     if let Some(dir_sn) = working.get_mut(&rel) {
-                        dir_sn.children.retain(|c| !d.created.iter().any(|cr| cr == c));
+                        dir_sn
+                            .children
+                            .retain(|c| !d.created.iter().any(|cr| cr == c));
                     }
                     for cname in &d.created {
                         let prefix = if rel.is_empty() {
@@ -2793,9 +2803,11 @@ mod tests {
                 .xattrs
                 .iter()
                 .any(|x| x.name == "tag" && x.value == b"v1"));
-            assert!(resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
-                .unwrap()
-                .is_none());
+            assert!(
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
+                    .unwrap()
+                    .is_none()
+            );
 
             let Some(ResolvedSnapshot::Node(s2_post)) =
                 resolve_snapshot_path(&loaded, "/data/.snapshot/s2/post.txt").unwrap()

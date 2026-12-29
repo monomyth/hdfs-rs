@@ -1291,9 +1291,7 @@ impl NameNodeProcess {
         &self,
         path: &str,
     ) -> Result<std::borrow::Cow<'_, crate::namespace::Node>, HdfsError> {
-        if let Some(resolved) =
-            crate::snapshot::resolve_snapshot_path(self.ns.namespace(), path)?
-        {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(self.ns.namespace(), path)? {
             let temp = match resolved {
                 crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
                 crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),

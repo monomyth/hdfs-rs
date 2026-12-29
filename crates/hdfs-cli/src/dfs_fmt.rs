@@ -545,7 +545,7 @@ mod tests {
         let header = count_header(true);
         assert!(header.contains("QUOTA"));
         assert!(header.contains("DIR_COUNT"));
-        let row = format_count(&summary, true, false);
+        let row = format_count_opts(&summary, true, false, false);
         assert!(row.contains("none"));
         assert!(row.contains("inf"));
         assert!(row.contains("12"));
