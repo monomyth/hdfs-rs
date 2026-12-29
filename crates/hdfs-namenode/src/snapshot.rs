@@ -880,4 +880,193 @@ mod tests {
         let _ = proc.delete_snapshot("/data", "s1").unwrap();
         assert!(proc.block_locations("/data/.snapshot/s1/pre.txt").is_err());
     }
+
+    #[test]
+    fn rename_of_snapshotted_file_or_dir_is_refused_while_unsnapshotted_succeeds() {
+        use crate::process::NameNodeProcess;
+
+        let mut proc = NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        let _ = proc.mkdirs("/data/sub", 0o755).unwrap();
+        let _ = proc.mkdirs("/outside", 0o755).unwrap();
+        let _ = proc.allow_snapshot("/data").unwrap();
+        let _ = proc
+            .create("/data/sub/a.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let _ = proc.complete("/data/sub/a.txt", "c1", Some(0)).unwrap();
+        let _ = proc.create_snapshot("/data", Some("s1")).unwrap();
+
+        // Rename snapshotted file inside same snapshottable tree -> SnapshotException
+        let err = proc
+            .rename("/data/sub/a.txt", "/data/sub/a2.txt", false, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+        // Rename snapshotted file out of snapshottable tree -> SnapshotException
+        let err = proc
+            .rename("/data/sub/a.txt", "/outside/a.txt", false, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+        // Rename snapshotted directory -> SnapshotException
+        let err = proc
+            .rename("/data/sub", "/data/sub2", false, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+
+        // Unsnapshotted file created after s1 can be renamed inside or moved into /data
+        let _ = proc
+            .create("/data/fresh.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let _ = proc.complete("/data/fresh.txt", "c1", Some(0)).unwrap();
+        let _ = proc
+            .rename("/data/fresh.txt", "/data/fresh2.txt", false, false)
+            .unwrap();
+
+        let _ = proc
+            .create("/outside/in.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let _ = proc.complete("/outside/in.txt", "c1", Some(0)).unwrap();
+        let _ = proc
+            .rename("/outside/in.txt", "/data/in.txt", false, false)
+            .unwrap();
+    }
+
+    #[test]
+    fn truncate_append_concat_and_overwrite_preserve_snapshot_blocks() {
+        use crate::process::NameNodeProcess;
+
+        let mut proc = NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.register("dn1");
+        proc.heartbeat("dn1", 1_000_000_000, 0, 1_000_000_000);
+        let _ = proc.mkdirs("/data", 0o755).unwrap();
+        let _ = proc.allow_snapshot("/data").unwrap();
+
+        // 1. Overwrite-create target /data/ow.txt (block b_ow1 = 100 B)
+        let _ = proc
+            .create("/data/ow.txt", "c1", 1, 0o644, false, 1024)
+            .unwrap();
+        let (b_ow1, _, _) = proc.add_block("/data/ow.txt", "c1", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_ow1.id, 100, b_ow1.gen_stamp);
+        let _ = proc.complete("/data/ow.txt", "c1", Some(100)).unwrap();
+
+        // 2. Truncate target /data/tr.txt (2 blocks: b_tr1 = 1024 B, b_tr2 = 512 B)
+        let _ = proc
+            .create("/data/tr.txt", "c1", 1, 0o644, false, 1024)
+            .unwrap();
+        let (b_tr1, _, _) = proc.add_block("/data/tr.txt", "c1", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_tr1.id, 1024, b_tr1.gen_stamp);
+        let prev = crate::namespace::BlockMeta {
+            id: b_tr1.id,
+            num_bytes: 1024,
+            gen_stamp: b_tr1.gen_stamp,
+        };
+        let (b_tr2, _, _) = proc
+            .add_block("/data/tr.txt", "c1", Some(&prev), &[])
+            .unwrap();
+        let _ = proc.received("dn1", "s1", b_tr2.id, 512, b_tr2.gen_stamp);
+        let _ = proc.complete("/data/tr.txt", "c1", Some(512)).unwrap();
+
+        // 3. Append target /data/ap.txt (partial block b_ap1 = 100 B < 1024 B)
+        let _ = proc
+            .create("/data/ap.txt", "c1", 1, 0o644, false, 1024)
+            .unwrap();
+        let (b_ap1, _, _) = proc.add_block("/data/ap.txt", "c1", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_ap1.id, 100, b_ap1.gen_stamp);
+        let _ = proc.complete("/data/ap.txt", "c1", Some(100)).unwrap();
+
+        // Take snapshot s1
+        let _ = proc.create_snapshot("/data", Some("s1")).unwrap();
+
+        // Overwrite-create /data/ow.txt with a new block b_ow2 (200 B)
+        let _ = proc
+            .create_with_options(
+                "/data/ow.txt",
+                "c2",
+                1,
+                0o644,
+                false,
+                1024,
+                "127.0.0.1",
+                true,
+            )
+            .unwrap();
+        let (b_ow2, _, _) = proc.add_block("/data/ow.txt", "c2", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_ow2.id, 200, b_ow2.gen_stamp);
+        let _ = proc.complete("/data/ow.txt", "c2", Some(200)).unwrap();
+        let snap_ow = proc.block_locations("/data/.snapshot/s1/ow.txt").unwrap();
+        assert_eq!(snap_ow.len(), 1);
+        assert_eq!(snap_ow[0].0.id, b_ow1.id);
+        assert_eq!(snap_ow[0].1, vec!["dn1".to_string()]);
+        let live_ow = proc.block_locations("/data/ow.txt").unwrap();
+        assert_eq!(live_ow[0].0.id, b_ow2.id);
+
+        // Truncate /data/tr.txt to 1024 B (drops b_tr2 from live, must keep b_tr2 for s1)
+        let (ready, _) = proc
+            .truncate("/data/tr.txt", 1024, "c3", "127.0.0.1")
+            .unwrap();
+        assert!(ready);
+        let snap_tr = proc.block_locations("/data/.snapshot/s1/tr.txt").unwrap();
+        assert_eq!(snap_tr.len(), 2);
+        assert_eq!(snap_tr[1].0.id, b_tr2.id);
+        assert_eq!(snap_tr[1].1, vec!["dn1".to_string()]);
+        let live_tr = proc.block_locations("/data/tr.txt").unwrap();
+        assert_eq!(live_tr.len(), 1);
+
+        // Append /data/ap.txt without NEW_BLOCK: must NOT mutate partial snapshotted block b_ap1
+        let (append_blk, _, _) = proc
+            .append("/data/ap.txt", "c4", "127.0.0.1", false)
+            .unwrap();
+        assert!(
+            append_blk.is_none(),
+            "append on snapshotted partial block must force new block allocation"
+        );
+        let (b_ap2, _, _) = proc.add_block("/data/ap.txt", "c4", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_ap2.id, 50, b_ap2.gen_stamp);
+        let _ = proc.complete("/data/ap.txt", "c4", Some(50)).unwrap();
+        let snap_ap = proc.block_locations("/data/.snapshot/s1/ap.txt").unwrap();
+        assert_eq!(snap_ap.len(), 1);
+        assert_eq!(snap_ap[0].0.id, b_ap1.id);
+        assert_eq!(snap_ap[0].0.num_bytes, 100);
+        let live_ap = proc.block_locations("/data/ap.txt").unwrap();
+        assert_eq!(live_ap.len(), 2);
+        assert_eq!(live_ap[1].0.id, b_ap2.id);
+
+        // Concat on snapshotted target or source -> SnapshotException
+        let err = proc
+            .concat("/data/tr.txt", &["/data/ap.txt".into()])
+            .unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+
+        // Delete snapshot s1: now-unreferenced b_ow1 and b_tr2 are scheduled for invalidation on dn1
+        let _ = proc.delete_snapshot("/data", "s1").unwrap();
+        let cmds = proc.take_datanode_commands("dn1");
+        let invalidated: Vec<u64> = cmds
+            .into_iter()
+            .filter_map(|c| match c {
+                crate::blockmap::DatanodeCommand::Invalidate { block } => Some(block),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            invalidated.contains(&b_ow1.id) && invalidated.contains(&b_tr2.id),
+            "expected freed snapshot blocks {:?} and {:?} in invalidate queue, got {:?}",
+            b_ow1.id,
+            b_tr2.id,
+            invalidated
+        );
+        assert!(!invalidated.contains(&b_ow2.id));
+        assert!(!invalidated.contains(&b_ap1.id));
+    }
 }
