@@ -376,6 +376,7 @@ def record(kind: str, root: Path, classroot: Path, cp: str, kill_at: set[int]) -
     killed = False
     offset = 0
     pending = ""
+    idle_stopped = 0
     while True:
         if client is None and port_open(port):
             client = drive(classroot, cp, f"127.0.0.1:{port}", edits)
@@ -383,6 +384,7 @@ def record(kind: str, root: Path, classroot: Path, cp: str, kill_at: set[int]) -
             proc.kill()
             raise SystemExit(f"{kind} did not listen; see {root}/{kind}.log")
         if not process_stopped(child):
+            idle_stopped = 0
             if client is not None and client.poll() is not None and not process_alive(child):
                 break
             if client is not None and client.poll() is not None:
@@ -399,8 +401,13 @@ def record(kind: str, root: Path, classroot: Path, cp: str, kill_at: set[int]) -
             chunk = handle.read()
             offset = handle.tell()
         if not chunk:
+            idle_stopped += 1
+            if idle_stopped >= 5:
+                resume(child)
+                idle_stopped = 0
             time.sleep(0.01)
             continue
+        idle_stopped = 0
         pending += chunk.decode("utf-8", "replace")
         parts = pending.split("\n")
         pending = parts.pop()

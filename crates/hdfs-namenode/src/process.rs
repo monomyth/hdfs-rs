@@ -1182,6 +1182,15 @@ impl NameNodeProcess {
         self.ns.content_summary(path)
     }
 
+    /// Read-only UI content summary, matching `ui_status` and `ui_listing`
+    /// so the NameNode Web UI file browser works on standby NameNodes too.
+    pub fn ui_content_summary(
+        &self,
+        path: &str,
+    ) -> Result<crate::client::ContentSummary, HdfsError> {
+        self.ns.content_summary(path)
+    }
+
     pub fn get_quota_usage(&self, path: &str) -> Result<crate::client::QuotaUsage, HdfsError> {
         self.require_readable("getQuotaUsage")?;
         self.ns.get_quota_usage(path)

@@ -370,7 +370,7 @@ fn handle_get<C: FailoverController>(
         "GETCONTENTSUMMARY" => {
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
-            match nn.content_summary(&fs_path) {
+            match nn.ui_content_summary(&fs_path) {
                 Ok(s) => {
                     let (snap_len, snap_files, snap_dirs, snap_space) =
                         nn.snapshot_content_summary(&fs_path);
