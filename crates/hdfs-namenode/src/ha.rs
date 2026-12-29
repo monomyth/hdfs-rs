@@ -105,7 +105,7 @@ pub(crate) struct Service<C: FailoverController> {
     /// Open-file leases renewed on the transition into active.
     leases: LeaseManager,
     /// `dfs.permissions.superusergroup` from the process config.
-    supergroup: String,
+    pub(crate) supergroup: String,
     /// Read-only tail. `transitionToActive` is refused and never opens a writer.
     tail_only: bool,
     /// Client and DataNode protocol state.
@@ -123,7 +123,7 @@ pub(crate) struct Service<C: FailoverController> {
     /// or a concurrent namesystem write. Health RPCs do not take this lock.
     journal_coord: Arc<Mutex<()>>,
     /// RPC authentication. SIMPLE unless the process loaded PQE credentials.
-    rpc_security: hdfs_pqe::RpcSecurity,
+    pub(crate) rpc_security: hdfs_pqe::RpcSecurity,
     /// Set when the HA accept loop stops. The tailer exits on the next pass.
     halt: Arc<AtomicBool>,
     /// Set when promotion fails after the journals are fenced. The HA loop
@@ -739,17 +739,19 @@ fn passwd_users() -> Vec<String> {
         .collect()
 }
 
-/// `ok` or `AccessControlException`. A missing caller is
-/// `NameNode.getRemoteUser`: `Server.getRemoteUser()` null falls back to
-/// `UserGroupInformation.getCurrentUser`, the process user.
+pub(crate) fn lookup_unix_groups(user: &str) -> Vec<String> {
+    unix_groups(user)
+}
+
+/// `ok` or `AccessControlException`. An absent or empty caller is never mapped
+/// to the NameNode process user.
 pub(crate) fn superuser_code(caller: Option<&str>, supergroup: &str) -> &'static str {
-    let user = match caller {
-        Some(user) if !user.is_empty() => user.to_string(),
-        _ => process_user(),
+    let Some(user) = caller.filter(|u| !u.is_empty()) else {
+        return "AccessControlException";
     };
-    let groups = unix_groups(&user);
+    let groups = crate::security::cached_unix_groups(user);
     let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
-    if is_superuser(&user, &refs, &process_user(), supergroup) {
+    if is_superuser(user, &refs, &process_user(), supergroup) {
         "ok"
     } else {
         "AccessControlException"
@@ -895,6 +897,7 @@ fn redact_heartbeat_keys(
     Ok(out)
 }
 
+#[allow(dead_code)]
 fn require_pqe_peer(pqe_verified: bool, operation: &str) -> Result<(), HdfsError> {
     if !rpc_security().requires_pqe() || pqe_verified {
         return Ok(());
@@ -935,6 +938,7 @@ fn may_export_block_keys_for(
     superuser_code(caller, supergroup) == "ok" || trusted_dn
 }
 
+#[allow(dead_code)]
 fn require_superuser(
     caller: Option<&str>,
     supergroup: &str,
@@ -1979,6 +1983,8 @@ struct RpcJob<C: FailoverController> {
     presented_token: Arc<Mutex<Option<hdfs_proto::vendor::hadoop::common::TokenProto>>>,
     peer_ip: Option<String>,
     pqe_verified: bool,
+    pqe_binding: Option<Arc<hdfs_pqe::PeerBinding>>,
+    context_seen: bool,
     supergroup: Arc<str>,
     conn: Arc<ConnRpc>,
     enqueued_at: Instant,
@@ -2086,6 +2092,8 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
                 job.supergroup.as_ref(),
                 &job.promoting_now,
                 job.pqe_verified,
+                job.pqe_binding.as_deref(),
+                job.context_seen,
             ) {
                 tracing::debug!(%err, "namenode rpc handler closed a connection");
                 job.conn.mark_dead(&job.writer);
@@ -2165,15 +2173,18 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         guard.rpc_security.clone()
     };
     let mut pqe_verified = false;
+    let mut pqe_binding: Option<Arc<hdfs_pqe::PeerBinding>> = None;
     let (mut reader, writer) = if security.requires_pqe() {
         if preamble[6] != hdfs_pqe::AUTH_SASL {
             return Err(HdfsError::Protocol(
                 "namenode rpc requires PQE SASL; SIMPLE and other mechanisms are rejected".into(),
             ));
         }
-        let (stream, channel) = hdfs_pqe::server_handshake_channel(stream, &security)
+        let (wrapped, binding) = hdfs_pqe::server_handshake_bound(stream, &security)
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let (stream, channel) = wrapped.into_parts();
         pqe_verified = true;
+        pqe_binding = Some(Arc::new(binding));
         let cloned = stream
             .try_clone()
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -2197,7 +2208,9 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             Arc::new(Mutex::new(NnWriter::Plain(stream))),
         )
     };
-    let caller = Arc::new(Mutex::new(None));
+    let initial_caller = pqe_binding.as_ref().map(|b| b.principal.clone());
+    let caller = Arc::new(Mutex::new(initial_caller));
+    let mut context_seen = pqe_binding.is_some();
     let presented_token = Arc::new(Mutex::new(None));
     let (promoting_now, process) = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
@@ -2232,17 +2245,20 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             continue;
         }
         if call_id == CONNECTION_CONTEXT_CALL_ID {
-            if let Some((user, real_user)) = connection_identity(&frame_buf) {
-                match bind_connection_caller(
-                    &process,
-                    &presented_token,
-                    &user,
-                    real_user.as_deref(),
-                ) {
-                    Ok(bound) => {
-                        *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(bound);
+            context_seen = true;
+            if pqe_binding.is_none() {
+                if let Some((user, real_user)) = connection_identity(&frame_buf) {
+                    match bind_connection_caller(
+                        &process,
+                        &presented_token,
+                        &user,
+                        real_user.as_deref(),
+                    ) {
+                        Ok(bound) => {
+                            *caller.lock().unwrap_or_else(|err| err.into_inner()) = Some(bound);
+                        }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
             }
             continue;
@@ -2271,12 +2287,34 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
                             // and errors so RPC metrics cover the fast path.
                             crate::metrics::nn_metrics().record_rpc_queue(Duration::ZERO);
                             let proc_started = Instant::now();
-                            let reply_res = crate::nnrpc::dispatch_readonly(
+                            let caller_name =
+                                caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                            let reply_res = crate::security::check_method_policy(
                                 &request.method_name,
                                 body,
-                                &proc_guard,
-                                peer_ip.as_deref(),
-                            );
+                                caller_name.as_deref(),
+                                pqe_binding.as_deref(),
+                                &supergroup,
+                                context_seen,
+                            )
+                            .and_then(|()| {
+                                crate::security::check_client_rpc_permissions(
+                                    &proc_guard,
+                                    &request.method_name,
+                                    body,
+                                    caller_name.as_deref(),
+                                    pqe_binding.as_deref(),
+                                    &supergroup,
+                                )
+                            })
+                            .and_then(|()| {
+                                crate::nnrpc::dispatch_readonly(
+                                    &request.method_name,
+                                    body,
+                                    &proc_guard,
+                                    peer_ip.as_deref(),
+                                )
+                            });
                             drop(proc_guard);
                             crate::metrics::nn_metrics()
                                 .record_rpc_processing(proc_started.elapsed());
@@ -2322,6 +2360,8 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
             presented_token: Arc::clone(&presented_token),
             peer_ip: peer_ip.clone(),
             pqe_verified,
+            pqe_binding: pqe_binding.clone(),
+            context_seen,
             supergroup: Arc::clone(&supergroup),
             conn: Arc::clone(&conn),
             enqueued_at: Instant::now(),
@@ -2355,6 +2395,8 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
     supergroup: &str,
     promoting_now: &AtomicBool,
     pqe_verified: bool,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
+    context_seen: bool,
 ) -> Result<(), HdfsError> {
     let rest = frame.get(header_end..).unwrap_or_default();
     let (request_bytes, request_end) = split_delimited(rest)?;
@@ -2377,24 +2419,43 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
             .write_all(&reply)
             .map_err(|err| HdfsError::Protocol(err.to_string()));
     }
-    if !crate::nnrpc::is_namesystem_method(&request.method_name)
-        || request.method_name == "setQuota"
-        || request.method_name == "getBlocks"
-        || request.method_name == "getBlockKeys"
-        || request.method_name == "setBalancerBandwidth"
     {
         let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
-        if let Err(err) =
-            require_superuser(caller_name.as_deref(), supergroup, &request.method_name).and_then(
-                |()| {
-                    if request.method_name == "getBlockKeys" {
-                        require_pqe_peer(pqe_verified, "getBlockKeys")
-                    } else {
-                        Ok(())
-                    }
-                },
-            )
-        {
+        let auth_res = crate::security::check_method_policy(
+            &request.method_name,
+            body,
+            caller_name.as_deref(),
+            pqe_binding,
+            supergroup,
+            context_seen,
+        )
+        .and_then(|()| {
+            if request.method_name == "transitionToActive" {
+                crate::security::verify_pqe_promotion_proof(pqe_binding)
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| {
+            if matches!(
+                crate::security::classify_method(&request.method_name),
+                crate::security::MethodClass::ClientRead
+                    | crate::security::MethodClass::ClientWrite
+            ) {
+                let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
+                crate::security::check_client_rpc_permissions(
+                    &proc_guard,
+                    &request.method_name,
+                    body,
+                    caller_name.as_deref(),
+                    pqe_binding,
+                    supergroup,
+                )
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = auth_res {
             crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
@@ -2451,7 +2512,8 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
                 bytes,
                 caller_name.as_deref(),
                 supergroup,
-                pqe_verified,
+                pqe_verified
+                    && pqe_binding.is_some_and(|b| b.has_role(hdfs_pqe::PeerRole::DataNode)),
                 &proc_guard,
             )
         }
@@ -3428,12 +3490,54 @@ fn handle_http_ready<C: FailoverController>(
     let line = head.lines().next().unwrap_or("");
     let path = line.split_whitespace().nth(1).unwrap_or("");
     if line.starts_with("PUT ") && path.starts_with("/imagetransfer") {
+        let sec = {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            guard.rpc_security.clone()
+        };
+        if sec.requires_pqe() {
+            let Some(trust) = sec.trust.as_deref() else {
+                write_http(stream, 403, b"PQE trust store is not configured")?;
+                return Ok(());
+            };
+            let Some(auth_hdr) = header_value(head, hdfs_pqe::PQE_AUTH_HEADER) else {
+                write_http(
+                    stream,
+                    401,
+                    b"PQE authentication required for /imagetransfer",
+                )?;
+                return Ok(());
+            };
+            let digest_token = header_value(head, "X-MD5-Digest").unwrap_or("");
+            let binding =
+                match hdfs_pqe::verify_http_request(trust, auth_hdr, "PUT", path, digest_token) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        write_http(stream, 401, b"invalid PQE HTTP authentication")?;
+                        return Ok(());
+                    }
+                };
+            if !binding.has_role(hdfs_pqe::PeerRole::NameNode) {
+                write_http(stream, 403, b"peer lacks NameNode checkpoint role")?;
+                return Ok(());
+            }
+        }
         let txid = query_u64(line, "txid=").unwrap_or(0);
+        if txid == 0 {
+            write_http(stream, 400, b"missing or zero checkpoint txid")?;
+            return Ok(());
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        let body = read_http_body(stream, head, rest)?;
+        let body = match read_http_body(stream, head, rest) {
+            Ok(body) => body,
+            Err(err) if err.to_string().contains("exceeds maximum") => {
+                write_http(stream, 413, b"checkpoint body exceeds maximum allowed size")?;
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let status = {
             let _op = set_lock_op("imagetransfer");
             let guard = write_service(service, "imagetransfer");
@@ -3477,6 +3581,11 @@ fn persist_image<C: FailoverController>(
         };
         dir.to_path_buf().join("current")
     };
+    if body.is_empty() {
+        return Err(HdfsError::Protocol(
+            "uploaded checkpoint image is empty".into(),
+        ));
+    }
     let name = format!("fsimage_{txid:019}");
     let image = current.join(&name);
     if image.is_file() {
@@ -3541,8 +3650,15 @@ fn read_http_body(
     let len = header_value(head, "Content-Length")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
+    if len > crate::security::MAX_CHECKPOINT_BYTES {
+        return Err(HdfsError::Protocol(format!(
+            "checkpoint Content-Length {len} exceeds maximum {}",
+            crate::security::MAX_CHECKPOINT_BYTES
+        )));
+    }
     while rest.len() < len {
-        let mut buf = vec![0u8; len - rest.len()];
+        let want = (len - rest.len()).min(64 * 1024);
+        let mut buf = vec![0u8; want];
         let n = stream
             .read(&mut buf)
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -3576,8 +3692,19 @@ fn read_chunked(stream: &mut std::net::TcpStream, mut rest: Vec<u8>) -> Result<V
         if size == 0 {
             break;
         }
+        if body
+            .len()
+            .checked_add(size)
+            .is_none_or(|total| total > crate::security::MAX_CHECKPOINT_BYTES)
+        {
+            return Err(HdfsError::Protocol(format!(
+                "chunked checkpoint body exceeds maximum {}",
+                crate::security::MAX_CHECKPOINT_BYTES
+            )));
+        }
         while rest.len() < size + 2 {
-            let mut buf = vec![0u8; size + 2 - rest.len()];
+            let want = (size + 2 - rest.len()).min(64 * 1024);
+            let mut buf = vec![0u8; want];
             let n = stream
                 .read(&mut buf)
                 .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -3806,6 +3933,7 @@ mod tests {
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client.write_all(b"hrpc").unwrap();
         client.write_all(&[9, 0, 0]).unwrap();
+        send_context(&mut client, &process_user());
         let standby = call(&mut client, 0, "getServiceStatus", &[]);
         assert_eq!(standby.state, HaServiceStateProto::Standby as i32);
         assert_eq!(standby.ready, Some(true));
@@ -4058,7 +4186,10 @@ mod tests {
         let err = require_superuser(Some("alice"), SUPERGROUP, "monitorHealth").unwrap_err();
         assert!(err.to_string().contains("AccessControlException"), "{err}");
         assert!(err.to_string().contains("operation monitorHealth"), "{err}");
-        require_superuser(None, SUPERGROUP, "monitorHealth").unwrap();
+        assert!(
+            require_superuser(None, SUPERGROUP, "monitorHealth").is_err(),
+            "absent caller must never map to process user"
+        );
         require_superuser(Some(owner.as_str()), SUPERGROUP, "monitorHealth").unwrap();
     }
 
@@ -4226,6 +4357,7 @@ mod tests {
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client.write_all(b"hrpc").unwrap();
         client.write_all(&[9, 0, 0]).unwrap();
+        send_context(&mut client, &process_user());
         let health = rpc(&mut client, 1, "monitorHealth", &[]);
         assert!(
             health
@@ -4235,13 +4367,49 @@ mod tests {
             "{health:?}"
         );
         let unknown = rpc(&mut client, 2, "noSuchMethod", &[]);
-        assert!(unknown.exception_class_name.is_none(), "{unknown:?}");
+        assert!(
+            unknown
+                .exception_class_name
+                .as_deref()
+                .is_some_and(|n| n.ends_with("AccessControlException")),
+            "deny-by-default policy must reject unknown methods: {unknown:?}"
+        );
     }
 
     struct Status {
         state: i32,
         ready: Option<bool>,
         reason: Option<String>,
+    }
+
+    fn send_context(stream: &mut TcpStream, user: &str) {
+        let mut ctx = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: CONNECTION_CONTEXT_CALL_ID,
+            client_id: vec![0; 16],
+            retry_count: Some(-1),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut ctx)
+        .unwrap();
+        IpcConnectionContextProto {
+            user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+                effective_user: Some(user.to_string()),
+                real_user: None,
+            }),
+            protocol: Some("org.apache.hadoop.ha.HAServiceProtocol".into()),
+        }
+        .encode_length_delimited(&mut ctx)
+        .unwrap();
+        stream.write_all(&(ctx.len() as u32).to_be_bytes()).unwrap();
+        stream.write_all(&ctx).unwrap();
+        stream.flush().unwrap();
     }
 
     fn call(stream: &mut TcpStream, id: i32, method: &str, body: &[u8]) -> Status {
@@ -4846,6 +5014,7 @@ mod tests {
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client.write_all(b"hrpc").unwrap();
         client.write_all(&[9, 0, 0]).unwrap();
+        send_context(&mut client, &process_user());
         client
     }
 
@@ -4895,6 +5064,7 @@ mod tests {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.write_all(b"hrpc").unwrap();
         stream.write_all(&[9, 0, 0]).unwrap();
+        send_context(&mut stream, &process_user());
         let mut frame = Vec::new();
         RpcRequestHeaderProto {
             rpc_kind: None,
@@ -5889,9 +6059,10 @@ mod tests {
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let superuser = process_user();
         let mut nn = hdfs_datanode::RpcClient::handshake(
             stream,
-            "hdfs",
+            &superuser,
             [0; hdfs_datanode::CLIENT_ID_LEN],
             "org.apache.hadoop.hdfs.server.protocol.NamenodeProtocol",
             1,
@@ -6176,9 +6347,10 @@ mod tests {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        let superuser = process_user();
         let mut nn = hdfs_datanode::RpcClient::handshake(
             stream,
-            "hdfs",
+            &superuser,
             [0; hdfs_datanode::CLIENT_ID_LEN],
             "org.apache.hadoop.hdfs.server.protocol.NamenodeProtocol",
             1,
@@ -6312,6 +6484,7 @@ mod tests {
             .unwrap();
         stream.write_all(b"hrpc").unwrap();
         stream.write_all(&[9, 0, 0]).unwrap();
+        send_context(&mut stream, &process_user());
         write_connection_context(&mut stream, "hdfs");
 
         let started = Instant::now();

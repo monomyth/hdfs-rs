@@ -1,18 +1,22 @@
-//! DataNode PQE block-token verification and exported key cache.
+//! DataNode PQE block-token verification and per-block-pool exported key cache.
 
+use std::collections::BTreeMap;
 use std::sync::{OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hdfs_pqe::{verify_block_token, AccessMode, BlockKey, TransferSecurity};
+use hdfs_pqe::{verify_block_token, AccessMode, BlockKey, PoolBlockKeyStore, TransferSecurity};
 use hdfs_proto::vendor::hadoop::common::TokenProto;
 use hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto;
 
-/// Per-DataNode encryption and token state.
+/// Per-DataNode encryption and token state, storing block keys per authenticated block pool.
 #[derive(Clone, Default)]
 pub struct DataSecurity {
     pub transfer: TransferSecurity,
     pub tokens_enabled: bool,
-    keys: Vec<BlockKey>,
+    pool_keys: PoolBlockKeyStore,
+    pool_exported: BTreeMap<String, ExportedBlockKeysProto>,
+    /// Legacy unscoped keys used only when a caller does not specify a pool_id on install.
+    fallback_keys: Vec<BlockKey>,
     exported: Option<ExportedBlockKeysProto>,
 }
 
@@ -20,19 +24,20 @@ impl DataSecurity {
     pub fn install_keys(&mut self, keys: &ExportedBlockKeysProto) {
         self.tokens_enabled = keys.is_block_token_enabled;
         self.exported = Some(keys.clone());
-        self.keys = keys
-            .all_keys
-            .iter()
-            .chain(std::iter::once(&keys.current_key))
-            .filter_map(|key| {
-                BlockKey::from_bytes(
-                    key.key_id,
-                    key.expiry_date,
-                    key.key_bytes.as_deref().unwrap_or(&[]),
-                )
-                .ok()
-            })
-            .collect();
+        self.fallback_keys = decode_keys(keys);
+    }
+
+    /// Install block keys scoped strictly to one authenticated `pool_id`.
+    pub fn install_keys_for_pool(&mut self, pool_id: &str, keys: &ExportedBlockKeysProto) {
+        self.tokens_enabled = self.tokens_enabled || keys.is_block_token_enabled;
+        self.exported = Some(keys.clone());
+        let decoded = decode_keys(keys);
+        if pool_id.is_empty() {
+            self.fallback_keys = decoded;
+        } else {
+            self.pool_keys.set_pool_keys(pool_id, decoded);
+            self.pool_exported.insert(pool_id.to_string(), keys.clone());
+        }
     }
 
     #[must_use]
@@ -45,10 +50,15 @@ impl DataSecurity {
         if !self.tokens_enabled && !self.transfer.tokens_enabled {
             return None;
         }
-        let key = self.keys.last()?;
+        let key = self
+            .pool_keys
+            .keys_for_pool(pool_id)
+            .and_then(|k| k.last())
+            .or_else(|| self.fallback_keys.last())?;
         let lifetime = self
-            .exported
-            .as_ref()
+            .pool_exported
+            .get(pool_id)
+            .or(self.exported.as_ref())
             .map(|keys| keys.token_life_time)
             .unwrap_or(600_000)
             .max(1);
@@ -70,16 +80,52 @@ impl DataSecurity {
         block_id: u64,
         mode: AccessMode,
     ) -> Result<(), String> {
-        if !self.tokens_enabled && !self.transfer.tokens_enabled {
+        if !self.tokens_enabled
+            && !self.transfer.tokens_enabled
+            && !hdfs_pqe::current_rpc_security().requires_pqe()
+        {
             return Ok(());
         }
         let Some(token) = token else {
             return Err("block access token is required".into());
         };
-        verify_block_token(token, &self.keys, pool_id, block_id, mode, now_ms())
-            .map(|_| ())
-            .map_err(|err| err.to_string())
+        // Always select the authenticated pool FIRST before looking up key_id.
+        if let Some(keys) = self.pool_keys.keys_for_pool(pool_id) {
+            return verify_block_token(token, keys, pool_id, block_id, mode, now_ms())
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+        }
+        if !self.pool_exported.is_empty() {
+            return Err(format!(
+                "no block token keys installed for block pool {pool_id}"
+            ));
+        }
+        verify_block_token(
+            token,
+            &self.fallback_keys,
+            pool_id,
+            block_id,
+            mode,
+            now_ms(),
+        )
+        .map(|_| ())
+        .map_err(|err| err.to_string())
     }
+}
+
+fn decode_keys(keys: &ExportedBlockKeysProto) -> Vec<BlockKey> {
+    keys.all_keys
+        .iter()
+        .chain(std::iter::once(&keys.current_key))
+        .filter_map(|key| {
+            BlockKey::from_bytes(
+                key.key_id,
+                key.expiry_date,
+                key.key_bytes.as_deref().unwrap_or(&[]),
+            )
+            .ok()
+        })
+        .collect()
 }
 
 static CACHE: OnceLock<RwLock<DataSecurity>> = OnceLock::new();
@@ -94,6 +140,14 @@ pub fn install_exported_keys(keys: &ExportedBlockKeysProto) {
         .write()
         .unwrap_or_else(|err| err.into_inner())
         .install_keys(keys);
+}
+
+/// Install keys scoped strictly to one authenticated block pool.
+pub fn install_exported_keys_for_pool(pool_id: &str, keys: &ExportedBlockKeysProto) {
+    cache()
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .install_keys_for_pool(pool_id, keys);
 }
 
 /// Last exported keys installed by registration or `KeyUpdateCommand`.
@@ -113,6 +167,7 @@ pub fn tokens_required() -> bool {
     guard.tokens_enabled
         || guard.transfer.tokens_enabled
         || hdfs_pqe::current_transfer_security().tokens_enabled
+        || hdfs_pqe::current_rpc_security().requires_pqe()
 }
 
 /// Verify a DataTransfer token for one block and access mode.

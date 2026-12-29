@@ -22,16 +22,80 @@ use tracing::debug;
 use crate::service::{JournalSnapshot, Node, NodeSnapshot};
 use crate::storage::io_err;
 
+const MAX_JN_HTTP_CONNECTIONS: usize = 64;
+const MAX_JN_HTTP_PER_IP: usize = 16;
+const JN_HTTP_PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const JN_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RECOVERY_SEGMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+struct HttpConnLimiter {
+    state: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
+}
+
+impl HttpConnLimiter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((0, std::collections::HashMap::new())),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<HttpConnPermit> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 >= MAX_JN_HTTP_CONNECTIONS {
+            return None;
+        }
+        let per_ip = guard.1.get(&ip).copied().unwrap_or(0);
+        if per_ip >= MAX_JN_HTTP_PER_IP {
+            return None;
+        }
+        guard.0 += 1;
+        *guard.1.entry(ip).or_insert(0) += 1;
+        Some(HttpConnPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct HttpConnPermit {
+    limiter: Arc<HttpConnLimiter>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for HttpConnPermit {
+    fn drop(&mut self) {
+        let mut guard = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.saturating_sub(1);
+        if let Some(count) = guard.1.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.1.remove(&self.ip);
+            }
+        }
+    }
+}
+
 // java: Journal.syncLog
 pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) {
+    let limiter = HttpConnLimiter::new();
     for conn in listener.incoming() {
         let Ok(stream) = conn else {
+            continue;
+        };
+        let ip = stream
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or_else(|_| std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let Some(permit) = limiter.try_acquire(ip) else {
+            debug!(%ip, "journal http connection limit reached; dropping");
+            drop(stream);
             continue;
         };
         let node = Arc::clone(&node);
         let _ = std::thread::Builder::new()
             .name("jn-http".into())
             .spawn(move || {
+                let _permit = permit;
                 if let Err(err) = serve_stream(stream, &node) {
                     debug!(%err, "journal http closed");
                 }
@@ -41,8 +105,8 @@ pub(crate) fn serve(listener: TcpListener, node: Arc<Node>) {
 
 fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(JN_HTTP_PRE_AUTH_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(JN_HTTP_IO_TIMEOUT));
     let mut header = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
@@ -77,7 +141,8 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
             if head_only {
                 return write_status(&mut stream, 405, b"method not allowed");
             }
-            serve_get_journal(&mut stream, node, query)
+            let _ = stream.set_read_timeout(Some(JN_HTTP_IO_TIMEOUT));
+            serve_get_journal(&mut stream, node, target, query, &text)
         }
         "/" | "/journalnode.html" => {
             let snap = node.snapshot();
@@ -120,10 +185,52 @@ fn serve_stream(mut stream: TcpStream, node: &Node) -> Result<(), HdfsError> {
     }
 }
 
-fn serve_get_journal(stream: &mut TcpStream, node: &Node, query: &str) -> Result<(), HdfsError> {
+fn find_http_header<'a>(headers_text: &'a str, name: &str) -> Option<&'a str> {
+    for line in headers_text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+fn serve_get_journal(
+    stream: &mut TcpStream,
+    node: &Node,
+    target: &str,
+    query: &str,
+    headers_text: &str,
+) -> Result<(), HdfsError> {
     let Some(jid) = query_param(query, "jid") else {
         return write_status(stream, 400, b"missing jid");
     };
+    if node.security.requires_pqe() {
+        let Some(trust) = node.security.trust.as_deref() else {
+            return write_status(stream, 403, b"PQE trust store is not configured");
+        };
+        let Some(auth_hdr) = find_http_header(headers_text, hdfs_pqe::PQE_AUTH_HEADER) else {
+            return write_status(stream, 401, b"PQE authentication required for /getJournal");
+        };
+        let empty_digest = hdfs_pqe::body_sha512_hex(&[]);
+        let binding =
+            match hdfs_pqe::verify_http_request(trust, auth_hdr, "GET", target, &empty_digest) {
+                Ok(b) => b,
+                Err(_) => {
+                    return write_status(stream, 401, b"invalid PQE HTTP authentication");
+                }
+            };
+        let role_ok = binding.has_role(hdfs_pqe::PeerRole::NameNode)
+            || binding.has_role(hdfs_pqe::PeerRole::JournalNode);
+        if !role_ok || !binding.matches_namespace(&jid) {
+            return write_status(
+                stream,
+                403,
+                b"peer is not authorized for /getJournal on this namespace",
+            );
+        }
+    }
     let Some(txid) = query_param(query, "segmentTxId").and_then(|value| value.parse::<u64>().ok())
     else {
         return write_status(stream, 400, b"missing segmentTxId");
@@ -1094,6 +1201,23 @@ fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
             "recovery URL needs a host and port".into(),
         ));
     }
+    if !path.starts_with("/getJournal?") && path != "/getJournal" {
+        return Err(HdfsError::InvalidArgument(
+            "recovery URL path must target /getJournal".into(),
+        ));
+    }
+    if let Ok(allowed) = std::env::var("HDFS_JN_RECOVERY_ALLOWLIST") {
+        let allowed_hosts: Vec<&str> = allowed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !allowed_hosts.is_empty() && !allowed_hosts.contains(&authority) {
+            return Err(HdfsError::InvalidArgument(format!(
+                "recovery URL authority {authority} is not in HDFS_JN_RECOVERY_ALLOWLIST"
+            )));
+        }
+    }
     // Java builds this URL from the journal hostname
     // (IPCLoggerChannel.buildURLToFetchLogs). That name can resolve to an
     // IPv6 address before the IPv4 address the JournalNode bound. Try each.
@@ -1108,6 +1232,20 @@ fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
     let mut last_err = String::from("no address");
     let mut stream = None;
     for addr in &addrs {
+        let forbidden_ip = match addr.ip() {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_multicast() || v6.is_unspecified() || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+            }
+        };
+        if forbidden_ip {
+            return Err(HdfsError::InvalidArgument(format!(
+                "recovery URL resolved to disallowed address {}",
+                addr.ip()
+            )));
+        }
         match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
             Ok(connected) => {
                 stream = Some(connected);
@@ -1121,11 +1259,32 @@ fn recovery_response(url: &str) -> Result<(TcpStream, Vec<u8>), HdfsError> {
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    let mut auth_line = String::new();
+    let sec = hdfs_pqe::current_rpc_security();
+    if sec.requires_pqe() {
+        if let Some(id) = sec.identity.as_deref() {
+            let empty_digest = hdfs_pqe::body_sha512_hex(&[]);
+            if let Ok(hdr) = hdfs_pqe::sign_http_request(id, "GET", &path, &empty_digest) {
+                auth_line = format!("{}: {hdr}\r\n", hdfs_pqe::PQE_AUTH_HEADER);
+            }
+        }
+    }
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\n{auth_line}Connection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let (status, pending) = read_http_header(&mut stream)?;
+    if status.contains(" 301 ")
+        || status.contains(" 302 ")
+        || status.contains(" 303 ")
+        || status.contains(" 307 ")
+        || status.contains(" 308 ")
+    {
+        return Err(HdfsError::Protocol(format!(
+            "journal HTTP redirects are forbidden ({status})"
+        )));
+    }
     if !status.contains(" 200 ") {
         return Err(HdfsError::Protocol(format!(
             "journal HTTP status is {status}"
@@ -1191,9 +1350,11 @@ fn write_limited(
     let next = written
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| HdfsError::Protocol("recovered segment length overflows".into()))?;
-    // `Util.receiveFile` (`Util.java` 266-277) reads until EOF. It checks
-    // `Content-Length` and has no maximum segment size. `Journal.syncLog`
-    // uses that path.
+    if next > MAX_RECOVERY_SEGMENT_BYTES {
+        return Err(HdfsError::Protocol(format!(
+            "recovered segment exceeds maximum allowed size of {MAX_RECOVERY_SEGMENT_BYTES} bytes"
+        )));
+    }
     file.write_all(bytes).map_err(|err| io_err(dest, &err))?;
     Ok(next)
 }

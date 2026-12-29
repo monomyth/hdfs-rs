@@ -12,6 +12,7 @@ mod channel;
 mod delegation;
 mod error;
 mod handshake;
+mod http_auth;
 mod identity;
 mod kdf;
 mod policy;
@@ -23,7 +24,7 @@ mod trust;
 
 pub use block_token::{
     derive_block_key, issue_block_token, verify_block_token, AccessMode, BlockKey, BlockTokenId,
-    BLOCK_TOKEN_KIND,
+    PoolBlockKeyStore, BLOCK_TOKEN_KIND,
 };
 pub use channel::{PqeChannel, PqeReceiver, PqeSender, SessionKeys};
 pub use delegation::{
@@ -33,6 +34,10 @@ pub use delegation::{
 };
 pub use error::PqeError;
 pub use handshake::{mechanism_name, ClientHelloState, HandshakeResult, PqeSessionHandshake};
+pub use http_auth::{
+    body_sha512_hex, sign_http_request, sign_http_request_at, verify_http_request,
+    verify_http_request_at, PQE_AUTH_HEADER,
+};
 pub use identity::{PqeIdentityKeypair, PqePublicKey};
 pub use kdf::{
     hkdf_sha512, hmac_sha512, hmac_sha512_verify, random_bytes, sha384, sha512, transcript_hash,
@@ -42,8 +47,9 @@ pub use policy::{
     CIPHER_CHACHA20_POLY1305, PQE_MECHANISM,
 };
 pub use rpc::{
-    accept_server_stream, client_handshake, client_handshake_channel, server_handshake,
-    server_handshake_channel, write_pqe_preamble, AUTH_SASL, SASL_CALL_ID,
+    accept_server_stream, accept_server_stream_bound, client_handshake, client_handshake_channel,
+    server_handshake, server_handshake_bound, server_handshake_channel, write_pqe_preamble,
+    AUTH_SASL, SASL_CALL_ID,
 };
 pub use security::{
     current_presented_token, current_rpc_security, install_presented_token, install_rpc_security,
@@ -56,4 +62,4 @@ pub use transfer::{
     maybe_encrypt_server_with, parse_cipher_suites, reject_transfer_cipher,
     server_transfer_handshake, set_client_transfer_security, wrap_encrypted_tcp, TransferSecurity,
 };
-pub use trust::PqeTrustStore;
+pub use trust::{PeerBinding, PeerRole, PqeTrustStore, TrustDomain};

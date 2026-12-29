@@ -3372,6 +3372,38 @@ mod tests {
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client.write_all(b"hrpc").unwrap();
         client.write_all(&[9, 0, 0]).unwrap();
+        {
+            let user = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "hdfs".into());
+            let mut ctx = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RpcRequestHeaderProto {
+                rpc_kind: None,
+                rpc_op: None,
+                call_id: -3,
+                client_id: vec![0; 16],
+                retry_count: Some(-1),
+                trace_info: None,
+                caller_context: None,
+                state_id: None,
+                router_federated_state: None,
+                authorization_header: None,
+            }
+            .encode_length_delimited(&mut ctx)
+            .unwrap();
+            hdfs_proto::vendor::hadoop::common::IpcConnectionContextProto {
+                user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+                    effective_user: Some(user),
+                    real_user: None,
+                }),
+                protocol: Some("org.apache.hadoop.hdfs.protocol.ClientProtocol".into()),
+            }
+            .encode_length_delimited(&mut ctx)
+            .unwrap();
+            client.write_all(&(ctx.len() as u32).to_be_bytes()).unwrap();
+            client.write_all(&ctx).unwrap();
+            client.flush().unwrap();
+        }
         let version = rpc_bytes(
             &mut client,
             1,

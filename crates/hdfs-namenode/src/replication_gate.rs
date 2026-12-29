@@ -660,6 +660,38 @@ fn connect(port: u16) -> TcpStream {
         .unwrap();
     rpc.write_all(b"hrpc").unwrap();
     rpc.write_all(&[9, 0, 0]).unwrap();
+    {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_else(|_| "hdfs".into());
+        let mut ctx = Vec::new();
+        RpcRequestHeaderProto {
+            rpc_kind: None,
+            rpc_op: None,
+            call_id: -3,
+            client_id: vec![1; 16],
+            retry_count: Some(-1),
+            trace_info: None,
+            caller_context: None,
+            state_id: None,
+            router_federated_state: None,
+            authorization_header: None,
+        }
+        .encode_length_delimited(&mut ctx)
+        .unwrap();
+        hdfs_proto::vendor::hadoop::common::IpcConnectionContextProto {
+            user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+                effective_user: Some(user),
+                real_user: None,
+            }),
+            protocol: Some("org.apache.hadoop.ha.HAServiceProtocol".into()),
+        }
+        .encode_length_delimited(&mut ctx)
+        .unwrap();
+        rpc.write_all(&(ctx.len() as u32).to_be_bytes()).unwrap();
+        rpc.write_all(&ctx).unwrap();
+        rpc.flush().unwrap();
+    }
     rpc
 }
 

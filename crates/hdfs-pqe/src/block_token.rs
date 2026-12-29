@@ -272,6 +272,49 @@ fn read_str(bytes: &[u8], at: &mut usize) -> Result<String, PqeError> {
         .map_err(|_| PqeError::identity("block token identifier is not UTF-8"))
 }
 
+/// Per-block-pool key store that always selects the authenticated pool before key_id lookup.
+#[derive(Clone, Debug, Default)]
+pub struct PoolBlockKeyStore {
+    pools: std::collections::BTreeMap<String, Vec<BlockKey>>,
+}
+
+impl PoolBlockKeyStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Replace the keys for one authenticated block pool.
+    pub fn set_pool_keys(&mut self, pool_id: impl Into<String>, keys: Vec<BlockKey>) {
+        let pool_id = pool_id.into();
+        if pool_id.is_empty() {
+            return;
+        }
+        self.pools.insert(pool_id, keys);
+    }
+
+    #[must_use]
+    pub fn keys_for_pool(&self, pool_id: &str) -> Option<&[BlockKey]> {
+        self.pools.get(pool_id).map(Vec::as_slice)
+    }
+
+    /// Verify a block access token strictly against keys installed for `pool_id`.
+    pub fn verify(
+        &self,
+        token: &TokenProto,
+        pool_id: &str,
+        block_id: u64,
+        mode: AccessMode,
+        now_ms: u64,
+    ) -> Result<BlockTokenId, PqeError> {
+        let keys = self
+            .pools
+            .get(pool_id)
+            .ok_or_else(|| PqeError::identity("no block keys installed for this block pool"))?;
+        verify_block_token(token, keys, pool_id, block_id, mode, now_ms)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +390,53 @@ mod tests {
             1
         )
         .is_err());
+    }
+
+    #[test]
+    fn pool_key_store_blocks_cross_pool_forgery() {
+        let key_a = BlockKey {
+            key_id: 7,
+            expiry_ms: 10_000,
+            hmac_key: derive_block_key(b"pool-a-secret", 7).unwrap(),
+            namenode_public: None,
+        };
+        let key_b = BlockKey {
+            key_id: 7,
+            expiry_ms: 10_000,
+            hmac_key: derive_block_key(b"pool-b-secret", 7).unwrap(),
+            namenode_public: None,
+        };
+        let mut store = PoolBlockKeyStore::new();
+        store.set_pool_keys("BP-A", vec![key_a.clone()]);
+        store.set_pool_keys("BP-B", vec![key_b]);
+        // Token signed with BP-A's key_id=7 claiming pool BP-B must fail!
+        let forged_id = BlockTokenId {
+            expiry_ms: 10_000,
+            key_id: 7,
+            user: "alice".into(),
+            pool_id: "BP-B".into(),
+            block_id: 42,
+            modes: AccessMode::READ,
+        };
+        let forged = issue_block_token(&key_a, &forged_id, None).unwrap();
+        assert!(store
+            .verify(&forged, "BP-B", 42, AccessMode::READ, 1)
+            .is_err());
+        assert!(store
+            .verify(&forged, "BP-A", 42, AccessMode::READ, 1)
+            .is_err());
+        // Legitimate token for BP-A passes for BP-A only.
+        let valid_id = BlockTokenId {
+            pool_id: "BP-A".into(),
+            ..forged_id
+        };
+        let valid = issue_block_token(&key_a, &valid_id, None).unwrap();
+        store
+            .verify(&valid, "BP-A", 42, AccessMode::READ, 1)
+            .unwrap();
+        assert!(store
+            .verify(&valid, "BP-B", 42, AccessMode::READ, 1)
+            .is_err());
     }
 
     #[test]

@@ -1219,6 +1219,16 @@ fn upload_head(
     } else {
         format!("Content-Length: {len}\r\n")
     };
+    let mut auth_line = String::new();
+    let sec = hdfs_pqe::current_rpc_security();
+    if sec.requires_pqe() {
+        if let Some(id) = sec.identity.as_deref() {
+            let path = format!("/imagetransfer?{query}");
+            if let Ok(hdr) = hdfs_pqe::sign_http_request(id, "PUT", &path, digest) {
+                auth_line = format!("{}: {hdr}\r\n", hdfs_pqe::PQE_AUTH_HEADER);
+            }
+        }
+    }
     format!(
         "PUT /imagetransfer?{query} HTTP/1.1\r\n\
          Host: {host}:{port}\r\n\
@@ -1226,6 +1236,7 @@ fn upload_head(
          Content-Transfer-Encoding: binary\r\n\
          {length}\
          X-MD5-Digest: {digest}\r\n\
+         {auth_line}\
          Connection: close\r\n\
          \r\n"
     )

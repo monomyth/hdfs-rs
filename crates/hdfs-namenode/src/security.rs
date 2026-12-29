@@ -1,0 +1,824 @@
+//! Centralized NameNode RPC authorization, inode permission enforcement,
+//! PQE role/UUID binding, and single-use HA promotion proof verification.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use hdfs_pqe::{PeerBinding, PeerRole};
+use hdfs_proto::vendor::hadoop::hdfs::datanode::{
+    BlockReceivedAndDeletedRequestProto, BlockReportRequestProto, HeartbeatRequestProto,
+    RegisterDatanodeRequestProto,
+};
+use hdfs_proto::vendor::hadoop::hdfs::{
+    AbandonBlockRequestProto, AddBlockRequestProto, AppendRequestProto, CompleteRequestProto,
+    ConcatRequestProto, CreateRequestProto, DeleteRequestProto, FsyncRequestProto,
+    GetBlockLocationsRequestProto, GetContentSummaryRequestProto, GetFileInfoRequestProto,
+    GetListingRequestProto, MkdirsRequestProto, RecoverLeaseRequestProto, Rename2RequestProto,
+    RenameRequestProto, SafeModeActionProto, SetOwnerRequestProto, SetPermissionRequestProto,
+    SetReplicationRequestProto, SetSafeModeRequestProto, TruncateRequestProto,
+};
+use hdfs_proto::HdfsError;
+use prost::Message;
+
+/// Maximum checkpoint image upload size (256 MiB).
+pub(crate) const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
+
+static PERMISSIONS_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Whether POSIX inode permission checks are enforced (Hadoop default: `true`).
+#[must_use]
+pub fn permissions_enabled() -> bool {
+    PERMISSIONS_ENABLED.load(Ordering::Acquire)
+}
+
+/// Configure `dfs.permissions.enabled`.
+pub fn set_permissions_enabled(enabled: bool) {
+    PERMISSIONS_ENABLED.store(enabled, Ordering::Release);
+}
+
+/// Deny-by-default classification of every NameNode RPC method.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MethodClass {
+    AdminSuperuser,
+    HaTransition,
+    SafeMode,
+    BlockKeys,
+    Datanode,
+    ClientRead,
+    ClientWrite,
+    Unknown,
+}
+
+#[must_use]
+pub(crate) fn classify_method(method: &str) -> MethodClass {
+    match method {
+        "transitionToActive" | "transitionToStandby" | "transitionToObserver" => {
+            MethodClass::HaTransition
+        }
+        "monitorHealth"
+        | "getServiceStatus"
+        | "saveNamespace"
+        | "rollEditLog"
+        | "rollEdits"
+        | "refreshNodes"
+        | "setQuota"
+        | "getBlocks"
+        | "setBalancerBandwidth" => MethodClass::AdminSuperuser,
+        "setSafeMode" => MethodClass::SafeMode,
+        "getBlockKeys" => MethodClass::BlockKeys,
+        "versionRequest"
+        | "registerDatanode"
+        | "sendHeartbeat"
+        | "blockReport"
+        | "blockReceivedAndDeleted"
+        | "commitBlockSynchronization" => MethodClass::Datanode,
+        "getServerDefaults"
+        | "getBlockLocations"
+        | "getListing"
+        | "getFileInfo"
+        | "getFsStats"
+        | "getContentSummary"
+        | "getQuotaUsage"
+        | "listCorruptFileBlocks"
+        | "getDataEncryptionKey"
+        | "isUpgradeFinalized"
+        | "isRollingUpgrade"
+        | "getDatanodeReport"
+        | "getHAServiceState"
+        | "getDelegationToken"
+        | "renewDelegationToken"
+        | "cancelDelegationToken" => MethodClass::ClientRead,
+        "create"
+        | "append"
+        | "mkdirs"
+        | "delete"
+        | "rename"
+        | "rename2"
+        | "setPermission"
+        | "setOwner"
+        | "setReplication"
+        | "truncate"
+        | "concat"
+        | "addBlock"
+        | "getAdditionalDatanode"
+        | "updateBlockForPipeline"
+        | "updatePipeline"
+        | "complete"
+        | "abandonBlock"
+        | "renewLease"
+        | "recoverLease"
+        | "fsync" => MethodClass::ClientWrite,
+        _ => MethodClass::Unknown,
+    }
+}
+
+/// Process user running this NameNode.
+pub(crate) fn process_user() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "hdfs".into())
+}
+
+const GROUP_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type GroupCacheMap = HashMap<String, (Instant, Vec<String>)>;
+
+fn group_cache() -> &'static RwLock<GroupCacheMap> {
+    static CACHE: OnceLock<RwLock<GroupCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// O(1) cached Unix group lookup for a username to avoid per-RPC subprocess overhead.
+pub(crate) fn cached_unix_groups(user: &str) -> Vec<String> {
+    if user.is_empty() {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    if let Ok(guard) = group_cache().read() {
+        if let Some((at, groups)) = guard.get(user) {
+            if now.duration_since(*at) < GROUP_CACHE_TTL {
+                return groups.clone();
+            }
+        }
+    }
+    let groups = crate::ha::lookup_unix_groups(user);
+    if let Ok(mut guard) = group_cache().write() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(user.to_string(), (now, groups.clone()));
+    }
+    groups
+}
+
+/// True when the caller is a NameNode superuser.
+///
+/// Under PQE, superuser status comes exclusively from `PeerRole::Admin`.
+/// Under SIMPLE, an absent or empty caller is NEVER mapped to `process_user()`.
+#[must_use]
+pub(crate) fn is_caller_superuser(
+    caller: Option<&str>,
+    pqe_binding: Option<&PeerBinding>,
+    supergroup: &str,
+) -> bool {
+    if let Some(binding) = pqe_binding {
+        return binding.is_admin();
+    }
+    let Some(user) = caller.filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    let owner = process_user();
+    if user == owner {
+        return true;
+    }
+    let groups = cached_unix_groups(user);
+    groups.iter().any(|g| g == supergroup)
+}
+
+pub(crate) fn access_denied(message: impl Into<String>) -> HdfsError {
+    HdfsError::Remote {
+        class: "org.apache.hadoop.security.AccessControlException".into(),
+        message: message.into(),
+    }
+}
+
+/// Enforce method-level policy (admin superuser gate, deny-by-default unknown methods,
+/// PQE role and DataNode UUID binding, and block-token key export restriction).
+pub(crate) fn check_method_policy(
+    method: &str,
+    body: &[u8],
+    caller: Option<&str>,
+    pqe_binding: Option<&PeerBinding>,
+    supergroup: &str,
+    context_seen: bool,
+) -> Result<(), HdfsError> {
+    let class = classify_method(method);
+    if class == MethodClass::Unknown {
+        return Err(access_denied(format!(
+            "method {method} is denied by NameNode RPC policy"
+        )));
+    }
+    // Require RPC connection context before mutating, admin, or key-export calls
+    // unless authenticated via PQE (which binds identity at handshake).
+    if !context_seen
+        && pqe_binding.is_none()
+        && matches!(
+            class,
+            MethodClass::AdminSuperuser
+                | MethodClass::HaTransition
+                | MethodClass::BlockKeys
+                | MethodClass::ClientWrite
+        )
+    {
+        return Err(access_denied(format!(
+            "RPC connection context is required before calling {method}"
+        )));
+    }
+    match class {
+        MethodClass::AdminSuperuser => {
+            if !is_caller_superuser(caller, pqe_binding, supergroup) {
+                return Err(access_denied(format!(
+                    "Access denied for user {}: superuser privilege is required for {method}",
+                    caller.unwrap_or("<anonymous>")
+                )));
+            }
+        }
+        MethodClass::HaTransition => {
+            if let Some(binding) = pqe_binding {
+                if !(binding.is_admin() || binding.has_role(PeerRole::Zkfc)) {
+                    return Err(access_denied(format!(
+                        "PQE peer {} lacks admin or zkfc role for {method}",
+                        binding.principal
+                    )));
+                }
+            } else if !is_caller_superuser(caller, None, supergroup) {
+                return Err(access_denied(format!(
+                    "Access denied for user {}: superuser privilege is required for {method}",
+                    caller.unwrap_or("<anonymous>")
+                )));
+            }
+        }
+        MethodClass::SafeMode => {
+            let is_get = SetSafeModeRequestProto::decode(body)
+                .ok()
+                .is_some_and(|req| req.action == SafeModeActionProto::SafemodeGet as i32);
+            if !is_get && !is_caller_superuser(caller, pqe_binding, supergroup) {
+                return Err(access_denied(format!(
+                    "Access denied for user {}: superuser privilege is required for setSafeMode",
+                    caller.unwrap_or("<anonymous>")
+                )));
+            }
+        }
+        MethodClass::BlockKeys => {
+            if let Some(binding) = pqe_binding {
+                if !binding.has_role(PeerRole::DataNode) {
+                    return Err(access_denied(format!(
+                        "PQE peer {} lacks DataNode role required for getBlockKeys",
+                        binding.principal
+                    )));
+                }
+            } else if !is_caller_superuser(caller, None, supergroup) {
+                return Err(access_denied(format!(
+                    "Access denied for user {}: superuser privilege is required for getBlockKeys",
+                    caller.unwrap_or("<anonymous>")
+                )));
+            }
+        }
+        MethodClass::Datanode => {
+            if let Some(binding) = pqe_binding {
+                if !binding.has_role(PeerRole::DataNode) {
+                    return Err(access_denied(format!(
+                        "PQE peer {} lacks DataNode role required for {method}",
+                        binding.principal
+                    )));
+                }
+                if let Some(uuid) = extract_datanode_uuid(method, body) {
+                    if !binding.matches_node_id(&uuid) {
+                        return Err(access_denied(format!(
+                            "PQE peer {} is not bound to DataNode UUID {uuid}",
+                            binding.principal
+                        )));
+                    }
+                }
+            }
+        }
+        MethodClass::ClientRead | MethodClass::ClientWrite => {}
+        MethodClass::Unknown => unreachable!(),
+    }
+    Ok(())
+}
+
+fn extract_datanode_uuid(method: &str, body: &[u8]) -> Option<String> {
+    let uuid = match method {
+        "registerDatanode" => {
+            RegisterDatanodeRequestProto::decode(body)
+                .ok()?
+                .registration
+                .datanode_id
+                .datanode_uuid
+        }
+        "sendHeartbeat" => {
+            HeartbeatRequestProto::decode(body)
+                .ok()?
+                .registration
+                .datanode_id
+                .datanode_uuid
+        }
+        "blockReport" => {
+            BlockReportRequestProto::decode(body)
+                .ok()?
+                .registration
+                .datanode_id
+                .datanode_uuid
+        }
+        "blockReceivedAndDeleted" => {
+            BlockReceivedAndDeletedRequestProto::decode(body)
+                .ok()?
+                .registration
+                .datanode_id
+                .datanode_uuid
+        }
+        _ => return None,
+    };
+    if uuid.is_empty() {
+        None
+    } else {
+        Some(uuid)
+    }
+}
+
+/// Requested filesystem access mode for inode permission checking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FsAccess {
+    /// Ancestor traverse + read on target.
+    Read,
+    /// Ancestor traverse only (e.g. getFileInfo).
+    Traverse,
+    /// Ancestor traverse + write on parent directory (create, mkdirs, delete, rename).
+    ParentWrite { check_sticky: bool },
+    /// Ancestor traverse + write on target file (append, truncate, concat, addBlock, complete).
+    FileWrite,
+    /// Target owner or superuser (setPermission, setReplication).
+    Owner,
+    /// Superuser for owner change; owner + group member for group change (setOwner).
+    SetOwner,
+}
+
+/// Enforce Hadoop POSIX inode permission checks for a ClientProtocol RPC.
+pub(crate) fn check_client_rpc_permissions(
+    nn: &crate::process::NameNodeProcess,
+    method: &str,
+    body: &[u8],
+    caller: Option<&str>,
+    pqe_binding: Option<&PeerBinding>,
+    supergroup: &str,
+) -> Result<(), HdfsError> {
+    if !permissions_enabled() {
+        return Ok(());
+    }
+    if is_caller_superuser(caller, pqe_binding, supergroup) {
+        return Ok(());
+    }
+    let user = caller.unwrap_or("");
+    let groups = cached_unix_groups(user);
+    match method {
+        "getFileInfo" => {
+            if let Ok(req) = GetFileInfoRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::Traverse, user, &groups)?;
+            }
+        }
+        "getListing" => {
+            if let Ok(req) = GetListingRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "getBlockLocations" => {
+            if let Ok(req) = GetBlockLocationsRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "getContentSummary" => {
+            if let Ok(req) = GetContentSummaryRequestProto::decode(body) {
+                check_path_access(nn, &req.path, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "create" => {
+            if let Ok(req) = CreateRequestProto::decode(body) {
+                check_path_access(
+                    nn,
+                    &req.src,
+                    FsAccess::ParentWrite {
+                        check_sticky: false,
+                    },
+                    user,
+                    &groups,
+                )?;
+            }
+        }
+        "mkdirs" => {
+            if let Ok(req) = MkdirsRequestProto::decode(body) {
+                check_path_access(
+                    nn,
+                    &req.src,
+                    FsAccess::ParentWrite {
+                        check_sticky: false,
+                    },
+                    user,
+                    &groups,
+                )?;
+            }
+        }
+        "delete" => {
+            if let Ok(req) = DeleteRequestProto::decode(body) {
+                check_path_access(
+                    nn,
+                    &req.src,
+                    FsAccess::ParentWrite { check_sticky: true },
+                    user,
+                    &groups,
+                )?;
+            }
+        }
+        "rename" => {
+            if let Ok(req) = RenameRequestProto::decode(body) {
+                check_path_access(
+                    nn,
+                    &req.src,
+                    FsAccess::ParentWrite { check_sticky: true },
+                    user,
+                    &groups,
+                )?;
+                check_path_access(
+                    nn,
+                    &req.dst,
+                    FsAccess::ParentWrite {
+                        check_sticky: false,
+                    },
+                    user,
+                    &groups,
+                )?;
+            }
+        }
+        "rename2" => {
+            if let Ok(req) = Rename2RequestProto::decode(body) {
+                check_path_access(
+                    nn,
+                    &req.src,
+                    FsAccess::ParentWrite { check_sticky: true },
+                    user,
+                    &groups,
+                )?;
+                check_path_access(
+                    nn,
+                    &req.dst,
+                    FsAccess::ParentWrite {
+                        check_sticky: false,
+                    },
+                    user,
+                    &groups,
+                )?;
+            }
+        }
+        "append" => {
+            if let Ok(req) = AppendRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "truncate" => {
+            if let Ok(req) = TruncateRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "concat" => {
+            if let Ok(req) = ConcatRequestProto::decode(body) {
+                check_path_access(nn, &req.trg, FsAccess::FileWrite, user, &groups)?;
+                for src in &req.srcs {
+                    check_path_access(nn, src, FsAccess::Read, user, &groups)?;
+                    check_path_access(
+                        nn,
+                        src,
+                        FsAccess::ParentWrite { check_sticky: true },
+                        user,
+                        &groups,
+                    )?;
+                }
+            }
+        }
+        "addBlock" => {
+            if let Ok(req) = AddBlockRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "complete" => {
+            if let Ok(req) = CompleteRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "abandonBlock" => {
+            if let Ok(req) = AbandonBlockRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "recoverLease" => {
+            if let Ok(req) = RecoverLeaseRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "fsync" => {
+            if let Ok(req) = FsyncRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "setPermission" => {
+            if let Ok(req) = SetPermissionRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::Owner, user, &groups)?;
+            }
+        }
+        "setReplication" => {
+            if let Ok(req) = SetReplicationRequestProto::decode(body) {
+                check_path_access(nn, &req.src, FsAccess::Owner, user, &groups)?;
+            }
+        }
+        "setOwner" => {
+            if let Ok(req) = SetOwnerRequestProto::decode(body) {
+                if req.username.as_deref().is_some_and(|u| !u.is_empty()) {
+                    return Err(access_denied(format!(
+                        "Permission denied: user={user} is not a superuser; cannot change owner of {}",
+                        req.src
+                    )));
+                }
+                check_path_access(nn, &req.src, FsAccess::SetOwner, user, &groups)?;
+                if let Some(new_group) = req.groupname.as_deref().filter(|g| !g.is_empty()) {
+                    if !groups.iter().any(|g| g == new_group) {
+                        return Err(access_denied(format!(
+                            "Permission denied: user={user} does not belong to group {new_group}"
+                        )));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Check POSIX permissions on `path` for `user` and `groups`.
+pub(crate) fn check_path_access(
+    nn: &crate::process::NameNodeProcess,
+    path: &str,
+    access: FsAccess,
+    user: &str,
+    groups: &[String],
+) -> Result<(), HdfsError> {
+    let clean = normalize_path(path);
+    // 1. Check traverse (0o1) on all existing strict ancestors.
+    let ancestors = strict_ancestors(&clean);
+    let mut deepest_existing_ancestor: Option<(String, crate::client::UiStatus)> = None;
+    for anc in &ancestors {
+        if let Ok(Some(st)) = nn.ui_status(anc) {
+            if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o1) {
+                return Err(access_denied(format!(
+                    "Permission denied: user={user}, access=EXECUTE, inode='{anc}':{}:{}:{:o}",
+                    st.owner, st.group, st.mode
+                )));
+            }
+            deepest_existing_ancestor = Some((anc.clone(), st));
+        }
+    }
+
+    match access {
+        FsAccess::Traverse => Ok(()),
+        FsAccess::Read => {
+            if let Ok(Some(st)) = nn.ui_status(&clean) {
+                if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o4) {
+                    return Err(access_denied(format!(
+                        "Permission denied: user={user}, access=READ, inode='{clean}':{}:{}:{:o}",
+                        st.owner, st.group, st.mode
+                    )));
+                }
+            }
+            Ok(())
+        }
+        FsAccess::FileWrite => {
+            if let Ok(Some(st)) = nn.ui_status(&clean) {
+                if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o2) {
+                    return Err(access_denied(format!(
+                        "Permission denied: user={user}, access=WRITE, inode='{clean}':{}:{}:{:o}",
+                        st.owner, st.group, st.mode
+                    )));
+                }
+            }
+            Ok(())
+        }
+        FsAccess::ParentWrite { check_sticky } => {
+            if let Some((anc_path, parent)) = deepest_existing_ancestor {
+                if !has_mode_bits(&parent.owner, &parent.group, parent.mode, user, groups, 0o2) {
+                    return Err(access_denied(format!(
+                        "Permission denied: user={user}, access=WRITE, inode='{anc_path}':{}:{}:{:o}",
+                        parent.owner, parent.group, parent.mode
+                    )));
+                }
+                if check_sticky && (parent.mode & 0o1000) != 0 && parent.owner != user {
+                    if let Ok(Some(target)) = nn.ui_status(&clean) {
+                        if target.owner != user {
+                            return Err(access_denied(format!(
+                                "Permission denied by sticky bit: user={user}, path='{clean}'"
+                            )));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        FsAccess::Owner | FsAccess::SetOwner => {
+            if let Ok(Some(st)) = nn.ui_status(&clean) {
+                if st.owner != user {
+                    return Err(access_denied(format!(
+                        "Permission denied: user={user} is not the owner of '{clean}'"
+                    )));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn has_mode_bits(
+    owner: &str,
+    group: &str,
+    mode: u16,
+    user: &str,
+    groups: &[String],
+    needed: u16,
+) -> bool {
+    let shift = if !user.is_empty() && user == owner {
+        6
+    } else if !group.is_empty() && groups.iter().any(|g| g == group) {
+        3
+    } else {
+        0
+    };
+    let granted = (mode >> shift) & 0o7;
+    (granted & needed) == needed
+}
+
+fn normalize_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_string();
+    }
+    let trimmed = trimmed.trim_end_matches('/');
+    if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn strict_ancestors(clean: &str) -> Vec<String> {
+    if clean == "/" {
+        return Vec::new();
+    }
+    let mut out = vec!["/".to_string()];
+    let mut cur = String::new();
+    let parts: Vec<&str> = clean.trim_start_matches('/').split('/').collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        if part.is_empty() {
+            continue;
+        }
+        cur.push('/');
+        cur.push_str(part);
+        out.push(cur.clone());
+    }
+    out
+}
+
+fn consumed_promotions() -> &'static Mutex<HashSet<(u32, i64)>> {
+    static USED: OnceLock<Mutex<HashSet<(u32, i64)>>> = OnceLock::new();
+    USED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Under PQE, verify a single-use ZooKeeper election promotion proof when configured.
+pub(crate) fn verify_pqe_promotion_proof(
+    pqe_binding: Option<&PeerBinding>,
+) -> Result<(), HdfsError> {
+    let Some(binding) = pqe_binding else {
+        return Ok(());
+    };
+    if !(binding.has_role(PeerRole::Zkfc) || binding.is_admin()) {
+        return Err(access_denied(format!(
+            "PQE peer {} lacks zkfc/admin role for transitionToActive",
+            binding.principal
+        )));
+    }
+    let Ok(path) = std::env::var("HDFS_NN_PROMOTION_TOKEN") else {
+        return Ok(());
+    };
+    if path.trim().is_empty() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|err| {
+        access_denied(format!(
+            "missing ZooKeeper promotion proof at {path}: {err}"
+        ))
+    })?;
+    let mut parts = text.split_whitespace();
+    let generation: u32 = parts
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| access_denied("malformed promotion proof generation"))?;
+    let session_id: i64 = parts
+        .next()
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| access_denied("malformed promotion proof session_id"))?;
+    if session_id <= 0 {
+        return Err(access_denied(
+            "promotion proof has invalid ZooKeeper session_id",
+        ));
+    }
+    let mut used = consumed_promotions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !used.insert((generation, session_id)) {
+        return Err(access_denied(
+            "ZooKeeper promotion proof has already been consumed (replay rejected)",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdfs_pqe::TrustDomain;
+
+    #[test]
+    fn absent_caller_never_maps_to_superuser() {
+        assert!(!is_caller_superuser(None, None, "supergroup"));
+        assert!(!is_caller_superuser(Some(""), None, "supergroup"));
+    }
+
+    #[test]
+    fn admin_rpcs_are_gated_and_unknown_methods_denied() {
+        for m in [
+            "setSafeMode",
+            "saveNamespace",
+            "rollEditLog",
+            "rollEdits",
+            "refreshNodes",
+            "setQuota",
+            "getBlockKeys",
+            "transitionToActive",
+        ] {
+            let body = if m == "setSafeMode" {
+                SetSafeModeRequestProto {
+                    action: SafeModeActionProto::SafemodeEnter as i32,
+                    checked: None,
+                }
+                .encode_to_vec()
+            } else {
+                Vec::new()
+            };
+            assert!(
+                check_method_policy(m, &body, Some("ordinary-user"), None, "supergroup", true)
+                    .is_err(),
+                "expected {m} to deny ordinary user"
+            );
+        }
+        assert!(check_method_policy(
+            "totallyUnknownRpc",
+            &[],
+            Some("hdfs"),
+            None,
+            "supergroup",
+            true
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pqe_role_and_uuid_binding_enforced() {
+        let client = PeerBinding::new("alice", TrustDomain::Client, [PeerRole::Client]).unwrap();
+        let dn = PeerBinding::new("dn1", TrustDomain::Daemon, [PeerRole::DataNode])
+            .unwrap()
+            .with_node_id("uuid-1");
+        assert!(check_method_policy(
+            "getBlockKeys",
+            &[],
+            Some("hdfs"),
+            Some(&client),
+            "supergroup",
+            true
+        )
+        .is_err());
+        assert!(check_method_policy(
+            "getBlockKeys",
+            &[],
+            Some("alice"),
+            Some(&dn),
+            "supergroup",
+            true
+        )
+        .is_ok());
+        assert!(check_method_policy(
+            "registerDatanode",
+            &[],
+            Some("hdfs"),
+            Some(&client),
+            "supergroup",
+            true
+        )
+        .is_err());
+        assert!(check_method_policy(
+            "transitionToActive",
+            &[],
+            Some("hdfs"),
+            Some(&client),
+            "supergroup",
+            true
+        )
+        .is_err());
+    }
+}

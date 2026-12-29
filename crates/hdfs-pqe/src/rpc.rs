@@ -115,13 +115,13 @@ pub fn client_handshake_channel<S: Read + Write>(
     Ok((inner, channel))
 }
 
-/// Run the server side of the PQE SASL handshake.
+/// Run the server side of the PQE SASL handshake and return the bound peer identity.
 ///
 /// The caller has already read the 7-byte `hrpc` preamble with auth SASL.
-pub fn server_handshake<S: Read + Write>(
+pub fn server_handshake_bound<S: Read + Write>(
     mut stream: S,
     security: &RpcSecurity,
-) -> Result<PqeStream<S>, PqeError> {
+) -> Result<(PqeStream<S>, crate::trust::PeerBinding), PqeError> {
     let identity = security
         .identity
         .as_ref()
@@ -190,7 +190,21 @@ pub fn server_handshake<S: Read + Write>(
             auths: Vec::new(),
         },
     )?;
-    Ok(PqeStream::new(stream, done.channel))
+    let binding = trust
+        .binding_for(&done.peer)
+        .cloned()
+        .ok_or_else(|| PqeError::trust("verified peer key has no trust store binding"))?;
+    Ok((PqeStream::new(stream, done.channel), binding))
+}
+
+/// Run the server side of the PQE SASL handshake.
+///
+/// The caller has already read the 7-byte `hrpc` preamble with auth SASL.
+pub fn server_handshake<S: Read + Write>(
+    stream: S,
+    security: &RpcSecurity,
+) -> Result<PqeStream<S>, PqeError> {
+    server_handshake_bound(stream, security).map(|(stream, _)| stream)
 }
 
 /// Server handshake that returns the raw stream and channel for split sockets.
@@ -200,6 +214,24 @@ pub fn server_handshake_channel<S: Read + Write>(
 ) -> Result<(S, crate::channel::PqeChannel), PqeError> {
     let wrapped = server_handshake(stream, security)?;
     Ok(wrapped.into_parts())
+}
+
+/// After the 7-byte preamble, finish auth and return the stream plus bound peer identity (when PQE).
+pub fn accept_server_stream_bound<S: Read + Write>(
+    stream: S,
+    auth_byte: u8,
+    security: &RpcSecurity,
+) -> Result<(crate::stream::RpcIo<S>, Option<crate::trust::PeerBinding>), PqeError> {
+    if security.requires_pqe() {
+        if auth_byte != AUTH_SASL {
+            return Err(PqeError::handshake(
+                "PQE is required; SIMPLE, KERBEROS, TOKEN, and other mechanisms are rejected",
+            ));
+        }
+        let (wrapped, binding) = server_handshake_bound(stream, security)?;
+        return Ok((crate::stream::RpcIo::Pqe(wrapped), Some(binding)));
+    }
+    Ok((crate::stream::RpcIo::Plain(stream), None))
 }
 
 /// After the 7-byte preamble, finish auth and return a stream for RPC frames.

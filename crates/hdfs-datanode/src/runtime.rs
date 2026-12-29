@@ -215,7 +215,7 @@ fn actor_loop(
                         }
                         apply_balancer_bandwidth(&replicas, &beat.effects);
                         for effect in &beat.effects {
-                            if let CommandEffect::Invalidate { block_ids } = effect {
+                            if let CommandEffect::Invalidate { block_ids, .. } = effect {
                                 for id in block_ids {
                                     replicas.log_fresh_invalidate(*id);
                                 }
@@ -553,11 +553,23 @@ fn transfer_one(
         .find_map(|line| line.strip_prefix("gen="))
         .and_then(|value| value.trim().parse().ok())
         .unwrap_or(job.generation);
-    let pool = side
+    let side_pool = side
         .lines()
         .find_map(|line| line.strip_prefix("pool="))
-        .filter(|value| !value.is_empty())
-        .unwrap_or(job.pool_id.as_str());
+        .filter(|value| !value.is_empty());
+    if let Some(stored_pool) = side_pool {
+        if !job.pool_id.is_empty() && stored_pool != job.pool_id {
+            return Err(HdfsError::Protocol(format!(
+                "refusing cross-pool block transfer for block {}: command pool {} != stored pool {}",
+                job.block_id, job.pool_id, stored_pool
+            )));
+        }
+    }
+    let pool = if !job.pool_id.is_empty() {
+        job.pool_id.as_str()
+    } else {
+        side_pool.unwrap_or("")
+    };
     let bpc = side
         .lines()
         .find_map(|line| line.strip_prefix("bpc="))
@@ -590,9 +602,9 @@ fn transfer_one(
 
 fn apply_invalidate(replicas: &ReplicaSet, effects: &[CommandEffect]) {
     for effect in effects {
-        if let CommandEffect::Invalidate { block_ids } = effect {
+        if let CommandEffect::Invalidate { pool_id, block_ids } = effect {
             for id in block_ids {
-                replicas.invalidate(*id);
+                replicas.invalidate_in_pool(pool_id, *id);
             }
         }
     }
