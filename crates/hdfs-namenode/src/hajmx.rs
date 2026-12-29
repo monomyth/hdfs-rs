@@ -323,8 +323,9 @@ pub fn serve_jmx_once(listener: TcpListener, body: &str) {
         Some(filter) if !filter.is_empty() => filter_beans(body, filter),
         _ => body.to_string(),
     };
+    let conn = crate::http::http_connection_header();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         payload.len()
     );
     let _ = stream.write_all(header.as_bytes());

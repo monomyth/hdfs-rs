@@ -54,7 +54,10 @@ pub(crate) fn handle_request<C: FailoverController>(
 }
 
 fn handle_options(stream: &mut TcpStream) -> Result<bool, HdfsError> {
-    let header = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Accept, Content-Type\r\nAccess-Control-Allow-Methods: GET, HEAD, PUT, POST, DELETE, OPTIONS\r\nAccess-Control-Max-Age: 1728000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let conn = crate::http::http_connection_header();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Accept, Content-Type\r\nAccess-Control-Allow-Methods: GET, HEAD, PUT, POST, DELETE, OPTIONS\r\nAccess-Control-Max-Age: 1728000\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n"
+    );
     stream
         .write_all(header.as_bytes())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -1767,8 +1770,9 @@ fn write_redirect_or_location(
 }
 
 fn write_temp_redirect(stream: &mut TcpStream, location: &str) -> Result<(), HdfsError> {
+    let conn = crate::http::http_connection_header();
     let header = format!(
-        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n"
     );
     stream
         .write_all(header.as_bytes())
@@ -3488,6 +3492,40 @@ mod tests {
         );
         assert!(h.contains("403 "), "{h} {b}");
         assert!(b.contains("SnapshotException"), "{b}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn webhdfs_redirect_spreads_across_datanodes() {
+        let dir = std::env::temp_dir().join(format!("hdfs-nn-rr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ha::test_active_service(&dir);
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            for i in 1..=4u32 {
+                nn.register_addr_info(
+                    &format!("dn-{i}"),
+                    &format!("10.0.0.{i}"),
+                    &format!("dn{i}.local"),
+                    9866,
+                    9864,
+                )
+                .unwrap();
+                nn.heartbeat(&format!("dn-{i}"), 1_000_000, 0, 1_000_000);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..8 {
+                let (host, port) = nn.choose_webhdfs_datanode_for_write(&[]).unwrap();
+                assert_eq!(port, 9864);
+                seen.insert(host);
+            }
+            assert_eq!(
+                seen.len(),
+                4,
+                "expected all 4 DNs to receive redirects, got {seen:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

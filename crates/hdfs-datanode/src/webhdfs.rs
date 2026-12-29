@@ -4,17 +4,19 @@
 //! - `PUT ?op=CREATE`: streams request body (Content-Length or chunked, with
 //!   `Expect: 100-continue`) into HDFS via NameNode `ClientProtocol` +
 //!   `DataTransferProtocol`, returning `201 Created` with `Location: hdfs://...`.
-//! - `POST ?op=APPEND`: appends request body to an existing HDFS file,
+//! - `POST ?op=APPEND`: streams request body to an existing HDFS file,
 //!   returning `200 OK`.
-//! - `GET ?op=OPEN`: reads `[offset, offset + length)` from HDFS and streams
+//! - `GET ?op=OPEN`: reads `[offset, offset + length)` from HDFS (local replica
+//!   fast path with CRC verification, or streaming remote read) and streams
 //!   `200 OK` `application/octet-stream` with CORS headers.
 //! - `GET ?op=GETFILECHECKSUM`: computes Hadoop `MD5MD5CRC32FileChecksum`
 //!   and returns `200 OK` `application/json`.
 //! - `OPTIONS ?op=CREATE`: CORS preflight response.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use hdfs_proto::vendor::hadoop::hdfs::{
     AddBlockRequestProto, AddBlockResponseProto, AppendRequestProto, AppendResponseProto,
@@ -27,18 +29,22 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 
 use crate::data_xceiver::{
-    client_append_block, client_block_checksum, client_read_block, client_write_block,
-    set_transfer_token, TransferNode,
+    client_block_checksum, client_read_block_to_writer, client_stream_block, set_transfer_token,
+    stream_local_block, TransferNode, STAGE_APPEND, STAGE_CREATE,
 };
 use crate::endpoints::namenode_endpoints;
-use crate::http::HttpState;
+use crate::http::{http_connection_header, set_http_keep_alive, HttpState};
 use crate::rpc::{RpcClient, CLIENT_ID_LEN};
 
 const CLIENT_PROTOCOL: &str = "org.apache.hadoop.hdfs.protocol.ClientProtocol";
 const CREATE_FLAG: u32 = 0x01;
 const OVERWRITE_FLAG: u32 = 0x02;
 const WEBHDFS_IO_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_WEBHDFS_BODY_BYTES: usize = 256 * 1024 * 1024;
+const STREAM_PEEK_BYTES: usize = 64 * 1024;
+const NN_POOL_MAX_IDLE: usize = 32;
+const NN_POOL_TTL: Duration = Duration::from_secs(30);
+const DEFAULTS_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
 pub(crate) fn handle_request(
     stream: &mut TcpStream,
@@ -67,6 +73,7 @@ pub(crate) fn handle_request(
             write_cors_preflight(stream).map_err(|e| HdfsError::Protocol(e.to_string()))
         }
         _ => {
+            set_http_keep_alive(false);
             let _ = write_webhdfs_error(
                 stream,
                 400,
@@ -79,8 +86,22 @@ pub(crate) fn handle_request(
     };
 
     if let Err(err) = res {
+        set_http_keep_alive(false);
         let _ = write_webhdfs_hdfs_error(stream, &err);
     }
+}
+
+fn read_up_to(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
 }
 
 fn on_create(
@@ -95,12 +116,11 @@ fn on_create(
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
     }
-    let body = read_request_body(stream, head, rest)?;
 
     let nn_addr = resolve_nn_addr(state, query)?;
     let user = resolve_user(query);
-    let mut rpc = connect_nn(&nn_addr, &user)?;
-    let defaults = get_server_defaults(&mut rpc)?;
+    let mut conn = checkout_nn(&nn_addr, &user)?;
+    let defaults = get_cached_server_defaults(&nn_addr, &user, &mut conn)?;
 
     let overwrite = parse_bool_param(query, "overwrite", false);
     let create_parent = parse_bool_param(query, "createparent", true);
@@ -129,30 +149,42 @@ fn on_create(
     }
 
     let client_name = format!("WebHDFS_DN_{}", state.uuid);
-    let created: CreateResponseProto = rpc_call(
-        &mut rpc,
-        "create",
-        &CreateRequestProto {
-            src: fs_path.to_string(),
-            masked: FsPermissionProto { perm },
-            client_name: client_name.clone(),
-            create_flag: flags,
-            create_parent,
-            replication,
-            block_size,
-            crypto_protocol_version: Vec::new(),
-            unmasked: None,
-            ec_policy_name: None,
-            storage_policy: None,
-        },
-    )?;
+    let create_req = CreateRequestProto {
+        src: fs_path.to_string(),
+        masked: FsPermissionProto { perm },
+        client_name: client_name.clone(),
+        create_flag: flags,
+        create_parent,
+        replication,
+        block_size,
+        crypto_protocol_version: Vec::new(),
+        unmasked: None,
+        ec_policy_name: None,
+        storage_policy: None,
+    };
+    let created: CreateResponseProto =
+        rpc_call_retry(&nn_addr, &user, &mut conn, "create", &create_req)?;
     let file_id = created.fs.as_ref().and_then(|s| s.file_id);
 
+    let mut body_reader = HttpBodyReader::new(stream, head, rest)?;
+    let mut peek_buf = vec![
+        0u8;
+        STREAM_PEEK_BYTES.min(
+            usize::try_from(block_size)
+                .unwrap_or(STREAM_PEEK_BYTES)
+                .max(1)
+        )
+    ];
     let mut previous: Option<ExtendedBlockProto> = None;
-    let mut written = 0usize;
-    while written < body.len() {
+
+    loop {
+        let peek_n = read_up_to(&mut body_reader, &mut peek_buf)
+            .map_err(|e| HdfsError::Protocol(e.to_string()))?;
+        if peek_n == 0 {
+            break;
+        }
         let added: AddBlockResponseProto = rpc_call(
-            &mut rpc,
+            &mut conn.client,
             "addBlock",
             &AddBlockRequestProto {
                 src: fs_path.to_string(),
@@ -170,28 +202,35 @@ fn on_create(
             return Err(HdfsError::Protocol("addBlock returned no DataNodes".into()));
         }
         set_transfer_token(non_empty_token(&lb.block_token));
-        let chunk_len = (block_size as usize).min(body.len() - written);
-        let slice = &body[written..written + chunk_len];
-        client_write_block(
+        let block_written = client_stream_block(
             &client_name,
             &lb.b.pool_id,
             lb.b.block_id,
             lb.b.generation_stamp,
             defaults.bytes_per_checksum,
             &nodes,
-            slice,
+            STAGE_CREATE,
+            0,
+            block_size,
+            &peek_buf[..peek_n],
+            &mut body_reader,
         )?;
         previous = Some(ExtendedBlockProto {
             pool_id: lb.b.pool_id,
             block_id: lb.b.block_id,
             generation_stamp: lb.b.generation_stamp,
-            num_bytes: Some(chunk_len as u64),
+            num_bytes: Some(block_written),
         });
-        written += chunk_len;
+        if block_written < block_size {
+            break;
+        }
     }
 
+    let fully_consumed = body_reader.is_fully_consumed();
+    drop(body_reader);
+
     let _: CompleteResponseProto = rpc_call(
-        &mut rpc,
+        &mut conn.client,
         "complete",
         &CompleteRequestProto {
             src: fs_path.to_string(),
@@ -200,10 +239,15 @@ fn on_create(
             file_id,
         },
     )?;
+    checkin_nn(nn_addr.clone(), user, conn.client);
 
+    if !fully_consumed {
+        set_http_keep_alive(false);
+    }
+    let conn_hdr = http_connection_header();
     let location = format!("hdfs://{nn_addr}{fs_path}");
     let header = format!(
-        "HTTP/1.1 201 Created\r\nLocation: {location}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 201 Created\r\nLocation: {location}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
     );
     stream
         .write_all(header.as_bytes())
@@ -222,23 +266,20 @@ fn on_append(
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
         let _ = stream.flush();
     }
-    let body = read_request_body(stream, head, rest)?;
 
     let nn_addr = resolve_nn_addr(state, query)?;
     let user = resolve_user(query);
-    let mut rpc = connect_nn(&nn_addr, &user)?;
-    let defaults = get_server_defaults(&mut rpc)?;
+    let mut conn = checkout_nn(&nn_addr, &user)?;
+    let defaults = get_cached_server_defaults(&nn_addr, &user, &mut conn)?;
     let client_name = format!("WebHDFS_DN_{}", state.uuid);
 
-    let resp: AppendResponseProto = rpc_call(
-        &mut rpc,
-        "append",
-        &AppendRequestProto {
-            src: fs_path.to_string(),
-            client_name: client_name.clone(),
-            flag: None,
-        },
-    )?;
+    let append_req = AppendRequestProto {
+        src: fs_path.to_string(),
+        client_name: client_name.clone(),
+        flag: None,
+    };
+    let resp: AppendResponseProto =
+        rpc_call_retry(&nn_addr, &user, &mut conn, "append", &append_req)?;
     let file_id = resp.stat.as_ref().and_then(|s| s.file_id);
     let file_block_size = resp
         .stat
@@ -247,44 +288,63 @@ fn on_append(
         .filter(|&v| v > 0)
         .unwrap_or(defaults.block_size);
 
-    let mut written = 0usize;
+    let mut body_reader = HttpBodyReader::new(stream, head, rest)?;
+    let mut peek_buf = vec![0u8; STREAM_PEEK_BYTES];
     let mut previous: Option<ExtendedBlockProto> = None;
 
     if let Some(lb) = resp.block.as_ref() {
         let existing = lb.b.num_bytes.unwrap_or(0);
-        if existing < file_block_size && written < body.len() {
-            let room = (file_block_size - existing) as usize;
-            let take = room.min(body.len() - written);
-            let nodes = transfer_nodes_from_located(lb);
-            if nodes.is_empty() {
-                return Err(HdfsError::Protocol("append block has no DataNodes".into()));
+        if existing < file_block_size {
+            let room = file_block_size - existing;
+            let peek_cap = usize::try_from(room)
+                .unwrap_or(STREAM_PEEK_BYTES)
+                .min(STREAM_PEEK_BYTES);
+            let peek_n = read_up_to(&mut body_reader, &mut peek_buf[..peek_cap])
+                .map_err(|e| HdfsError::Protocol(e.to_string()))?;
+            if peek_n > 0 {
+                let nodes = transfer_nodes_from_located(lb);
+                if nodes.is_empty() {
+                    return Err(HdfsError::Protocol("append block has no DataNodes".into()));
+                }
+                set_transfer_token(non_empty_token(&lb.block_token));
+                let appended = client_stream_block(
+                    &client_name,
+                    &lb.b.pool_id,
+                    lb.b.block_id,
+                    lb.b.generation_stamp,
+                    defaults.bytes_per_checksum,
+                    &nodes,
+                    STAGE_APPEND,
+                    existing,
+                    room,
+                    &peek_buf[..peek_n],
+                    &mut body_reader,
+                )?;
+                previous = Some(ExtendedBlockProto {
+                    pool_id: lb.b.pool_id.clone(),
+                    block_id: lb.b.block_id,
+                    generation_stamp: lb.b.generation_stamp,
+                    num_bytes: Some(existing + appended),
+                });
+            } else {
+                previous = Some(lb.b.clone());
             }
-            set_transfer_token(non_empty_token(&lb.block_token));
-            client_append_block(
-                &client_name,
-                &lb.b.pool_id,
-                lb.b.block_id,
-                lb.b.generation_stamp,
-                defaults.bytes_per_checksum,
-                &nodes,
-                existing,
-                &body[written..written + take],
-            )?;
-            previous = Some(ExtendedBlockProto {
-                pool_id: lb.b.pool_id.clone(),
-                block_id: lb.b.block_id,
-                generation_stamp: lb.b.generation_stamp,
-                num_bytes: Some(existing + take as u64),
-            });
-            written += take;
         } else {
             previous = Some(lb.b.clone());
         }
     }
 
-    while written < body.len() {
+    loop {
+        let peek_cap = usize::try_from(file_block_size)
+            .unwrap_or(STREAM_PEEK_BYTES)
+            .clamp(1, STREAM_PEEK_BYTES);
+        let peek_n = read_up_to(&mut body_reader, &mut peek_buf[..peek_cap])
+            .map_err(|e| HdfsError::Protocol(e.to_string()))?;
+        if peek_n == 0 {
+            break;
+        }
         let added: AddBlockResponseProto = rpc_call(
-            &mut rpc,
+            &mut conn.client,
             "addBlock",
             &AddBlockRequestProto {
                 src: fs_path.to_string(),
@@ -302,27 +362,35 @@ fn on_append(
             return Err(HdfsError::Protocol("addBlock returned no DataNodes".into()));
         }
         set_transfer_token(non_empty_token(&lb.block_token));
-        let take = (file_block_size as usize).min(body.len() - written);
-        client_write_block(
+        let block_written = client_stream_block(
             &client_name,
             &lb.b.pool_id,
             lb.b.block_id,
             lb.b.generation_stamp,
             defaults.bytes_per_checksum,
             &nodes,
-            &body[written..written + take],
+            STAGE_CREATE,
+            0,
+            file_block_size,
+            &peek_buf[..peek_n],
+            &mut body_reader,
         )?;
         previous = Some(ExtendedBlockProto {
             pool_id: lb.b.pool_id,
             block_id: lb.b.block_id,
             generation_stamp: lb.b.generation_stamp,
-            num_bytes: Some(take as u64),
+            num_bytes: Some(block_written),
         });
-        written += take;
+        if block_written < file_block_size {
+            break;
+        }
     }
 
+    let fully_consumed = body_reader.is_fully_consumed();
+    drop(body_reader);
+
     let _: CompleteResponseProto = rpc_call(
-        &mut rpc,
+        &mut conn.client,
         "complete",
         &CompleteRequestProto {
             src: fs_path.to_string(),
@@ -331,8 +399,13 @@ fn on_append(
             file_id,
         },
     )?;
+    checkin_nn(nn_addr, user, conn.client);
 
-    let header = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    if !fully_consumed {
+        set_http_keep_alive(false);
+    }
+    let conn_hdr = http_connection_header();
+    let header = format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n");
     stream
         .write_all(header.as_bytes())
         .map_err(|e| HdfsError::Protocol(e.to_string()))
@@ -363,22 +436,25 @@ fn on_open(
 
     let nn_addr = resolve_nn_addr(state, query)?;
     let user = resolve_user(query);
-    let mut rpc = connect_nn(&nn_addr, &user)?;
+    let mut conn = checkout_nn(&nn_addr, &user)?;
     let client_name = format!("WebHDFS_DN_{}", state.uuid);
 
-    let info: GetFileInfoResponseProto = rpc_call(
-        &mut rpc,
-        "getFileInfo",
-        &GetFileInfoRequestProto {
-            src: fs_path.to_string(),
-        },
-    )?;
-    let Some(fs) = info.fs else {
+    // Single RPC: getBlockLocations returns both file_length and located blocks.
+    let loc_req = GetBlockLocationsRequestProto {
+        src: fs_path.to_string(),
+        offset,
+        length: req_len.unwrap_or(i64::MAX as u64),
+    };
+    let loc_resp: GetBlockLocationsResponseProto =
+        rpc_call_retry(&nn_addr, &user, &mut conn, "getBlockLocations", &loc_req)?;
+    checkin_nn(nn_addr, user, conn.client);
+
+    let Some(locations) = loc_resp.locations else {
         return Err(HdfsError::NotFound(format!(
             "File does not exist: {fs_path}"
         )));
     };
-    let file_len = fs.length;
+    let file_len = locations.file_length;
     if offset > file_len {
         return Err(HdfsError::InvalidArgument(format!(
             "Offset {offset} exceeds file length {file_len}"
@@ -390,32 +466,22 @@ fn on_open(
         None => avail,
     };
 
+    let conn_hdr = http_connection_header();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/octet-stream\r\nContent-Length: {to_read}\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/octet-stream\r\nContent-Length: {to_read}\r\nConnection: {conn_hdr}\r\n\r\n"
     );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|e| HdfsError::Protocol(e.to_string()))?;
     if head_only || to_read == 0 {
-        stream
-            .write_all(header.as_bytes())
-            .map_err(|e| HdfsError::Protocol(e.to_string()))?;
         return Ok(());
     }
 
-    let loc_resp: GetBlockLocationsResponseProto = rpc_call(
-        &mut rpc,
-        "getBlockLocations",
-        &GetBlockLocationsRequestProto {
-            src: fs_path.to_string(),
-            offset,
-            length: to_read,
-        },
-    )?;
-    let blocks = loc_resp.locations.map(|l| l.blocks).unwrap_or_default();
-
-    let mut out = Vec::with_capacity(to_read as usize);
+    // Headers are already on the wire; any mid-stream error must close the socket
+    // rather than writing a JSON error body onto the binary payload.
     let mut remaining = to_read;
     let mut cur = offset;
-
-    for lb in &blocks {
+    for lb in &locations.blocks {
         if remaining == 0 {
             break;
         }
@@ -427,51 +493,75 @@ fn on_open(
         }
         let in_block_off = cur - b_start;
         let take = remaining.min(b_len - in_block_off);
-        let nodes = transfer_nodes_from_located(lb);
+
+        // Fast path: stream directly from local finalized replica with CRC verification
+        // (when block tokens are enabled, use the DataTransfer path so token verification runs).
+        if !state.replicas.tokens_enabled() {
+            match stream_local_block(
+                &state.replicas,
+                &lb.b.pool_id,
+                lb.b.block_id,
+                lb.b.generation_stamp,
+                in_block_off,
+                take,
+                stream,
+            ) {
+                Ok(Some(emitted)) => {
+                    cur += emitted;
+                    remaining = remaining.saturating_sub(emitted);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    set_http_keep_alive(false);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Fallback: stream packets from peer DataNode directly to HTTP socket.
+        let mut nodes = transfer_nodes_from_located(lb);
         if nodes.is_empty() {
-            return Err(HdfsError::Protocol(format!(
-                "No DataNode replicas for block {}",
-                lb.b.block_id
-            )));
+            set_http_keep_alive(false);
+            return Ok(());
+        }
+        if let Some(pos) = nodes.iter().position(|n| n.uuid == state.uuid) {
+            nodes.swap(0, pos);
         }
         set_transfer_token(non_empty_token(&lb.block_token));
-        // HDFS DataTransfer checksums are per 512-byte chunk; align down and trim.
         let bpc = 512u64;
         let chunk_start = (in_block_off / bpc) * bpc;
-        let lead = (in_block_off - chunk_start) as usize;
         let aligned_end = (in_block_off + take)
             .div_ceil(bpc)
             .saturating_mul(bpc)
             .min(b_len);
         let aligned_len = aligned_end.saturating_sub(chunk_start);
-        let data = client_read_block(
+        let _ = (chunk_start, aligned_len);
+        match client_read_block_to_writer(
             &client_name,
             &lb.b.pool_id,
             lb.b.block_id,
             lb.b.generation_stamp,
             &nodes,
-            chunk_start,
-            aligned_len,
-        )?;
-        let slice_end = (lead + take as usize).min(data.len());
-        let slice = if lead < slice_end {
-            &data[lead..slice_end]
-        } else {
-            &[]
-        };
-        out.extend_from_slice(slice);
-        cur += slice.len() as u64;
-        remaining = remaining.saturating_sub(slice.len() as u64);
+            in_block_off,
+            take,
+            stream,
+        ) {
+            Ok(emitted) => {
+                cur += emitted;
+                remaining = remaining.saturating_sub(emitted);
+            }
+            Err(_) => {
+                set_http_keep_alive(false);
+                return Ok(());
+            }
+        }
     }
 
-    let actual_header = format!(
-        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Methods: GET\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        out.len()
-    );
-    stream
-        .write_all(actual_header.as_bytes())
-        .and_then(|()| stream.write_all(&out))
-        .map_err(|e| HdfsError::Protocol(e.to_string()))
+    if remaining > 0 {
+        set_http_keep_alive(false);
+    }
+    Ok(())
 }
 
 fn on_get_file_checksum(
@@ -483,25 +573,28 @@ fn on_get_file_checksum(
 ) -> Result<(), HdfsError> {
     let nn_addr = resolve_nn_addr(state, query)?;
     let user = resolve_user(query);
-    let mut rpc = connect_nn(&nn_addr, &user)?;
-    let defaults = get_server_defaults(&mut rpc)?;
+    let mut conn = checkout_nn(&nn_addr, &user)?;
+    let defaults = get_cached_server_defaults(&nn_addr, &user, &mut conn)?;
     let client_name = format!("WebHDFS_DN_{}", state.uuid);
 
-    let info: GetFileInfoResponseProto = rpc_call(
-        &mut rpc,
+    let info: GetFileInfoResponseProto = rpc_call_retry(
+        &nn_addr,
+        &user,
+        &mut conn,
         "getFileInfo",
         &GetFileInfoRequestProto {
             src: fs_path.to_string(),
         },
     )?;
     let Some(fs) = info.fs else {
+        checkin_nn(nn_addr, user, conn.client);
         return Err(HdfsError::NotFound(format!(
             "File does not exist: {fs_path}"
         )));
     };
 
     let loc_resp: GetBlockLocationsResponseProto = rpc_call(
-        &mut rpc,
+        &mut conn.client,
         "getBlockLocations",
         &GetBlockLocationsRequestProto {
             src: fs_path.to_string(),
@@ -509,6 +602,7 @@ fn on_get_file_checksum(
             length: fs.length,
         },
     )?;
+    checkin_nn(nn_addr, user, conn.client);
     let blocks = loc_resp.locations.map(|l| l.blocks).unwrap_or_default();
 
     let mut combined = Vec::new();
@@ -537,16 +631,15 @@ fn on_get_file_checksum(
         if crc_per_block == 0 {
             crc_per_block = cpb;
         }
-        crc_name = match ctype {
-            1 => "CRC32",
-            2 => "CRC32C",
-            _ => "NULL",
+        crc_name = match ChecksumTypeProto::try_from(ctype) {
+            Ok(ChecksumTypeProto::ChecksumCrc32) => "CRC32",
+            _ => "CRC32C",
         };
         combined.extend_from_slice(&digest);
     }
 
     let final_md5 = md5_digest(&combined);
-    let mut writable = Vec::with_capacity(28);
+    let mut writable = Vec::with_capacity(4 + 8 + 16);
     writable.extend_from_slice(&bytes_per_crc.to_be_bytes());
     writable.extend_from_slice(&crc_per_block.to_be_bytes());
     writable.extend_from_slice(&final_md5);
@@ -564,40 +657,157 @@ fn on_get_file_checksum(
     } else {
         body.as_bytes()
     };
+    let conn_hdr = http_connection_header();
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
         payload.len()
     );
+    let mut combined_resp = Vec::with_capacity(header.len() + payload.len());
+    combined_resp.extend_from_slice(header.as_bytes());
+    combined_resp.extend_from_slice(payload);
     stream
-        .write_all(header.as_bytes())
-        .and_then(|()| stream.write_all(payload))
+        .write_all(&combined_resp)
         .map_err(|e| HdfsError::Protocol(e.to_string()))
 }
 
+#[derive(Clone, Copy)]
 struct ServerDefaults {
     block_size: u64,
     replication: u32,
     bytes_per_checksum: u32,
 }
 
-fn get_server_defaults(rpc: &mut RpcClient<TcpStream>) -> Result<ServerDefaults, HdfsError> {
-    let resp: GetServerDefaultsResponseProto =
-        rpc_call(rpc, "getServerDefaults", &GetServerDefaultsRequestProto {})?;
+struct PooledRpc {
+    addr: String,
+    user: String,
+    client: RpcClient<TcpStream>,
+    last_used: Instant,
+}
+
+struct CheckedOutRpc {
+    client: RpcClient<TcpStream>,
+    from_pool: bool,
+}
+
+fn nn_pool() -> &'static Mutex<Vec<PooledRpc>> {
+    static POOL: OnceLock<Mutex<Vec<PooledRpc>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn defaults_cache() -> &'static Mutex<Vec<(String, ServerDefaults, Instant)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, ServerDefaults, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn checkout_nn(addr: &str, user: &str) -> Result<CheckedOutRpc, HdfsError> {
+    if hdfs_pqe::current_rpc_security().requires_pqe() {
+        return Ok(CheckedOutRpc {
+            client: connect_nn(addr, user)?,
+            from_pool: false,
+        });
+    }
+    let mut pool = nn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    pool.retain(|entry| now.duration_since(entry.last_used) < NN_POOL_TTL);
+    if let Some(pos) = pool
+        .iter()
+        .rposition(|entry| entry.addr == addr && entry.user == user)
+    {
+        let entry = pool.swap_remove(pos);
+        return Ok(CheckedOutRpc {
+            client: entry.client,
+            from_pool: true,
+        });
+    }
+    drop(pool);
+    Ok(CheckedOutRpc {
+        client: connect_nn(addr, user)?,
+        from_pool: false,
+    })
+}
+
+fn checkin_nn(addr: String, user: String, client: RpcClient<TcpStream>) {
+    if hdfs_pqe::current_rpc_security().requires_pqe() {
+        return;
+    }
+    let mut pool = nn_pool().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    pool.retain(|entry| now.duration_since(entry.last_used) < NN_POOL_TTL);
+    if pool.len() >= NN_POOL_MAX_IDLE {
+        pool.remove(0);
+    }
+    pool.push(PooledRpc {
+        addr,
+        user,
+        client,
+        last_used: now,
+    });
+}
+
+fn get_cached_server_defaults(
+    addr: &str,
+    user: &str,
+    conn: &mut CheckedOutRpc,
+) -> Result<ServerDefaults, HdfsError> {
+    {
+        let mut cache = defaults_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        cache.retain(|(_, _, ts)| now.duration_since(*ts) < DEFAULTS_CACHE_TTL);
+        if let Some((_, d, _)) = cache.iter().find(|(a, _, _)| a == addr) {
+            return Ok(*d);
+        }
+    }
+    let resp: GetServerDefaultsResponseProto = rpc_call_retry(
+        addr,
+        user,
+        conn,
+        "getServerDefaults",
+        &GetServerDefaultsRequestProto {},
+    )?;
     let d = resp.server_defaults;
     let _ = ChecksumTypeProto::try_from(d.checksum_type.unwrap_or(2));
-    Ok(ServerDefaults {
+    let defaults = ServerDefaults {
         block_size: d.block_size.max(512),
         replication: d.replication.max(1),
         bytes_per_checksum: d.bytes_per_checksum.max(1),
-    })
+    };
+    let mut cache = defaults_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.retain(|(a, _, _)| a != addr);
+    if cache.len() >= 16 {
+        cache.remove(0);
+    }
+    cache.push((addr.to_string(), defaults, Instant::now()));
+    Ok(defaults)
 }
 
 fn connect_nn(addr: &str, user: &str) -> Result<RpcClient<TcpStream>, HdfsError> {
     let stream = TcpStream::connect(addr)
         .map_err(|e| HdfsError::Protocol(format!("cannot connect to NameNode {addr}: {e}")))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(WEBHDFS_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(WEBHDFS_IO_TIMEOUT));
     RpcClient::handshake(stream, user, [0u8; CLIENT_ID_LEN], CLIENT_PROTOCOL, 1)
+}
+
+fn rpc_call_retry<Req: Message, Resp: Message + Default>(
+    addr: &str,
+    user: &str,
+    conn: &mut CheckedOutRpc,
+    method: &str,
+    req: &Req,
+) -> Result<Resp, HdfsError> {
+    match rpc_call(&mut conn.client, method, req) {
+        Ok(resp) => {
+            conn.from_pool = false;
+            Ok(resp)
+        }
+        Err(HdfsError::Protocol(_)) if conn.from_pool => {
+            conn.client = connect_nn(addr, user)?;
+            conn.from_pool = false;
+            rpc_call(&mut conn.client, method, req)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn rpc_call<Req: Message, Resp: Message + Default>(
@@ -667,102 +877,238 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn read_request_body(
-    stream: &mut TcpStream,
-    head: &str,
-    rest: &[u8],
-) -> Result<Vec<u8>, HdfsError> {
-    if let Some(te) = header_value(head, "transfer-encoding") {
-        if te.to_ascii_lowercase().contains("chunked") {
-            return read_chunked_body(stream, rest);
-        }
-    }
-    let Some(cl) = header_value(head, "content-length") else {
-        return Ok(rest.to_vec());
-    };
-    let expected: usize = cl
-        .parse()
-        .map_err(|_| HdfsError::InvalidArgument(format!("Invalid Content-Length: {cl}")))?;
-    if expected > MAX_WEBHDFS_BODY_BYTES {
-        return Err(HdfsError::InvalidArgument(format!(
-            "Request body {expected} exceeds maximum {MAX_WEBHDFS_BODY_BYTES}"
-        )));
-    }
-    let mut buf = Vec::with_capacity(expected);
-    let take = rest.len().min(expected);
-    buf.extend_from_slice(&rest[..take]);
-    while buf.len() < expected {
-        let mut tmp = vec![0u8; (expected - buf.len()).min(64 * 1024)];
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| HdfsError::Protocol(e.to_string()))?;
-        if n == 0 {
-            return Err(HdfsError::Protocol(
-                "unexpected EOF reading WebHDFS body".into(),
-            ));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
-    Ok(buf)
+/// Streaming HTTP request body reader supporting both `Content-Length` (64-bit,
+/// unbounded file size) and `Transfer-Encoding: chunked` with O(64 KiB) RAM.
+enum HttpBodyReader<'a> {
+    Fixed {
+        stream: &'a mut TcpStream,
+        rest: &'a [u8],
+        rest_pos: usize,
+        remaining: u64,
+    },
+    Chunked {
+        stream: &'a mut TcpStream,
+        pending: Vec<u8>,
+        pos: usize,
+        cur_chunk_rem: usize,
+        need_crlf: bool,
+        finished: bool,
+    },
 }
 
-fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, HdfsError> {
-    let mut pending = initial.to_vec();
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    loop {
-        // Read chunk-size line ending in \r\n
-        let line_end = loop {
-            if let Some(rel) = pending[pos..].windows(2).position(|w| w == b"\r\n") {
-                break pos + rel;
+impl<'a> HttpBodyReader<'a> {
+    fn new(stream: &'a mut TcpStream, head: &str, rest: &'a [u8]) -> Result<Self, HdfsError> {
+        if let Some(te) = header_value(head, "transfer-encoding") {
+            if te.to_ascii_lowercase().contains("chunked") {
+                return Ok(Self::Chunked {
+                    stream,
+                    pending: rest.to_vec(),
+                    pos: 0,
+                    cur_chunk_rem: 0,
+                    need_crlf: false,
+                    finished: false,
+                });
             }
-            let mut tmp = [0u8; 4096];
-            let n = stream
-                .read(&mut tmp)
-                .map_err(|e| HdfsError::Protocol(e.to_string()))?;
-            if n == 0 {
-                return Err(HdfsError::Protocol("unexpected EOF in chunked body".into()));
-            }
-            pending.extend_from_slice(&tmp[..n]);
+        }
+        let remaining = match header_value(head, "content-length") {
+            Some(cl) => cl
+                .parse::<u64>()
+                .map_err(|_| HdfsError::InvalidArgument(format!("Invalid Content-Length: {cl}")))?,
+            None => rest.len() as u64,
         };
-        let line = std::str::from_utf8(&pending[pos..line_end])
-            .map_err(|_| HdfsError::InvalidArgument("invalid chunk header".into()))?;
-        let size_hex = line.split(';').next().unwrap_or("").trim();
-        let chunk_size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| HdfsError::InvalidArgument(format!("invalid chunk size: {size_hex}")))?;
-        pos = line_end + 2;
-        if chunk_size == 0 {
-            break;
-        }
-        if out.len().saturating_add(chunk_size) > MAX_WEBHDFS_BODY_BYTES {
-            return Err(HdfsError::InvalidArgument(
-                "chunked body exceeds limit".into(),
-            ));
-        }
-        while pending.len() - pos < chunk_size + 2 {
-            let mut tmp = vec![0u8; 64 * 1024];
-            let n = stream
-                .read(&mut tmp)
-                .map_err(|e| HdfsError::Protocol(e.to_string()))?;
-            if n == 0 {
-                return Err(HdfsError::Protocol(
-                    "unexpected EOF in chunk payload".into(),
-                ));
-            }
-            pending.extend_from_slice(&tmp[..n]);
-        }
-        out.extend_from_slice(&pending[pos..pos + chunk_size]);
-        pos += chunk_size + 2; // skip trailing \r\n
-        if pos > 64 * 1024 {
-            pending.drain(..pos);
-            pos = 0;
+        Ok(Self::Fixed {
+            stream,
+            rest,
+            rest_pos: 0,
+            remaining,
+        })
+    }
+
+    fn is_fully_consumed(&self) -> bool {
+        match self {
+            Self::Fixed { remaining, .. } => *remaining == 0,
+            Self::Chunked { finished, .. } => *finished,
         }
     }
-    Ok(out)
+}
+
+impl Read for HttpBodyReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        match self {
+            Self::Fixed {
+                stream,
+                rest,
+                rest_pos,
+                remaining,
+            } => {
+                if *remaining == 0 {
+                    return Ok(0);
+                }
+                if *rest_pos < rest.len() {
+                    let avail = rest.len() - *rest_pos;
+                    let take = usize::try_from(*remaining)
+                        .unwrap_or(out.len())
+                        .min(out.len())
+                        .min(avail);
+                    out[..take].copy_from_slice(&rest[*rest_pos..*rest_pos + take]);
+                    *rest_pos += take;
+                    *remaining -= take as u64;
+                    return Ok(take);
+                }
+                let want = usize::try_from(*remaining)
+                    .unwrap_or(out.len())
+                    .min(out.len());
+                let n = stream.read(&mut out[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF reading WebHDFS body",
+                    ));
+                }
+                *remaining -= n as u64;
+                Ok(n)
+            }
+            Self::Chunked {
+                stream,
+                pending,
+                pos,
+                cur_chunk_rem,
+                need_crlf,
+                finished,
+            } => {
+                loop {
+                    if *finished {
+                        return Ok(0);
+                    }
+                    if *cur_chunk_rem > 0 {
+                        let avail = pending.len() - *pos;
+                        if avail > 0 {
+                            let take = avail.min(*cur_chunk_rem).min(out.len());
+                            out[..take].copy_from_slice(&pending[*pos..*pos + take]);
+                            *pos += take;
+                            *cur_chunk_rem -= take;
+                            if *cur_chunk_rem == 0 {
+                                *need_crlf = true;
+                            }
+                            if *pos >= 64 * 1024 {
+                                pending.drain(..*pos);
+                                *pos = 0;
+                            }
+                            return Ok(take);
+                        }
+                        // Pending buffer empty: read directly from socket into `out`!
+                        pending.clear();
+                        *pos = 0;
+                        let want = (*cur_chunk_rem).min(out.len());
+                        let n = stream.read(&mut out[..want])?;
+                        if n == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF in chunk payload",
+                            ));
+                        }
+                        *cur_chunk_rem -= n;
+                        if *cur_chunk_rem == 0 {
+                            *need_crlf = true;
+                        }
+                        return Ok(n);
+                    }
+                    if *need_crlf {
+                        while pending.len() - *pos < 2 {
+                            let mut tmp = [0u8; 4096];
+                            let n = stream.read(&mut tmp)?;
+                            if n == 0 {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "unexpected EOF waiting for chunk CRLF",
+                                ));
+                            }
+                            pending.extend_from_slice(&tmp[..n]);
+                        }
+                        if &pending[*pos..*pos + 2] != b"\r\n" {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "missing CRLF after chunk payload",
+                            ));
+                        }
+                        *pos += 2;
+                        *need_crlf = false;
+                        if *pos >= 64 * 1024 {
+                            pending.drain(..*pos);
+                            *pos = 0;
+                        }
+                    }
+                    // Parse next chunk-size line ending in \r\n
+                    let line_end = loop {
+                        if let Some(rel) = pending[*pos..].windows(2).position(|w| w == b"\r\n") {
+                            break *pos + rel;
+                        }
+                        if pending.len() - *pos > MAX_CHUNK_LINE_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "chunk header line too long",
+                            ));
+                        }
+                        let mut tmp = [0u8; 4096];
+                        let n = stream.read(&mut tmp)?;
+                        if n == 0 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF in chunk header",
+                            ));
+                        }
+                        pending.extend_from_slice(&tmp[..n]);
+                    };
+                    let line = std::str::from_utf8(&pending[*pos..line_end]).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid chunk header")
+                    })?;
+                    let size_hex = line.split(';').next().unwrap_or("").trim();
+                    let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid chunk size: {size_hex}"),
+                        )
+                    })?;
+                    *pos = line_end + 2;
+                    if chunk_size == 0 {
+                        // Consume trailing CRLF (or trailers ending in empty line) so keep-alive stays clean.
+                        loop {
+                            if let Some(rel) = pending[*pos..].windows(2).position(|w| w == b"\r\n")
+                            {
+                                *pos += rel + 2;
+                                if rel == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            if pending.len() - *pos > MAX_CHUNK_LINE_BYTES {
+                                break;
+                            }
+                            let mut tmp = [0u8; 256];
+                            let n = stream.read(&mut tmp)?;
+                            if n == 0 {
+                                break;
+                            }
+                            pending.extend_from_slice(&tmp[..n]);
+                        }
+                        *finished = true;
+                        return Ok(0);
+                    }
+                    *cur_chunk_rem = chunk_size;
+                }
+            }
+        }
+    }
 }
 
 fn write_cors_preflight(stream: &mut TcpStream) -> std::io::Result<()> {
-    let header = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Accept\r\nAccess-Control-Allow-Methods: PUT, POST, GET, OPTIONS\r\nAccess-Control-Max-Age: 1728000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let conn = http_connection_header();
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Accept\r\nAccess-Control-Allow-Methods: PUT, POST, GET, OPTIONS\r\nAccess-Control-Max-Age: 1728000\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n"
+    );
     stream.write_all(header.as_bytes())
 }
 
@@ -1035,5 +1381,53 @@ fn non_empty_token(
         None
     } else {
         Some(tok.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn streaming_body_reader_fixed_and_chunked() {
+        // Fixed Content-Length spanning initial rest + socket bytes
+        let payload: Vec<u8> = (0..(200 * 1024 + 19)).map(|i| (i % 251) as u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let send_payload = payload[100..].to_vec();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(&send_payload).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let head = format!(
+            "PUT /webhdfs/v1/x?op=CREATE HTTP/1.1\r\nContent-Length: {}\r\n",
+            payload.len()
+        );
+        let mut reader = HttpBodyReader::new(&mut client, &head, &payload[..100]).unwrap();
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert!(reader.is_fully_consumed());
+        assert_eq!(got, payload);
+        t.join().unwrap();
+
+        // Transfer-Encoding: chunked across multiple chunks
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let t = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.write_all(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+                .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let head = "PUT /webhdfs/v1/x?op=CREATE HTTP/1.1\r\nTransfer-Encoding: chunked\r\n";
+        let mut reader = HttpBodyReader::new(&mut client, head, b"").unwrap();
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).unwrap();
+        assert!(reader.is_fully_consumed());
+        assert_eq!(got, b"hello world");
+        t.join().unwrap();
     }
 }

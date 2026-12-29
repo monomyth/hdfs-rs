@@ -3116,28 +3116,38 @@ impl NameNodeProcess {
         self.ns.storage_policy_of(path)
     }
 
-    /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND.
+    /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND,
+    /// spreading redirects round-robin across all live non-excluded DataNodes.
     pub fn choose_webhdfs_datanode_for_write(&self, excluded: &[String]) -> Option<(String, u32)> {
+        static WEBHDFS_WRITE_RR: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         let live = self.ns.in_service_nodes();
-        for uuid in live {
-            if let Some(addr) = self.nodes.get(&uuid) {
-                if !is_excluded_dn(addr, excluded) {
-                    return Some((addr.host.clone(), addr.info));
-                }
-            }
+        let candidates: Vec<(String, u32)> = live
+            .iter()
+            .filter_map(|uuid| self.nodes.get(uuid))
+            .filter(|addr| !is_excluded_dn(addr, excluded))
+            .map(|addr| (addr.host.clone(), addr.info))
+            .collect();
+        if candidates.is_empty() {
+            return None;
         }
-        None
+        let idx =
+            WEBHDFS_WRITE_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % candidates.len();
+        Some(candidates[idx].clone())
     }
 
     /// Choose a live DataNode HTTP (host, info_port) holding the block at
-    /// `offset` (or the first/last block if `offset` is `None`), falling back
-    /// to any live in-service DataNode for empty files.
+    /// `offset` (or the first/last block if `offset` is `None`), spreading
+    /// redirects round-robin across live non-excluded replicas, and falling
+    /// back to any live in-service DataNode for empty files.
     pub fn choose_webhdfs_datanode(
         &self,
         path: &str,
         offset: Option<u64>,
         excluded: &[String],
     ) -> Option<(String, u32)> {
+        static WEBHDFS_READ_RR: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
         if let Ok(located) = self.ns.get_block_locations(path) {
             let chosen_block = match offset {
                 Some(off) => located
@@ -3147,12 +3157,17 @@ impl NameNodeProcess {
                 None => located.last(),
             };
             if let Some(block) = chosen_block {
-                for uuid in &block.dns {
-                    if let Some(addr) = self.nodes.get(uuid) {
-                        if !is_excluded_dn(addr, excluded) {
-                            return Some((addr.host.clone(), addr.info));
-                        }
-                    }
+                let candidates: Vec<(String, u32)> = block
+                    .dns
+                    .iter()
+                    .filter_map(|uuid| self.nodes.get(uuid))
+                    .filter(|addr| !is_excluded_dn(addr, excluded))
+                    .map(|addr| (addr.host.clone(), addr.info))
+                    .collect();
+                if !candidates.is_empty() {
+                    let idx = WEBHDFS_READ_RR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % candidates.len();
+                    return Some(candidates[idx].clone());
                 }
             }
         }
