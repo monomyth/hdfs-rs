@@ -829,6 +829,67 @@ pub fn dispatch(
                 .map_err(proto)?;
             Ok((out, Vec::new()))
         }
+        "refreshServiceAcl" => {
+            let _ = hdfs_proto::vendor::hadoop::common::RefreshServiceAclRequestProto::decode(body);
+            process.refresh_service_acl()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RefreshServiceAclResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "refreshUserToGroupsMappings" => {
+            let _ =
+                hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsRequestProto::decode(
+                    body,
+                );
+            process.refresh_user_to_groups_mappings()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "refreshSuperUserGroupsConfiguration" => {
+            let _ = hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationRequestProto::decode(body);
+            process.refresh_super_user_groups_configuration()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "refreshCallQueue" => {
+            let _ = hdfs_proto::vendor::hadoop::common::RefreshCallQueueRequestProto::decode(body);
+            process.refresh_call_queue()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RefreshCallQueueResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "refresh" => {
+            let request =
+                hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto::decode(body)
+                    .map_err(proto)?;
+            let id = request.identifier.as_deref().unwrap_or("");
+            let responses = process
+                .generic_refresh(id, &request.args)
+                .into_iter()
+                .map(|(code, msg, sender)| {
+                    hdfs_proto::vendor::hadoop::common::GenericRefreshResponseProto {
+                        exit_status: Some(code),
+                        user_message: Some(msg),
+                        sender_name: Some(sender),
+                    }
+                })
+                .collect();
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto { responses }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
         "refreshNodes" => {
             let _ = RefreshNodesRequestProto::decode(body);
             let exclude = process.exclude_hosts()?;
@@ -4617,5 +4678,77 @@ mod tests {
             .unwrap();
         assert!(status.start_time > 0);
         assert!(status.end_time.is_some());
+    }
+
+    #[test]
+    fn namenode_runtime_refresh_rpcs_work_on_standby_and_active() {
+        let mut nn = NameNodeProcess::new();
+        // Runtime refresh RPCs work even while Standby (matching Hadoop 3.5.0).
+        rpc(
+            "refreshServiceAcl",
+            &hdfs_proto::vendor::hadoop::common::RefreshServiceAclRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "refreshUserToGroupsMappings",
+            &hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsRequestProto {}
+                .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "refreshSuperUserGroupsConfiguration",
+            &hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationRequestProto {}
+                .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "refreshCallQueue",
+            &hdfs_proto::vendor::hadoop::common::RefreshCallQueueRequestProto {}.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+
+        // GenericRefreshProtocol: known handler succeeds with exit_status 0
+        let (ok_bytes, _) = rpc(
+            "refresh",
+            &hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto {
+                identifier: Some("callQueue".into()),
+                args: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let ok_resp =
+            hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto::decode(
+                ok_bytes.as_slice(),
+            )
+            .unwrap();
+        assert_eq!(ok_resp.responses.len(), 1);
+        assert_eq!(ok_resp.responses[0].exit_status, Some(0));
+
+        // GenericRefreshProtocol: unknown handler returns exit_status -1
+        let (unk_bytes, _) = rpc(
+            "refresh",
+            &hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto {
+                identifier: Some("noSuchHandler".into()),
+                args: vec!["a".into()],
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let unk_resp =
+            hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto::decode(
+                unk_bytes.as_slice(),
+            )
+            .unwrap();
+        assert_eq!(unk_resp.responses.len(), 1);
+        assert_eq!(unk_resp.responses[0].exit_status, Some(-1));
+
+        assert_eq!(nn.runtime_refresh_counts(), (1, 1, 1, 2, 2));
     }
 }

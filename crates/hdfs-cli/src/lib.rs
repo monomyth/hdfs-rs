@@ -550,6 +550,99 @@ fn maybe_direct_dfsadmin_command(args: &[String]) -> Result<Option<()>, CliError
             reconfig_command(args)?;
             Ok(Some(()))
         }
+        "-refreshServiceAcl" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.security.authorize.RefreshAuthorizationPolicyProtocol",
+                "refreshServiceAcl",
+                &hdfs_proto::vendor::hadoop::common::RefreshServiceAclRequestProto {}
+                    .encode_to_vec(),
+                "Refresh service ACL",
+            )?;
+            Ok(Some(()))
+        }
+        "-refreshUserToGroupsMappings" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.security.RefreshUserMappingsProtocol",
+                "refreshUserToGroupsMappings",
+                &hdfs_proto::vendor::hadoop::common::RefreshUserToGroupsMappingsRequestProto {}
+                    .encode_to_vec(),
+                "Refresh user to groups mappings",
+            )?;
+            Ok(Some(()))
+        }
+        "-refreshSuperUserGroupsConfiguration" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.security.RefreshUserMappingsProtocol",
+                "refreshSuperUserGroupsConfiguration",
+                &hdfs_proto::vendor::hadoop::common::RefreshSuperUserGroupsConfigurationRequestProto {}
+                    .encode_to_vec(),
+                "Refresh super user groups configuration",
+            )?;
+            Ok(Some(()))
+        }
+        "-refreshCallQueue" => {
+            run_namenode_refresh(
+                "org.apache.hadoop.ipc.RefreshCallQueueProtocol",
+                "refreshCallQueue",
+                &hdfs_proto::vendor::hadoop::common::RefreshCallQueueRequestProto {}
+                    .encode_to_vec(),
+                "Refresh call queue",
+            )?;
+            Ok(Some(()))
+        }
+        "-refresh" => {
+            let (Some(target), Some(identifier)) = (args.get(1), args.get(2)) else {
+                return Err(CliError::Usage(
+                    "usage: hdfs dfsadmin -refresh <host:ipc_port> <resource_identifier> [arg1..argn]"
+                        .into(),
+                ));
+            };
+            let refresh_args = args[3..].to_vec();
+            let user = ha_login_user();
+            let mut rpc = connect::dial(
+                target,
+                &user,
+                "org.apache.hadoop.ipc.GenericRefreshProtocol",
+                1,
+            )?;
+            let body = hdfs_client::Rpc::call(
+                &mut rpc,
+                "refresh",
+                &hdfs_proto::vendor::hadoop::common::GenericRefreshRequestProto {
+                    identifier: Some(identifier.clone()),
+                    args: refresh_args,
+                }
+                .encode_to_vec(),
+            )?;
+            let resp =
+                hdfs_proto::vendor::hadoop::common::GenericRefreshResponseCollectionProto::decode(
+                    body.as_slice(),
+                )
+                .map_err(|err| CliError::Hdfs(HdfsError::Protocol(err.to_string())))?;
+            let mut failed = false;
+            let mut out = String::new();
+            for item in &resp.responses {
+                let status = item.exit_status.unwrap_or(0);
+                if status != 0 {
+                    failed = true;
+                }
+                out.push_str(&format!(
+                    "Refresh on {}: {} (exit {}: {})
+",
+                    target,
+                    item.sender_name.as_deref().unwrap_or("daemon"),
+                    status,
+                    item.user_message.as_deref().unwrap_or("")
+                ));
+            }
+            print_text(&out)?;
+            if failed {
+                return Err(CliError::Hdfs(HdfsError::Protocol(format!(
+                    "Generic refresh '{identifier}' on {target} returned non-zero exit status"
+                ))));
+            }
+            Ok(Some(()))
+        }
         _ => Ok(None),
     }
 }
@@ -562,6 +655,41 @@ fn dial_datanode(target: &str) -> Result<impl hdfs_client::Rpc, CliError> {
         "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
         1,
     )
+}
+
+fn run_namenode_refresh(
+    protocol: &str,
+    method: &str,
+    body: &[u8],
+    label: &str,
+) -> Result<(), CliError> {
+    let (_nameservice, endpoints) = client_config()?;
+    let user = ha_login_user();
+    let mut last_err = None;
+    let mut succeeded = 0usize;
+    for ep in &endpoints {
+        match connect::dial(&ep.rpc_address, &user, protocol, 1).and_then(|mut rpc| {
+            hdfs_client::Rpc::call(&mut rpc, method, body).map_err(CliError::Hdfs)
+        }) {
+            Ok(_) => {
+                print_text(&format!(
+                    "{label} successful for {}
+",
+                    ep.rpc_address
+                ))?;
+                succeeded += 1;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    if succeeded == 0 {
+        return Err(
+            last_err.unwrap_or_else(|| CliError::Usage("no NameNode endpoints configured".into()))
+        );
+    }
+    Ok(())
 }
 
 fn reconfig_command(args: &[String]) -> Result<(), CliError> {
