@@ -732,4 +732,143 @@ mod tests {
             .snapshottable_dir_listing
             .is_empty());
     }
+
+    #[test]
+    fn snapshot_blocks_stay_protected_readonly_enforced_and_fsimage_preserves_deleted_files() {
+        use crate::process::NameNodeProcess;
+        use hdfs_proto::vendor::hadoop::hdfs::{
+            acl_entry_proto, x_attr_proto, AclEntryProto, XAttrProto,
+        };
+
+        let mut proc = NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.register("dn1");
+        proc.heartbeat("dn1", 1_000_000_000, 0, 1_000_000_000);
+        let _ = proc.mkdirs("/data", 0o755).unwrap();
+        let _ = proc.allow_snapshot("/data").unwrap();
+
+        // Create /data/pre.txt with a block, ACL, and xattr before snapshot s1
+        let _ = proc
+            .create("/data/pre.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let (blk, _, _) = proc.add_block("/data/pre.txt", "c1", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", blk.id, 42, blk.gen_stamp);
+        let (closed, _) = proc.complete("/data/pre.txt", "c1", Some(42)).unwrap();
+        assert!(closed);
+
+        let acl_entry = AclEntryProto {
+            r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
+            scope: acl_entry_proto::AclEntryScopeProto::Access as i32,
+            permissions: acl_entry_proto::FsActionProto::Read as i32,
+            name: Some("alice".into()),
+        };
+        let _ = proc
+            .modify_acl_entries("/data/pre.txt", &[acl_entry])
+            .unwrap();
+        let xattr = XAttrProto {
+            namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
+            name: "tag".into(),
+            value: Some(b"v1".to_vec()),
+        };
+        let _ = proc.set_xattr("/data/pre.txt", &xattr, 1).unwrap();
+
+        // Take snapshot s1
+        let _ = proc.create_snapshot("/data", Some("s1")).unwrap();
+
+        // Delete live /data/pre.txt and create /data/post.txt after s1
+        let (deleted, _) = proc.delete("/data/pre.txt", false).unwrap();
+        assert!(deleted);
+        let _ = proc
+            .create("/data/post.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let (closed, _) = proc.complete("/data/post.txt", "c1", Some(0)).unwrap();
+        assert!(closed);
+
+        // Block must STILL be known and locatable via .snapshot/s1/pre.txt!
+        let locs = proc.block_locations("/data/.snapshot/s1/pre.txt").unwrap();
+        assert_eq!(locs.len(), 1);
+        assert_eq!(locs[0].0.id, blk.id);
+        assert_eq!(locs[0].1, vec!["dn1".to_string()]);
+
+        // ACLs and xattrs are readable on .snapshot/s1/pre.txt even after live delete
+        let snap_acl = proc.get_acl_status("/data/.snapshot/s1/pre.txt").unwrap();
+        assert!(snap_acl
+            .entries
+            .iter()
+            .any(|e| e.name.as_deref() == Some("alice")));
+        let snap_xattrs = proc.get_xattrs("/data/.snapshot/s1/pre.txt", &[]).unwrap();
+        assert!(snap_xattrs
+            .iter()
+            .any(|x| x.name == "tag" && x.value.as_deref() == Some(b"v1".as_slice())));
+
+        // .snapshot paths are strictly read-only (SnapshotException)
+        let err = proc.delete("/data/.snapshot/s1/pre.txt", false).unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+        let err = proc
+            .rename("/data/post.txt", "/data/.snapshot/s1/post.txt", false, false)
+            .unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+        let err = proc.mkdirs("/data/.snapshot/s1/sub", 0o755).unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+
+        // Deleting a snapshottable directory is forbidden
+        let err = proc.delete("/data", true).unwrap_err();
+        assert!(
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            "{err:?}"
+        );
+
+        // JMX entries populated
+        let (jmx_dirs, jmx_snaps) = proc.snapshot_jmx_entries();
+        assert_eq!(jmx_dirs.len(), 1);
+        assert_eq!(jmx_dirs[0].path, "/data");
+        assert_eq!(jmx_dirs[0].snapshot_number, 1);
+        assert_eq!(jmx_snaps.len(), 1);
+        assert_eq!(jmx_snaps[0].snapshot_directory, "/data/.snapshot/s1");
+
+        // Full fsimage save + load preserves deleted file in s1 and excludes post.txt from s1!
+        let img = std::env::temp_dir().join(format!(
+            "hdfs-rs-snap-diff-rt-{}-fsimage_0000000000000000020",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(proc.namespace(), &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+
+        // Live tree has post.txt and NOT pre.txt
+        assert!(loaded.lookup("/data/pre.txt").unwrap().is_none());
+        assert!(loaded.lookup("/data/post.txt").unwrap().is_some());
+        // Snapshot s1 tree has pre.txt (with block, ACL, xattr) and NOT post.txt!
+        let Some(ResolvedSnapshot::Node(pre_snap)) =
+            resolve_snapshot_path(&loaded, "/data/.snapshot/s1/pre.txt").unwrap()
+        else {
+            panic!("expected /data/.snapshot/s1/pre.txt in loaded fsimage");
+        };
+        assert_eq!(pre_snap.blocks.len(), 1);
+        assert_eq!(pre_snap.blocks[0].id, blk.id);
+        assert!(pre_snap.acls.iter().any(|a| a.name == "alice"));
+        assert!(pre_snap
+            .xattrs
+            .iter()
+            .any(|x| x.name == "tag" && x.value == b"v1"));
+        assert!(resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
+            .unwrap()
+            .is_none());
+
+        // Deleting snapshot s1 releases the now-unreferenced block from BlockMap
+        let _ = proc.delete_snapshot("/data", "s1").unwrap();
+        assert!(proc.block_locations("/data/.snapshot/s1/pre.txt").is_err());
+    }
 }

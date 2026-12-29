@@ -384,6 +384,8 @@ struct Snap {
     est_cap_lost_total: u64,
     snapshottable_dirs_count: usize,
     snapshots_count: usize,
+    snapshottable_dirs_json: String,
+    snapshots_json: String,
     acls_enabled: bool,
     metrics: crate::metrics::NameNodeMetricsSnapshot,
 }
@@ -395,6 +397,37 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
     let (files, blocks, cap, used, rem, live) = nn.stats();
     let stale = u64::try_from(nn.stale_storages()).unwrap_or(u64::MAX);
     let (snapshottable_dirs_count, snapshots_count) = nn.snapshot_summary_counts();
+    let (snap_dirs, snap_items) = nn.snapshot_jmx_entries();
+    let snapshottable_dirs_json = format!(
+        "[{}]",
+        snap_dirs
+            .iter()
+            .map(|d| format!(
+                r#"{{"path":"{}","snapshotNumber":{},"snapshotQuota":{},"modificationTime":{},"permission":"{}","owner":"{}","group":"{}"}}"#,
+                json_escape(&d.path),
+                d.snapshot_number,
+                d.snapshot_quota,
+                d.modification_time,
+                json_escape(&d.permission),
+                json_escape(&d.owner),
+                json_escape(&d.group),
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let snapshots_json = format!(
+        "[{}]",
+        snap_items
+            .iter()
+            .map(|s| format!(
+                r#"{{"snapshotID":{},"snapshotDirectory":"{}","modificationTime":{}}}"#,
+                s.snapshot_id,
+                json_escape(&s.snapshot_directory),
+                s.modification_time,
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let acls_enabled = nn.acls_enabled();
     let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
     let host_port = if meta.rpc.is_empty() {
@@ -450,6 +483,8 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         est_cap_lost_total,
         snapshottable_dirs_count,
         snapshots_count,
+        snapshottable_dirs_json,
+        snapshots_json,
         acls_enabled,
         metrics,
     }
@@ -589,6 +624,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
     let missing_blocks = snap.block_health.missing_blocks;
     let missing_repl_one = snap.block_health.missing_repl_one_blocks;
     let corrupt_files_count = snap.corrupt_files.len();
+    let snapshottable_dirs_count = snap.snapshottable_dirs_count;
     let corrupt_files_json = json_escape(&format!(
         "[{}]",
         snap.corrupt_files
@@ -651,7 +687,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=NameNodeInfo",
             &format!(
-                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"{corrupt_files_json}\",\n    \"CorruptFilesCount\" : {corrupt_files_count},\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
+                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"{corrupt_files_json}\",\n    \"CorruptFilesCount\" : {corrupt_files_count},\n    \"NumberOfSnapshottableDirs\" : {snapshottable_dirs_count},\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
                 json_escape(&snap.cluster_id),
                 json_escape(&snap.block_pool),
                 snap.used,
@@ -714,10 +750,12 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=SnapshotInfo",
             &format!(
-                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectoriesCount\" : {},\n    \"SnapshotsCount\" : {},\n    \"AclsEnabled\" : {},\n    \"XAttrsEnabled\" : true,\n    \"SnapshottableDirectories\" : [],\n    \"Snapshots\" : []",
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectoriesCount\" : {},\n    \"SnapshotsCount\" : {},\n    \"AclsEnabled\" : {},\n    \"XAttrsEnabled\" : true,\n    \"SnapshottableDirectories\" : {},\n    \"Snapshots\" : {}",
                 snap.snapshottable_dirs_count,
                 snap.snapshots_count,
                 snap.acls_enabled,
+                snap.snapshottable_dirs_json,
+                snap.snapshots_json,
             ),
         ),
         bean(
@@ -1690,8 +1728,9 @@ fn content_summary(nn: &crate::process::NameNodeProcess, path: &str) -> Option<S
         files = 1;
         length = status.length;
     }
+    let (snap_len, snap_files, snap_dirs, snap_space) = nn.snapshot_content_summary(path);
     Some(format!(
-        "{{\"ContentSummary\":{{\"directoryCount\":{dirs},\"ecPolicy\":\"\",\"fileCount\":{files},\"length\":{length},\"quota\":9223372036854775807,\"snapshotDirectoryCount\":0,\"snapshotFileCount\":0,\"snapshotLength\":0,\"snapshotSpaceConsumed\":0,\"spaceConsumed\":{length},\"spaceQuota\":-1,\"typeQuota\":{{}}}}}}"
+        "{{\"ContentSummary\":{{\"directoryCount\":{dirs},\"ecPolicy\":\"\",\"fileCount\":{files},\"length\":{length},\"quota\":9223372036854775807,\"snapshotDirectoryCount\":{snap_dirs},\"snapshotFileCount\":{snap_files},\"snapshotLength\":{snap_len},\"snapshotSpaceConsumed\":{snap_space},\"spaceConsumed\":{length},\"spaceQuota\":-1,\"typeQuota\":{{}}}}}}"
     ))
 }
 
@@ -1737,6 +1776,8 @@ mod tests {
                 est_cap_lost_total: 0,
                 snapshottable_dirs_count: 0,
                 snapshots_count: 0,
+                snapshottable_dirs_json: "[]".into(),
+                snapshots_json: "[]".into(),
                 acls_enabled: true,
                 metrics: crate::metrics::NameNodeMetricsSnapshot::default(),
             };
@@ -1998,6 +2039,8 @@ mod tests {
             est_cap_lost_total: 4_000_000_000,
             snapshottable_dirs_count: 0,
             snapshots_count: 0,
+            snapshottable_dirs_json: "[]".into(),
+            snapshots_json: "[]".into(),
             acls_enabled: true,
             metrics: m.snapshot(),
         };

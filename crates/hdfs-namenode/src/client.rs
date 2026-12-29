@@ -1290,12 +1290,14 @@ impl ClientNamesystem {
         let gone = self.namespace.collect_block_ids(path)?;
         self.leases.release(path);
         self.namespace.delete(path, self.now)?;
-        self.blocks.forget_blocks(&gone);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
+        self.blocks.forget_blocks(&unreferenced);
         Ok(())
     }
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
         self.write_allowed(src)?;
+        self.write_allowed(dst)?;
         let overwritten = if overwrite {
             self.namespace.collect_block_ids(dst)?
         } else {
@@ -1304,7 +1306,8 @@ impl ClientNamesystem {
         let holder = self.leases.holder(src).map(str::to_string);
         self.verify_rename_quota(src, dst, overwrite)?;
         self.namespace.rename(src, dst, self.now, overwrite)?;
-        self.blocks.forget_blocks(&overwritten);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
+        self.blocks.forget_blocks(&unreferenced);
         if let Some(holder) = holder {
             self.leases.release(src);
             self.leases.grant(&holder, dst, self.now)?;
@@ -1511,7 +1514,13 @@ impl ClientNamesystem {
 
     pub(crate) fn delete_snapshot(&mut self, root: &str, name: &str) -> Result<(), HdfsError> {
         self.write_allowed(root)?;
-        self.namespace.delete_snapshot(root, name)
+        let snap_blocks = self.namespace.collect_snapshot_block_ids(root, name)?;
+        self.namespace.delete_snapshot(root, name)?;
+        if !snap_blocks.is_empty() {
+            let unreferenced = self.namespace.filter_unreferenced_blocks(&snap_blocks);
+            self.blocks.forget_blocks(&unreferenced);
+        }
+        Ok(())
     }
 
     pub(crate) fn rename_snapshot(
@@ -2930,7 +2939,7 @@ impl ClientNamesystem {
             )));
         }
         if crate::snapshot::parse_snapshot_path(path).is_some() {
-            return Err(HdfsError::Protocol(format!(
+            return Err(crate::snapshot::snapshot_exception(format!(
                 "Modification on a read-only snapshot is disallowed: {path}"
             )));
         }

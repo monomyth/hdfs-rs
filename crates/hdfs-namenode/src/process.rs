@@ -55,6 +55,24 @@ const INVALID_CALL_ID: i32 = -2;
 
 /// One edit the active writer must sync before the RPC returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDirJmx {
+    pub path: String,
+    pub snapshot_number: usize,
+    pub snapshot_quota: u32,
+    pub modification_time: u64,
+    pub permission: String,
+    pub owner: String,
+    pub group: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotItemJmx {
+    pub snapshot_id: u32,
+    pub snapshot_directory: String,
+    pub modification_time: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingEdit {
     pub code: u8,
     pub body: Vec<u8>,
@@ -1249,6 +1267,22 @@ impl NameNodeProcess {
         }
     }
 
+    fn resolve_node_for_read(
+        &self,
+        path: &str,
+    ) -> Result<std::borrow::Cow<'_, crate::namespace::Node>, HdfsError> {
+        if let Some(resolved) =
+            crate::snapshot::resolve_snapshot_path(self.ns.namespace(), path)?
+        {
+            let temp = match resolved {
+                crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
+                crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
+            };
+            return Ok(std::borrow::Cow::Owned(temp));
+        }
+        Ok(std::borrow::Cow::Borrowed(self.ns.node_by_path(path)?))
+    }
+
     /// `ClientProtocol.getAclStatus` (also exposed for WebHDFS).
     pub fn get_acl_status(
         &self,
@@ -1256,8 +1290,8 @@ impl NameNodeProcess {
     ) -> Result<hdfs_proto::vendor::hadoop::hdfs::AclStatusProto, HdfsError> {
         self.require_readable("getAclStatus")?;
         self.require_acls_enabled()?;
-        let node = self.ns.node_by_path(path)?;
-        Ok(crate::acl::acl_status_proto(node))
+        let node = self.resolve_node_for_read(path)?;
+        Ok(crate::acl::acl_status_proto(node.as_ref()))
     }
 
     /// `ClientProtocol.modifyAclEntries` (also exposed for WebHDFS).
@@ -1397,7 +1431,7 @@ impl NameNodeProcess {
     ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
         self.require_readable("getXAttrs")?;
         self.require_xattrs_enabled()?;
-        let node = self.ns.node_by_path(path)?;
+        let node = self.resolve_node_for_read(path)?;
         if filter.is_empty() {
             return Ok(node
                 .xattrs
@@ -1427,7 +1461,7 @@ impl NameNodeProcess {
     ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
         self.require_readable("listXAttrs")?;
         self.require_xattrs_enabled()?;
-        let node = self.ns.node_by_path(path)?;
+        let node = self.resolve_node_for_read(path)?;
         Ok(node
             .xattrs
             .iter()
@@ -1583,6 +1617,38 @@ impl NameNodeProcess {
         let dirs = self.ns.namespace().snapshottable_dirs();
         let snaps: usize = dirs.iter().map(|(_, n)| n.snapshots.len()).sum();
         (dirs.len(), snaps)
+    }
+
+    /// Snapshot JMX arrays (SnapshottableDirectories, Snapshots) for web UI / JMX.
+    #[must_use]
+    pub fn snapshot_jmx_entries(&self) -> (Vec<SnapshotDirJmx>, Vec<SnapshotItemJmx>) {
+        let dirs = self.ns.namespace().snapshottable_dirs();
+        let mut dir_rows = Vec::with_capacity(dirs.len());
+        let mut snap_rows = Vec::new();
+        for (path, node) in dirs {
+            dir_rows.push(SnapshotDirJmx {
+                path: path.clone(),
+                snapshot_number: node.snapshots.len(),
+                snapshot_quota: crate::snapshot::SNAPSHOT_QUOTA_DEFAULT,
+                modification_time: node.mtime,
+                permission: format!("{:o}", node.mode & 0o7777),
+                owner: node.user.clone(),
+                group: node.group.clone(),
+            });
+            for snap in &node.snapshots {
+                let snap_dir = if path == "/" {
+                    format!("/.snapshot/{}", snap.name)
+                } else {
+                    format!("{path}/.snapshot/{}", snap.name)
+                };
+                snap_rows.push(SnapshotItemJmx {
+                    snapshot_id: snap.id,
+                    snapshot_directory: snap_dir,
+                    modification_time: snap.mtime,
+                });
+            }
+        }
+        (dir_rows, snap_rows)
     }
 
     /// Snapshot-only content summary (length, files, dirs, space) for `path`.
@@ -2250,6 +2316,11 @@ impl NameNodeProcess {
         recursive: bool,
     ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
         self.require_active("delete")?;
+        if crate::snapshot::parse_snapshot_path(path).is_some() {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Modification on a read-only snapshot is disallowed: {path}"
+            )));
+        }
         if !self.ns.path_exists(path)? {
             return Ok((false, Vec::new()));
         }

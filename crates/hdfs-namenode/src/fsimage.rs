@@ -33,7 +33,9 @@ use hdfs_proto::vendor::hadoop::hdfs::fsimage::secret_manager_section::{
     DelegationKey, PersistToken,
 };
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::diff_entry::Type as DiffType;
-use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::{DiffEntry, DirectoryDiff};
+use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::{
+    CreatedListEntry, DiffEntry, DirectoryDiff, FileDiff,
+};
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_section::Snapshot;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::string_table_section::Entry as StringEntry;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::{
@@ -71,10 +73,11 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
     save_name_system(namespace, file, &mut sections)?;
     save_erasure_coding(namespace, file, &mut sections)?;
     let strings = StringIds::from_namespace(namespace)?;
-    save_inodes(namespace, &strings, file, &mut sections)?;
-    save_directories(namespace, file, &mut sections)?;
+    let snap_plan = build_snapshot_image_plan(namespace, &strings)?;
+    save_inodes(namespace, &snap_plan.extra_inodes, &strings, file, &mut sections)?;
+    save_directories(namespace, &snap_plan.extra_inodes, file, &mut sections)?;
     save_under_construction(namespace, file, &mut sections)?;
-    save_snapshot(namespace, &strings, file, &mut sections)?;
+    save_snapshot(namespace, &snap_plan, &strings, file, &mut sections)?;
     save_empty(file, &mut sections, "INODE_REFERENCE")?;
     save_secret_manager(namespace, file, &mut sections)?;
     save_cache_manager(namespace, file, &mut sections)?;
@@ -264,17 +267,22 @@ fn save_erasure_coding(
 
 fn save_inodes(
     namespace: &Namespace,
+    extra_inodes: &BTreeMap<u64, Node>,
     strings: &StringIds,
     file: &mut File,
     sections: &mut Vec<Section>,
 ) -> Result<(), HdfsError> {
     let start = position(file)?;
+    let total = namespace.nodes.len() + extra_inodes.len();
     let header = INodeSection {
         last_inode_id: Some(namespace.last_inode_id),
-        num_inodes: Some(u64::try_from(namespace.nodes.len()).unwrap_or(0)),
+        num_inodes: Some(u64::try_from(total).unwrap_or(0)),
     };
     write_message(file, &header)?;
     for node in namespace.nodes.values() {
+        write_message(file, &inode_message(node, strings)?)?;
+    }
+    for node in extra_inodes.values() {
         write_message(file, &inode_message(node, strings)?)?;
     }
     commit(file, sections, "INODE", start)
@@ -282,30 +290,27 @@ fn save_inodes(
 
 fn save_directories(
     namespace: &Namespace,
+    extra_inodes: &BTreeMap<u64, Node>,
     file: &mut File,
     sections: &mut Vec<Section>,
 ) -> Result<(), HdfsError> {
     let start = position(file)?;
-    for node in namespace.nodes.values() {
+    let lookup_name = |id: &u64| -> &[u8] {
+        namespace
+            .nodes
+            .get(id)
+            .or_else(|| extra_inodes.get(id))
+            .map(|child| child.name.as_bytes())
+            .unwrap_or(b"")
+    };
+    for node in namespace.nodes.values().chain(extra_inodes.values()) {
         if node.kind != Kind::Directory || node.child_ids.is_empty() {
             continue;
         }
         let mut children = node.child_ids.clone();
         // `INode.compareTo` uses Guava's signed-byte lexicographic order.
         // UTF-8 bytes at or above 0x80 sort before ASCII.
-        children.sort_by(|left, right| {
-            let left_name = namespace
-                .nodes
-                .get(left)
-                .map(|child| child.name.as_bytes())
-                .unwrap_or(b"");
-            let right_name = namespace
-                .nodes
-                .get(right)
-                .map(|child| child.name.as_bytes())
-                .unwrap_or(b"");
-            cmp_signed_bytes(left_name, right_name)
-        });
+        children.sort_by(|left, right| cmp_signed_bytes(lookup_name(left), lookup_name(right)));
         write_message(
             file,
             &DirEntry {
@@ -339,8 +344,249 @@ fn save_under_construction(
     commit(file, sections, "FILES_UNDERCONSTRUCTION", start)
 }
 
+struct SnapshotImagePlan {
+    extra_inodes: BTreeMap<u64, Node>,
+    dir_diffs: Vec<(u64, Vec<(DirectoryDiff, Vec<Vec<u8>>)>)>,
+    file_diffs: Vec<(u64, Vec<FileDiff>)>,
+    has_rich_diffs: bool,
+}
+
+fn build_snapshot_image_plan(
+    namespace: &Namespace,
+    strings: &StringIds,
+) -> Result<SnapshotImagePlan, HdfsError> {
+    let mut plan = SnapshotImagePlan {
+        extra_inodes: BTreeMap::new(),
+        dir_diffs: Vec::new(),
+        file_diffs: Vec::new(),
+        has_rich_diffs: false,
+    };
+    if !namespace.has_snapshots() {
+        return Ok(plan);
+    }
+
+    let mut dirs: Vec<u64> = namespace
+        .nodes
+        .values()
+        .filter(|node| !node.snapshots.is_empty())
+        .map(|node| node.id)
+        .collect();
+    dirs.sort_unstable();
+
+    let mut dir_diff_map: BTreeMap<u64, Vec<(DirectoryDiff, Vec<Vec<u8>>)>> = BTreeMap::new();
+    let mut file_diff_map: BTreeMap<u64, Vec<FileDiff>> = BTreeMap::new();
+
+    for root_id in dirs {
+        let node = &namespace.nodes[&root_id];
+        if node.snapshots.iter().all(|s| s.tree.is_empty()) {
+            continue;
+        }
+        plan.has_rich_diffs = true;
+        let current_tree = crate::snapshot::capture_subtree(namespace, root_id)?;
+        let num_snaps = node.snapshots.len();
+
+        // Collect every directory relative path that exists in any snapshot.
+        let mut dir_rels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        dir_rels.insert(String::new());
+        for snap in &node.snapshots {
+            for (rel, sn) in &snap.tree {
+                if sn.kind == Kind::Directory {
+                    dir_rels.insert(rel.clone());
+                }
+            }
+        }
+
+        // Helper to insert a deleted snapshot node and its subtree into extra_inodes.
+        let insert_deleted_subtree =
+            |tree: &BTreeMap<String, crate::snapshot::SnapshotNode>,
+             rel_path: &str,
+             extra: &mut BTreeMap<u64, Node>| {
+                let mut stack = vec![rel_path.to_string()];
+                while let Some(cur_rel) = stack.pop() {
+                    let Some(sn) = tree.get(&cur_rel) else {
+                        continue;
+                    };
+                    if namespace.nodes.contains_key(&sn.id) || extra.contains_key(&sn.id) {
+                        continue;
+                    }
+                    let mut temp = sn.to_temp_node();
+                    if sn.kind == Kind::Directory {
+                        for child_name in &sn.children {
+                            let child_rel = if cur_rel.is_empty() {
+                                child_name.clone()
+                            } else {
+                                format!("{cur_rel}/{child_name}")
+                            };
+                            if let Some(child_sn) = tree.get(&child_rel) {
+                                temp.child_ids.push(child_sn.id);
+                                stack.push(child_rel);
+                            }
+                        }
+                    }
+                    extra.insert(temp.id, temp);
+                }
+            };
+
+        for rel in &dir_rels {
+            let is_root = rel.is_empty();
+            // Walk snapshots newest-to-oldest (Hadoop DirectoryDiffList serialization order).
+            for i in (0..num_snaps).rev() {
+                let snap = &node.snapshots[i];
+                let Some(before_dir) = snap.tree.get(rel) else {
+                    continue;
+                };
+                if before_dir.kind != Kind::Directory {
+                    continue;
+                }
+                let next_tree = if i + 1 < num_snaps {
+                    &node.snapshots[i + 1].tree
+                } else {
+                    &current_tree
+                };
+                let after_dir = next_tree.get(rel).filter(|d| d.id == before_dir.id);
+                // If this non-root directory itself was deleted in next_tree, its parent's
+                // deleted_i_node already captures it and its subtree.
+                if !is_root && after_dir.is_none() {
+                    continue;
+                }
+                let mut before_children: BTreeMap<&str, u64> = BTreeMap::new();
+                for cname in &before_dir.children {
+                    let crel = if rel.is_empty() {
+                        cname.clone()
+                    } else {
+                        format!("{rel}/{cname}")
+                    };
+                    if let Some(csn) = snap.tree.get(&crel) {
+                        before_children.insert(cname.as_str(), csn.id);
+                    }
+                }
+                let mut after_children: BTreeMap<&str, u64> = BTreeMap::new();
+                if let Some(ad) = after_dir {
+                    for cname in &ad.children {
+                        let crel = if rel.is_empty() {
+                            cname.clone()
+                        } else {
+                            format!("{rel}/{cname}")
+                        };
+                        if let Some(csn) = next_tree.get(&crel) {
+                            after_children.insert(cname.as_str(), csn.id);
+                        }
+                    }
+                }
+                let mut created: Vec<Vec<u8>> = after_children
+                    .iter()
+                    .filter(|(name, aid)| before_children.get(*name) != Some(*aid))
+                    .map(|(name, _)| name.as_bytes().to_vec())
+                    .collect();
+                created.sort_by(|a, b| cmp_signed_bytes(a, b));
+
+                let mut deleted_ids: Vec<u64> = Vec::new();
+                for (cname, bid) in &before_children {
+                    if after_children.get(cname) != Some(bid) {
+                        deleted_ids.push(*bid);
+                        let crel = if rel.is_empty() {
+                            (*cname).to_string()
+                        } else {
+                            format!("{rel}/{cname}")
+                        };
+                        insert_deleted_subtree(&snap.tree, &crel, &mut plan.extra_inodes);
+                    }
+                }
+                deleted_ids.sort_unstable();
+
+                if is_root || !created.is_empty() || !deleted_ids.is_empty() {
+                    let diff = DirectoryDiff {
+                        snapshot_id: Some(snap.id),
+                        children_size: Some(u32::try_from(before_dir.children.len()).unwrap_or(0)),
+                        is_snapshot_root: Some(is_root),
+                        name: None,
+                        snapshot_copy: None,
+                        created_list_size: Some(u32::try_from(created.len()).unwrap_or(0)),
+                        deleted_i_node: deleted_ids,
+                        deleted_i_node_ref: Vec::new(),
+                    };
+                    dir_diff_map
+                        .entry(before_dir.id)
+                        .or_default()
+                        .push((diff, created));
+                }
+            }
+        }
+
+        // FileDiffs for files that existed in both snapshot i and next state with same ID
+        // but different blocks, length, or metadata.
+        for i in (0..num_snaps).rev() {
+            let snap = &node.snapshots[i];
+            let next_tree = if i + 1 < num_snaps {
+                &node.snapshots[i + 1].tree
+            } else {
+                &current_tree
+            };
+            for (rel, bfile) in &snap.tree {
+                if bfile.kind != Kind::File {
+                    continue;
+                }
+                let Some(afile) = next_tree
+                    .get(rel)
+                    .filter(|f| f.kind == Kind::File && f.id == bfile.id)
+                else {
+                    continue;
+                };
+                let meta_changed = bfile.mode != afile.mode
+                    || bfile.user != afile.user
+                    || bfile.group != afile.group
+                    || bfile.mtime != afile.mtime
+                    || bfile.atime != afile.atime
+                    || bfile.replication != afile.replication
+                    || bfile.acls != afile.acls
+                    || bfile.xattrs != afile.xattrs;
+                let blocks_changed = bfile.blocks != afile.blocks;
+                if !meta_changed && !blocks_changed {
+                    continue;
+                }
+                let snapshot_copy = if meta_changed {
+                    let temp = bfile.to_temp_node();
+                    let perm = pack_permission(
+                        strings.user(&temp.user)?,
+                        strings.group(&temp.group)?,
+                        temp.mode,
+                    )?;
+                    Some(file_message(&temp, perm, strings)?)
+                } else {
+                    None
+                };
+                let blocks = if blocks_changed {
+                    bfile
+                        .blocks
+                        .iter()
+                        .map(|b| BlockProto {
+                            block_id: b.id,
+                            gen_stamp: b.gen_stamp,
+                            num_bytes: Some(b.num_bytes),
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                file_diff_map.entry(bfile.id).or_default().push(FileDiff {
+                    snapshot_id: Some(snap.id),
+                    file_size: Some(bfile.file_len()),
+                    name: None,
+                    snapshot_copy,
+                    blocks,
+                });
+            }
+        }
+    }
+
+    plan.dir_diffs = dir_diff_map.into_iter().collect();
+    plan.file_diffs = file_diff_map.into_iter().collect();
+    Ok(plan)
+}
+
 fn save_snapshot(
     namespace: &Namespace,
+    plan: &SnapshotImagePlan,
     strings: &StringIds,
     file: &mut File,
     sections: &mut Vec<Section>,
@@ -372,10 +618,61 @@ fn save_snapshot(
         }
     }
     commit(file, sections, "SNAPSHOT", start)?;
-    // Java writes SNAPSHOT_DIFF only when at least one snapshot exists, and a
-    // directory with the snapshot feature still gets an entry when its diff
-    // list is empty. A loaded image keeps that order.
-    if namespace.snapshot_diff_loaded {
+    if plan.has_rich_diffs {
+        let diff_start = position(file)?;
+        if namespace.snapshot_diff_loaded {
+            for (id, kind, num) in &namespace.snapshot_diff_headers {
+                if *num == 0
+                    && !plan.dir_diffs.iter().any(|(d, _)| d == id)
+                    && !plan.file_diffs.iter().any(|(f, _)| f == id)
+                {
+                    write_message(
+                        file,
+                        &DiffEntry {
+                            r#type: *kind,
+                            inode_id: Some(*id),
+                            num_of_diff: Some(0),
+                        },
+                    )?;
+                }
+            }
+        }
+        for (dir_id, diffs) in &plan.dir_diffs {
+            write_message(
+                file,
+                &DiffEntry {
+                    r#type: DiffType::Directorydiff as i32,
+                    inode_id: Some(*dir_id),
+                    num_of_diff: Some(u32::try_from(diffs.len()).unwrap_or(0)),
+                },
+            )?;
+            for (diff, created) in diffs {
+                write_message(file, diff)?;
+                for name in created {
+                    write_message(
+                        file,
+                        &CreatedListEntry {
+                            name: Some(name.clone()),
+                        },
+                    )?;
+                }
+            }
+        }
+        for (file_id, diffs) in &plan.file_diffs {
+            write_message(
+                file,
+                &DiffEntry {
+                    r#type: DiffType::Filediff as i32,
+                    inode_id: Some(*file_id),
+                    num_of_diff: Some(u32::try_from(diffs.len()).unwrap_or(0)),
+                },
+            )?;
+            for diff in diffs {
+                write_message(file, diff)?;
+            }
+        }
+        commit(file, sections, "SNAPSHOT_DIFF", diff_start)?;
+    } else if namespace.snapshot_diff_loaded {
         let diff_start = position(file)?;
         for (id, kind, num) in &namespace.snapshot_diff_headers {
             write_message(
@@ -896,6 +1193,20 @@ impl StringIds {
                 for item in &snap.xattrs {
                     add_xattr(&item.name)?;
                 }
+                for sn in snap.tree.values() {
+                    add_user(&sn.user)?;
+                    add_group(&sn.group)?;
+                    for entry in &sn.acls {
+                        match entry.kind {
+                            0 if !entry.name.is_empty() => add_user(&entry.name)?,
+                            1 if !entry.name.is_empty() => add_group(&entry.name)?,
+                            _ => {}
+                        }
+                    }
+                    for item in &sn.xattrs {
+                        add_xattr(&item.name)?;
+                    }
+                }
             }
         }
         let known: std::collections::BTreeSet<u32> =
@@ -1089,6 +1400,19 @@ fn load_erasure_coding(
     Ok(())
 }
 
+struct LoadedDirDiff {
+    snapshot_id: u32,
+    created: Vec<String>,
+    deleted_inodes: Vec<u64>,
+}
+
+struct LoadedFileDiff {
+    snapshot_id: u32,
+    file_size: Option<u64>,
+    blocks: Vec<crate::namespace::BlockMeta>,
+    snapshot_copy: Option<INodeFile>,
+}
+
 fn load_snapshots(
     file: &mut File,
     namespace: &mut Namespace,
@@ -1152,6 +1476,11 @@ fn load_snapshots(
         node.snapshots.push(taken);
     }
     expect_consumed(remaining, "SNAPSHOT")?;
+
+    let mut dir_diffs: BTreeMap<u64, Vec<LoadedDirDiff>> = BTreeMap::new();
+    let mut file_diffs: BTreeMap<u64, Vec<LoadedFileDiff>> = BTreeMap::new();
+    let mut all_deleted_roots: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+
     if let Some((offset, length)) = section(summary, "SNAPSHOT_DIFF") {
         namespace.snapshot_diff_loaded = true;
         let mut remaining = length;
@@ -1165,9 +1494,22 @@ fn load_snapshots(
                 .push((id, entry.r#type, diffs));
             if entry.r#type == DiffType::Filediff as i32 {
                 for _ in 0..diffs {
-                    let _ = read_message::<
-                        hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::FileDiff,
-                    >(file, &mut remaining)?;
+                    let fd = read_message::<FileDiff>(file, &mut remaining)?;
+                    let blocks = fd
+                        .blocks
+                        .iter()
+                        .map(|b| crate::namespace::BlockMeta {
+                            id: b.block_id,
+                            num_bytes: b.num_bytes.unwrap_or(0),
+                            gen_stamp: b.gen_stamp,
+                        })
+                        .collect();
+                    file_diffs.entry(id).or_default().push(LoadedFileDiff {
+                        snapshot_id: fd.snapshot_id.unwrap_or(0),
+                        file_size: fd.file_size,
+                        blocks,
+                        snapshot_copy: fd.snapshot_copy,
+                    });
                 }
                 continue;
             }
@@ -1179,25 +1521,230 @@ fn load_snapshots(
             }
             for _ in 0..diffs {
                 let diff = read_message::<DirectoryDiff>(file, &mut remaining)?;
-                let created = diff.created_list_size.unwrap_or(0);
-                for _ in 0..created {
-                    let _ = read_message::<
-                        hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::CreatedListEntry,
-                    >(file, &mut remaining)?;
+                let created_count = diff.created_list_size.unwrap_or(0);
+                let mut created = Vec::with_capacity(created_count as usize);
+                for _ in 0..created_count {
+                    let ce = read_message::<CreatedListEntry>(file, &mut remaining)?;
+                    if let Some(raw) = ce.name {
+                        created.push(String::from_utf8_lossy(&raw).into_owned());
+                    }
                 }
-                if diff.is_snapshot_root == Some(true) {
-                    let snap_id = diff.snapshot_id.unwrap_or(0);
-                    let children = diff.children_size.unwrap_or(0);
+                for &del_id in &diff.deleted_i_node {
+                    all_deleted_roots.insert(del_id);
+                }
+                let snap_id = diff.snapshot_id.unwrap_or(0);
+                let children_size = diff.children_size.unwrap_or(0);
+                let is_root = diff.is_snapshot_root == Some(true);
+                if is_root {
                     if let Some(node) = namespace.nodes.get_mut(&id) {
                         if let Some(snap) = node.snapshots.iter_mut().find(|s| s.id == snap_id) {
-                            snap.children = children;
+                            snap.children = children_size;
+                        }
+                    }
+                }
+                dir_diffs.entry(id).or_default().push(LoadedDirDiff {
+                    snapshot_id: snap_id,
+                    created,
+                    deleted_inodes: diff.deleted_i_node,
+                });
+            }
+        }
+    }
+
+    // Reconstruct each snapshot's frozen subtree by walking backwards from current live state.
+    let snap_root_ids: Vec<u64> = namespace
+        .nodes
+        .values()
+        .filter(|n| !n.snapshots.is_empty())
+        .map(|n| n.id)
+        .collect();
+
+    for root_id in snap_root_ids {
+        let snap_ids: Vec<u32> = namespace.nodes[&root_id]
+            .snapshots
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        let mut working = crate::snapshot::capture_subtree(namespace, root_id)?;
+        let mut trees: Vec<(u32, BTreeMap<String, crate::snapshot::SnapshotNode>)> =
+            Vec::with_capacity(snap_ids.len());
+
+        for &snap_id in snap_ids.iter().rev() {
+            // Apply DirectoryDiffs for this snapshot_id to every matching directory in working.
+            let dir_paths: Vec<(String, u64)> = working
+                .iter()
+                .filter(|(_, sn)| sn.kind == Kind::Directory)
+                .map(|(rel, sn)| (rel.clone(), sn.id))
+                .collect();
+            for (rel, dir_id) in dir_paths {
+                let Some(diffs) = dir_diffs.get(&dir_id) else {
+                    continue;
+                };
+                let Some(d) = diffs.iter().find(|d| d.snapshot_id == snap_id) else {
+                    continue;
+                };
+                // Remove children created after this snapshot.
+                if !d.created.is_empty() {
+                    if let Some(dir_sn) = working.get_mut(&rel) {
+                        dir_sn.children.retain(|c| !d.created.iter().any(|cr| cr == c));
+                    }
+                    for cname in &d.created {
+                        let prefix = if rel.is_empty() {
+                            cname.clone()
+                        } else {
+                            format!("{rel}/{cname}")
+                        };
+                        let prefix_slash = format!("{prefix}/");
+                        working.retain(|k, _| k != &prefix && !k.starts_with(&prefix_slash));
+                    }
+                }
+                // Re-insert children deleted after this snapshot from namespace.nodes.
+                for &del_id in &d.deleted_inodes {
+                    if let Some(del_node) = namespace.nodes.get(&del_id) {
+                        let del_name = del_node.name.clone();
+                        let child_rel = if rel.is_empty() {
+                            del_name.clone()
+                        } else {
+                            format!("{rel}/{del_name}")
+                        };
+                        if let Some(dir_sn) = working.get_mut(&rel) {
+                            if !dir_sn.children.contains(&del_name) {
+                                dir_sn.children.push(del_name);
+                                dir_sn.children.sort();
+                            }
+                        }
+                        capture_loaded_subtree(namespace, del_id, &child_rel, &mut working);
+                    }
+                }
+            }
+
+            // Apply FileDiffs for this snapshot_id to matching files in working.
+            let file_paths: Vec<(String, u64)> = working
+                .iter()
+                .filter(|(_, sn)| sn.kind == Kind::File)
+                .map(|(rel, sn)| (rel.clone(), sn.id))
+                .collect();
+            for (rel, file_id) in file_paths {
+                let Some(diffs) = file_diffs.get(&file_id) else {
+                    continue;
+                };
+                let Some(fd) = diffs.iter().find(|f| f.snapshot_id == snap_id) else {
+                    continue;
+                };
+                if let Some(sn) = working.get_mut(&rel) {
+                    if !fd.blocks.is_empty() {
+                        sn.blocks = fd.blocks.clone();
+                    } else if let Some(fsize) = fd.file_size {
+                        truncate_snapshot_blocks(&mut sn.blocks, fsize);
+                    }
+                    if let Some(copy) = &fd.snapshot_copy {
+                        if let Ok((u, g, m)) = names(strings, copy.permission.unwrap_or(0)) {
+                            sn.user = u;
+                            sn.group = g;
+                            sn.mode = m;
+                        }
+                        if let Some(mt) = copy.modification_time {
+                            sn.mtime = mt;
+                        }
+                        if let Some(at) = copy.access_time {
+                            sn.atime = at;
+                        }
+                        if let Some(rep) = copy.replication {
+                            sn.replication = rep;
+                        }
+                        if let Ok(acls) = unpack_acls(file_id, copy.acl.as_ref(), strings) {
+                            sn.acls = acls;
+                        }
+                        if let Ok(xattrs) = file_xattrs(file_id, copy, strings) {
+                            sn.xattrs = xattrs;
                         }
                     }
                 }
             }
+
+            trees.push((snap_id, working.clone()));
+        }
+
+        if let Some(root_node) = namespace.nodes.get_mut(&root_id) {
+            for (snap_id, tree) in trees {
+                if let Some(snap) = root_node.snapshots.iter_mut().find(|s| s.id == snap_id) {
+                    snap.tree = tree;
+                }
+            }
         }
     }
+
+    // Remove deleted-snapshot-only inodes (and their descendants) from live namespace.nodes
+    // so only live inodes remain in namespace.nodes and the orphan check passes cleanly.
+    if !all_deleted_roots.is_empty() {
+        let mut to_remove: Vec<u64> = Vec::new();
+        let mut stack: Vec<u64> = all_deleted_roots
+            .into_iter()
+            .filter(|id| namespace.nodes.get(id).is_some_and(|n| n.parent.is_none()))
+            .collect();
+        while let Some(id) = stack.pop() {
+            to_remove.push(id);
+            if let Some(node) = namespace.nodes.get(&id) {
+                stack.extend(node.child_ids.iter().copied());
+            }
+        }
+        for id in to_remove {
+            namespace.nodes.remove(&id);
+            namespace.children.remove(&id);
+        }
+    }
+
     Ok(())
+}
+
+fn capture_loaded_subtree(
+    namespace: &Namespace,
+    root_id: u64,
+    rel: &str,
+    out: &mut BTreeMap<String, crate::snapshot::SnapshotNode>,
+) {
+    let mut stack = vec![(root_id, rel.to_string())];
+    while let Some((id, cur_rel)) = stack.pop() {
+        let Some(node) = namespace.nodes.get(&id) else {
+            continue;
+        };
+        let mut child_names = Vec::new();
+        if node.kind == Kind::Directory {
+            for &cid in &node.child_ids {
+                if let Some(cn) = namespace.nodes.get(&cid) {
+                    child_names.push(cn.name.clone());
+                    let crel = if cur_rel.is_empty() {
+                        cn.name.clone()
+                    } else {
+                        format!("{cur_rel}/{}", cn.name)
+                    };
+                    stack.push((cid, crel));
+                }
+            }
+            child_names.sort();
+        }
+        out.insert(
+            cur_rel,
+            crate::snapshot::SnapshotNode::from_node(node, child_names),
+        );
+    }
+}
+
+fn truncate_snapshot_blocks(blocks: &mut Vec<crate::namespace::BlockMeta>, target_len: u64) {
+    let mut acc = 0u64;
+    let mut keep = 0usize;
+    for b in blocks.iter_mut() {
+        if acc >= target_len {
+            break;
+        }
+        let rem = target_len - acc;
+        if b.num_bytes > rem {
+            b.num_bytes = rem;
+        }
+        acc += b.num_bytes;
+        keep += 1;
+    }
+    blocks.truncate(keep);
 }
 
 fn load_secret(
@@ -2108,5 +2655,166 @@ mod tests {
         let policy_dir = loaded.nodes.values().find(|node| node.name == "a").unwrap();
         assert_eq!(policy_dir.storage_policy, 7);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "driven by Java 3.5.0 bidirectional fsimage interop check"]
+    fn java_350_fsimage_acl_xattr_snapshot_interop() {
+        use crate::process::NameNodeProcess;
+        use crate::snapshot::{resolve_snapshot_path, ResolvedSnapshot};
+        use hdfs_proto::vendor::hadoop::hdfs::{
+            acl_entry_proto, x_attr_proto, AclEntryProto, XAttrProto,
+        };
+
+        if let Ok(out_path) = std::env::var("HDFS_RUST_WRITE_IMG") {
+            let mut proc = NameNodeProcess::new();
+            proc.become_active(1).unwrap();
+            let _ = proc.mkdirs("/data", 0o755).unwrap();
+            let _ = proc
+                .modify_acl_entries(
+                    "/data",
+                    &[
+                        AclEntryProto {
+                            r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
+                            scope: acl_entry_proto::AclEntryScopeProto::Access as i32,
+                            permissions: acl_entry_proto::FsActionProto::ReadExecute as i32,
+                            name: Some("alice".into()),
+                        },
+                        AclEntryProto {
+                            r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
+                            scope: acl_entry_proto::AclEntryScopeProto::Default as i32,
+                            permissions: acl_entry_proto::FsActionProto::Read as i32,
+                            name: Some("bob".into()),
+                        },
+                    ],
+                )
+                .unwrap();
+            let _ = proc
+                .set_xattr(
+                    "/data",
+                    &XAttrProto {
+                        namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
+                        name: "env".into(),
+                        value: Some(b"prod".to_vec()),
+                    },
+                    1,
+                )
+                .unwrap();
+            let _ = proc.allow_snapshot("/data").unwrap();
+
+            let _ = proc
+                .create("/data/pre.txt", "c1", 1, 0o644, false, 134_217_728)
+                .unwrap();
+            let _ = proc.complete("/data/pre.txt", "c1", Some(0)).unwrap();
+            let _ = proc
+                .modify_acl_entries(
+                    "/data/pre.txt",
+                    &[AclEntryProto {
+                        r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
+                        scope: acl_entry_proto::AclEntryScopeProto::Access as i32,
+                        permissions: acl_entry_proto::FsActionProto::Read as i32,
+                        name: Some("alice".into()),
+                    }],
+                )
+                .unwrap();
+            let _ = proc
+                .set_xattr(
+                    "/data/pre.txt",
+                    &XAttrProto {
+                        namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
+                        name: "tag".into(),
+                        value: Some(b"v1".to_vec()),
+                    },
+                    1,
+                )
+                .unwrap();
+
+            let _ = proc.create_snapshot("/data", Some("s1")).unwrap();
+            let _ = proc.delete("/data/pre.txt", false).unwrap();
+
+            let _ = proc
+                .create("/data/post.txt", "c1", 1, 0o644, false, 134_217_728)
+                .unwrap();
+            let _ = proc.complete("/data/post.txt", "c1", Some(0)).unwrap();
+            let _ = proc
+                .modify_acl_entries(
+                    "/data/post.txt",
+                    &[AclEntryProto {
+                        r#type: acl_entry_proto::AclEntryTypeProto::User as i32,
+                        scope: acl_entry_proto::AclEntryScopeProto::Access as i32,
+                        permissions: acl_entry_proto::FsActionProto::ReadWrite as i32,
+                        name: Some("charlie".into()),
+                    }],
+                )
+                .unwrap();
+            let _ = proc
+                .set_xattr(
+                    "/data/post.txt",
+                    &XAttrProto {
+                        namespace: x_attr_proto::XAttrNamespaceProto::User as i32,
+                        name: "tag".into(),
+                        value: Some(b"v2".to_vec()),
+                    },
+                    1,
+                )
+                .unwrap();
+
+            let mut ns = proc.namespace().clone();
+            if let Ok(ns_id) = std::env::var("HDFS_RUST_NAMESPACE_ID") {
+                ns.namespace_id = ns_id.parse().unwrap();
+            }
+            ns.txid = 10;
+            let mut f = File::create(&out_path).unwrap();
+            write_image(&ns, &mut f).unwrap();
+        }
+
+        if let Ok(in_path) = std::env::var("HDFS_JAVA_READ_IMG") {
+            let loaded = read_image(Path::new(&in_path)).unwrap();
+            assert!(loaded.lookup("/data/pre.txt").unwrap().is_none());
+            assert!(loaded.lookup("/data/post.txt").unwrap().is_none());
+            let after_id = loaded
+                .lookup("/data/after_s2.txt")
+                .unwrap()
+                .expect("/data/after_s2.txt in live tree");
+            let after_node = loaded.node(after_id).unwrap();
+            assert!(after_node.acls.iter().any(|a| a.name == "dave"));
+            assert!(after_node
+                .xattrs
+                .iter()
+                .any(|x| x.name == "origin" && x.value == b"java350"));
+
+            let Some(ResolvedSnapshot::Node(s1_pre)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s1/pre.txt").unwrap()
+            else {
+                panic!("missing /data/.snapshot/s1/pre.txt");
+            };
+            assert!(s1_pre.acls.iter().any(|a| a.name == "alice"));
+            assert!(s1_pre
+                .xattrs
+                .iter()
+                .any(|x| x.name == "tag" && x.value == b"v1"));
+            assert!(resolve_snapshot_path(&loaded, "/data/.snapshot/s1/post.txt")
+                .unwrap()
+                .is_none());
+
+            let Some(ResolvedSnapshot::Node(s2_post)) =
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s2/post.txt").unwrap()
+            else {
+                panic!("missing /data/.snapshot/s2/post.txt");
+            };
+            assert!(s2_post.acls.iter().any(|a| a.name == "charlie"));
+            assert!(s2_post
+                .xattrs
+                .iter()
+                .any(|x| x.name == "tag" && x.value == b"v2"));
+            assert!(resolve_snapshot_path(&loaded, "/data/.snapshot/s2/pre.txt")
+                .unwrap()
+                .is_none());
+            assert!(
+                resolve_snapshot_path(&loaded, "/data/.snapshot/s2/after_s2.txt")
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 }

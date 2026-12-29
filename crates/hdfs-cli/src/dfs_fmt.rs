@@ -296,11 +296,6 @@ pub fn count_header(quota: bool) -> String {
 }
 
 #[must_use]
-pub fn format_count(summary: &ContentSummary, quota: bool, human: bool) -> String {
-    format_count_opts(summary, quota, human, false)
-}
-
-#[must_use]
 pub fn format_count_opts(
     summary: &ContentSummary,
     quota: bool,
