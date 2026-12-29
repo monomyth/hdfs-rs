@@ -7,7 +7,7 @@ The drop-in goal has three parts, and they are not the same phase:
 - **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
 - **NameNode, edit log, and QJM** come after that.
 
-The standby checkpoint on main tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over, and it has not been started. It fails closed on ACL, xattr, snapshot, delegation-token, and erasure-coding policy edits. Java applies those. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Takeover is unmerged (PR 13). `hdfs-zkfc` is in the tree and is not installed; Java ZKFC stays in charge. Router-based federation is out of scope.
+The standby checkpoint on main tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over, and it has not been started. It fails closed on erasure-coding policy edits (ACL, xattr, snapshot, and delegation-token edits are applied). Java applies those. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Takeover is unmerged (PR 13). `hdfs-zkfc` is in the tree and is not installed; Java ZKFC stays in charge. Router-based federation is out of scope.
 
 Where the pieces stand is in the [README](../README.md). This file is the original phase list, not a claim that every later phase is running.
 

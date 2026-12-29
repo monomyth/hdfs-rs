@@ -107,6 +107,9 @@ pub struct UiStatus {
     pub atime: u64,
     pub file_id: u64,
     pub children: u64,
+    pub storage_policy: u8,
+    pub symlink: Option<String>,
+    pub has_acl: bool,
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -677,7 +680,104 @@ impl ClientNamesystem {
             atime: node.atime,
             file_id: node.id,
             children,
+            storage_policy: node.storage_policy as u8,
+            symlink: if node.kind == Kind::Symlink {
+                Some(node.target.clone())
+            } else {
+                None
+            },
+            has_acl: !node.acls.is_empty(),
         })
+    }
+
+    pub fn ui_listing_batch(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<UiStatus>, usize), HdfsError> {
+        let Some(status) = self.ui_status(path)? else {
+            return Err(HdfsError::NotFound(format!("File {path} does not exist.")));
+        };
+        if status.kind != "DIRECTORY" {
+            let mut single = status;
+            single.path_suffix.clear();
+            return Ok((vec![single], 0));
+        }
+        let names = self.namespace.list_names(path)?;
+        let start_str = std::str::from_utf8(start_after).unwrap_or("");
+        let filtered: Vec<String> = if start_str.is_empty() {
+            names
+        } else {
+            names
+                .into_iter()
+                .filter(|n| n.as_str() > start_str)
+                .collect()
+        };
+        let total = filtered.len();
+        let take = total.min(limit.max(1));
+        let remaining = total.saturating_sub(take);
+        let mut out = Vec::with_capacity(take);
+        for name in filtered.into_iter().take(take) {
+            let child = join_path(path, &name);
+            if let Some(st) = self.ui_status(&child)? {
+                out.push(st);
+            }
+        }
+        Ok((out, remaining))
+    }
+
+    pub fn create_symlink(
+        &mut self,
+        target: &str,
+        link: &str,
+        mode: u16,
+        create_parent: bool,
+    ) -> Result<(u64, u64), HdfsError> {
+        self.write_allowed(link)?;
+        if create_parent {
+            if let Some((parent, _)) = link.rsplit_once('/') {
+                if !parent.is_empty() && self.namespace.lookup(parent)?.is_none() {
+                    self.mkdirs(parent, 0o755)?;
+                }
+            }
+        }
+        let parent_id = self.namespace.parent_path_id(link)?;
+        self.namespace
+            .verify_quota(parent_id, QuotaCounts { ns: 1, ss: 0 }, None)?;
+        let id = self.namespace.alloc_inode();
+        let now = self.now;
+        self.namespace.symlink(crate::namespace::Symlink {
+            inode_id: id,
+            path: link.to_string(),
+            target: target.to_string(),
+            mtime: now,
+            atime: now,
+            user: OWNER.to_string(),
+            group: GROUP.to_string(),
+            mode,
+        })?;
+        Ok((id, now))
+    }
+
+    pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+        };
+        let node = self.namespace.node(id)?;
+        if node.kind != Kind::Symlink {
+            return Err(HdfsError::Protocol(format!(
+                "Path {path} is not a symbolic link"
+            )));
+        }
+        Ok(node.target.clone())
+    }
+
+    pub fn storage_policy_of(&self, path: &str) -> Result<u8, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+        };
+        Ok(self.namespace.node(id)?.storage_policy as u8)
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -1290,12 +1390,14 @@ impl ClientNamesystem {
         let gone = self.namespace.collect_block_ids(path)?;
         self.leases.release(path);
         self.namespace.delete(path, self.now)?;
-        self.blocks.forget_blocks(&gone);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
+        self.blocks.forget_blocks(&unreferenced);
         Ok(())
     }
 
     pub fn rename(&mut self, src: &str, dst: &str, overwrite: bool) -> Result<(), HdfsError> {
         self.write_allowed(src)?;
+        self.write_allowed(dst)?;
         let overwritten = if overwrite {
             self.namespace.collect_block_ids(dst)?
         } else {
@@ -1304,7 +1406,8 @@ impl ClientNamesystem {
         let holder = self.leases.holder(src).map(str::to_string);
         self.verify_rename_quota(src, dst, overwrite)?;
         self.namespace.rename(src, dst, self.now, overwrite)?;
-        self.blocks.forget_blocks(&overwritten);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
+        self.blocks.forget_blocks(&unreferenced);
         if let Some(holder) = holder {
             self.leases.release(src);
             self.leases.grant(&holder, dst, self.now)?;
@@ -1409,10 +1512,125 @@ impl ClientNamesystem {
     }
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<FileInfo>, HdfsError> {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(&self.namespace, path)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => {
+                    Ok(Some(FileInfo {
+                        path: path.to_string(),
+                        kind: "dir",
+                        len: 0,
+                        replication: 0,
+                        block_size: 0,
+                        mode: root_node.mode,
+                        owner: root_node.user,
+                        group: root_node.group,
+                        under_construction: false,
+                        lease: String::new(),
+                        blocks: Vec::new(),
+                    }))
+                }
+                crate::snapshot::ResolvedSnapshot::Node(snap) => Ok(Some(FileInfo {
+                    path: path.to_string(),
+                    kind: if snap.kind == Kind::Directory {
+                        "dir"
+                    } else {
+                        "file"
+                    },
+                    len: snap.file_len(),
+                    replication: snap.replication,
+                    block_size: snap.block_size,
+                    mode: snap.mode,
+                    owner: snap.user,
+                    group: snap.group,
+                    under_construction: false,
+                    lease: String::new(),
+                    blocks: snap.blocks.iter().map(|b| b.id).collect(),
+                })),
+            };
+        }
         let Some(id) = self.namespace.lookup(path)? else {
             return Ok(None);
         };
         Ok(Some(self.describe(id)?))
+    }
+
+    /// Snapshot-only content summary (length, files, dirs, space) for a subtree.
+    #[must_use]
+    pub fn snapshot_content_summary_subtree(&self, id: u64) -> (u64, u64, u64, u64) {
+        let Ok(node) = self.namespace.node(id) else {
+            return (0, 0, 0, 0);
+        };
+        let mut length = 0u64;
+        let mut files = 0u64;
+        let mut dirs = 0u64;
+        let mut space = 0u64;
+        for snap in &node.snapshots {
+            for (rel, entry) in &snap.tree {
+                if rel.is_empty() {
+                    dirs = dirs.saturating_add(1);
+                    continue;
+                }
+                if entry.kind == Kind::Directory {
+                    dirs = dirs.saturating_add(1);
+                } else {
+                    let flen = entry.file_len();
+                    length = length.saturating_add(flen);
+                    files = files.saturating_add(1);
+                    space = space.saturating_add(flen.saturating_mul(u64::from(entry.replication)));
+                }
+            }
+        }
+        if node.kind == Kind::Directory {
+            for &child in &node.child_ids {
+                let (cl, cf, cd, cs) = self.snapshot_content_summary_subtree(child);
+                length = length.saturating_add(cl);
+                files = files.saturating_add(cf);
+                dirs = dirs.saturating_add(cd);
+                space = space.saturating_add(cs);
+            }
+        }
+        (length, files, dirs, space)
+    }
+
+    pub(crate) fn allow_snapshot(&mut self, root: &str) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.allow_snapshot(root)
+    }
+
+    pub(crate) fn disallow_snapshot(&mut self, root: &str) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.disallow_snapshot(root)
+    }
+
+    pub(crate) fn create_snapshot(
+        &mut self,
+        root: &str,
+        name: &str,
+        mtime: u64,
+    ) -> Result<String, HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.create_snapshot(root, name, mtime)
+    }
+
+    pub(crate) fn delete_snapshot(&mut self, root: &str, name: &str) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        let snap_blocks = self.namespace.collect_snapshot_block_ids(root, name)?;
+        self.namespace.delete_snapshot(root, name)?;
+        if !snap_blocks.is_empty() {
+            let unreferenced = self.namespace.filter_unreferenced_blocks(&snap_blocks);
+            self.blocks.forget_blocks(&unreferenced);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rename_snapshot(
+        &mut self,
+        root: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.rename_snapshot(root, old_name, new_name)
     }
 
     pub fn get_listing(&self, path: &str) -> Result<Vec<String>, HdfsError> {
@@ -2399,12 +2617,13 @@ impl ClientNamesystem {
     }
 
     /// `FSNamesystem.reportBadBlocks`: mark reported replicas corrupt and
-    /// schedule re-replication or invalidation.
-    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) {
+    /// schedule re-replication or invalidation. Stale generation stamps are ignored.
+    pub fn report_bad_blocks(&mut self, reports: &[(u64, Option<u64>, Vec<String>)]) {
         self.blocks.set_now_ms(self.now);
-        for (block_id, uuids) in reports {
+        for (block_id, gen_stamp, uuids) in reports {
             for uuid in uuids {
-                self.blocks.mark_replica_corrupt(*block_id, uuid);
+                self.blocks
+                    .mark_replica_corrupt(*block_id, uuid, *gen_stamp);
             }
         }
     }
@@ -2422,6 +2641,119 @@ impl ClientNamesystem {
 
     pub fn set_wall_clock_ms(&mut self, wall_ms: Option<u64>) {
         self.blocks.set_wall_clock_ms(wall_ms);
+    }
+
+    /// `FSNamesystem.listOpenFiles`: return up to 1,000 open files with
+    /// `inode_id > prev_id`, optionally filtered by path prefix and/or
+    /// `BLOCKING_DECOMMISSION`.
+    #[must_use]
+    pub fn list_open_files(
+        &self,
+        prev_id: i64,
+        blocking_decommission: bool,
+        path_prefix: Option<&str>,
+    ) -> (Vec<(i64, String, String, String)>, bool) {
+        const BATCH_SIZE: usize = 1000;
+        let prefix = path_prefix
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "/");
+        let mut entries: Vec<(i64, String, String, String)> = Vec::new();
+        for (path, holder) in self.leases.all_leases() {
+            if let Some(pref) = prefix {
+                let norm = pref.trim_end_matches('/');
+                if path != norm && !path.starts_with(&format!("{norm}/")) {
+                    continue;
+                }
+            }
+            let Ok(id) = self.namespace.file_id_of(&path) else {
+                continue;
+            };
+            let inode_id = id as i64;
+            if inode_id <= prev_id {
+                continue;
+            }
+            let Ok(node) = self.namespace.node(id) else {
+                continue;
+            };
+            if blocking_decommission {
+                let blocks_decomm = node.blocks.iter().any(|b| {
+                    self.blocks.holders(b.id).into_iter().any(|uuid| {
+                        let st = self.blocks.admin_state(&uuid);
+                        st == crate::blockmap::AdminState::DecommissionInProgress
+                            || st == crate::blockmap::AdminState::EnteringMaintenance
+                    })
+                });
+                if !blocks_decomm {
+                    continue;
+                }
+            }
+            let client_name = node
+                .client_name
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(holder);
+            let client_machine = node.client_machine.clone().unwrap_or_default();
+            entries.push((inode_id, path, client_name, client_machine));
+        }
+        entries.sort_by_key(|(id, _, _, _)| *id);
+        let has_more = entries.len() > BATCH_SIZE;
+        if has_more {
+            entries.truncate(BATCH_SIZE);
+        }
+        (entries, has_more)
+    }
+
+    /// Format a Hadoop 3.5.0 `FSNamesystem.metaSave` report.
+    #[must_use]
+    pub fn meta_save_report(&self) -> String {
+        let health = self.blocks.block_health();
+        let admin = self.blocks.admin_node_counts();
+        let leases = self.leases.all_leases();
+        let mut out = String::new();
+        out.push_str(&format!(
+            "{} files and directories, {} blocks = {} total\n",
+            self.namespace.inode_count(),
+            self.namespace.block_count(),
+            self.namespace.inode_count() + self.namespace.block_count()
+        ));
+        out.push_str(&format!(
+            "Live Datanodes: {} (In Service: {}, Decommissioning: {}, Decommissioned: {}, Entering Maintenance: {}, In Maintenance: {})\n",
+            admin.in_service_live + admin.decom_live + admin.in_maintenance_live,
+            admin.in_service_live,
+            admin.decommissioning,
+            admin.decom_live,
+            admin.entering_maintenance,
+            admin.in_maintenance_live
+        ));
+        out.push_str(&format!(
+            "Dead Datanodes (Decommissioned: {}, In Maintenance: {})\n",
+            admin.decom_dead, admin.in_maintenance_dead
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks waiting for reconstruction: {}\n",
+            health.under_replicated_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks currently being reconstructed: {}\n",
+            health.pending_replication_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Blocks waiting deletion: {}\n",
+            health.pending_deletion_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Corrupt blocks: {}\n",
+            health.corrupt_blocks
+        ));
+        out.push_str(&format!(
+            "Metasave: Missing blocks: {}\n",
+            health.missing_blocks
+        ));
+        out.push_str(&format!("Metasave: Open files: {}\n", leases.len()));
+        for (path, holder) in leases {
+            out.push_str(&format!("  {path} (holder={holder})\n"));
+        }
+        out
     }
 
     #[must_use]
@@ -2477,6 +2809,20 @@ impl ClientNamesystem {
         &self,
         path: &str,
     ) -> Result<Vec<(crate::namespace::BlockMeta, Vec<String>)>, HdfsError> {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(&self.namespace, path)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::Node(snap)
+                    if snap.kind == crate::namespace::Kind::File =>
+                {
+                    Ok(snap
+                        .blocks
+                        .iter()
+                        .map(|block| (block.clone(), self.blocks.readable_holders(block.id)))
+                        .collect())
+                }
+                _ => Err(HdfsError::InvalidArgument(format!("not a file: {path}"))),
+            };
+        }
         let id = self.namespace.file_id_of(path)?;
         let node = self.namespace.node(id)?;
         Ok(node
@@ -2804,6 +3150,11 @@ impl ClientNamesystem {
         if self.in_safemode() {
             return Err(HdfsError::Protocol(format!(
                 "safe mode: refusing to change {path}"
+            )));
+        }
+        if crate::snapshot::parse_snapshot_path(path).is_some() {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Modification on a read-only snapshot is disallowed: {path}"
             )));
         }
         Ok(())

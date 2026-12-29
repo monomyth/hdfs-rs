@@ -31,10 +31,48 @@ pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
                 bandwidth: parse_bandwidth(bandwidth)?,
             })
         }
+        [cmd, path] if cmd == "-allowSnapshot" => {
+            Ok(AdminAction::AllowSnapshot { path: path.clone() })
+        }
+        [cmd, path] if cmd == "-disallowSnapshot" => {
+            Ok(AdminAction::DisallowSnapshot { path: path.clone() })
+        }
+        [cmd, rest @ ..] if cmd == "-listOpenFiles" => parse_list_open_files(rest),
+        [cmd, filename] if cmd == "-metasave" => Ok(AdminAction::MetaSave {
+            filename: filename.clone(),
+        }),
         [cmd] if cmd == "-help" || cmd == "help" => Ok(AdminAction::Help),
         [] => Err(usage()),
         [cmd, ..] => Err(format!("unknown dfsadmin command {cmd}; {}", usage())),
     }
+}
+
+fn parse_list_open_files(args: &[String]) -> Result<AdminAction, String> {
+    let mut blocking_decommission = false;
+    let mut path = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-blockingDecommission" => blocking_decommission = true,
+            "-path" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err("missing value for -path".into());
+                };
+                path = Some(val.clone());
+            }
+            other => {
+                return Err(format!(
+                    "unknown -listOpenFiles flag {other}; expected -blockingDecommission or -path <path>"
+                ));
+            }
+        }
+        i += 1;
+    }
+    Ok(AdminAction::ListOpenFiles {
+        blocking_decommission,
+        path,
+    })
 }
 
 fn parse_report_filter(args: &[String]) -> Result<ReportFilter, String> {
@@ -336,6 +374,29 @@ mod tests {
             parse_dfsadmin(&args(&["-setBalancerBandwidth", "1m"])).unwrap(),
             AdminAction::SetBalancerBandwidth {
                 bandwidth: 1024 * 1024
+            }
+        );
+    }
+
+    #[test]
+    fn parses_list_open_files_and_metasave() {
+        assert_eq!(
+            parse_dfsadmin(&args(&[
+                "-listOpenFiles",
+                "-blockingDecommission",
+                "-path",
+                "/data"
+            ]))
+            .unwrap(),
+            AdminAction::ListOpenFiles {
+                blocking_decommission: true,
+                path: Some("/data".into()),
+            }
+        );
+        assert_eq!(
+            parse_dfsadmin(&args(&["-metasave", "meta.out"])).unwrap(),
+            AdminAction::MetaSave {
+                filename: "meta.out".into(),
             }
         );
     }

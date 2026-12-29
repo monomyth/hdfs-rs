@@ -84,7 +84,7 @@ pub(crate) fn handle_ui<C: FailoverController>(
     if method == "PUT" && path.starts_with("/imagetransfer") {
         return Ok(false);
     }
-    if (method == "PUT" || method == "DELETE") && path.starts_with("/webhdfs/v1") {
+    if path.starts_with("/webhdfs/v1") {
         let _ = rest;
         let auth = match authenticate_http_caller(service, head, method, raw_path, query) {
             Ok(auth) => auth,
@@ -93,11 +93,16 @@ pub(crate) fn handle_ui<C: FailoverController>(
                 return Ok(true);
             }
         };
-        if let Err((status, msg)) = authorize_webhdfs_write(service, path, method, query, &auth) {
+        if method == "PUT" || method == "POST" || method == "DELETE" {
+            if let Err((status, msg)) = authorize_webhdfs_write(service, path, method, query, &auth) {
+                write_resp(stream, status, "application/json", msg.as_bytes())?;
+                return Ok(true);
+            }
+        } else if let Err((status, msg)) = authorize_webhdfs_read(service, path, &auth) {
             write_resp(stream, status, "application/json", msg.as_bytes())?;
             return Ok(true);
         }
-        return webhdfs_write(stream, service, method, path, query);
+        return crate::webhdfs::handle_request(stream, service, method, path, query, head);
     }
     if method != "GET" && method != "HEAD" {
         if path.starts_with("/webhdfs/") {
@@ -105,7 +110,7 @@ pub(crate) fn handle_ui<C: FailoverController>(
                 stream,
                 405,
                 "application/json",
-                br#"{"RemoteException":{"exception":"UnsupportedOperationException","message":"unsupported HTTP method for WebHDFS"}}"#,
+                br#"{"RemoteException":{"exception":"UnsupportedOperationException","javaClassName":"java.lang.UnsupportedOperationException","message":"unsupported HTTP method for WebHDFS"}}"#,
             )?;
             return Ok(true);
         }
@@ -168,6 +173,15 @@ fn route<C: FailoverController>(
                 return Ok(true);
             }
             write_text(stream, "text/xml; charset=utf-8", &conf_xml(), head_only)
+        }
+        "/imagetransfer" => {
+            if let Err((status, msg)) =
+                require_pqe_http_admin_if_enabled(service, head, method, raw_path)
+            {
+                write_resp(stream, status, "text/plain; charset=utf-8", msg.as_bytes())?;
+                return Ok(true);
+            }
+            serve_latest_fsimage(stream, service, query, head_only)
         }
         "/startupProgress" => {
             let body = startup_json(service);
@@ -309,7 +323,16 @@ fn write_html(stream: &mut TcpStream, body: &str, head_only: bool) -> Result<boo
     write_text(stream, "text/html; charset=utf-8", body, head_only)
 }
 
-fn write_text(
+pub(crate) fn http_rpc_addr() -> String {
+    let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
+    if meta.rpc.is_empty() {
+        "localhost:8020".to_string()
+    } else {
+        meta.rpc.clone()
+    }
+}
+
+pub(crate) fn write_text(
     stream: &mut TcpStream,
     content_type: &str,
     body: &str,
@@ -319,6 +342,67 @@ fn write_text(
         write_resp(stream, 200, content_type, b"")?;
     } else {
         write_resp(stream, 200, content_type, body.as_bytes())?;
+    }
+    Ok(true)
+}
+
+fn serve_latest_fsimage<C: FailoverController>(
+    stream: &mut TcpStream,
+    service: &RwLock<Service<C>>,
+    query: &str,
+    head_only: bool,
+) -> Result<bool, HdfsError> {
+    if query_param(query, "getimage").as_deref() != Some("1") {
+        write_resp(stream, 400, "text/plain", b"getimage=1 is required\n")?;
+        return Ok(true);
+    }
+    let name_dir = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        let dir = guard
+            .namesystem_read()
+            .name_dir()
+            .map(std::path::Path::to_path_buf);
+        dir
+    };
+    let Some(name_dir) = name_dir else {
+        write_resp(stream, 404, "text/plain", b"name directory is not set\n")?;
+        return Ok(true);
+    };
+    let current = name_dir.join("current");
+    let mut best: Option<(u64, std::path::PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&current) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if let Some(rest) = name_str.strip_prefix("fsimage_") {
+                if !rest.contains('.') {
+                    if let Ok(txid) = rest.parse::<u64>() {
+                        if best.as_ref().is_none_or(|(b, _)| txid > *b) {
+                            best = Some((txid, entry.path()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some((txid, path)) = best else {
+        write_resp(stream, 404, "text/plain", b"no fsimage found\n")?;
+        return Ok(true);
+    };
+    let bytes = std::fs::read(&path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nX-Image-TxId: {txid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    if !head_only {
+        stream
+            .write_all(&bytes)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     }
     Ok(true)
 }
@@ -376,7 +460,7 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn url_decode(input: &str) -> String {
+pub(crate) fn url_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -405,7 +489,7 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -472,6 +556,11 @@ struct Snap {
     admin_counts: crate::blockmap::AdminNodeCounts,
     vol_failures_total: u64,
     est_cap_lost_total: u64,
+    snapshottable_dirs_count: usize,
+    snapshots_count: usize,
+    snapshottable_dirs_json: String,
+    snapshots_json: String,
+    acls_enabled: bool,
     metrics: crate::metrics::NameNodeMetricsSnapshot,
 }
 
@@ -481,6 +570,39 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
     nn.absorb_published();
     let (files, blocks, cap, used, rem, live) = nn.stats();
     let stale = u64::try_from(nn.stale_storages()).unwrap_or(u64::MAX);
+    let (snapshottable_dirs_count, snapshots_count) = nn.snapshot_summary_counts();
+    let (snap_dirs, snap_items) = nn.snapshot_jmx_entries();
+    let snapshottable_dirs_json = format!(
+        "[{}]",
+        snap_dirs
+            .iter()
+            .map(|d| format!(
+                r#"{{"path":"{}","snapshotNumber":{},"snapshotQuota":{},"modificationTime":{},"permission":"{}","owner":"{}","group":"{}"}}"#,
+                json_escape(&d.path),
+                d.snapshot_number,
+                d.snapshot_quota,
+                d.modification_time,
+                json_escape(&d.permission),
+                json_escape(&d.owner),
+                json_escape(&d.group),
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let snapshots_json = format!(
+        "[{}]",
+        snap_items
+            .iter()
+            .map(|s| format!(
+                r#"{{"snapshotID":{},"snapshotDirectory":"{}","modificationTime":{}}}"#,
+                s.snapshot_id,
+                json_escape(&s.snapshot_directory),
+                s.modification_time,
+            ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let acls_enabled = nn.acls_enabled();
     let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
     let host_port = if meta.rpc.is_empty() {
         "0.0.0.0:8020".to_string()
@@ -533,6 +655,11 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         admin_counts,
         vol_failures_total,
         est_cap_lost_total,
+        snapshottable_dirs_count,
+        snapshots_count,
+        snapshottable_dirs_json,
+        snapshots_json,
+        acls_enabled,
         metrics,
     }
 }
@@ -671,6 +798,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
     let missing_blocks = snap.block_health.missing_blocks;
     let missing_repl_one = snap.block_health.missing_repl_one_blocks;
     let corrupt_files_count = snap.corrupt_files.len();
+    let snapshottable_dirs_count = snap.snapshottable_dirs_count;
     let corrupt_files_json = json_escape(&format!(
         "[{}]",
         snap.corrupt_files
@@ -733,7 +861,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=NameNodeInfo",
             &format!(
-                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"{corrupt_files_json}\",\n    \"CorruptFilesCount\" : {corrupt_files_count},\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
+                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"{corrupt_files_json}\",\n    \"CorruptFilesCount\" : {corrupt_files_count},\n    \"NumberOfSnapshottableDirs\" : {snapshottable_dirs_count},\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
                 json_escape(&snap.cluster_id),
                 json_escape(&snap.block_pool),
                 snap.used,
@@ -795,7 +923,14 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         ),
         bean(
             "Hadoop:service=NameNode,name=SnapshotInfo",
-            "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectories\" : [],\n    \"Snapshots\" : []",
+            &format!(
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectoriesCount\" : {},\n    \"SnapshotsCount\" : {},\n    \"AclsEnabled\" : {},\n    \"XAttrsEnabled\" : true,\n    \"SnapshottableDirectories\" : {},\n    \"Snapshots\" : {}",
+                snap.snapshottable_dirs_count,
+                snap.snapshots_count,
+                snap.acls_enabled,
+                snap.snapshottable_dirs_json,
+                snap.snapshots_json,
+            ),
         ),
         bean(
             "Hadoop:service=NameNode,name=NameNode",
@@ -1851,6 +1986,44 @@ fn authenticate_http_caller<C: FailoverController>(
     })
 }
 
+fn authorize_webhdfs_read<C: FailoverController>(
+    service: &RwLock<Service<C>>,
+    clean_path: &str,
+    auth: &HttpAuthContext,
+) -> Result<(), (u16, String)> {
+    if !crate::security::permissions_enabled() {
+        return Ok(());
+    }
+    if crate::security::is_caller_superuser(
+        auth.caller.as_deref(),
+        auth.pqe_binding.as_ref(),
+        &auth.supergroup,
+    ) {
+        return Ok(());
+    }
+    let user = auth.caller.as_deref().unwrap_or("");
+    let groups = crate::security::cached_unix_groups(user);
+    let fs_path = webhdfs_path(clean_path);
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
+    let nn = guard.namesystem_read();
+    crate::security::check_path_access(
+        &nn,
+        &fs_path,
+        crate::security::FsAccess::Read,
+        user,
+        &groups,
+    )
+    .map_err(|err| {
+        (
+            403,
+            format!(
+                r#"{{"RemoteException":{{"exception":"AccessControlException","message":"{}"}}}}"#,
+                json_escape(&err.to_string())
+            ),
+        )
+    })
+}
+
 fn authorize_webhdfs_write<C: FailoverController>(
     service: &RwLock<Service<C>>,
     clean_path: &str,
@@ -1948,6 +2121,11 @@ mod tests {
                 admin_counts: crate::blockmap::AdminNodeCounts::default(),
                 vol_failures_total: 0,
                 est_cap_lost_total: 0,
+                snapshottable_dirs_count: 0,
+                snapshots_count: 0,
+                snapshottable_dirs_json: "[]".into(),
+                snapshots_json: "[]".into(),
+                acls_enabled: true,
                 metrics: crate::metrics::NameNodeMetricsSnapshot::default(),
             };
             let beans = all_beans(&snap);
@@ -2236,6 +2414,11 @@ mod tests {
             admin_counts: crate::blockmap::AdminNodeCounts::default(),
             vol_failures_total: 2,
             est_cap_lost_total: 4_000_000_000,
+            snapshottable_dirs_count: 0,
+            snapshots_count: 0,
+            snapshottable_dirs_json: "[]".into(),
+            snapshots_json: "[]".into(),
+            acls_enabled: true,
             metrics: m.snapshot(),
         };
         let beans = all_beans(&snap);

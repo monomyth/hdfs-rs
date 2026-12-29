@@ -264,7 +264,6 @@ fn dfs_help_and_usage_do_not_need_a_namenode() {
 #[test]
 fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
     for args in [
-        vec!["fsck", "/", "-includeSnapshots"],
         vec!["fsck", "/", "-storagepolicies"],
         vec!["fsck", "/", "-ec"],
     ] {
@@ -278,6 +277,7 @@ fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
         vec!["dfs", "-setrep", "3", "/a"],
         vec!["dfsadmin", "-report"],
         vec!["fsck", "/"],
+        vec!["fsck", "/", "-includeSnapshots"],
         vec!["fsck", "/", "-delete"],
         vec!["fsck", "-move", "/"],
         vec!["haadmin", "-getAllServiceState"],
@@ -346,7 +346,7 @@ fn unknown_dfsadmin_command_still_fails_before_a_connection() {
         .unwrap();
     assert_eq!(fetch.status.code(), Some(2));
     let err = String::from_utf8(fetch.stderr).unwrap();
-    assert!(err.contains("/imagetransfer"), "{err}");
+    assert!(err.contains("no namenode address"), "{err}");
 
     let help = hdfs().args(["dfsadmin", "-help"]).output().unwrap();
     assert!(help.status.success());

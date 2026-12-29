@@ -5,10 +5,6 @@ use hdfs_datanode::NamenodeEndpoint;
 
 const UNIMPLEMENTED: &[(&str, &str)] = &[
     (
-        "-includeSnapshots",
-        "snapshot listing and snapshot-aware fsck",
-    ),
-    (
         "-storagepolicies",
         "block storage policy summary on the NameNode",
     ),
@@ -35,6 +31,7 @@ pub fn parse_fsck(args: &[String]) -> Result<FsckOptions, String> {
             "-racks" => options.racks = true,
             "-replicaDetails" => options.replica_details = true,
             "-maintenance" => options.maintenance = true,
+            "-includeSnapshots" => options.include_snapshots = true,
             "-openforwrite" => options.open_for_write = true,
             "-list-corruptfileblocks" => options.list_corrupt = true,
             "-showprogress" => options.show_progress = true,
@@ -194,17 +191,13 @@ mod tests {
         assert!(listed.list_corrupt);
         let maint = parse_fsck(&args(&["/", "-maintenance"])).unwrap();
         assert!(maint.maintenance);
+        let snaps = parse_fsck(&args(&["/", "-includeSnapshots"])).unwrap();
+        assert!(snaps.include_snapshots);
     }
 
     #[test]
     fn unimplemented_flags_name_the_missing_feature() {
-        for flag in [
-            "-includeSnapshots",
-            "-storagepolicies",
-            "-ec",
-            "-upgradedomains",
-            "-replicate",
-        ] {
+        for flag in ["-storagepolicies", "-ec", "-upgradedomains", "-replicate"] {
             let err = parse_fsck(&args(&["/", flag])).unwrap_err();
             assert!(err.contains("not implemented"), "{flag} {err}");
             assert!(err.contains("needs"), "{flag} {err}");

@@ -74,7 +74,8 @@ pub(crate) fn affected_paths(code: u8, body: &[u8]) -> Result<Vec<String>, HdfsE
         OP_ADD_BLOCK | OP_UPDATE_BLOCKS | OP_SET_REPLICATION | OP_DELETE | OP_TRUNCATE => {
             Ok(vec![cursor.utf8()?])
         }
-        OP_SET_ACL | OP_SET_XATTR | OP_REMOVE_XATTR => Ok(Vec::new()),
+        OP_SET_ACL | OP_SET_XATTR | OP_REMOVE_XATTR | OP_ALLOW_SNAPSHOT | OP_DISALLOW_SNAPSHOT
+        | OP_CREATE_SNAPSHOT | OP_DELETE_SNAPSHOT | OP_RENAME_SNAPSHOT => Ok(Vec::new()),
         OP_RENAME_OLD | OP_RENAME => {
             let src = cursor.utf8()?;
             let dst = cursor.utf8()?;
@@ -147,8 +148,11 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         // Java's standby. This checkpoint does not apply them yet, so it
         // stops and leaves the previous image. PQE delegation-token opcodes
         // are applied above.
-        OP_CREATE_SNAPSHOT | OP_DELETE_SNAPSHOT | OP_RENAME_SNAPSHOT | OP_ALLOW_SNAPSHOT
-        | OP_DISALLOW_SNAPSHOT => refuse(code),
+        OP_CREATE_SNAPSHOT => create_snapshot(namespace, body),
+        OP_DELETE_SNAPSHOT => delete_snapshot(namespace, body),
+        OP_RENAME_SNAPSHOT => rename_snapshot(namespace, body),
+        OP_ALLOW_SNAPSHOT => allow_snapshot(namespace, body),
+        OP_DISALLOW_SNAPSHOT => disallow_snapshot(namespace, body),
         OP_SET_ACL => set_acl(namespace, body),
         OP_SET_XATTR => set_xattr(namespace, body),
         OP_REMOVE_XATTR => remove_xattr(namespace, body),
@@ -357,6 +361,52 @@ fn rename(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     cursor.skip_rpc()?;
     cursor.finish()?;
     namespace.rename(&src, &dst, timestamp, overwrite)
+}
+
+fn allow_snapshot(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let root = cursor.utf8()?;
+    cursor.finish()?;
+    namespace.allow_snapshot(&root)
+}
+
+fn disallow_snapshot(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let root = cursor.utf8()?;
+    cursor.finish()?;
+    namespace.disallow_snapshot(&root)
+}
+
+fn create_snapshot(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let root = cursor.utf8()?;
+    let name = cursor.utf8()?;
+    let mtime = cursor.u64()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    let _ = namespace.create_snapshot(&root, &name, mtime)?;
+    Ok(())
+}
+
+fn delete_snapshot(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let root = cursor.utf8()?;
+    let name = cursor.utf8()?;
+    let _mtime = cursor.u64()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.delete_snapshot(&root, &name)
+}
+
+fn rename_snapshot(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let mut cursor = Cursor::new(body);
+    let root = cursor.utf8()?;
+    let old_name = cursor.utf8()?;
+    let new_name = cursor.utf8()?;
+    let _mtime = cursor.u64()?;
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.rename_snapshot(&root, &old_name, &new_name)
 }
 
 fn set_acl(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
@@ -1044,11 +1094,6 @@ mod tests {
     #[test]
     fn acl_xattr_snapshot_and_ec_edits_still_refuse() {
         let refused = [
-            (26, "OP_CREATE_SNAPSHOT"),
-            (27, "OP_DELETE_SNAPSHOT"),
-            (28, "OP_RENAME_SNAPSHOT"),
-            (29, "OP_ALLOW_SNAPSHOT"),
-            (30, "OP_DISALLOW_SNAPSHOT"),
             (49, "OP_ADD_ERASURE_CODING_POLICY"),
             (50, "OP_ENABLE_ERASURE_CODING_POLICY"),
             (51, "OP_DISABLE_ERASURE_CODING_POLICY"),

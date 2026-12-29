@@ -66,7 +66,16 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "refreshNodes"
         | "setQuota"
         | "getBlocks"
-        | "setBalancerBandwidth" => MethodClass::AdminSuperuser,
+        | "setBalancerBandwidth"
+        | "metaSave"
+        | "startReconfiguration"
+        | "refreshServiceAcl"
+        | "refreshUserToGroupsMappings"
+        | "refreshSuperUserGroupsConfiguration"
+        | "refreshCallQueue"
+        | "refresh"
+        | "allowSnapshot"
+        | "disallowSnapshot" => MethodClass::AdminSuperuser,
         "setSafeMode" => MethodClass::SafeMode,
         "getBlockKeys" => MethodClass::BlockKeys,
         "versionRequest"
@@ -96,7 +105,16 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "getAclStatus"
         | "getXAttrs"
         | "listXAttrs"
-        | "checkAccess" => MethodClass::ClientRead,
+        | "checkAccess"
+        | "getFsReplicatedBlockStats"
+        | "listOpenFiles"
+        | "getReconfigurationStatus"
+        | "listReconfigurableProperties"
+        | "getDatanodeStorageReport"
+        | "getSnapshottableDirListing"
+        | "getSnapshotListing"
+        | "getSnapshotDiffReport"
+        | "getSnapshotDiffReportListing" => MethodClass::ClientRead,
         "create"
         | "append"
         | "mkdirs"
@@ -124,7 +142,10 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "removeAcl"
         | "setAcl"
         | "setXAttr"
-        | "removeXAttr" => MethodClass::ClientWrite,
+        | "removeXAttr"
+        | "createSnapshot"
+        | "deleteSnapshot"
+        | "renameSnapshot" => MethodClass::ClientWrite,
         _ => MethodClass::Unknown,
     }
 }
@@ -415,6 +436,13 @@ pub(crate) fn check_client_rpc_permissions(
                 });
             if let Ok(src) = src {
                 check_path_access(nn, &src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "createSnapshot" | "deleteSnapshot" | "renameSnapshot" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::CreateSnapshotRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.snapshot_root, FsAccess::Owner, user, &groups)?;
             }
         }
         "modifyAclEntries" | "removeAclEntries" | "removeDefaultAcl" | "removeAcl" | "setAcl" => {

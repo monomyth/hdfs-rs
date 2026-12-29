@@ -296,16 +296,40 @@ pub fn count_header(quota: bool) -> String {
 }
 
 #[must_use]
-pub fn format_count(summary: &ContentSummary, quota: bool, human: bool) -> String {
+pub fn format_count_opts(
+    summary: &ContentSummary,
+    quota: bool,
+    human: bool,
+    exclude_snapshots: bool,
+) -> String {
     let mut out = String::new();
     if quota {
         out.push_str(&format_quota(summary, human));
     }
+    let dirs = if exclude_snapshots {
+        summary
+            .directory_count
+            .saturating_sub(summary.snapshot_directory_count)
+    } else {
+        summary.directory_count
+    };
+    let files = if exclude_snapshots {
+        summary
+            .file_count
+            .saturating_sub(summary.snapshot_file_count)
+    } else {
+        summary.file_count
+    };
+    let length = if exclude_snapshots {
+        summary.length.saturating_sub(summary.snapshot_length)
+    } else {
+        summary.length
+    };
     out.push_str(&format!(
         "{:>12} {:>12} {:>18} ",
-        format_size(summary.directory_count, human),
-        format_size(summary.file_count, human),
-        format_size(summary.length, human)
+        format_size(dirs, human),
+        format_size(files, human),
+        format_size(length, human)
     ));
     out
 }
@@ -514,12 +538,14 @@ mod tests {
             space_consumed: 36,
             space_quota: u64::MAX,
             snapshot_length: 0,
+            snapshot_file_count: 0,
+            snapshot_directory_count: 0,
             snapshot_space_consumed: 0,
         };
         let header = count_header(true);
         assert!(header.contains("QUOTA"));
         assert!(header.contains("DIR_COUNT"));
-        let row = format_count(&summary, true, false);
+        let row = format_count_opts(&summary, true, false, false);
         assert!(row.contains("none"));
         assert!(row.contains("inf"));
         assert!(row.contains("12"));

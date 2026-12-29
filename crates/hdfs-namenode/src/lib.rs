@@ -47,10 +47,12 @@ mod registry;
 mod replication_gate;
 mod roll;
 mod security;
+pub mod snapshot;
 mod standby;
 mod statecheck;
 mod token;
 mod topology;
+mod webhdfs;
 mod wire;
 mod xattr;
 

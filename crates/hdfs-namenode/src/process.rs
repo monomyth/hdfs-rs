@@ -24,6 +24,11 @@ const OP_SET_REPLICATION: u8 = 4;
 const OP_SET_PERMISSIONS: u8 = 7;
 const OP_SET_OWNER: u8 = 8;
 const OP_TIMES: u8 = 13;
+const OP_CREATE_SNAPSHOT: u8 = 26;
+const OP_DELETE_SNAPSHOT: u8 = 27;
+const OP_RENAME_SNAPSHOT: u8 = 28;
+const OP_ALLOW_SNAPSHOT: u8 = 29;
+const OP_DISALLOW_SNAPSHOT: u8 = 30;
 const OP_SET_ACL: u8 = 40;
 const OP_SET_XATTR: u8 = 43;
 const OP_REMOVE_XATTR: u8 = 44;
@@ -39,6 +44,7 @@ const OP_ADD_BLOCK: u8 = 33;
 const OP_TRUNCATE: u8 = 46;
 const OP_APPEND: u8 = 47;
 const OP_SET_QUOTA: u8 = 14;
+const OP_SYMLINK: u8 = 17;
 const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
 
 /// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
@@ -49,6 +55,24 @@ const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
 const INVALID_CALL_ID: i32 = -2;
 
 /// One edit the active writer must sync before the RPC returns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDirJmx {
+    pub path: String,
+    pub snapshot_number: usize,
+    pub snapshot_quota: u32,
+    pub modification_time: u64,
+    pub permission: String,
+    pub owner: String,
+    pub group: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotItemJmx {
+    pub snapshot_id: u32,
+    pub snapshot_directory: String,
+    pub modification_time: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingEdit {
     pub code: u8,
@@ -101,6 +125,18 @@ pub struct NameNodeProcess {
     includes: crate::hosts::LoadedHosts,
     /// `dfs.hosts` is set and the file could not be read. Fail closed.
     include_unreadable: bool,
+    /// Dynamic reconfiguration status (`ReconfigurationProtocol`).
+    reconfig_start_ms: i64,
+    reconfig_end_ms: Option<i64>,
+    reconfig_changes: Vec<(String, String, Option<String>, Option<String>)>,
+    /// Runtime refresh counters (`RefreshAuthorizationPolicyProtocol`,
+    /// `RefreshUserMappingsProtocol`, `RefreshCallQueueProtocol`,
+    /// `GenericRefreshProtocol`).
+    service_acl_refreshes: u64,
+    user_to_groups_refreshes: u64,
+    superuser_groups_refreshes: u64,
+    call_queue_refreshes: u64,
+    generic_refreshes: u64,
     disallowed: BTreeSet<String>,
     /// Pending `BalancerBandwidthCommand` values, keyed by DataNode uuid.
     /// Hadoop clears the stored value after the heartbeat command is issued.
@@ -336,6 +372,14 @@ impl NameNodeProcess {
             hosts_provider: None,
             includes: crate::hosts::LoadedHosts::default(),
             include_unreadable: false,
+            reconfig_start_ms: 0,
+            reconfig_end_ms: None,
+            reconfig_changes: Vec::new(),
+            service_acl_refreshes: 0,
+            user_to_groups_refreshes: 0,
+            superuser_groups_refreshes: 0,
+            call_queue_refreshes: 0,
+            generic_refreshes: 0,
             disallowed: BTreeSet::new(),
             balancer_bandwidth: BTreeMap::new(),
             tokens: crate::token::TokenRuntime::default(),
@@ -1249,6 +1293,20 @@ impl NameNodeProcess {
         }
     }
 
+    fn resolve_node_for_read(
+        &self,
+        path: &str,
+    ) -> Result<std::borrow::Cow<'_, crate::namespace::Node>, HdfsError> {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(self.ns.namespace(), path)? {
+            let temp = match resolved {
+                crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
+                crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
+            };
+            return Ok(std::borrow::Cow::Owned(temp));
+        }
+        Ok(std::borrow::Cow::Borrowed(self.ns.node_by_path(path)?))
+    }
+
     /// `ClientProtocol.getAclStatus` (also exposed for WebHDFS).
     pub fn get_acl_status(
         &self,
@@ -1256,8 +1314,8 @@ impl NameNodeProcess {
     ) -> Result<hdfs_proto::vendor::hadoop::hdfs::AclStatusProto, HdfsError> {
         self.require_readable("getAclStatus")?;
         self.require_acls_enabled()?;
-        let node = self.ns.node_by_path(path)?;
-        Ok(crate::acl::acl_status_proto(node))
+        let node = self.resolve_node_for_read(path)?;
+        Ok(crate::acl::acl_status_proto(node.as_ref()))
     }
 
     /// `ClientProtocol.modifyAclEntries` (also exposed for WebHDFS).
@@ -1397,7 +1455,7 @@ impl NameNodeProcess {
     ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
         self.require_readable("getXAttrs")?;
         self.require_xattrs_enabled()?;
-        let node = self.ns.node_by_path(path)?;
+        let node = self.resolve_node_for_read(path)?;
         if filter.is_empty() {
             return Ok(node
                 .xattrs
@@ -1427,7 +1485,7 @@ impl NameNodeProcess {
     ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
         self.require_readable("listXAttrs")?;
         self.require_xattrs_enabled()?;
-        let node = self.ns.node_by_path(path)?;
+        let node = self.resolve_node_for_read(path)?;
         Ok(node
             .xattrs
             .iter()
@@ -1450,6 +1508,180 @@ impl NameNodeProcess {
             code: OP_REMOVE_XATTR,
             body: crate::xattr::encode_xattr_edit(path, &[rec]),
         }])
+    }
+
+    /// `ClientProtocol.allowSnapshot` (also exposed for WebHDFS).
+    pub fn allow_snapshot(&mut self, root: &str) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("allowSnapshot")?;
+        self.ns.allow_snapshot(root)?;
+        Ok(vec![PendingEdit {
+            code: OP_ALLOW_SNAPSHOT,
+            body: crate::snapshot::encode_allow_snapshot(root),
+        }])
+    }
+
+    /// `ClientProtocol.disallowSnapshot` (also exposed for WebHDFS).
+    pub fn disallow_snapshot(&mut self, root: &str) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("disallowSnapshot")?;
+        self.ns.disallow_snapshot(root)?;
+        Ok(vec![PendingEdit {
+            code: OP_DISALLOW_SNAPSHOT,
+            body: crate::snapshot::encode_disallow_snapshot(root),
+        }])
+    }
+
+    /// `ClientProtocol.createSnapshot` (also exposed for WebHDFS).
+    pub fn create_snapshot(
+        &mut self,
+        root: &str,
+        name: Option<&str>,
+    ) -> Result<(String, Vec<PendingEdit>), HdfsError> {
+        self.require_active("createSnapshot")?;
+        self.touch_clock();
+        let mtime = self.now_ms();
+        let snap_name = match name.filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => crate::snapshot::default_snapshot_name(mtime),
+        };
+        let snap_path = self.ns.create_snapshot(root, &snap_name, mtime)?;
+        Ok((
+            snap_path,
+            vec![PendingEdit {
+                code: OP_CREATE_SNAPSHOT,
+                body: crate::snapshot::encode_create_snapshot(root, &snap_name, mtime),
+            }],
+        ))
+    }
+
+    /// `ClientProtocol.deleteSnapshot` (also exposed for WebHDFS).
+    pub fn delete_snapshot(
+        &mut self,
+        root: &str,
+        name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("deleteSnapshot")?;
+        self.touch_clock();
+        let mtime = self.now_ms();
+        self.ns.delete_snapshot(root, name)?;
+        Ok(vec![PendingEdit {
+            code: OP_DELETE_SNAPSHOT,
+            body: crate::snapshot::encode_delete_snapshot(root, name, mtime),
+        }])
+    }
+
+    /// `ClientProtocol.renameSnapshot` (also exposed for WebHDFS).
+    pub fn rename_snapshot(
+        &mut self,
+        root: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("renameSnapshot")?;
+        self.touch_clock();
+        let mtime = self.now_ms();
+        self.ns.rename_snapshot(root, old_name, new_name)?;
+        Ok(vec![PendingEdit {
+            code: OP_RENAME_SNAPSHOT,
+            body: crate::snapshot::encode_rename_snapshot(root, old_name, new_name, mtime),
+        }])
+    }
+
+    /// `ClientProtocol.getSnapshottableDirListing` (also exposed for WebHDFS).
+    pub fn get_snapshottable_dir_listing(
+        &self,
+    ) -> Result<hdfs_proto::vendor::hadoop::hdfs::SnapshottableDirectoryListingProto, HdfsError>
+    {
+        self.require_readable("getSnapshottableDirListing")?;
+        Ok(crate::snapshot::snapshottable_dir_listing(
+            self.ns.namespace(),
+        ))
+    }
+
+    /// `ClientProtocol.getSnapshotListing` (also exposed for WebHDFS).
+    pub fn get_snapshot_listing(
+        &self,
+        root: &str,
+    ) -> Result<hdfs_proto::vendor::hadoop::hdfs::SnapshotListingProto, HdfsError> {
+        self.require_readable("getSnapshotListing")?;
+        crate::snapshot::snapshot_listing(self.ns.namespace(), root)
+    }
+
+    /// `ClientProtocol.getSnapshotDiffReport` (also exposed for WebHDFS).
+    pub fn get_snapshot_diff_report(
+        &self,
+        root: &str,
+        from_snapshot: &str,
+        to_snapshot: &str,
+    ) -> Result<hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportProto, HdfsError> {
+        self.require_readable("getSnapshotDiffReport")?;
+        crate::snapshot::diff_report(self.ns.namespace(), root, from_snapshot, to_snapshot)
+    }
+
+    /// `ClientProtocol.getSnapshotDiffReportListing` (also exposed for WebHDFS).
+    pub fn get_snapshot_diff_report_listing(
+        &self,
+        root: &str,
+        from_snapshot: &str,
+        to_snapshot: &str,
+        cursor: Option<&hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportCursorProto>,
+    ) -> Result<hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportListingProto, HdfsError> {
+        self.require_readable("getSnapshotDiffReportListing")?;
+        crate::snapshot::diff_report_listing(
+            self.ns.namespace(),
+            root,
+            from_snapshot,
+            to_snapshot,
+            cursor,
+        )
+    }
+
+    /// Counts of (snapshottable directories, total snapshots) for JMX / web UI.
+    #[must_use]
+    pub fn snapshot_summary_counts(&self) -> (usize, usize) {
+        let dirs = self.ns.namespace().snapshottable_dirs();
+        let snaps: usize = dirs.iter().map(|(_, n)| n.snapshots.len()).sum();
+        (dirs.len(), snaps)
+    }
+
+    /// Snapshot JMX arrays (SnapshottableDirectories, Snapshots) for web UI / JMX.
+    #[must_use]
+    pub fn snapshot_jmx_entries(&self) -> (Vec<SnapshotDirJmx>, Vec<SnapshotItemJmx>) {
+        let dirs = self.ns.namespace().snapshottable_dirs();
+        let mut dir_rows = Vec::with_capacity(dirs.len());
+        let mut snap_rows = Vec::new();
+        for (path, node) in dirs {
+            dir_rows.push(SnapshotDirJmx {
+                path: path.clone(),
+                snapshot_number: node.snapshots.len(),
+                snapshot_quota: crate::snapshot::SNAPSHOT_QUOTA_DEFAULT,
+                modification_time: node.mtime,
+                permission: format!("{:o}", node.mode & 0o7777),
+                owner: node.user.clone(),
+                group: node.group.clone(),
+            });
+            for snap in &node.snapshots {
+                let snap_dir = if path == "/" {
+                    format!("/.snapshot/{}", snap.name)
+                } else {
+                    format!("{path}/.snapshot/{}", snap.name)
+                };
+                snap_rows.push(SnapshotItemJmx {
+                    snapshot_id: snap.id,
+                    snapshot_directory: snap_dir,
+                    modification_time: snap.mtime,
+                });
+            }
+        }
+        (dir_rows, snap_rows)
+    }
+
+    /// Snapshot-only content summary (length, files, dirs, space) for `path`.
+    #[must_use]
+    pub fn snapshot_content_summary(&self, path: &str) -> (u64, u64, u64, u64) {
+        let Ok(Some(id)) = self.ns.namespace().lookup(path) else {
+            return (0, 0, 0, 0);
+        };
+        self.ns.snapshot_content_summary_subtree(id)
     }
 
     pub fn set_owner(
@@ -1576,7 +1808,10 @@ impl NameNodeProcess {
     }
 
     /// `ClientProtocol.reportBadBlocks` and `DatanodeProtocol.reportBadBlocks`.
-    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) -> Result<(), HdfsError> {
+    pub fn report_bad_blocks(
+        &mut self,
+        reports: &[(u64, Option<u64>, Vec<String>)],
+    ) -> Result<(), HdfsError> {
         self.require_active("reportBadBlocks")?;
         self.touch_clock();
         self.ns.report_bad_blocks(reports);
@@ -1589,6 +1824,182 @@ impl NameNodeProcess {
         self.touch_clock();
         self.ns.error_report(uuid, code, message);
         Ok(())
+    }
+
+    /// Hadoop 3.5.0 NameNode reconfigurable properties supported by hdfs-rs.
+    pub const RECONFIGURABLE_PROPERTIES: &'static [&'static str] = &[
+        "dfs.heartbeat.interval",
+        "dfs.namenode.heartbeat.recheck-interval",
+        "dfs.namenode.reconstruction.pending.timeout-sec",
+        "dfs.namenode.maintenance.replication.min",
+        "dfs.namenode.safemode.min.datanodes",
+    ];
+
+    /// `ReconfigurationProtocol.startReconfiguration`.
+    pub fn start_reconfiguration(&mut self) -> Result<(), HdfsError> {
+        let now = wall_ms() as i64;
+        self.reconfig_start_ms = now;
+        self.reconfig_changes.clear();
+        // Reload hosts file if configured as part of reconfiguration.
+        if self.include_file.is_some() {
+            if let Err(err) = self.reload_includes() {
+                self.reconfig_changes.push((
+                    "dfs.hosts".into(),
+                    String::new(),
+                    None,
+                    Some(err.to_string()),
+                ));
+            }
+        }
+        self.reconfig_end_ms = Some(wall_ms() as i64);
+        Ok(())
+    }
+
+    /// `ReconfigurationProtocol.getReconfigurationStatus`.
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn reconfiguration_status(
+        &self,
+    ) -> (
+        i64,
+        Option<i64>,
+        &[(String, String, Option<String>, Option<String>)],
+    ) {
+        (
+            self.reconfig_start_ms,
+            self.reconfig_end_ms,
+            &self.reconfig_changes,
+        )
+    }
+
+    /// `RefreshAuthorizationPolicyProtocol.refreshServiceAcl`.
+    pub fn refresh_service_acl(&mut self) -> Result<(), HdfsError> {
+        self.service_acl_refreshes = self.service_acl_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `RefreshUserMappingsProtocol.refreshUserToGroupsMappings`.
+    pub fn refresh_user_to_groups_mappings(&mut self) -> Result<(), HdfsError> {
+        self.user_to_groups_refreshes = self.user_to_groups_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `RefreshUserMappingsProtocol.refreshSuperUserGroupsConfiguration`.
+    pub fn refresh_super_user_groups_configuration(&mut self) -> Result<(), HdfsError> {
+        self.superuser_groups_refreshes = self.superuser_groups_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `RefreshCallQueueProtocol.refreshCallQueue`.
+    pub fn refresh_call_queue(&mut self) -> Result<(), HdfsError> {
+        self.call_queue_refreshes = self.call_queue_refreshes.saturating_add(1);
+        Ok(())
+    }
+
+    /// `GenericRefreshProtocol.refresh`: dispatch by identifier to registered
+    /// NameNode refresh handlers, matching Hadoop 3.5.0 `RefreshRegistry`.
+    pub fn generic_refresh(
+        &mut self,
+        identifier: &str,
+        _args: &[String],
+    ) -> Vec<(i32, String, String)> {
+        self.generic_refreshes = self.generic_refreshes.saturating_add(1);
+        let sender = "NameNode".to_string();
+        match identifier {
+            "dfs.hosts" | "hosts" => {
+                let inc = if self.include_file.is_some() {
+                    self.reload_includes()
+                } else {
+                    Ok(())
+                };
+                match inc {
+                    Ok(()) => vec![(0, "Reloaded hosts configuration".into(), sender)],
+                    Err(err) => vec![(1, err.to_string(), sender)],
+                }
+            }
+            "serviceAcl" => {
+                let _ = self.refresh_service_acl();
+                vec![(
+                    0,
+                    "Refreshed service-level authorization policy".into(),
+                    sender,
+                )]
+            }
+            "userToGroupsMappings" => {
+                let _ = self.refresh_user_to_groups_mappings();
+                vec![(0, "Refreshed user-to-groups mappings".into(), sender)]
+            }
+            "superUserGroupsConfiguration" => {
+                let _ = self.refresh_super_user_groups_configuration();
+                vec![(
+                    0,
+                    "Refreshed superuser proxy groups configuration".into(),
+                    sender,
+                )]
+            }
+            "callQueue" => {
+                let _ = self.refresh_call_queue();
+                vec![(0, "Refreshed call queue".into(), sender)]
+            }
+            other => vec![(
+                -1,
+                format!("Identifier '{other}' is not registered"),
+                sender,
+            )],
+        }
+    }
+
+    #[must_use]
+    pub fn runtime_refresh_counts(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.service_acl_refreshes,
+            self.user_to_groups_refreshes,
+            self.superuser_groups_refreshes,
+            self.call_queue_refreshes,
+            self.generic_refreshes,
+        )
+    }
+
+    /// `ClientProtocol.listOpenFiles`.
+    #[allow(clippy::type_complexity)]
+    pub fn list_open_files(
+        &self,
+        prev_id: i64,
+        blocking_decommission: bool,
+        path_prefix: Option<&str>,
+    ) -> Result<(Vec<(i64, String, String, String)>, bool), HdfsError> {
+        self.require_readable("listOpenFiles")?;
+        Ok(self
+            .ns
+            .list_open_files(prev_id, blocking_decommission, path_prefix))
+    }
+
+    /// `ClientProtocol.metaSave`: write a metadata diagnostic snapshot into
+    /// `HADOOP_LOG_DIR` (or `name_dir` / temp dir fallback). Rejects path
+    /// separators and `..` to prevent directory traversal.
+    pub fn meta_save(&self, filename: &str) -> Result<PathBuf, HdfsError> {
+        self.require_active("metaSave")?;
+        let trimmed = filename.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+        {
+            return Err(HdfsError::Protocol(format!(
+                "invalid metasave filename: {filename:?}"
+            )));
+        }
+        let dir = std::env::var("HADOOP_LOG_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.name_dir.clone())
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&dir).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let path = dir.join(trimmed);
+        let report = self.ns.meta_save_report();
+        std::fs::write(&path, report).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        Ok(path)
     }
 
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
@@ -2108,6 +2519,11 @@ impl NameNodeProcess {
         recursive: bool,
     ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
         self.require_active("delete")?;
+        if crate::snapshot::parse_snapshot_path(path).is_some() {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Modification on a read-only snapshot is disallowed: {path}"
+            )));
+        }
         if !self.ns.path_exists(path)? {
             return Ok((false, Vec::new()));
         }
@@ -2569,6 +2985,92 @@ impl NameNodeProcess {
 
     pub fn ui_listing(&self, path: &str) -> Result<Vec<crate::client::UiStatus>, HdfsError> {
         self.ns.ui_listing(path)
+    }
+
+    pub fn ui_listing_batch(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<crate::client::UiStatus>, usize), HdfsError> {
+        self.ns.ui_listing_batch(path, start_after, limit)
+    }
+
+    pub fn create_symlink(
+        &mut self,
+        target: &str,
+        link: &str,
+        mode: u16,
+        create_parent: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("createSymlink")?;
+        self.touch_clock();
+        let (inode_id, now) = self.ns.create_symlink(target, link, mode, create_parent)?;
+        let mut body = Vec::new();
+        body.extend_from_slice(&inode_id.to_be_bytes());
+        put_utf8(&mut body, link);
+        put_utf8(&mut body, target);
+        body.extend_from_slice(&now.to_be_bytes());
+        body.extend_from_slice(&now.to_be_bytes());
+        put_utf8(&mut body, "hdfs");
+        put_utf8(&mut body, "supergroup");
+        body.extend_from_slice(&mode.to_be_bytes());
+        put_absent_rpc_ids(&mut body);
+        Ok(vec![PendingEdit {
+            code: OP_SYMLINK,
+            body,
+        }])
+    }
+
+    pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {
+        self.ns.get_link_target(path)
+    }
+
+    pub fn storage_policy_of(&self, path: &str) -> Result<u8, HdfsError> {
+        self.ns.storage_policy_of(path)
+    }
+
+    /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND.
+    pub fn choose_webhdfs_datanode_for_write(&self, excluded: &[String]) -> Option<(String, u32)> {
+        let live = self.ns.in_service_nodes();
+        for uuid in live {
+            if let Some(addr) = self.nodes.get(&uuid) {
+                if !is_excluded_dn(addr, excluded) {
+                    return Some((addr.host.clone(), addr.info));
+                }
+            }
+        }
+        None
+    }
+
+    /// Choose a live DataNode HTTP (host, info_port) holding the block at
+    /// `offset` (or the first/last block if `offset` is `None`), falling back
+    /// to any live in-service DataNode for empty files.
+    pub fn choose_webhdfs_datanode(
+        &self,
+        path: &str,
+        offset: Option<u64>,
+        excluded: &[String],
+    ) -> Option<(String, u32)> {
+        if let Ok(located) = self.ns.get_block_locations(path) {
+            let chosen_block = match offset {
+                Some(off) => located
+                    .iter()
+                    .find(|b| off >= b.offset && off < b.offset.saturating_add(b.len))
+                    .or_else(|| located.first()),
+                None => located.last(),
+            };
+            if let Some(block) = chosen_block {
+                for uuid in &block.dns {
+                    if let Some(addr) = self.nodes.get(uuid) {
+                        if !is_excluded_dn(addr, excluded) {
+                            return Some((addr.host.clone(), addr.info));
+                        }
+                    }
+                }
+            }
+        }
+        self.choose_webhdfs_datanode_for_write(excluded)
     }
 
     #[must_use]
@@ -3116,6 +3618,17 @@ fn push(lines: &mut Vec<String>, step: &mut usize, seed: i32, kind: &str, detail
 
 fn bump(coverage: &mut std::collections::BTreeMap<&str, u32>, name: &'static str) {
     *coverage.entry(name).or_insert(0) += 1;
+}
+
+fn is_excluded_dn(addr: &NodeAddr, excluded: &[String]) -> bool {
+    excluded.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && (e.eq_ignore_ascii_case(&addr.host)
+                || e == addr.ip
+                || e.eq_ignore_ascii_case(&format!("{}:{}", addr.host, addr.xfer))
+                || e == format!("{}:{}", addr.ip, addr.xfer))
+    })
 }
 
 #[cfg(test)]

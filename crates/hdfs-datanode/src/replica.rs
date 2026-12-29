@@ -93,7 +93,45 @@ struct Queues {
     bad_blocks_by_actor: BTreeMap<String, Vec<BadBlockReport>>,
     /// Error reports queued per NameNode actor for `DatanodeProtocol.errorReport`.
     error_reports_by_actor: BTreeMap<String, Vec<(u32, String)>>,
+    /// Pending `triggerBlockReport` requests per NameNode actor: `Some(incremental)`.
+    triggered_reports: BTreeMap<String, Option<bool>>,
+    /// Block pools deleted via `deleteBlockPool`.
+    deleted_pools: BTreeSet<String>,
+    /// DataNode dynamic reconfiguration status.
+    reconfig: DnReconfigStatus,
+    /// Shutdown requested via `shutdownDatanode`.
+    shutdown: Option<bool>,
+    /// Monotonic counter incremented by `evictWriters`.
+    evict_writers_count: u64,
+    /// Monotonic counter incremented by `refreshNamenodes`.
+    refresh_namenodes_count: u64,
+    /// Process start time for `getDatanodeInfo` uptime.
+    started_at: std::time::Instant,
 }
+
+/// One property change recorded by `startReconfiguration`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DnReconfigChange {
+    pub name: String,
+    pub old_value: String,
+    pub new_value: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Reconfiguration status returned by `getReconfigurationStatus`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DnReconfigStatus {
+    pub start_time_ms: i64,
+    pub end_time_ms: Option<i64>,
+    pub changes: Vec<DnReconfigChange>,
+}
+
+/// Hadoop 3.5.0 DataNode reconfigurable properties supported by hdfs-rs.
+pub const DN_RECONFIGURABLE_PROPERTIES: &[&str] = &[
+    "dfs.datanode.balance.bandwidthPerSec",
+    "dfs.datanode.balance.max.concurrent.moves",
+    "dfs.datanode.directoryscan.interval",
+];
 
 /// One corrupt block queued by the block scanner or read path for `reportBadBlocks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +177,13 @@ impl ReplicaSet {
                 live_rbw: BTreeMap::new(),
                 bad_blocks_by_actor: BTreeMap::new(),
                 error_reports_by_actor: BTreeMap::new(),
+                triggered_reports: BTreeMap::new(),
+                deleted_pools: BTreeSet::new(),
+                reconfig: DnReconfigStatus::default(),
+                shutdown: None,
+                evict_writers_count: 0,
+                refresh_namenodes_count: 0,
+                started_at: std::time::Instant::now(),
             })),
             bandwidth: BalancerBandwidth::default(),
             security: Arc::new(RwLock::new(crate::block_tokens::DataSecurity::default())),
@@ -447,6 +492,115 @@ impl ReplicaSet {
             .get_mut(actor)
             .map(std::mem::take)
             .unwrap_or_default()
+    }
+
+    /// Uptime in seconds since this `ReplicaSet` started, for `getDatanodeInfo`.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.lock().started_at.elapsed().as_secs()
+    }
+
+    /// `ClientDatanodeProtocol.triggerBlockReport`.
+    pub fn trigger_block_report(&self, incremental: bool, nn_address: Option<&str>) {
+        let mut queues = self.lock();
+        let targets: Vec<String> = queues
+            .by_actor
+            .keys()
+            .filter(|addr| nn_address.is_none_or(|want| want.is_empty() || addr.as_str() == want))
+            .cloned()
+            .collect();
+        for addr in targets {
+            queues.triggered_reports.insert(addr, Some(incremental));
+        }
+        for tx in &queues.wake {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Consume a pending `triggerBlockReport` for one actor (`Some(incremental)`).
+    #[must_use]
+    pub fn take_triggered_report(&self, actor: &str) -> Option<bool> {
+        let mut queues = self.lock();
+        queues
+            .triggered_reports
+            .get_mut(actor)
+            .and_then(Option::take)
+    }
+
+    /// `ClientDatanodeProtocol.shutdownDatanode`.
+    pub fn request_shutdown(&self, for_upgrade: bool) {
+        let mut queues = self.lock();
+        queues.shutdown = Some(for_upgrade);
+        for tx in &queues.wake {
+            let _ = tx.send(());
+        }
+    }
+
+    /// `Some(for_upgrade)` once `shutdownDatanode` has been called.
+    #[must_use]
+    pub fn shutdown_requested(&self) -> Option<bool> {
+        self.lock().shutdown
+    }
+
+    /// `ClientDatanodeProtocol.evictWriters`: drop in-flight live RBW writer state.
+    pub fn evict_writers(&self) -> u64 {
+        let mut queues = self.lock();
+        queues.live_rbw.clear();
+        queues.evict_writers_count += 1;
+        queues.evict_writers_count
+    }
+
+    /// `ClientDatanodeProtocol.refreshNamenodes`: wake all NameNode actors to refresh.
+    pub fn refresh_namenodes(&self) -> u64 {
+        let mut queues = self.lock();
+        queues.refresh_namenodes_count += 1;
+        for tx in &queues.wake {
+            let _ = tx.send(());
+        }
+        queues.refresh_namenodes_count
+    }
+
+    /// `ClientDatanodeProtocol.deleteBlockPool`. Refuses non-empty pools when `force` is false.
+    pub fn delete_block_pool(&self, pool_id: &str, force: bool) -> Result<(), String> {
+        if pool_id.is_empty() {
+            return Err("block pool id must not be empty".into());
+        }
+        if !force {
+            let has_blocks = self.finalized().iter().any(|b| {
+                self.locate(b.block_id)
+                    .is_some_and(|loc| loc.block_pool_id == pool_id)
+            });
+            if has_blocks {
+                return Err(format!(
+                    "Block pool {pool_id} is not empty; pass force=true to delete"
+                ));
+            }
+        }
+        let mut queues = self.lock();
+        queues.deleted_pools.insert(pool_id.to_string());
+        queues.native_cache = None;
+        queues.dataset_cache = None;
+        Ok(())
+    }
+
+    /// `ClientDatanodeProtocol.startReconfiguration`.
+    pub fn start_reconfiguration(&self) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let mut queues = self.lock();
+        queues.reconfig = DnReconfigStatus {
+            start_time_ms: now_ms,
+            end_time_ms: Some(now_ms),
+            changes: Vec::new(),
+        };
+    }
+
+    /// `ClientDatanodeProtocol.getReconfigurationStatus`.
+    #[must_use]
+    pub fn reconfiguration_status(&self) -> DnReconfigStatus {
+        self.lock().reconfig.clone()
     }
 
     pub fn finalized(&self) -> Vec<ReportedBlock> {

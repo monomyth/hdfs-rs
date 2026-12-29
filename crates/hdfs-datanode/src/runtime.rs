@@ -143,9 +143,17 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
     if let Some(scan_interval) = crate::scanner::scan_interval_from_extra(&loaded.extra) {
         let scan_replicas = replicas.clone();
         let scan_metrics = metrics.clone();
+        let block_scan_cfg = crate::scanner::block_scanner_config_from_extra(&loaded.extra);
         thread::Builder::new()
             .name("dir-scanner".into())
-            .spawn(move || crate::scanner::scanner_loop(scan_replicas, scan_metrics, scan_interval))
+            .spawn(move || {
+                crate::scanner::scanner_loop(
+                    scan_replicas,
+                    scan_metrics,
+                    scan_interval,
+                    block_scan_cfg,
+                )
+            })
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     }
     let ipc_replicas = replicas.clone();
@@ -269,8 +277,27 @@ fn run_actor_session<C: NamenodeRpc>(
         .checked_sub(interval)
         .unwrap_or_else(Instant::now);
     loop {
-        if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+        if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            || replicas.shutdown_requested().is_some()
+        {
             break;
+        }
+        if let Some(incremental) = replicas.take_triggered_report(addr) {
+            if incremental {
+                let pending = replicas.take(addr);
+                if !pending.is_empty() {
+                    if let Err(err) = actor.send_incremental(&pending) {
+                        replicas.requeue(addr, pending);
+                        warn!(namenode = %addr, %err, "triggered incremental block report failed");
+                        break;
+                    }
+                }
+            } else if let Err(err) = actor.send_full_report(replicas) {
+                warn!(namenode = %addr, %err, "triggered full block report failed");
+                break;
+            } else {
+                last_report = Instant::now();
+            }
         }
         let events = replicas.take(addr);
         if !events.is_empty() {

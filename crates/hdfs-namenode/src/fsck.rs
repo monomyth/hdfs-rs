@@ -24,6 +24,7 @@ pub struct FsckQuery {
     pub racks: bool,
     pub replica_details: bool,
     pub maintenance: bool,
+    pub include_snapshots: bool,
     pub open_for_write: bool,
     pub list_corrupt: bool,
     pub show_progress: bool,
@@ -60,6 +61,7 @@ impl FsckQuery {
                 "racks" => out.racks = true,
                 "replicadetails" | "replicaDetails" => out.replica_details = true,
                 "maintenance" => out.maintenance = true,
+                "includeSnapshots" | "includesnapshots" => out.include_snapshots = true,
                 "openforwrite" => out.open_for_write = true,
                 "listcorruptfileblocks" => out.list_corrupt = true,
                 "showprogress" => out.show_progress = true,
@@ -388,6 +390,19 @@ fn walk_path(nn: &NameNodeProcess, path: &str, walk: &mut Walk<'_>) -> Result<()
                 };
                 walk_path(nn, &child, walk)?;
             }
+            if walk.query.include_snapshots {
+                if let Ok(listing) = nn.get_snapshot_listing(path) {
+                    for snap in listing.snapshot_listing {
+                        let snap_name = String::from_utf8_lossy(&snap.dir_status.path).into_owned();
+                        let snap_root = if path == "/" {
+                            format!("/.snapshot/{snap_name}")
+                        } else {
+                            format!("{path}/.snapshot/{snap_name}")
+                        };
+                        walk_snapshot_path(nn, &snap_root, walk)?;
+                    }
+                }
+            }
         }
         "symlink" => {
             if walk.query.files {
@@ -401,6 +416,53 @@ fn walk_path(nn: &NameNodeProcess, path: &str, walk: &mut Walk<'_>) -> Result<()
         other => walk
             .notes
             .push(format!("{path}: inode kind {other} is not checked")),
+    }
+    Ok(())
+}
+
+fn walk_snapshot_path(nn: &NameNodeProcess, path: &str, walk: &mut Walk<'_>) -> Result<(), String> {
+    let Some(resolved) = crate::snapshot::resolve_snapshot_path(nn.namespace(), path)
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(());
+    };
+    let crate::snapshot::ResolvedSnapshot::Node(snap) = resolved else {
+        return Ok(());
+    };
+    match snap.kind {
+        crate::namespace::Kind::Directory => {
+            if walk.query.files {
+                walk.listing.push_str(path);
+                walk.listing.push(' ');
+                walk.listing.push('\n');
+            }
+            walk.counts.dirs += 1;
+            for child_name in &snap.children {
+                let child = format!("{path}/{child_name}");
+                walk_snapshot_path(nn, &child, walk)?;
+            }
+        }
+        crate::namespace::Kind::Symlink => {
+            if walk.query.files {
+                walk.listing.push_str(path);
+                walk.listing.push(' ');
+                walk.listing.push('\n');
+            }
+            walk.counts.symlinks += 1;
+        }
+        crate::namespace::Kind::File => {
+            let len: u64 = snap.blocks.iter().map(|b| b.num_bytes).sum();
+            walk.counts.files += 1;
+            walk.counts.size = walk.counts.size.saturating_add(len);
+            walk.counts.blocks = walk.counts.blocks.saturating_add(snap.blocks.len() as u64);
+            if walk.query.files {
+                walk.listing.push_str(&format!(
+                    "{path} {len} bytes, replicated: replication={}, {} block(s):  OK\n",
+                    snap.replication,
+                    snap.blocks.len()
+                ));
+            }
+        }
     }
     Ok(())
 }
