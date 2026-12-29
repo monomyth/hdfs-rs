@@ -1422,6 +1422,32 @@ impl ClientNamesystem {
         self.namespace.set_times(path, mtime, atime)
     }
 
+    pub(crate) fn set_acl(
+        &mut self,
+        path: &str,
+        mode: u16,
+        feature: Vec<crate::namespace::AclRecord>,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_acl(path, mode, feature)
+    }
+
+    pub(crate) fn set_node_acls(
+        &mut self,
+        path: &str,
+        acls: Vec<crate::namespace::AclRecord>,
+    ) -> Result<(), HdfsError> {
+        self.namespace.set_node_acls(path, acls)
+    }
+
+    pub(crate) fn node_by_path(&self, path: &str) -> Result<&crate::namespace::Node, HdfsError> {
+        let id = self
+            .namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        self.namespace.node(id)
+    }
+
     pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
         let id = self.namespace.file_id_of(path)?;
         Ok(self.namespace.node(id)?.block_size)
@@ -2408,20 +2434,53 @@ impl ClientNamesystem {
     /// A listed node starts decommission. A node that is no longer listed
     /// returns to NORMAL.
     pub fn refresh_nodes_for(&mut self, uuids: &[String], exclude: &[String]) {
+        self.refresh_nodes_with_maintenance(uuids, exclude, &[]);
+    }
+
+    /// `DatanodeManager.refreshNodes` with optional maintenance targets
+    /// `(uuid, maintenance_expire_ms)` from a combined JSON hosts file.
+    pub fn refresh_nodes_with_maintenance(
+        &mut self,
+        uuids: &[String],
+        exclude: &[String],
+        maintenance: &[(String, u64)],
+    ) {
         for uuid in uuids {
-            let listed = exclude
+            let excluded = exclude
                 .iter()
                 .any(|item| item == uuid || item.split(':').next() == Some(uuid.as_str()));
-            if listed {
+            let maint_exp = maintenance
+                .iter()
+                .find(|(id, _)| id == uuid)
+                .map(|(_, exp)| *exp);
+            if excluded {
                 self.blocks.start_decommission(uuid);
+            } else if let Some(exp) = maint_exp {
+                self.blocks.start_maintenance(uuid, exp);
             } else {
                 self.blocks.stop_decommission(uuid);
+                self.blocks.stop_maintenance(uuid);
             }
         }
+        self.blocks.finish_maintenance();
         if !self.in_safemode() {
             self.blocks.schedule();
         }
         self.blocks.finish_decommission();
+        self.blocks.finish_maintenance();
+    }
+
+    pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
+        self.blocks.set_min_maintenance_replication(min_repl);
+    }
+
+    pub fn set_wall_clock_ms(&mut self, wall_ms: Option<u64>) {
+        self.blocks.set_wall_clock_ms(wall_ms);
+    }
+
+    #[must_use]
+    pub fn admin_node_counts(&self) -> crate::blockmap::AdminNodeCounts {
+        self.blocks.admin_node_counts()
     }
 
     /// Redundancy monitor tick. Runs only while the caller has already
@@ -2432,8 +2491,10 @@ impl ClientNamesystem {
             return;
         }
         self.blocks.expire_dead();
+        self.blocks.finish_maintenance();
         self.blocks.schedule();
         self.blocks.finish_decommission();
+        self.blocks.finish_maintenance();
     }
 
     /// `HeartbeatManager.heartbeatCheck`. Hadoop starts this in

@@ -600,6 +600,50 @@ impl Namespace {
         Ok(())
     }
 
+    pub(crate) fn set_node_acls(
+        &mut self,
+        path: &str,
+        acls: Vec<AclRecord>,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        self.node_mut(id)?.acls = acls;
+        Ok(())
+    }
+
+    pub(crate) fn set_acl(
+        &mut self,
+        path: &str,
+        mode: u16,
+        acls: Vec<AclRecord>,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        node.mode = mode;
+        node.acls = acls;
+        Ok(())
+    }
+
+    pub(crate) fn apply_acl_edit(
+        &mut self,
+        path: &str,
+        entries: &[AclRecord],
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node(id)?;
+        let is_dir = node.kind == Kind::Directory;
+        let (new_mode, feature) = crate::acl::apply_full_acl_edit(node.mode, entries, is_dir)?;
+        let node = self.node_mut(id)?;
+        node.mode = new_mode;
+        node.acls = feature;
+        Ok(())
+    }
+
     pub(crate) fn set_owner(
         &mut self,
         path: &str,

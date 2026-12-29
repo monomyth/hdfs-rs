@@ -266,7 +266,6 @@ fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
     for args in [
         vec!["fsck", "/", "-includeSnapshots"],
         vec!["fsck", "/", "-storagepolicies"],
-        vec!["fsck", "/", "-maintenance"],
         vec!["fsck", "/", "-ec"],
     ] {
         let output = hdfs().args(&args).output().unwrap();

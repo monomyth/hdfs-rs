@@ -412,6 +412,17 @@ fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, 
             hdfs_namenode::set_served_exclude_file(PathBuf::from(path.trim()));
         }
     }
+    if let Some(provider) = extra.get("dfs.namenode.hosts.provider.classname") {
+        if !provider.trim().is_empty() {
+            hdfs_namenode::set_served_hosts_provider(provider.trim().to_string());
+        }
+    }
+    if let Some(min_maint) = extra
+        .get("dfs.namenode.maintenance.replication.min")
+        .and_then(|value| value.trim().parse::<u32>().ok())
+    {
+        hdfs_namenode::set_served_min_maintenance_replication(min_maint);
+    }
     if let Some(path) = extra.get("dfs.hosts") {
         if !path.trim().is_empty() {
             hdfs_namenode::set_served_include_file(PathBuf::from(path.trim()));

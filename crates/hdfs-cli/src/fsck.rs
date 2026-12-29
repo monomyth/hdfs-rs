@@ -12,10 +12,6 @@ const UNIMPLEMENTED: &[(&str, &str)] = &[
         "-storagepolicies",
         "block storage policy summary on the NameNode",
     ),
-    (
-        "-maintenance",
-        "DataNode maintenance-state replica accounting",
-    ),
     ("-ec", "erasure-coded files and striped block groups"),
     (
         "-upgradedomains",
@@ -38,6 +34,7 @@ pub fn parse_fsck(args: &[String]) -> Result<FsckOptions, String> {
             "-locations" => options.locations = true,
             "-racks" => options.racks = true,
             "-replicaDetails" => options.replica_details = true,
+            "-maintenance" => options.maintenance = true,
             "-openforwrite" => options.open_for_write = true,
             "-list-corruptfileblocks" => options.list_corrupt = true,
             "-showprogress" => options.show_progress = true,
@@ -195,6 +192,8 @@ mod tests {
         assert_eq!(opts.block_id.as_deref(), Some("blk_7"));
         let listed = parse_fsck(&args(&["/", "-list-corruptfileblocks"])).unwrap();
         assert!(listed.list_corrupt);
+        let maint = parse_fsck(&args(&["/", "-maintenance"])).unwrap();
+        assert!(maint.maintenance);
     }
 
     #[test]
@@ -202,7 +201,6 @@ mod tests {
         for flag in [
             "-includeSnapshots",
             "-storagepolicies",
-            "-maintenance",
             "-ec",
             "-upgradedomains",
             "-replicate",
