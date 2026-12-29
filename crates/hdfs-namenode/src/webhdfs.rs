@@ -2550,6 +2550,13 @@ mod tests {
     ) -> (String, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let target = if target.contains("user.name=") {
+            target.to_string()
+        } else if target.contains('?') {
+            format!("{target}&user.name={}", crate::security::process_user())
+        } else {
+            format!("{target}?user.name={}", crate::security::process_user())
+        };
         let req =
             format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let client = thread::spawn(move || {
