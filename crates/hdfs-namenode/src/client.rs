@@ -107,6 +107,8 @@ pub struct UiStatus {
     pub atime: u64,
     pub file_id: u64,
     pub children: u64,
+    pub storage_policy: u8,
+    pub symlink: Option<String>,
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -677,7 +679,100 @@ impl ClientNamesystem {
             atime: node.atime,
             file_id: node.id,
             children,
+            storage_policy: node.storage_policy as u8,
+            symlink: if node.kind == Kind::Symlink {
+                Some(node.target.clone())
+            } else {
+                None
+            },
         })
+    }
+
+    pub fn ui_listing_batch(
+        &self,
+        path: &str,
+        start_after: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<UiStatus>, usize), HdfsError> {
+        let Some(status) = self.ui_status(path)? else {
+            return Err(HdfsError::NotFound(format!("File {path} does not exist.")));
+        };
+        if status.kind != "DIRECTORY" {
+            let mut single = status;
+            single.path_suffix.clear();
+            return Ok((vec![single], 0));
+        }
+        let names = self.namespace.list_names(path)?;
+        let start_str = std::str::from_utf8(start_after).unwrap_or("");
+        let filtered: Vec<String> = if start_str.is_empty() {
+            names
+        } else {
+            names.into_iter().filter(|n| n.as_str() > start_str).collect()
+        };
+        let total = filtered.len();
+        let take = total.min(limit.max(1));
+        let remaining = total.saturating_sub(take);
+        let mut out = Vec::with_capacity(take);
+        for name in filtered.into_iter().take(take) {
+            let child = join_path(path, &name);
+            if let Some(st) = self.ui_status(&child)? {
+                out.push(st);
+            }
+        }
+        Ok((out, remaining))
+    }
+
+    pub fn create_symlink(
+        &mut self,
+        target: &str,
+        link: &str,
+        mode: u16,
+        create_parent: bool,
+    ) -> Result<(u64, u64), HdfsError> {
+        self.write_allowed(link)?;
+        if create_parent {
+            if let Some((parent, _)) = link.rsplit_once('/') {
+                if !parent.is_empty() && self.namespace.lookup(parent)?.is_none() {
+                    self.mkdirs(parent, 0o755)?;
+                }
+            }
+        }
+        let parent_id = self.namespace.parent_path_id(link)?;
+        self.namespace
+            .verify_quota(parent_id, QuotaCounts { ns: 1, ss: 0 }, None)?;
+        let id = self.namespace.alloc_inode();
+        let now = self.now;
+        self.namespace.symlink(crate::namespace::Symlink {
+            inode_id: id,
+            path: link.to_string(),
+            target: target.to_string(),
+            mtime: now,
+            atime: now,
+            user: OWNER.to_string(),
+            group: GROUP.to_string(),
+            mode,
+        })?;
+        Ok((id, now))
+    }
+
+    pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+        };
+        let node = self.namespace.node(id)?;
+        if node.kind != Kind::Symlink {
+            return Err(HdfsError::Protocol(format!(
+                "Path {path} is not a symbolic link"
+            )));
+        }
+        Ok(node.target.clone())
+    }
+
+    pub fn storage_policy_of(&self, path: &str) -> Result<u8, HdfsError> {
+        let Some(id) = self.namespace.lookup(path)? else {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+        };
+        Ok(self.namespace.node(id)?.storage_policy as u8)
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {

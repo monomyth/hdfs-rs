@@ -30,6 +30,7 @@ mod short_circuit;
 mod status;
 mod storage;
 mod transfer;
+mod webhdfs;
 
 use hdfs_config::LoadedConfig;
 use hdfs_proto::HdfsError;

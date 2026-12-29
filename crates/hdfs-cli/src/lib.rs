@@ -20,6 +20,7 @@ mod namenode_cmd;
 mod oev;
 mod oiv;
 mod version;
+mod webhdfs_cli;
 
 use std::fs;
 use std::io::{self, Write};
@@ -210,6 +211,31 @@ pub fn run() -> Result<(), CliError> {
                 io::stdout()
                     .write_all(text.as_bytes())
                     .map_err(|err| CliError::Io(err.to_string()))?;
+                return Ok(());
+            }
+            let webhdfs_auth = webhdfs_cli::detect_webhdfs_authority(&args).or_else(|| {
+                load_from_flags(&ConfigFlags {
+                    config: None,
+                    core_site: None,
+                    hdfs_site: None,
+                    extra_xml: Vec::new(),
+                    drop_in: true,
+                    allow_xml: false,
+                })
+                .ok()
+                .and_then(|l| {
+                    webhdfs_cli::parse_webhdfs_uri(&l.settings.fs_default_fs).map(|(a, _)| a)
+                })
+            });
+            if let Some(authority) = webhdfs_auth {
+                let user = ha_login_user();
+                let output = webhdfs_cli::execute_webhdfs(&op, &authority, &user)?;
+                io::stdout()
+                    .write_all(&output.stdout)
+                    .map_err(|err| CliError::Io(err.to_string()))?;
+                if output.code != 0 {
+                    return Err(CliError::TestFailed);
+                }
                 return Ok(());
             }
             let (nameservice, endpoints) = client_config()?;

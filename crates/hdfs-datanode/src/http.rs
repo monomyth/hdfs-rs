@@ -55,6 +55,7 @@ struct PendingHttp {
 struct HttpJob {
     stream: TcpStream,
     head: String,
+    rest: Vec<u8>,
 }
 
 struct HttpPool {
@@ -96,7 +97,7 @@ pub fn serve_http(listener: TcpListener, state: HttpState) {
                 let _ = job.stream.set_nonblocking(false);
                 let _ = job.stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
                 let _ = job.stream.set_write_timeout(Some(HTTP_READ_TIMEOUT));
-                handle_request(&mut job.stream, &state, &job.head);
+                handle_request(&mut job.stream, &state, &job.head, &job.rest);
                 in_flight.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
@@ -213,9 +214,11 @@ fn finish_http_headers(conn: PendingHttp) -> Option<HttpJob> {
         .windows(4)
         .position(|window| window == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&conn.buf[..split]).into_owned();
+    let rest = conn.buf.get(split + 4..).unwrap_or(&[]).to_vec();
     Some(HttpJob {
         stream: conn.stream,
         head,
+        rest,
     })
 }
 
@@ -234,12 +237,16 @@ fn dispatch_ready(pool: &HttpPool, ready: &mut Vec<HttpJob>, in_flight: &AtomicU
     }
 }
 
-fn handle_request(stream: &mut TcpStream, state: &HttpState, head: &str) {
+fn handle_request(stream: &mut TcpStream, state: &HttpState, head: &str, rest: &[u8]) {
     let line = head.lines().next().unwrap_or("");
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let (path, query) = split_query(raw_path);
+    if path.starts_with("/webhdfs/v1") {
+        crate::webhdfs::handle_request(stream, state, method, path, query, head, rest);
+        return;
+    }
     if method != "GET" && method != "HEAD" {
         let _ = write_http(stream, 405, "text/plain", b"method not allowed\n", false);
         return;
