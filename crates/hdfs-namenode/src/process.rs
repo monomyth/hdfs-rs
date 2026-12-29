@@ -3373,9 +3373,7 @@ mod tests {
         client.write_all(b"hrpc").unwrap();
         client.write_all(&[9, 0, 0]).unwrap();
         {
-            let user = std::env::var("USER")
-                .or_else(|_| std::env::var("LOGNAME"))
-                .unwrap_or_else(|_| "hdfs".into());
+            let user = crate::security::process_user();
             let mut ctx = Vec::new();
             hdfs_proto::vendor::hadoop::common::RpcRequestHeaderProto {
                 rpc_kind: None,

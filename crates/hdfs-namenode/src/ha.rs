@@ -671,16 +671,24 @@ pub(crate) fn process_user() -> String {
             return user;
         }
     }
-    let output = std::process::Command::new("id").arg("-un").output();
-    if let Ok(output) = output {
-        if output.status.success() {
-            let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !name.is_empty() {
-                return name;
+    static OS_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_USER
+        .get_or_init(|| {
+            if let Ok(output) = std::process::Command::new("id").arg("-un").output() {
+                if output.status.success() {
+                    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
             }
-        }
-    }
-    std::env::var("USER").unwrap_or_else(|_| "nobody".into())
+            std::env::var("USER")
+                .ok()
+                .filter(|u| !u.is_empty())
+                .or_else(|| std::env::var("LOGNAME").ok().filter(|u| !u.is_empty()))
+                .unwrap_or_else(|| "nobody".into())
+        })
+        .clone()
 }
 
 /// `Shell.getGroupsForUserCommand` then `ShellBasedUnixGroupsMapping.getUnixGroups`.
@@ -2441,7 +2449,13 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
                 crate::security::classify_method(&request.method_name),
                 crate::security::MethodClass::ClientRead
                     | crate::security::MethodClass::ClientWrite
-            ) {
+            ) && crate::security::permissions_enabled()
+                && !crate::security::is_caller_superuser(
+                    caller_name.as_deref(),
+                    pqe_binding,
+                    supergroup,
+                )
+            {
                 let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
                 crate::security::check_client_rpc_permissions(
                     &proc_guard,

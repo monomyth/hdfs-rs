@@ -114,11 +114,9 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
     }
 }
 
-/// Process user running this NameNode.
+/// Process user running this NameNode (matches Hadoop `UserGroupInformation`).
 pub(crate) fn process_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "hdfs".into())
+    crate::ha::process_user()
 }
 
 const GROUP_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -361,7 +359,10 @@ pub(crate) fn check_client_rpc_permissions(
     if is_caller_superuser(caller, pqe_binding, supergroup) {
         return Ok(());
     }
-    let user = caller.unwrap_or("");
+    let user = pqe_binding
+        .map(|b| b.principal.as_str())
+        .or(caller)
+        .unwrap_or("");
     let groups = cached_unix_groups(user);
     match method {
         "getFileInfo" => {

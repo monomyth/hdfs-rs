@@ -198,9 +198,20 @@ fn transition_to_active(port: u16) -> RpcResponseHeaderProto {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.write_all(b"hrpc").unwrap();
     stream.write_all(&[9, 0, 0]).unwrap();
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "hdfs".into());
+    let user = std::env::var("HADOOP_USER_NAME")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|u| !u.is_empty())
+        })
+        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+        .unwrap_or_else(|| "hdfs".into());
     let mut ctx = Vec::new();
     RpcRequestHeaderProto {
         rpc_kind: None,

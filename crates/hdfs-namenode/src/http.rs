@@ -2046,9 +2046,7 @@ mod tests {
         };
 
         // MKDIRS
-        let superuser = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "hdfs".into());
+        let superuser = crate::security::process_user();
         // Unauthenticated WebHDFS write without user.name must be rejected with 403.
         let (unauth_h, _) = send("PUT", "/webhdfs/v1/ops/unauth?op=MKDIRS&permission=750");
         assert!(unauth_h.starts_with("HTTP/1.1 403"), "{unauth_h}");
@@ -2317,9 +2315,7 @@ mod tests {
             nn.complete("/data/bad", "client", Some(10)).unwrap();
             nn.received("dn-a", "s1", bad.id, 9, bad.gen_stamp).unwrap();
         }
-        let superuser = std::env::var("USER")
-            .or_else(|_| std::env::var("LOGNAME"))
-            .unwrap_or_else(|_| "hdfs".into());
+        let superuser = crate::security::process_user();
         let moved = send(&format!("/fsck?path=/data&move=1&user.name={superuser}"));
         assert!(
             moved.contains("The filesystem under path '/data' is CORRUPT"),
