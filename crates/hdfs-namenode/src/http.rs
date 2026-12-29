@@ -84,9 +84,9 @@ pub(crate) fn handle_ui<C: FailoverController>(
     if method == "PUT" && path.starts_with("/imagetransfer") {
         return Ok(false);
     }
-    if (method == "PUT" || method == "DELETE") && path.starts_with("/webhdfs/v1") {
+    if path.starts_with("/webhdfs/v1") {
         let _ = rest;
-        return webhdfs_write(stream, service, method, path, query);
+        return crate::webhdfs::handle_request(stream, service, method, path, query, head);
     }
     if method != "GET" && method != "HEAD" {
         if path.starts_with("/webhdfs/") {
@@ -94,7 +94,7 @@ pub(crate) fn handle_ui<C: FailoverController>(
                 stream,
                 405,
                 "application/json",
-                br#"{"RemoteException":{"exception":"UnsupportedOperationException","message":"unsupported HTTP method for WebHDFS"}}"#,
+                br#"{"RemoteException":{"exception":"UnsupportedOperationException","javaClassName":"java.lang.UnsupportedOperationException","message":"unsupported HTTP method for WebHDFS"}}"#,
             )?;
             return Ok(true);
         }
@@ -203,9 +203,14 @@ fn route<C: FailoverController>(
                 }
             }
         }
-        other if other.starts_with("/webhdfs/v1") => {
-            webhdfs(stream, service, other, query, head_only)
-        }
+        other if other.starts_with("/webhdfs/v1") => crate::webhdfs::handle_request(
+            stream,
+            service,
+            if head_only { "HEAD" } else { "GET" },
+            other,
+            query,
+            "",
+        ),
         _ => {
             write_resp(stream, 404, "text/plain", b"")?;
             Ok(true)
@@ -219,7 +224,16 @@ fn write_html(stream: &mut TcpStream, body: &str, head_only: bool) -> Result<boo
     write_text(stream, "text/html; charset=utf-8", body, head_only)
 }
 
-fn write_text(
+pub(crate) fn http_rpc_addr() -> String {
+    let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
+    if meta.rpc.is_empty() {
+        "localhost:8020".to_string()
+    } else {
+        meta.rpc.clone()
+    }
+}
+
+pub(crate) fn write_text(
     stream: &mut TcpStream,
     content_type: &str,
     body: &str,
@@ -286,7 +300,7 @@ fn query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
-fn url_decode(input: &str) -> String {
+pub(crate) fn url_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -315,7 +329,7 @@ fn url_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn json_escape(value: &str) -> String {
+pub(crate) fn json_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -1190,496 +1204,6 @@ fn read_log(name: &str) -> Option<String> {
         return None;
     }
     std::fs::read_to_string(std::path::Path::new(&dir).join(name)).ok()
-}
-
-fn webhdfs<C: FailoverController>(
-    stream: &mut TcpStream,
-    service: &RwLock<Service<C>>,
-    path: &str,
-    query: &str,
-    head_only: bool,
-) -> Result<bool, HdfsError> {
-    let op = query_param(query, "op").unwrap_or_else(|| "GETFILESTATUS".into());
-    let op_upper = op.to_ascii_uppercase();
-    match op_upper.as_str() {
-        "GETFILESTATUS"
-        | "LISTSTATUS"
-        | "GETCONTENTSUMMARY"
-        | "GETBLOCKLOCATIONS"
-        | "GET_BLOCK_LOCATIONS"
-        | "OPEN"
-        | "GETFILECHECKSUM" => {}
-        _ => {
-            write_resp(
-                stream,
-                403,
-                "application/json",
-                br#"{"RemoteException":{"exception":"SecurityException","message":"read-only UI refuses writes"}}"#,
-            )?;
-            return Ok(true);
-        }
-    }
-    let fs_path = webhdfs_path(path);
-    let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    if crate::process::published_pending() {
-        guard.namesystem().absorb_published();
-    }
-    let nn = guard.namesystem_read();
-    let started_ms = nn.started_ms();
-    match op_upper.as_str() {
-        "LISTSTATUS" => match nn.ui_listing(&fs_path) {
-            Ok(list) => {
-                let mut body = String::from("{\"FileStatuses\":{\"FileStatus\":[");
-                for (index, item) in list.iter().enumerate() {
-                    if index > 0 {
-                        body.push(',');
-                    }
-                    body.push_str(&file_status_json(item, started_ms));
-                }
-                body.push_str("]}}");
-                write_text(stream, "application/json", &body, head_only)
-            }
-            Err(_) => {
-                write_resp(
-                    stream,
-                    404,
-                    "application/json",
-                    br#"{"RemoteException":{"exception":"FileNotFoundException","message":"File does not exist"}}"#,
-                )?;
-                Ok(true)
-            }
-        },
-        "GETFILESTATUS" => match nn.ui_status(&fs_path) {
-            Ok(Some(item)) => {
-                let body = format!("{{\"FileStatus\":{}}}", file_status_json(&item, started_ms));
-                write_text(stream, "application/json", &body, head_only)
-            }
-            _ => {
-                write_resp(
-                    stream,
-                    404,
-                    "application/json",
-                    br#"{"RemoteException":{"exception":"FileNotFoundException","message":"File does not exist"}}"#,
-                )?;
-                Ok(true)
-            }
-        },
-        "GETCONTENTSUMMARY" => {
-            let summary = content_summary(&nn, &fs_path);
-            match summary {
-                Some(body) => write_text(stream, "application/json", &body, head_only),
-                None => {
-                    write_resp(stream, 404, "application/json", b"{}")?;
-                    Ok(true)
-                }
-            }
-        }
-        "OPEN" => {
-            let locations = nn.open_redirect(&fs_path);
-            match locations {
-                Some(url) => {
-                    write_redirect(stream, &url)?;
-                    Ok(true)
-                }
-                None => {
-                    write_resp(stream, 404, "application/json", b"{}")?;
-                    Ok(true)
-                }
-            }
-        }
-        "GETBLOCKLOCATIONS" | "GET_BLOCK_LOCATIONS" => match nn.block_locations(&fs_path) {
-            Ok(blocks) => {
-                let mut body = String::from("{\"LocatedBlocks\":{\"locatedBlocks\":[");
-                let mut offset = 0u64;
-                for (index, (block, dns)) in blocks.iter().enumerate() {
-                    if index > 0 {
-                        body.push(',');
-                    }
-                    body.push_str(&format!(
-                        "{{\"offset\":{},\"block\":{{\"blockId\":{},\"numBytes\":{},\"generationStamp\":{}}},\"locations\":[",
-                        offset, block.id, block.num_bytes, block.gen_stamp
-                    ));
-                    for (loc_index, uuid) in dns.iter().enumerate() {
-                        if loc_index > 0 {
-                            body.push(',');
-                        }
-                        let host = nn.node(uuid).map(|node| node.host.as_str()).unwrap_or("");
-                        body.push_str(&format!("{{\"hostName\":\"{}\"}}", json_escape(host)));
-                    }
-                    body.push_str("]}");
-                    offset = offset.saturating_add(block.num_bytes);
-                }
-                body.push_str("]}}");
-                write_text(stream, "application/json", &body, head_only)
-            }
-            Err(_) => {
-                write_resp(stream, 404, "application/json", b"{}")?;
-                Ok(true)
-            }
-        },
-        _ => write_text(stream, "application/json", "{}", head_only),
-    }
-}
-
-fn webhdfs_write<C: FailoverController>(
-    stream: &mut TcpStream,
-    service: &RwLock<Service<C>>,
-    method: &str,
-    path: &str,
-    query: &str,
-) -> Result<bool, HdfsError> {
-    let Some(op) = query_param(query, "op") else {
-        return write_webhdfs_error(
-            stream,
-            400,
-            "IllegalArgumentException",
-            "Missing required op parameter",
-        );
-    };
-    let op_upper = op.to_ascii_uppercase();
-    let fs_path = webhdfs_path(path);
-
-    match (method, op_upper.as_str()) {
-        ("PUT", "MKDIRS") => {
-            let mode = match query_param(query, "permission") {
-                Some(raw) if !raw.is_empty() => match u16::from_str_radix(&raw, 8) {
-                    Ok(m) => m & 0o7777,
-                    Err(_) => {
-                        return write_webhdfs_error(
-                            stream,
-                            400,
-                            "IllegalArgumentException",
-                            "Invalid octal permission",
-                        );
-                    }
-                },
-                _ => 0o755,
-            };
-            match crate::ha::run_write_op(service, |nn| {
-                let edits = nn.mkdirs(&fs_path, mode)?;
-                Ok((true, edits))
-            }) {
-                Ok(ok) => write_text(
-                    stream,
-                    "application/json",
-                    &format!("{{\"boolean\":{ok}}}"),
-                    false,
-                ),
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        ("PUT", "RENAME") => {
-            let Some(destination) = query_param(query, "destination").filter(|s| !s.is_empty())
-            else {
-                return write_webhdfs_error(
-                    stream,
-                    400,
-                    "IllegalArgumentException",
-                    "Missing required destination parameter",
-                );
-            };
-            match crate::ha::run_write_op(service, |nn| {
-                match nn.rename(&fs_path, &destination, false, false) {
-                    Ok(edits) => Ok((true, edits)),
-                    Err(HdfsError::NotFound(_)) => Ok((false, Vec::new())),
-                    Err(err) => Err(err),
-                }
-            }) {
-                Ok(ok) => write_text(
-                    stream,
-                    "application/json",
-                    &format!("{{\"boolean\":{ok}}}"),
-                    false,
-                ),
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        ("DELETE", "DELETE") => {
-            let recursive = query_param(query, "recursive")
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            match crate::ha::run_write_op(service, |nn| nn.delete(&fs_path, recursive)) {
-                Ok(ok) => write_text(
-                    stream,
-                    "application/json",
-                    &format!("{{\"boolean\":{ok}}}"),
-                    false,
-                ),
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        ("PUT", "SETREPLICATION") => {
-            let rep = match query_param(query, "replication") {
-                Some(raw) if !raw.is_empty() => match raw.parse::<u32>() {
-                    Ok(n) if n > 0 => n,
-                    _ => {
-                        return write_webhdfs_error(
-                            stream,
-                            400,
-                            "IllegalArgumentException",
-                            "Invalid replication factor",
-                        );
-                    }
-                },
-                _ => {
-                    return write_webhdfs_error(
-                        stream,
-                        400,
-                        "IllegalArgumentException",
-                        "Missing required replication parameter",
-                    );
-                }
-            };
-            match crate::ha::run_write_op(service, |nn| nn.set_replication(&fs_path, rep)) {
-                Ok(ok) => write_text(
-                    stream,
-                    "application/json",
-                    &format!("{{\"boolean\":{ok}}}"),
-                    false,
-                ),
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        ("PUT", "SETPERMISSION") => {
-            let mode = match query_param(query, "permission") {
-                Some(raw) if !raw.is_empty() => match u16::from_str_radix(&raw, 8) {
-                    Ok(m) => m & 0o7777,
-                    Err(_) => {
-                        return write_webhdfs_error(
-                            stream,
-                            400,
-                            "IllegalArgumentException",
-                            "Invalid octal permission",
-                        );
-                    }
-                },
-                _ => 0o755,
-            };
-            match crate::ha::run_write_op(service, |nn| {
-                let edits = nn.set_permission(&fs_path, mode)?;
-                Ok(((), edits))
-            }) {
-                Ok(()) => {
-                    write_resp(stream, 200, "application/octet-stream", b"")?;
-                    Ok(true)
-                }
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        ("PUT", "SETOWNER") => {
-            let owner = query_param(query, "owner").filter(|s| !s.is_empty());
-            let group = query_param(query, "group").filter(|s| !s.is_empty());
-            if owner.is_none() && group.is_none() {
-                return write_webhdfs_error(
-                    stream,
-                    400,
-                    "IllegalArgumentException",
-                    "Both owner and group are empty.",
-                );
-            }
-            match crate::ha::run_write_op(service, |nn| {
-                let edits = nn.set_owner(&fs_path, owner.as_deref(), group.as_deref())?;
-                Ok(((), edits))
-            }) {
-                Ok(()) => {
-                    write_resp(stream, 200, "application/octet-stream", b"")?;
-                    Ok(true)
-                }
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        ("PUT", "CREATE") => {
-            // Match Hadoop 3.5.0 NamenodeWebHdfsMethods.java 790-805:
-            // check active + not safemode, then return 307 Temporary Redirect
-            // (or 200 {"Location": ...} when noredirect=true) to a live DataNode.
-            let noredirect = query_param(query, "noredirect")
-                .map(|v| v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            let nn_rpc = {
-                let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
-                if meta.rpc.is_empty() {
-                    "localhost:8020".to_string()
-                } else {
-                    meta.rpc.clone()
-                }
-            };
-            let extra_query = forward_create_params(query);
-            let redirect_res: Result<Option<String>, HdfsError> =
-                crate::ha::run_write_op(service, |nn| {
-                    Ok((
-                        nn.create_redirect(&fs_path, &extra_query, &nn_rpc),
-                        Vec::new(),
-                    ))
-                });
-            match redirect_res {
-                Ok(Some(location)) => {
-                    if noredirect {
-                        write_text(
-                            stream,
-                            "application/json",
-                            &format!("{{\"Location\":\"{}\"}}", json_escape(&location)),
-                            false,
-                        )
-                    } else {
-                        write_temp_redirect(stream, &location)?;
-                        Ok(true)
-                    }
-                }
-                Ok(None) => write_webhdfs_error(
-                    stream,
-                    500,
-                    "IOException",
-                    "No live DataNodes available for WebHDFS CREATE",
-                ),
-                Err(err) => write_webhdfs_hdfs_error(stream, &err),
-            }
-        }
-        _ => write_webhdfs_error(
-            stream,
-            400,
-            "UnsupportedOperationException",
-            &format!("Unsupported WebHDFS {method} operation: {op_upper}"),
-        ),
-    }
-}
-
-fn forward_create_params(query: &str) -> String {
-    let mut parts = Vec::new();
-    for key in [
-        "overwrite",
-        "blocksize",
-        "replication",
-        "permission",
-        "buffersize",
-        "createparent",
-    ] {
-        if let Some(val) = query_param(query, key) {
-            if !val.is_empty() {
-                parts.push(format!("{key}={val}"));
-            }
-        }
-    }
-    parts.join("&")
-}
-
-fn write_temp_redirect(stream: &mut TcpStream, location: &str) -> Result<(), HdfsError> {
-    let header = format!(
-        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|err| HdfsError::Protocol(err.to_string()))
-}
-
-fn write_webhdfs_error(
-    stream: &mut TcpStream,
-    status: u16,
-    exception: &str,
-    message: &str,
-) -> Result<bool, HdfsError> {
-    let body = format!(
-        "{{\"RemoteException\":{{\"exception\":\"{}\",\"message\":\"{}\"}}}}",
-        json_escape(exception),
-        json_escape(message)
-    );
-    write_resp(stream, status, "application/json", body.as_bytes())?;
-    Ok(true)
-}
-
-fn write_webhdfs_hdfs_error(stream: &mut TcpStream, err: &HdfsError) -> Result<bool, HdfsError> {
-    let msg = err.to_string();
-    match err {
-        HdfsError::NotFound(_) => write_webhdfs_error(stream, 404, "FileNotFoundException", &msg),
-        HdfsError::InvalidArgument(_) => {
-            write_webhdfs_error(stream, 400, "IllegalArgumentException", &msg)
-        }
-        HdfsError::Protocol(text) if text.contains("standby") => {
-            write_webhdfs_error(stream, 403, "StandbyException", text)
-        }
-        HdfsError::Protocol(text) if text.contains("safe mode") => {
-            write_webhdfs_error(stream, 403, "SafeModeException", text)
-        }
-        _ => write_webhdfs_error(stream, 500, "IOException", &msg),
-    }
-}
-
-fn wall_stamp(started_ms: u64, stamp: u64) -> u64 {
-    // The namesystem clock is monotonic from process start. WebHDFS times are
-    // wall-clock milliseconds, matching Hadoop.
-    if stamp == 0 || stamp > 1_000_000_000_000 {
-        stamp
-    } else {
-        started_ms.saturating_add(stamp)
-    }
-}
-
-fn file_status_json(item: &crate::client::UiStatus, started_ms: u64) -> String {
-    format!(
-        "{{\"accessTime\":{},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"snapshotEnabled\":false,\"storagePolicy\":0,\"type\":\"{}\"}}",
-        wall_stamp(started_ms, item.atime),
-        item.block_size,
-        item.children,
-        item.file_id,
-        json_escape(&item.group),
-        item.length,
-        wall_stamp(started_ms, item.mtime),
-        json_escape(&item.owner),
-        json_escape(&item.path_suffix),
-        item.mode,
-        item.replication,
-        item.kind
-    )
-}
-
-fn webhdfs_path(path: &str) -> String {
-    let rest = path.strip_prefix("/webhdfs/v1").unwrap_or(path);
-    let decoded = url_decode(rest);
-    if decoded.is_empty() {
-        "/".to_string()
-    } else {
-        decoded
-    }
-}
-
-fn content_summary(nn: &crate::process::NameNodeProcess, path: &str) -> Option<String> {
-    let status = nn.ui_status(path).ok().flatten()?;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut length = 0u64;
-    fn walk(
-        nn: &crate::process::NameNodeProcess,
-        path: &str,
-        files: &mut u64,
-        dirs: &mut u64,
-        length: &mut u64,
-    ) {
-        if let Ok(list) = nn.ui_listing(path) {
-            for item in list {
-                let child = if path == "/" {
-                    format!("/{}", item.path_suffix)
-                } else {
-                    format!("{path}/{}", item.path_suffix)
-                };
-                if item.kind == "DIRECTORY" {
-                    *dirs += 1;
-                    walk(nn, &child, files, dirs, length);
-                } else {
-                    *files += 1;
-                    *length += item.length;
-                }
-            }
-        }
-    }
-    if status.kind == "DIRECTORY" {
-        dirs = 1;
-        walk(nn, path, &mut files, &mut dirs, &mut length);
-    } else {
-        files = 1;
-        length = status.length;
-    }
-    Some(format!(
-        "{{\"ContentSummary\":{{\"directoryCount\":{dirs},\"ecPolicy\":\"\",\"fileCount\":{files},\"length\":{length},\"quota\":9223372036854775807,\"snapshotDirectoryCount\":0,\"snapshotFileCount\":0,\"snapshotLength\":0,\"snapshotSpaceConsumed\":0,\"spaceConsumed\":{length},\"spaceQuota\":-1,\"typeQuota\":{{}}}}}}"
-    ))
 }
 
 #[cfg(test)]

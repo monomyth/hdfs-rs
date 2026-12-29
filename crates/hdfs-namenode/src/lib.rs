@@ -50,6 +50,7 @@ mod standby;
 mod statecheck;
 mod token;
 mod topology;
+mod webhdfs;
 mod wire;
 mod xattr;
 
