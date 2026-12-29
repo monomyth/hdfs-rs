@@ -184,7 +184,35 @@ pub fn resolve_xml_files(
 
 #[must_use]
 pub fn current_user_name() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    if let Ok(user) = std::env::var("LOGNAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    static OS_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_USER
+        .get_or_init(|| {
+            if let Ok(output) = std::process::Command::new("id").arg("-un").output() {
+                if output.status.success() {
+                    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
+            }
+            "unknown".to_string()
+        })
+        .clone()
 }
 
 #[must_use]
