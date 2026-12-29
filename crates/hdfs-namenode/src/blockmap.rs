@@ -1428,9 +1428,23 @@ impl BlockManager {
     /// `BlockManager.findAndMarkBlockAsCorrupt`: mark a specific replica on
     /// `uuid` corrupt (e.g. from `reportBadBlocks`), invalidate it once enough
     /// good copies exist, or schedule re-replication immediately.
-    pub fn mark_replica_corrupt(&mut self, id: u64, uuid: &str) -> bool {
+    ///
+    /// Matches Hadoop 3.5.0: reports carrying a stale generation stamp
+    /// (`reported_stamp != block.stamp`) are ignored rather than marking a newer
+    /// good replica corrupt.
+    pub fn mark_replica_corrupt(
+        &mut self,
+        id: u64,
+        uuid: &str,
+        reported_stamp: Option<u64>,
+    ) -> bool {
         self.tick();
         let marked = if let Some(block) = self.blocks.get_mut(&id) {
+            if let Some(gs) = reported_stamp {
+                if gs != 0 && block.stamp != 0 && gs != block.stamp {
+                    return false;
+                }
+            }
             if let Some(replica) = block.replicas.get_mut(uuid) {
                 replica.corrupt = true;
                 block.excess.remove(uuid);
@@ -1456,7 +1470,10 @@ impl BlockManager {
             let Some(block) = self.blocks.get(&id) else {
                 return;
             };
-            if self.service_replicas(block) < block.replication as usize {
+            // Hadoop BlockManager: never invalidate a corrupt replica unless at
+            // least one good live replica exists and target replication is met.
+            let live = self.service_replicas(block);
+            if live == 0 || live < block.replication as usize {
                 return;
             }
             block

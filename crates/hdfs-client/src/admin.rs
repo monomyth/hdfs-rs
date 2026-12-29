@@ -190,7 +190,7 @@ pub fn admin_text<R: Rpc>(
 /// Hadoop 3.5.0 `dfsadmin` usage for commands this client implements.
 #[must_use]
 pub fn dfsadmin_usage() -> String {
-    "usage: hdfs dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance] | -safemode get|enter|leave|wait|forceExit | -saveNamespace [-beforeShutdown] [-timeWindow <seconds>] [-txGap <n>] | -rollEdits | -refreshNodes | -printTopology | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode>\n".into()
+    "usage: hdfs dfsadmin -report [-live] [-dead] [-decommissioning] [-enteringmaintenance] [-inmaintenance] | -safemode get|enter|leave|wait|forceExit | -saveNamespace [-beforeShutdown] [-timeWindow <seconds>] [-txGap <n>] | -rollEdits | -refreshNodes | -printTopology | -setQuota <quota> <dirname>... | -clrQuota <dirname>... | -setSpaceQuota <quota> [-storageType <type>] <dirname>... | -clrSpaceQuota [-storageType <type>] <dirname>... | -setBalancerBandwidth <bandwidth> | -getBalancerBandwidth <datanode> | -refreshNamenodes <datanode> | -deleteBlockPool <datanode> <bpid> [force] | -shutdownDatanode <datanode> [upgrade] | -evictWriters <datanode> | -getDatanodeInfo <datanode> | -triggerBlockReport [-incremental] <datanode> [-namenode <nn>] | -reconfig datanode|namenode <addr> start|status|properties\n".into()
 }
 
 fn set_quotas<R: Rpc>(
