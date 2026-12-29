@@ -87,29 +87,49 @@ Temporary Redirects (and `noredirect=true`) to DataNodes for `CREATE`,
 `APPEND`, `OPEN`, and `GETFILECHECKSUM`, and `hdfs dfs` `webhdfs://` URI
 dispatch.
 
-Implemented WebHDFS operations (49 of 65 Hadoop 3.5.0 ops):
-- GET (26 of 30): `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
+Supported WebHDFS operations (56 of 65 Hadoop 3.5.0 ops match Hadoop):
+- GET (28 of 30): `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
   `LISTSTATUS_BATCH`, `GETCONTENTSUMMARY`, `GETQUOTAUSAGE`,
   `GETFILECHECKSUM`, `GETHOMEDIRECTORY`, `GETDELEGATIONTOKEN`,
   `GET_BLOCK_LOCATIONS`, `GETFILEBLOCKLOCATIONS`, `GETACLSTATUS`,
   `CHECKACCESS`, `GETXATTRS`, `LISTXATTRS`, `GETTRASHROOT`,
   `GETTRASHROOTS`, `GETALLSTORAGEPOLICY`, `GETSTORAGEPOLICY`,
-  `GETECPOLICY`, `GETECPOLICIES`, `GETECCODECS`, `GETSERVERDEFAULTS`,
-  `GETLINKTARGET`, `GETSTATUS`.
-- PUT (19 of 28): `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
+  `GETECPOLICY`, `GETSERVERDEFAULTS`, `GETLINKTARGET`, `GETSTATUS`,
+  `GETSNAPSHOTDIFF`, `GETSNAPSHOTDIFFLISTING`,
+  `GETSNAPSHOTTABLEDIRECTORYLIST`, `GETSNAPSHOTLIST`.
+- PUT (23 of 28): `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
   `renameoptions`), `SETREPLICATION`, `SETOWNER`, `SETPERMISSION`,
   `SETTIMES`, `RENEWDELEGATIONTOKEN`, `CANCELDELEGATIONTOKEN`, `SETACL`,
   `MODIFYACLENTRIES`, `REMOVEACLENTRIES`, `REMOVEDEFAULTACL`, `REMOVEACL`,
-  `SETXATTR`, `REMOVEXATTR`, `SETQUOTA`, `SETQUOTABYSTORAGETYPE`.
+  `SETXATTR`, `REMOVEXATTR`, `SETQUOTA`, `SETQUOTABYSTORAGETYPE`,
+  `ALLOWSNAPSHOT`, `DISALLOWSNAPSHOT`, `CREATESNAPSHOT`, `RENAMESNAPSHOT`.
 - POST (3 of 5): `APPEND`, `CONCAT`, `TRUNCATE`.
-- DELETE (1 of 2): `DELETE`.
+- DELETE (2 of 2): `DELETE`, `DELETESNAPSHOT`.
 
-Remaining WebHDFS operations (16 of 65) return 400 `UnsupportedOperationException`
-until their NameNode server-side features land:
-- Snapshots: `ALLOWSNAPSHOT`, `DISALLOWSNAPSHOT`, `CREATESNAPSHOT`,
-  `RENAMESNAPSHOT`, `DELETESNAPSHOT`, `GETSNAPSHOTDIFF`,
-  `GETSNAPSHOTDIFFLISTING`, `GETSNAPSHOTTABLEDIRECTORYLIST`,
-  `GETSNAPSHOTLIST`.
+`GETFILESTATUS`, `LISTSTATUS`, `OPEN`, and `GETFILECHECKSUM` resolve
+Hadoop `.snapshot` paths the same way the RPC `getFileInfo` and
+`getListing` calls do. `GETCONTENTSUMMARY` reports the snapshot counts
+from the same `snapshot_content_summary` used by RPC.
+
+Answered, but not matching a default Hadoop 3.5.0 cluster (stubs, not counted):
+- `GETECPOLICIES` returns `{"ErasureCodingPolicies":{"ErasureCodingPolicyInfo":null}}`.
+  A default cluster lists the built-in policies (`RS-6-3-1024k`, `RS-3-2-1024k`,
+  `RS-6-3-LEGACY`, `XOR-2-1-1024k`, `RS-10-4-1024k`).
+- `GETECCODECS` returns `{"ErasureCodingCodecs":{}}`. A default cluster lists
+  the registered codecs and their coders.
+
+`GETECPOLICY` returns `{"ErasureCodingPolicy":null}` for an existing path,
+which is what a default cluster returns for a replicated file or directory.
+`GETSTORAGEPOLICY` returns the stored policy, `HOT` when none is set, and
+`GETALLSTORAGEPOLICY` lists the eight built-in policies.
+
+Every WebHDFS write goes through `run_write_op`: it is refused on a standby
+NameNode and in safe mode, and its edits are appended to the edit log or the
+journal quorum and synced, the same as the RPC path. `CREATE` and `APPEND`
+are redirected to a DataNode, which performs them through NameNode RPC.
+
+Remaining WebHDFS operations (7 of 65) return 400 `UnsupportedOperationException`
+because the NameNode does not implement the feature:
 - Storage policy writes: `SETSTORAGEPOLICY`, `UNSETSTORAGEPOLICY`,
   `SATISFYSTORAGEPOLICY`.
 - Erasure coding writes: `ENABLEECPOLICY`, `DISABLEECPOLICY`, `SETECPOLICY`,

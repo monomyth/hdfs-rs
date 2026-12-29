@@ -196,7 +196,7 @@ fn handle_get<C: FailoverController>(
             let nn_rpc = http_rpc_addr();
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
-            let status = match nn.ui_status(&fs_path) {
+            let status = match web_ui_status(&nn, &fs_path) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     return write_webhdfs_error(
@@ -254,7 +254,7 @@ fn handle_get<C: FailoverController>(
             let nn_rpc = http_rpc_addr();
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
-            let status = match nn.ui_status(&fs_path) {
+            let status = match web_ui_status(&nn, &fs_path) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     return write_webhdfs_error(
@@ -302,7 +302,7 @@ fn handle_get<C: FailoverController>(
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
             let started_ms = nn.started_ms();
-            match nn.ui_status(&fs_path) {
+            match web_ui_status(&nn, &fs_path) {
                 Ok(Some(mut item)) => {
                     // Hadoop JsonUtil.toJsonString(HdfsFileStatus, true) uses empty pathSuffix for getFileInfo.
                     item.path_suffix.clear();
@@ -324,7 +324,7 @@ fn handle_get<C: FailoverController>(
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
             let started_ms = nn.started_ms();
-            match nn.ui_status(&fs_path) {
+            match web_ui_status(&nn, &fs_path) {
                 Ok(None) => write_webhdfs_error(
                     stream,
                     404,
@@ -341,7 +341,7 @@ fn handle_get<C: FailoverController>(
                     );
                     write_text(stream, "application/json", &body, head_only)
                 }
-                Ok(Some(_)) => match nn.ui_listing(&fs_path) {
+                Ok(Some(_)) => match web_ui_listing(&nn, &fs_path) {
                     Ok(list) => {
                         let body = file_statuses_json(&list, started_ms);
                         write_text(stream, "application/json", &body, head_only)
@@ -372,8 +372,10 @@ fn handle_get<C: FailoverController>(
             let nn = guard.namesystem_read();
             match nn.content_summary(&fs_path) {
                 Ok(s) => {
+                    let (snap_len, snap_files, snap_dirs, snap_space) =
+                        nn.snapshot_content_summary(&fs_path);
                     let body = format!(
-                        "{{\"ContentSummary\":{{\"directoryCount\":{},\"ecPolicy\":\"Replicated\",\"fileCount\":{},\"length\":{},\"quota\":{},\"snapshotDirectoryCount\":0,\"snapshotFileCount\":0,\"snapshotLength\":0,\"snapshotSpaceConsumed\":0,\"spaceConsumed\":{},\"spaceQuota\":{},\"typeQuota\":{{}}}}}}",
+                        "{{\"ContentSummary\":{{\"directoryCount\":{},\"ecPolicy\":\"Replicated\",\"fileCount\":{},\"length\":{},\"quota\":{},\"snapshotDirectoryCount\":{snap_dirs},\"snapshotFileCount\":{snap_files},\"snapshotLength\":{snap_len},\"snapshotSpaceConsumed\":{snap_space},\"spaceConsumed\":{},\"spaceQuota\":{},\"typeQuota\":{{}}}}}}",
                         s.directory_count,
                         s.file_count,
                         s.length,
@@ -723,17 +725,64 @@ fn handle_get<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        // Ops waiting on parallel Tier 2 server support (snapshots):
-        "GETSNAPSHOTDIFF"
-        | "GETSNAPSHOTDIFFLISTING"
-        | "GETSNAPSHOTTABLEDIRECTORYLIST"
-        | "GETSNAPSHOTLIST" => write_webhdfs_error(
-            stream,
-            400,
-            "UnsupportedOperationException",
-            "java.lang.UnsupportedOperationException",
-            &format!("WebHDFS GET operation {op_upper} is not yet implemented on this NameNode"),
-        ),
+        "GETSNAPSHOTDIFF" => {
+            let old_name = query_param_ci(query, "oldsnapshotname").unwrap_or_default();
+            let name = query_param_ci(query, "snapshotname").unwrap_or_default();
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_snapshot_diff_report(&fs_path, &old_name, &name) {
+                Ok(report) => {
+                    let body = snapshot_diff_report_json(&report);
+                    write_text(stream, "application/json", &body, head_only)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "GETSNAPSHOTDIFFLISTING" => {
+            let old_name = query_param_ci(query, "oldsnapshotname").unwrap_or_default();
+            let name = query_param_ci(query, "snapshotname").unwrap_or_default();
+            let start_path = query_param_ci(query, "snapshotdiffstartpath").unwrap_or_default();
+            let index = query_param_ci(query, "snapshotdiffindex")
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(-1);
+            let cursor = hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportCursorProto {
+                start_path: start_path.into_bytes(),
+                index,
+            };
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_snapshot_diff_report_listing(&fs_path, &old_name, &name, Some(&cursor)) {
+                Ok(listing) => {
+                    let body = snapshot_diff_listing_json(&listing);
+                    write_text(stream, "application/json", &body, head_only)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "GETSNAPSHOTTABLEDIRECTORYLIST" => {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_snapshottable_dir_listing() {
+                Ok(list) => {
+                    let started_ms = nn.started_ms();
+                    let body = snapshottable_dir_list_json(&list, started_ms);
+                    write_text(stream, "application/json", &body, head_only)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "GETSNAPSHOTLIST" => {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_snapshot_listing(&fs_path) {
+                Ok(list) => {
+                    let started_ms = nn.started_ms();
+                    let body = snapshot_list_json(&list, started_ms);
+                    write_text(stream, "application/json", &body, head_only)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         _ => write_webhdfs_error(
             stream,
             400,
@@ -1392,12 +1441,66 @@ fn handle_put<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        // Ops waiting on parallel Tier 2 server support or not yet implemented:
-        "ALLOWSNAPSHOT"
-        | "DISALLOWSNAPSHOT"
-        | "CREATESNAPSHOT"
-        | "RENAMESNAPSHOT"
-        | "SETSTORAGEPOLICY"
+        "ALLOWSNAPSHOT" => match crate::ha::run_write_op(service, |nn| {
+            let edits = nn.allow_snapshot(&fs_path)?;
+            Ok(((), edits))
+        }) {
+            Ok(()) => {
+                write_resp(stream, 200, "application/octet-stream", b"")?;
+                Ok(true)
+            }
+            Err(err) => write_webhdfs_hdfs_error(stream, &err),
+        },
+        "DISALLOWSNAPSHOT" => match crate::ha::run_write_op(service, |nn| {
+            let edits = nn.disallow_snapshot(&fs_path)?;
+            Ok(((), edits))
+        }) {
+            Ok(()) => {
+                write_resp(stream, 200, "application/octet-stream", b"")?;
+                Ok(true)
+            }
+            Err(err) => write_webhdfs_hdfs_error(stream, &err),
+        },
+        "CREATESNAPSHOT" => {
+            let name = query_param_ci(query, "snapshotname").filter(|v| !v.is_empty());
+            match crate::ha::run_write_op(service, |nn| {
+                let (snapshot_path, edits) = nn.create_snapshot(&fs_path, name.as_deref())?;
+                Ok((snapshot_path, edits))
+            }) {
+                Ok(snapshot_path) => write_text(
+                    stream,
+                    "application/json",
+                    &format!("{{\"Path\":\"{}\"}}", json_escape(&snapshot_path)),
+                    false,
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "RENAMESNAPSHOT" => {
+            let old_name = query_param_ci(query, "oldsnapshotname").unwrap_or_default();
+            let name = query_param_ci(query, "snapshotname").unwrap_or_default();
+            if old_name.is_empty() || name.is_empty() {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "RENAMESNAPSHOT requires oldsnapshotname and snapshotname",
+                );
+            }
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.rename_snapshot(&fs_path, &old_name, &name)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        // Ops whose server-side feature is not implemented:
+        "SETSTORAGEPOLICY"
         | "SATISFYSTORAGEPOLICY"
         | "ENABLEECPOLICY"
         | "DISABLEECPOLICY"
@@ -1448,7 +1551,7 @@ fn handle_post<C: FailoverController>(
             let nn_rpc = http_rpc_addr();
             let redirect_res: Result<Option<(String, u32)>, HdfsError> =
                 crate::ha::run_write_op(service, |nn| {
-                    let Some(st) = nn.ui_status(&fs_path)? else {
+                    let Some(st) = web_ui_status(nn, &fs_path)? else {
                         return Err(HdfsError::NotFound(fs_path.clone()));
                     };
                     if st.kind == "DIRECTORY" {
@@ -1613,13 +1716,27 @@ fn handle_delete<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        "DELETESNAPSHOT" => write_webhdfs_error(
-            stream,
-            400,
-            "UnsupportedOperationException",
-            "java.lang.UnsupportedOperationException",
-            "WebHDFS DELETE operation DELETESNAPSHOT is not yet implemented on this NameNode",
-        ),
+        "DELETESNAPSHOT" => {
+            let Some(name) = query_param_ci(query, "snapshotname").filter(|v| !v.is_empty()) else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "DELETESNAPSHOT requires snapshotname",
+                );
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.delete_snapshot(&fs_path, &name)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         _ => write_webhdfs_error(
             stream,
             400,
@@ -1726,6 +1843,10 @@ fn write_webhdfs_hdfs_error(stream: &mut TcpStream, err: &HdfsError) -> Result<b
                 text,
             )
         }
+        HdfsError::Remote { class, message } => {
+            let simple = class.rsplit('.').next().unwrap_or(class.as_str());
+            write_webhdfs_error(stream, 403, simple, class, message)
+        }
         _ => write_webhdfs_error(stream, 403, "IOException", "java.io.IOException", &msg),
     }
 }
@@ -1736,6 +1857,264 @@ fn wall_stamp(started_ms: u64, stamp: u64) -> u64 {
     } else {
         started_ms.saturating_add(stamp)
     }
+}
+
+fn bytes_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn snapshot_dir_status_json(
+    status: &hdfs_proto::vendor::hadoop::hdfs::HdfsFileStatusProto,
+    started_ms: u64,
+) -> String {
+    let flags = status.flags.unwrap_or(0);
+    let acl_field = if flags & 0x01 != 0 {
+        ",\"aclBit\":true"
+    } else {
+        ""
+    };
+    let snap_field = if flags & 0x08 != 0 {
+        ",\"snapshotEnabled\":true"
+    } else {
+        ""
+    };
+    let kind = match status.file_type {
+        2 => "FILE",
+        3 => "SYMLINK",
+        _ => "DIRECTORY",
+    };
+    format!(
+        "{{\"accessTime\":{}{acl_field},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{}{snap_field},\"storagePolicy\":{},\"type\":\"{kind}\"}}",
+        wall_stamp(started_ms, status.access_time),
+        status.blocksize.unwrap_or(0),
+        status.children_num.unwrap_or(-1),
+        status.file_id.unwrap_or(0),
+        json_escape(&status.group),
+        status.length,
+        wall_stamp(started_ms, status.modification_time),
+        json_escape(&status.owner),
+        json_escape(&bytes_text(&status.path)),
+        status.permission.perm & 0o7777,
+        status.block_replication.unwrap_or(0),
+        status.storage_policy.unwrap_or(0),
+    )
+}
+
+fn snapshottable_dir_list_json(
+    list: &hdfs_proto::vendor::hadoop::hdfs::SnapshottableDirectoryListingProto,
+    started_ms: u64,
+) -> String {
+    let mut items = Vec::new();
+    for item in &list.snapshottable_dir_listing {
+        items.push(format!(
+            "{{\"dirStatus\":{},\"parentFullPath\":\"{}\",\"snapshotNumber\":{},\"snapshotQuota\":{}}}",
+            snapshot_dir_status_json(&item.dir_status, started_ms),
+            json_escape(&bytes_text(&item.parent_fullpath)),
+            item.snapshot_number,
+            item.snapshot_quota,
+        ));
+    }
+    format!("{{\"SnapshottableDirectoryList\":[{}]}}", items.join(","))
+}
+
+fn snapshot_list_json(
+    list: &hdfs_proto::vendor::hadoop::hdfs::SnapshotListingProto,
+    started_ms: u64,
+) -> String {
+    let mut items = Vec::new();
+    for item in &list.snapshot_listing {
+        let parent = bytes_text(&item.parent_fullpath);
+        let root = parent
+            .strip_suffix("/.snapshot")
+            .map(|s| if s.is_empty() { "/" } else { s })
+            .unwrap_or(parent.as_str());
+        let root = if root.is_empty() { "/" } else { root };
+        let local = bytes_text(&item.dir_status.path);
+        let full = if root == "/" {
+            format!("/.snapshot/{local}")
+        } else {
+            format!("{root}/.snapshot/{local}")
+        };
+        items.push(format!(
+            "{{\"deletionStatus\":\"{}\",\"dirStatus\":{},\"fullPath\":\"{}\",\"snapshotID\":{}}}",
+            if item.is_deleted { "DELETED" } else { "ACTIVE" },
+            snapshot_dir_status_json(&item.dir_status, started_ms),
+            json_escape(&full),
+            item.snapshot_id,
+        ));
+    }
+    format!("{{\"SnapshotList\":[{}]}}", items.join(","))
+}
+
+fn snapshot_diff_report_json(
+    report: &hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportProto,
+) -> String {
+    let mut items = Vec::new();
+    for entry in &report.diff_report_entries {
+        let mut fields = vec![format!(
+            "\"sourcePath\":\"{}\"",
+            json_escape(&bytes_text(&entry.fullpath))
+        )];
+        if let Some(target) = entry.target_path.as_deref() {
+            fields.push(format!(
+                "\"targetPath\":\"{}\"",
+                json_escape(&bytes_text(target))
+            ));
+        }
+        fields.push(format!(
+            "\"type\":\"{}\"",
+            json_escape(&entry.modification_label)
+        ));
+        fields.sort();
+        items.push(format!("{{{}}}", fields.join(",")));
+    }
+    format!(
+        "{{\"SnapshotDiffReport\":{{\"diffList\":[{}],\"fromSnapshot\":\"{}\",\"snapshotRoot\":\"{}\",\"toSnapshot\":\"{}\"}}}}",
+        items.join(","),
+        json_escape(&report.from_snapshot),
+        json_escape(&report.snapshot_root),
+        json_escape(&report.to_snapshot),
+    )
+}
+
+fn snapshot_diff_listing_entry_json(
+    entry: &hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportListingEntryProto,
+) -> String {
+    let mut fields = vec![
+        format!("\"dirId\":{}", entry.dir_id),
+        format!("\"fileId\":{}", entry.file_id.unwrap_or(0)),
+        format!("\"isReference\":{}", entry.is_reference),
+        format!(
+            "\"sourcePath\":\"{}\"",
+            json_escape(&bytes_text(&entry.fullpath))
+        ),
+    ];
+    if let Some(target) = entry.target_path.as_deref() {
+        fields.push(format!(
+            "\"targetPath\":\"{}\"",
+            json_escape(&bytes_text(target))
+        ));
+    }
+    fields.sort();
+    format!("{{{}}}", fields.join(","))
+}
+
+fn snapshot_diff_listing_json(
+    listing: &hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportListingProto,
+) -> String {
+    let join =
+        |entries: &[hdfs_proto::vendor::hadoop::hdfs::SnapshotDiffReportListingEntryProto]| {
+            entries
+                .iter()
+                .map(snapshot_diff_listing_entry_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+    let (last_path, last_index) = match listing.cursor.as_ref() {
+        Some(cursor) => (bytes_text(&cursor.start_path), cursor.index),
+        None => (String::new(), -1),
+    };
+    format!(
+        "{{\"SnapshotDiffReportListing\":{{\"createList\":[{}],\"deleteList\":[{}],\"isFromEarlier\":{},\"lastIndex\":{},\"lastPath\":\"{}\",\"modifyList\":[{}]}}}}",
+        join(&listing.created_entries),
+        join(&listing.deleted_entries),
+        listing.is_from_earlier,
+        last_index,
+        json_escape(&last_path),
+        join(&listing.modified_entries),
+    )
+}
+
+fn node_ui_status(node: &crate::namespace::Node, path: &str, children: u64) -> UiStatus {
+    let kind = match node.kind {
+        crate::namespace::Kind::Directory => "DIRECTORY",
+        crate::namespace::Kind::File => "FILE",
+        crate::namespace::Kind::Symlink => "SYMLINK",
+    };
+    let suffix = path.rsplit('/').next().unwrap_or("").to_string();
+    UiStatus {
+        path_suffix: if path == "/" { String::new() } else { suffix },
+        kind,
+        length: node.blocks.iter().map(|block| block.num_bytes).sum(),
+        replication: node.replication,
+        block_size: node.block_size,
+        mode: node.mode,
+        owner: node.user.clone(),
+        group: node.group.clone(),
+        mtime: node.mtime,
+        atime: node.atime,
+        file_id: node.id,
+        children,
+        storage_policy: node.storage_policy as u8,
+        symlink: if node.kind == crate::namespace::Kind::Symlink {
+            Some(node.target.clone())
+        } else {
+            None
+        },
+        has_acl: !node.acls.is_empty(),
+    }
+}
+
+/// File status that also resolves Hadoop \`.snapshot\` paths, like RPC getFileInfo.
+fn web_ui_status(nn: &NameNodeProcess, path: &str) -> Result<Option<UiStatus>, HdfsError> {
+    if let Some(resolved) = crate::snapshot::resolve_snapshot_path(nn.namespace(), path)? {
+        let (node, children) = match resolved {
+            crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
+                root_node,
+                snapshots,
+            } => (root_node, snapshots.len() as u64),
+            crate::snapshot::ResolvedSnapshot::Node(snap) => {
+                let children = snap.children.len() as u64;
+                (snap.to_temp_node(), children)
+            }
+        };
+        return Ok(Some(node_ui_status(&node, path, children)));
+    }
+    nn.ui_status(path)
+}
+
+/// Directory listing that also resolves Hadoop \`.snapshot\` paths, like RPC getListing.
+fn web_ui_listing(nn: &NameNodeProcess, path: &str) -> Result<Vec<UiStatus>, HdfsError> {
+    let ns = nn.namespace();
+    if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, path)? {
+        let mut out = Vec::new();
+        match resolved {
+            crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
+                root_node,
+                snapshots,
+            } => {
+                for snap in snapshots {
+                    let mut node = root_node.clone();
+                    node.name = snap.name.clone();
+                    node.mode = snap.mode;
+                    node.mtime = snap.mtime;
+                    node.user = snap.user;
+                    node.group = snap.group;
+                    let mut status = node_ui_status(&node, &snap.name, 0);
+                    status.path_suffix = node.name.clone();
+                    out.push(status);
+                }
+            }
+            crate::snapshot::ResolvedSnapshot::Node(snap) => {
+                if snap.kind == crate::namespace::Kind::Directory {
+                    for child_name in &snap.children {
+                        let child_path = format!("{}/{child_name}", path.trim_end_matches('/'));
+                        if let Some(crate::snapshot::ResolvedSnapshot::Node(child)) =
+                            crate::snapshot::resolve_snapshot_path(ns, &child_path)?
+                        {
+                            let children = child.children.len() as u64;
+                            let mut status =
+                                node_ui_status(&child.to_temp_node(), child_name, children);
+                            status.path_suffix = child_name.clone();
+                            out.push(status);
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+    nn.ui_listing(path)
 }
 
 fn file_status_json(item: &UiStatus, started_ms: u64) -> String {
@@ -1943,7 +2322,22 @@ fn block_locations_array_json(
 
 fn storage_policy_json(id: u8) -> String {
     let (pid, name, types, create_fb, repl_fb, copy_on_create) = match id {
-        1 => (1, "PROVIDED", r#"["PROVIDED"]"#, "[]", "[]", false),
+        1 => (
+            1,
+            "PROVIDED",
+            r#"["PROVIDED","DISK"]"#,
+            r#"["PROVIDED","DISK"]"#,
+            r#"["PROVIDED","DISK"]"#,
+            false,
+        ),
+        14 => (
+            14,
+            "ALL_NVDIMM",
+            r#"["NVDIMM"]"#,
+            r#"["DISK"]"#,
+            r#"["DISK"]"#,
+            false,
+        ),
         2 => (2, "COLD", r#"["ARCHIVE"]"#, "[]", "[]", false),
         5 => (
             5,
@@ -1985,7 +2379,7 @@ fn storage_policy_json(id: u8) -> String {
 }
 
 fn all_storage_policies_json() -> String {
-    let ids = [1u8, 2, 5, 7, 10, 12, 15];
+    let ids = [1u8, 2, 5, 7, 10, 12, 14, 15];
     let items: Vec<String> = ids.into_iter().map(storage_policy_json).collect();
     format!(
         "{{\"BlockStoragePolicies\":{{\"BlockStoragePolicy\":[{}]}}}}",
@@ -2998,6 +3392,102 @@ mod tests {
         let j: serde_json::Value = serde_json::from_str(&b).unwrap();
         let names: Vec<String> = serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
         assert_eq!(names, vec!["user.greeting"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_ops_roundtrip_json_shapes() {
+        let dir = std::env::temp_dir().join(format!("hdfs-webhdfs-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ha::test_active_service(&dir);
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/snapdir?op=MKDIRS");
+        assert!(h.contains("200 OK"), "{h}");
+        let (h, b) = send_req(&service, "PUT", "/webhdfs/v1/snapdir?op=ALLOWSNAPSHOT");
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/snapdir?op=CREATESNAPSHOT&snapshotname=s1",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(j["Path"], "/snapdir/.snapshot/s1", "{b}");
+
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETSNAPSHOTTABLEDIRECTORYLIST",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(
+            j["SnapshottableDirectoryList"][0]["snapshotNumber"], 1,
+            "{b}"
+        );
+
+        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/snapdir?op=GETSNAPSHOTLIST");
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(
+            j["SnapshotList"][0]["fullPath"], "/snapdir/.snapshot/s1",
+            "{b}"
+        );
+        assert_eq!(j["SnapshotList"][0]["deletionStatus"], "ACTIVE", "{b}");
+
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/snapdir/f?op=MKDIRS");
+        assert!(h.contains("200 OK"), "{h}");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/snapdir?op=GETSNAPSHOTDIFF&oldsnapshotname=s1&snapshotname=",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(j["SnapshotDiffReport"]["fromSnapshot"], "s1", "{b}");
+        assert!(
+            j["SnapshotDiffReport"]["diffList"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["type"] == "+" && e["sourcePath"] == "f"),
+            "{b}"
+        );
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/snapdir?op=GETSNAPSHOTDIFFLISTING&oldsnapshotname=s1",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert!(
+            j["SnapshotDiffReportListing"]["createList"].is_array(),
+            "{b}"
+        );
+
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/snapdir?op=RENAMESNAPSHOT&oldsnapshotname=s1&snapshotname=s2",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let (_, b) = send_req(&service, "GET", "/webhdfs/v1/snapdir?op=GETSNAPSHOTLIST");
+        assert!(b.contains("/snapdir/.snapshot/s2"), "{b}");
+        let (h, b) = send_req(
+            &service,
+            "DELETE",
+            "/webhdfs/v1/snapdir?op=DELETESNAPSHOT&snapshotname=s2",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let (h, b) = send_req(&service, "PUT", "/webhdfs/v1/snapdir?op=DISALLOWSNAPSHOT");
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/snapdir?op=CREATESNAPSHOT&snapshotname=s3",
+        );
+        assert!(h.contains("403 "), "{h} {b}");
+        assert!(b.contains("SnapshotException"), "{b}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

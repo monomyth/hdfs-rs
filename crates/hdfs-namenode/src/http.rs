@@ -2004,6 +2004,19 @@ fn authorize_webhdfs_op<C: FailoverController>(
             }
             .encode_to_vec(),
         ),
+        "GETSNAPSHOTDIFF" | "GETSNAPSHOTDIFFLISTING" => (
+            if op == "GETSNAPSHOTDIFF" {
+                "getSnapshotDiffReport"
+            } else {
+                "getSnapshotDiffReportListing"
+            },
+            hdfs_proto::vendor::hadoop::hdfs::GetSnapshotDiffReportRequestProto {
+                snapshot_root: fs_path.clone(),
+                from_snapshot: query_param(query, "oldsnapshotname").unwrap_or_default(),
+                to_snapshot: query_param(query, "snapshotname").unwrap_or_default(),
+            }
+            .encode_to_vec(),
+        ),
         "GETHOMEDIRECTORY"
         | "GETTRASHROOT"
         | "GETTRASHROOTS"
@@ -2015,9 +2028,7 @@ fn authorize_webhdfs_op<C: FailoverController>(
         | "GETECPOLICIES"
         | "GETECCODECS"
         | "RENEWDELEGATIONTOKEN"
-        | "CANCELDELEGATIONTOKEN"
-        | "GETSNAPSHOTDIFF"
-        | "GETSNAPSHOTDIFFLISTING" => {
+        | "CANCELDELEGATIONTOKEN" => {
             return Ok(());
         }
         "SETQUOTA" | "SETQUOTABYSTORAGETYPE" => {

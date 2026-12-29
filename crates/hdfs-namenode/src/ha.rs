@@ -1193,12 +1193,13 @@ where
         }
         guard.namesystem().absorb_published();
         let (value, edits) = op(&mut guard.namesystem())?;
+        // Match the RPC write path: a non-empty edit list must be appended.
+        // `append_service_edits` returns `active writer is not open` when
+        // neither the local nor the remote writer is present.
         let last = if edits.is_empty() {
             None
-        } else if guard.writer.is_some() || guard.remote.is_some() {
-            append_service_edits(&mut guard, &edits)?
         } else {
-            None
+            append_service_edits(&mut guard, &edits)?
         };
         let sync = match last {
             Some(txid) => Some((clone_writer(&guard)?, txid)),
@@ -3923,13 +3924,31 @@ pub(crate) fn test_active_service(
     let mut svc = new_service(
         vec![dir.to_path_buf()],
         "webhdfs-test".into(),
-        format,
+        format.clone(),
         0,
         FailoverLease::held(),
         None,
         0,
         SUPERGROUP,
     );
+    let journal = dir.join("webhdfs-test");
+    let current = journal.join("current");
+    std::fs::create_dir_all(current.join("paxos")).unwrap();
+    std::fs::write(
+        current.join("VERSION"),
+        "layoutVersion=-67\nstorageType=JOURNAL_NODE\nnamespaceID=1\nclusterID=CID-webhdfs\ncTime=0\n",
+    )
+    .unwrap();
+    svc.journals = vec![journal.clone()];
+    let writer = crate::active::transition_to_active(
+        &[journal],
+        "webhdfs-test",
+        &format,
+        0,
+        &FailoverLease::held(),
+    )
+    .expect("test journal writer");
+    svc.writer = Some(writer);
     svc.role = Role::Active;
     svc.namesystem().become_active(1).unwrap();
     std::sync::RwLock::new(svc)
