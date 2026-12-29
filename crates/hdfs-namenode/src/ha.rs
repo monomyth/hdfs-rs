@@ -3405,8 +3405,14 @@ fn nn_http_workers() -> usize {
 }
 
 fn nn_http_max_connections() -> usize {
-    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    if cpus <= 2 { 64 } else { 256 }
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus <= 2 {
+        64
+    } else {
+        256
+    }
 }
 
 struct PendingHttp {
@@ -6484,7 +6490,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         client
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .unwrap();
         let mut response = String::new();
         client

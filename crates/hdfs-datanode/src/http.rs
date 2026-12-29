@@ -42,8 +42,14 @@ fn dn_http_workers() -> usize {
 }
 
 fn dn_http_max_connections() -> usize {
-    let cpus = thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    if cpus <= 2 { 64 } else { 128 }
+    let cpus = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cpus <= 2 {
+        64
+    } else {
+        128
+    }
 }
 
 thread_local! {
@@ -68,8 +74,7 @@ fn dn_request_wants_keep_alive(head: &str, rest: &[u8]) -> bool {
     let method = parts.next().unwrap_or("");
     let raw_path = parts.next().unwrap_or("/");
     let (path, _) = split_query(raw_path);
-    let consumes_body =
-        path.starts_with("/webhdfs/v1") && matches!(method, "PUT" | "POST");
+    let consumes_body = path.starts_with("/webhdfs/v1") && matches!(method, "PUT" | "POST");
 
     let mut content_length_count = 0usize;
     let mut has_nonzero_cl = false;
@@ -968,7 +973,10 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         client
-            .write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .unwrap();
         let mut response = String::new();
         client

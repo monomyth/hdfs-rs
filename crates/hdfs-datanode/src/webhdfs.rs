@@ -23,10 +23,9 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     AbandonBlockRequestProto, AbandonBlockResponseProto, AddBlockRequestProto,
     AddBlockResponseProto, AppendRequestProto, AppendResponseProto, ChecksumTypeProto,
     CompleteRequestProto, CompleteResponseProto, CreateRequestProto, CreateResponseProto,
-    ExtendedBlockProto, FsPermissionProto,
-    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
-    GetFileInfoResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
-    LocatedBlockProto,
+    ExtendedBlockProto, FsPermissionProto, GetBlockLocationsRequestProto,
+    GetBlockLocationsResponseProto, GetFileInfoRequestProto, GetFileInfoResponseProto,
+    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, LocatedBlockProto,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -1616,7 +1615,8 @@ mod tests {
         });
         let mut client = TcpStream::connect(addr).unwrap();
         let head = "PUT /webhdfs/v1/x?op=CREATE HTTP/1.1\r\nContent-Length: 5\r\n";
-        let mut reader = HttpBodyReader::new(&mut client, head, b"helloGET / HTTP/1.1\r\n").unwrap();
+        let mut reader =
+            HttpBodyReader::new(&mut client, head, b"helloGET / HTTP/1.1\r\n").unwrap();
         let mut got = Vec::new();
         reader.read_to_end(&mut got).unwrap();
         assert_eq!(got, b"hello");

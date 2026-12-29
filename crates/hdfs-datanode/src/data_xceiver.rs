@@ -6356,7 +6356,16 @@ mod tests {
         };
         let block_id = 910_001u64;
         let mut expected = vec![0xABu8];
-        client_write_block("c", "BP", block_id, 1000, 512, std::slice::from_ref(&node), &expected).unwrap();
+        client_write_block(
+            "c",
+            "BP",
+            block_id,
+            1000,
+            512,
+            std::slice::from_ref(&node),
+            &expected,
+        )
+        .unwrap();
 
         // Append 513, 1024, 4096, and 65536 bytes starting from non-512-aligned lengths.
         let mut gen = 1001u64;
