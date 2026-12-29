@@ -282,6 +282,17 @@ fn run_actor_session<C: NamenodeRpc>(
                 break;
             }
         }
+        let bad_blocks = replicas.take_bad_blocks(addr);
+        if !bad_blocks.is_empty() {
+            if let Err(err) = actor.report_bad_blocks(&bad_blocks) {
+                warn!(namenode = %addr, %err, "reportBadBlocks failed");
+            }
+        }
+        for (code, msg) in replicas.take_error_reports(addr) {
+            if let Err(err) = actor.error_report(code, &msg) {
+                warn!(namenode = %addr, %err, "errorReport failed");
+            }
+        }
         if last_heartbeat.elapsed() >= interval {
             if last_report.elapsed() >= report_every {
                 match actor.send_full_report(replicas) {

@@ -642,10 +642,79 @@ fn handle_get<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        // Ops waiting on parallel Tier 2 server support (xattrs, snapshots):
-        "GETXATTRS"
-        | "LISTXATTRS"
-        | "GETSNAPSHOTDIFF"
+        "GETXATTRS" => {
+            let encoding = query_param_ci(query, "encoding").unwrap_or_else(|| "text".into());
+            let raw_names = query_params_all_ci(query, "xattr.name");
+            let mut filter = Vec::with_capacity(raw_names.len());
+            for raw in raw_names {
+                match parse_xattr_prefixed_name(&raw) {
+                    Ok((ns, name)) => filter.push(hdfs_proto::vendor::hadoop::hdfs::XAttrProto {
+                        namespace: ns,
+                        name,
+                        value: None,
+                    }),
+                    Err(msg) => {
+                        return write_webhdfs_error(
+                            stream,
+                            400,
+                            "IllegalArgumentException",
+                            "java.lang.IllegalArgumentException",
+                            &msg,
+                        );
+                    }
+                }
+            }
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_xattrs(&fs_path, &filter) {
+                Ok(xattrs) => {
+                    let mut items = Vec::with_capacity(xattrs.len());
+                    for x in xattrs {
+                        let name = format_xattr_prefixed_name(x.namespace, &x.name);
+                        let val = match x.value {
+                            Some(bytes) => match encode_xattr_value(&bytes, &encoding) {
+                                Ok(s) => serde_json::Value::String(s),
+                                Err(msg) => {
+                                    return write_webhdfs_error(
+                                        stream,
+                                        400,
+                                        "IllegalArgumentException",
+                                        "java.lang.IllegalArgumentException",
+                                        &msg,
+                                    );
+                                }
+                            },
+                            None => serde_json::Value::Null,
+                        };
+                        items.push(serde_json::json!({ "name": name, "value": val }));
+                    }
+                    let body = serde_json::json!({ "XAttrs": items }).to_string();
+                    write_resp_head(stream, 200, "application/json", body.as_bytes(), head_only)?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "LISTXATTRS" => {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.list_xattrs(&fs_path) {
+                Ok(xattrs) => {
+                    let names: Vec<String> = xattrs
+                        .into_iter()
+                        .map(|x| format_xattr_prefixed_name(x.namespace, &x.name))
+                        .collect();
+                    let names_json =
+                        serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
+                    let body = serde_json::json!({ "XAttrNames": names_json }).to_string();
+                    write_resp_head(stream, 200, "application/json", body.as_bytes(), head_only)?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        // Ops waiting on parallel Tier 2 server support (snapshots):
+        "GETSNAPSHOTDIFF"
         | "GETSNAPSHOTDIFFLISTING"
         | "GETSNAPSHOTTABLEDIRECTORYLIST"
         | "GETSNAPSHOTLIST" => write_webhdfs_error(
@@ -1208,10 +1277,113 @@ fn handle_put<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
+        "SETXATTR" => {
+            let Some(raw_name) = query_param_ci(query, "xattr.name").filter(|s| !s.is_empty())
+            else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "Missing required parameter: xattr.name",
+                );
+            };
+            let (ns, name) = match parse_xattr_prefixed_name(&raw_name) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    );
+                }
+            };
+            let value = match query_param_ci(query, "xattr.value") {
+                Some(raw) => match decode_xattr_value(&raw) {
+                    Ok(v) => Some(v),
+                    Err(msg) => {
+                        return write_webhdfs_error(
+                            stream,
+                            400,
+                            "IOException",
+                            "java.io.IOException",
+                            &msg,
+                        );
+                    }
+                },
+                None => None,
+            };
+            let flag = match parse_xattr_flag(query_param_ci(query, "flag").as_deref()) {
+                Ok(f) => f,
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    );
+                }
+            };
+            let proto = hdfs_proto::vendor::hadoop::hdfs::XAttrProto {
+                namespace: ns,
+                name,
+                value,
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.set_xattr(&fs_path, &proto, flag)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "REMOVEXATTR" => {
+            let Some(raw_name) = query_param_ci(query, "xattr.name").filter(|s| !s.is_empty())
+            else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "Missing required parameter: xattr.name",
+                );
+            };
+            let (ns, name) = match parse_xattr_prefixed_name(&raw_name) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    );
+                }
+            };
+            let proto = hdfs_proto::vendor::hadoop::hdfs::XAttrProto {
+                namespace: ns,
+                name,
+                value: None,
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.remove_xattr(&fs_path, &proto)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         // Ops waiting on parallel Tier 2 server support or not yet implemented:
-        "SETXATTR"
-        | "REMOVEXATTR"
-        | "ALLOWSNAPSHOT"
+        "ALLOWSNAPSHOT"
         | "DISALLOWSNAPSHOT"
         | "CREATESNAPSHOT"
         | "RENAMESNAPSHOT"
@@ -2184,6 +2356,176 @@ fn parse_fs_action(raw: &str) -> Option<u8> {
         _ => None,
     }
 }
+
+fn query_params_all_ci(query: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        if percent_decode(k).eq_ignore_ascii_case(key) {
+            out.push(percent_decode(v));
+        }
+    }
+    out
+}
+
+fn parse_xattr_prefixed_name(raw: &str) -> Result<(i32, String), String> {
+    let Some((ns_str, name)) = raw.split_once('.') else {
+        return Err(format!(
+            "XAttr name must be prefixed with namespace (e.g. user.foo): {raw}"
+        ));
+    };
+    if name.is_empty() {
+        return Err(format!("XAttr name cannot be empty: {raw}"));
+    }
+    let ns = match ns_str.to_ascii_lowercase().as_str() {
+        "user" => i32::from(crate::xattr::NS_USER),
+        "trusted" => i32::from(crate::xattr::NS_TRUSTED),
+        "security" => i32::from(crate::xattr::NS_SECURITY),
+        "system" => i32::from(crate::xattr::NS_SYSTEM),
+        "raw" => i32::from(crate::xattr::NS_RAW),
+        _ => return Err(format!("Unknown XAttr namespace: {ns_str}")),
+    };
+    Ok((ns, name.to_string()))
+}
+
+fn format_xattr_prefixed_name(namespace: i32, name: &str) -> String {
+    let prefix = match u8::try_from(namespace).unwrap_or(255) {
+        crate::xattr::NS_USER => "user",
+        crate::xattr::NS_TRUSTED => "trusted",
+        crate::xattr::NS_SECURITY => "security",
+        crate::xattr::NS_SYSTEM => "system",
+        crate::xattr::NS_RAW => "raw",
+        _ => "user",
+    };
+    format!("{prefix}.{name}")
+}
+
+fn decode_xattr_value(raw: &str) -> Result<Vec<u8>, String> {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        return Ok(raw[1..raw.len() - 1].as_bytes().to_vec());
+    }
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        if !hex.len().is_multiple_of(2) {
+            return Err("Odd number of hex characters in xattr.value".into());
+        }
+        let mut out = Vec::with_capacity(hex.len() / 2);
+        let bytes = hex.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let hi = (bytes[i] as char).to_digit(16);
+            let lo = (bytes[i + 1] as char).to_digit(16);
+            match (hi, lo) {
+                (Some(h), Some(l)) => out.push(((h << 4) | l) as u8),
+                _ => return Err("Invalid hex in xattr.value".into()),
+            }
+            i += 2;
+        }
+        return Ok(out);
+    }
+    if let Some(b64) = raw.strip_prefix("0s").or_else(|| raw.strip_prefix("0S")) {
+        return decode_base64_standard(b64)
+            .ok_or_else(|| "Invalid base64 in xattr.value".to_string());
+    }
+    Ok(raw.as_bytes().to_vec())
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    let mut i = 0;
+    while i + 1 < vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        out.push((a << 2) | (b >> 4));
+        if i + 2 < vals.len() {
+            let c = vals[i + 2];
+            out.push((b << 4) | (c >> 2));
+            if i + 3 < vals.len() {
+                let d = vals[i + 3];
+                out.push((c << 6) | d);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn encode_xattr_value(bytes: &[u8], encoding: &str) -> Result<String, String> {
+    match encoding.to_ascii_lowercase().as_str() {
+        "" | "text" => Ok(format!("\"{}\"", String::from_utf8_lossy(bytes))),
+        "hex" => {
+            let mut s = String::with_capacity(2 + bytes.len() * 2);
+            s.push_str("0x");
+            for b in bytes {
+                s.push_str(&format!("{b:02x}"));
+            }
+            Ok(s)
+        }
+        "base64" => Ok(format!("0s{}", encode_base64_standard(bytes))),
+        other => Err(format!("Invalid XAttr encoding: {other}")),
+    }
+}
+
+fn parse_xattr_flag(raw: Option<&str>) -> Result<u32, String> {
+    let Some(raw) = raw.filter(|s| !s.is_empty()) else {
+        return Ok(crate::xattr::FLAG_CREATE | crate::xattr::FLAG_REPLACE);
+    };
+    let mut flag = 0u32;
+    for part in raw.split(',') {
+        match part.trim().to_ascii_uppercase().as_str() {
+            "CREATE" => flag |= crate::xattr::FLAG_CREATE,
+            "REPLACE" => flag |= crate::xattr::FLAG_REPLACE,
+            other => return Err(format!("Invalid XAttr set flag: {other}")),
+        }
+    }
+    if flag == 0 {
+        return Err("Empty XAttr set flag".into());
+    }
+    Ok(flag)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2574,5 +2916,70 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xattr_ops_roundtrip_and_encodings() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = make_test_service(dir.path());
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/xdir?op=MKDIRS");
+        assert!(h.contains("200 OK"), "{h}");
+
+        // SETXATTR text + hex
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/xdir?op=SETXATTR&xattr.name=user.greeting&xattr.value=hello&flag=CREATE",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/xdir?op=SETXATTR&xattr.name=user.bin&xattr.value=0xdeadbeef&flag=CREATE",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+
+        // LISTXATTRS returns JSON-encoded string in XAttrNames
+        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/xdir?op=LISTXATTRS");
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let names: Vec<String> =
+            serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
+        assert!(names.contains(&"user.greeting".to_string()), "{names:?}");
+        assert!(names.contains(&"user.bin".to_string()), "{names:?}");
+
+        // GETXATTRS hex + base64
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/xdir?op=GETXATTRS&xattr.name=user.bin&encoding=hex",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(j["XAttrs"][0]["name"], "user.bin");
+        assert_eq!(j["XAttrs"][0]["value"], "0xdeadbeef");
+
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/xdir?op=GETXATTRS&xattr.name=user.greeting&encoding=base64",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(j["XAttrs"][0]["value"], "0saGVsbG8=");
+
+        // REMOVEXATTR
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/xdir?op=REMOVEXATTR&xattr.name=user.bin",
+        );
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let (_, b) = send_req(&service, "GET", "/webhdfs/v1/xdir?op=LISTXATTRS");
+        let j: serde_json::Value = serde_json::from_str(&b).unwrap();
+        let names: Vec<String> =
+            serde_json::from_str(j["XAttrNames"].as_str().unwrap()).unwrap();
+        assert_eq!(names, vec!["user.greeting"]);
     }
 }

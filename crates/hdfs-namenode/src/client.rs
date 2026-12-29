@@ -1445,6 +1445,29 @@ impl ClientNamesystem {
         self.namespace.set_node_acls(path, acls)
     }
 
+    pub(crate) fn set_xattr(
+        &mut self,
+        path: &str,
+        xattr: &crate::namespace::XAttrRecord,
+        flag: u32,
+        max_per_inode: usize,
+        max_size: usize,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace
+            .set_xattr(path, xattr, flag, max_per_inode, max_size, false)
+    }
+
+    pub(crate) fn remove_xattr(
+        &mut self,
+        path: &str,
+        namespace: u8,
+        name: &str,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.remove_xattr(path, namespace, name, false)
+    }
+
     pub(crate) fn node_by_path(&self, path: &str) -> Result<&crate::namespace::Node, HdfsError> {
         let id = self
             .namespace
@@ -2473,6 +2496,24 @@ impl ClientNamesystem {
         }
         self.blocks.finish_decommission();
         self.blocks.finish_maintenance();
+    }
+
+    /// `FSNamesystem.reportBadBlocks`: mark reported replicas corrupt and
+    /// schedule re-replication or invalidation.
+    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) {
+        self.blocks.set_now_ms(self.now);
+        for (block_id, uuids) in reports {
+            for uuid in uuids {
+                self.blocks.mark_replica_corrupt(*block_id, uuid);
+            }
+        }
+    }
+
+    /// `FSNamesystem.errorReport`: record a DataNode error report and drop
+    /// replicas on `FATAL_DISK_ERROR`.
+    pub fn error_report(&mut self, uuid: &str, code: u32, message: &str) {
+        self.blocks.set_now_ms(self.now);
+        self.blocks.error_report(uuid, code, message);
     }
 
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {

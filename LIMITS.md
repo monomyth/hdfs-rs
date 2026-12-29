@@ -97,7 +97,7 @@ Temporary Redirects (and `noredirect=true`) to DataNodes for `CREATE`,
 `APPEND`, `OPEN`, and `GETFILECHECKSUM`, and `hdfs dfs` `webhdfs://` URI
 dispatch.
 
-Implemented WebHDFS operations (45 of 65 Hadoop 3.5.0 ops):
+Implemented WebHDFS operations (49 of 65 Hadoop 3.5.0 ops):
 - GET: `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
   `LISTSTATUS_BATCH`, `GETCONTENTSUMMARY`, `GETQUOTAUSAGE`,
   `GETFILECHECKSUM`, `GETHOMEDIRECTORY`, `GETDELEGATIONTOKEN`,

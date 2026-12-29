@@ -22,6 +22,7 @@ mod oev;
 mod oiv;
 mod version;
 mod webhdfs_cli;
+mod xattr_cli;
 
 use std::fs;
 use std::io::{self, Write};

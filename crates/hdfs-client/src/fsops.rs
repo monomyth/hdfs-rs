@@ -6,13 +6,15 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     CreateRequestProto, CreateResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
     GetContentSummaryRequestProto, GetContentSummaryResponseProto, GetFsStatsResponseProto,
     GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    GetXAttrsRequestProto, GetXAttrsResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
     ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, RemoveAclEntriesRequestProto,
     RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
-    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, Rename2RequestProto,
-    Rename2ResponseProto, RenameRequestProto, RenameResponseProto, SetAclRequestProto,
-    SetAclResponseProto, SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
-    SetPermissionResponseProto, SetTimesRequestProto, SetTimesResponseProto, TruncateRequestProto,
-    TruncateResponseProto,
+    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
+    RemoveXAttrResponseProto, Rename2RequestProto, Rename2ResponseProto, RenameRequestProto,
+    RenameResponseProto, SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto,
+    SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
+    SetTimesRequestProto, SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto,
+    TruncateRequestProto, TruncateResponseProto, XAttrProto,
 };
 use hdfs_proto::{HdfsError, INodeKind};
 
@@ -222,6 +224,66 @@ pub fn set_acl<R: Rpc>(
         &SetAclRequestProto {
             src: path,
             acl_spec,
+        },
+    )?;
+    Ok(())
+}
+
+pub fn set_xattr<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    x_attr: XAttrProto,
+    flag: u32,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: SetXAttrResponseProto = request(
+        names,
+        "setXAttr",
+        &SetXAttrRequestProto {
+            src: path,
+            x_attr: Some(x_attr),
+            flag: Some(flag),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn get_xattrs<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    x_attrs: Vec<XAttrProto>,
+) -> Result<Vec<XAttrProto>, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: GetXAttrsResponseProto = request(
+        names,
+        "getXAttrs",
+        &GetXAttrsRequestProto { src: path, x_attrs },
+    )?;
+    Ok(response.x_attrs)
+}
+
+pub fn list_xattrs<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+) -> Result<Vec<XAttrProto>, HdfsError> {
+    let path = prepare(names, raw)?;
+    let response: ListXAttrsResponseProto =
+        request(names, "listXAttrs", &ListXAttrsRequestProto { src: path })?;
+    Ok(response.x_attrs)
+}
+
+pub fn remove_xattr<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    x_attr: XAttrProto,
+) -> Result<(), HdfsError> {
+    let path = prepare(names, raw)?;
+    let _: RemoveXAttrResponseProto = request(
+        names,
+        "removeXAttr",
+        &RemoveXAttrRequestProto {
+            src: path,
+            x_attr: Some(x_attr),
         },
     )?;
     Ok(())

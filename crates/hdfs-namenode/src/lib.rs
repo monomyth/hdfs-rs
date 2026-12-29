@@ -52,6 +52,7 @@ mod token;
 mod topology;
 mod webhdfs;
 mod wire;
+mod xattr;
 
 use hdfs_config::HdfsSettings;
 use hdfs_proto::HdfsError;

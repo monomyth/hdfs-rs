@@ -43,10 +43,10 @@ pub use fsck::{
 };
 pub use fsops::{
     append_bytes, check_access, concat_files, content_summary, create_empty, file_checksum,
-    file_stat, fs_stats, get_acl_status, modify_acl_entries, put_bytes, quota_usage, read_local,
-    read_range, remove_acl, remove_acl_entries, remove_default_acl, rename, set_acl, set_owner,
-    set_permission, set_times, truncate_file, write_local, ContentSummary, FileChecksum, FsStats,
-    QuotaUsage,
+    file_stat, fs_stats, get_acl_status, get_xattrs, list_xattrs, modify_acl_entries, put_bytes,
+    quota_usage, read_local, read_range, remove_acl, remove_acl_entries, remove_default_acl,
+    remove_xattr, rename, set_acl, set_owner, set_permission, set_times, set_xattr, truncate_file,
+    write_local, ContentSummary, FileChecksum, FsStats, QuotaUsage,
 };
 pub use ha::{ha_text, zkfc_graceful_failover, HaAction};
 pub use rpc::{
