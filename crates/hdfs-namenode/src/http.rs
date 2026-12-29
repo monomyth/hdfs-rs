@@ -1779,6 +1779,86 @@ fn pqe_bound_webhdfs_query(query: &str, principal: &str) -> String {
     parts.join("&")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WebHdfsOpClass {
+    PathCheck,
+    AdminSuperuser,
+    NoPath,
+    Unclassified,
+}
+
+/// Classify every WebHDFS operation the NameNode HTTP server parses.
+fn classify_webhdfs_op(op: &str) -> WebHdfsOpClass {
+    match op {
+        "GETFILESTATUS"
+        | "GETFILELINKSTATUS"
+        | "GETLINKTARGET"
+        | "CHECKACCESS"
+        | "LISTSTATUS"
+        | "LISTSTATUS_BATCH"
+        | "GETSNAPSHOTLIST"
+        | "GETSNAPSHOTTABLEDIRECTORYLIST"
+        | "OPEN"
+        | "GETFILECHECKSUM"
+        | "GET_BLOCK_LOCATIONS"
+        | "GETBLOCKLOCATIONS"
+        | "GETFILEBLOCKLOCATIONS"
+        | "GETACLSTATUS"
+        | "GETXATTRS"
+        | "LISTXATTRS"
+        | "GETCONTENTSUMMARY"
+        | "GETQUOTAUSAGE"
+        | "CREATE"
+        | "CREATESYMLINK"
+        | "MKDIRS"
+        | "DELETE"
+        | "RENAME"
+        | "APPEND"
+        | "TRUNCATE"
+        | "CONCAT"
+        | "SETPERMISSION"
+        | "SETREPLICATION"
+        | "SETOWNER"
+        | "SETTIMES"
+        | "SETXATTR"
+        | "REMOVEXATTR"
+        | "SETACL"
+        | "MODIFYACLENTRIES"
+        | "REMOVEACLENTRIES"
+        | "REMOVEDEFAULTACL"
+        | "REMOVEACL"
+        | "CREATESNAPSHOT"
+        | "DELETESNAPSHOT"
+        | "RENAMESNAPSHOT" => WebHdfsOpClass::PathCheck,
+        "ALLOWSNAPSHOT" | "DISALLOWSNAPSHOT" | "SETQUOTA" | "SETQUOTABYSTORAGETYPE" => {
+            WebHdfsOpClass::AdminSuperuser
+        }
+        "GETHOMEDIRECTORY"
+        | "GETTRASHROOT"
+        | "GETTRASHROOTS"
+        | "GETSERVERDEFAULTS"
+        | "GETSTATUS"
+        | "GETALLSTORAGEPOLICY"
+        | "GETSTORAGEPOLICY"
+        | "GETECPOLICY"
+        | "GETECPOLICIES"
+        | "GETECCODECS"
+        | "GETDELEGATIONTOKEN"
+        | "RENEWDELEGATIONTOKEN"
+        | "CANCELDELEGATIONTOKEN"
+        | "GETSNAPSHOTDIFF"
+        | "GETSNAPSHOTDIFFLISTING"
+        | "SETSTORAGEPOLICY"
+        | "SATISFYSTORAGEPOLICY"
+        | "ENABLEECPOLICY"
+        | "DISABLEECPOLICY"
+        | "SETECPOLICY"
+        | "UNSETSTORAGEPOLICY"
+        | "UNSETECPOLICY" => WebHdfsOpClass::NoPath,
+        _ => WebHdfsOpClass::Unclassified,
+    }
+}
+
 fn webhdfs_denied(err: HdfsError) -> (u16, String) {
     (
         403,
@@ -1812,6 +1892,14 @@ fn authorize_webhdfs_op<C: FailoverController>(
     let binding = auth.pqe_binding.as_ref();
 
     let admin = matches!(op.as_str(), "ALLOWSNAPSHOT" | "DISALLOWSNAPSHOT");
+    if classify_webhdfs_op(&op) == WebHdfsOpClass::Unclassified
+        && !crate::security::is_caller_superuser(caller, binding, &auth.supergroup)
+        && crate::security::permissions_enabled()
+    {
+        return Err(webhdfs_denied(crate::security::access_denied(format!(
+            "WebHDFS operation {op} is denied by NameNode policy"
+        ))));
+    }
     if admin {
         return crate::security::check_method_policy(
             if op == "ALLOWSNAPSHOT" {
@@ -1836,15 +1924,17 @@ fn authorize_webhdfs_op<C: FailoverController>(
             }
             .encode_to_vec(),
         ),
-        "LISTSTATUS" | "GETSNAPSHOTLIST" | "GETSNAPSHOTTABLEDIRECTORYLIST" => (
-            "getListing",
-            GetListingRequestProto {
-                src: fs_path.clone(),
-                start_after: Vec::new(),
-                need_location: false,
-            }
-            .encode_to_vec(),
-        ),
+        "LISTSTATUS" | "LISTSTATUS_BATCH" | "GETSNAPSHOTLIST" | "GETSNAPSHOTTABLEDIRECTORYLIST" => {
+            (
+                "getListing",
+                GetListingRequestProto {
+                    src: fs_path.clone(),
+                    start_after: Vec::new(),
+                    need_location: false,
+                }
+                .encode_to_vec(),
+            )
+        }
         "OPEN"
         | "GETFILECHECKSUM"
         | "GET_BLOCK_LOCATIONS"
@@ -2566,5 +2656,90 @@ mod tests {
             assert!(!nn.path_exists("/lost+found/data/bad").unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_parsed_webhdfs_op_is_classified() {
+        let source = include_str!("webhdfs.rs");
+        let mut ops = Vec::new();
+        for line in source.lines() {
+            let trimmed = line.trim();
+            if !trimmed.contains("=>") && !trimmed.starts_with('|') && !trimmed.starts_with('"') {
+                continue;
+            }
+            if !(trimmed.contains("=>") || trimmed.starts_with('|') || trimmed.ends_with('|')) {
+                continue;
+            }
+            let mut rest = trimmed;
+            while let Some(start) = rest.find('"') {
+                rest = &rest[start + 1..];
+                let Some(end) = rest.find('"') else { break };
+                let name = &rest[..end];
+                rest = &rest[end + 1..];
+                if name.len() >= 3
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                    && name.chars().any(|c| c.is_ascii_uppercase())
+                {
+                    ops.push(name.to_string());
+                }
+            }
+        }
+        ops.sort();
+        ops.dedup();
+        let skip = [
+            "GET",
+            "HEAD",
+            "PUT",
+            "POST",
+            "DELETE",
+            "OPTIONS",
+            "DIRECTORY",
+            "NULL",
+            "CRC32",
+            "OVERWRITE",
+            "CREATE",
+            "REPLACE",
+            "PQE",
+            "FILE",
+            "SYMLINK",
+        ];
+        let storage = [
+            "ALL_SSD",
+            "ARCHIVE",
+            "COLD",
+            "DECOMMISSIONED",
+            "DECOMMISSION_INPROGRESS",
+            "DISK",
+            "ENTERING_MAINTENANCE",
+            "HOT",
+            "IN_MAINTENANCE",
+            "LAZY_PERSIST",
+            "NORMAL",
+            "NVDIMM",
+            "ONE_SSD",
+            "PROVIDED",
+            "RAM_DISK",
+            "SSD",
+            "WARM",
+        ];
+        let mut missing = Vec::new();
+        for op in &ops {
+            if skip.contains(&op.as_str()) || storage.contains(&op.as_str()) {
+                continue;
+            }
+            if op == "HDFS_DELEGATION_TOKEN" {
+                continue;
+            }
+            if classify_webhdfs_op(op) == WebHdfsOpClass::Unclassified {
+                missing.push(op.clone());
+            }
+        }
+        assert!(
+            ops.iter().any(|op| op == "MKDIRS"),
+            "parser scan missed MKDIRS: {ops:?}"
+        );
+        assert!(missing.is_empty(), "unclassified WebHDFS ops: {missing:?}");
     }
 }

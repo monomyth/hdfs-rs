@@ -28,6 +28,18 @@ use crate::status::DnStatus;
 use crate::storage::BlockStorage;
 
 pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
+    let permissions = loaded
+        .extra
+        .get("dfs.permissions.enabled")
+        .map(|v| !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    crate::ipc::set_datanode_permission_policy(
+        permissions,
+        loaded
+            .extra
+            .get("dfs.permissions.superusergroup")
+            .map(String::as_str),
+    );
     let settings = &loaded.settings;
     let storage = BlockStorage::open(&settings.dfs_datanode_data_dir, &settings.dfs_checksum_type)
         .prepare()?;

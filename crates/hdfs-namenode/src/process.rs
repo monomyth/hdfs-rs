@@ -229,6 +229,11 @@ pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     crate::security::set_promotion_token_path(configured);
+    if let Some(raw) = extra.get("dfs.namenode.checkpoint.max-bytes") {
+        if let Ok(limit) = raw.trim().parse::<u64>() {
+            crate::security::set_max_checkpoint_bytes(limit);
+        }
+    }
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
     };
@@ -499,6 +504,10 @@ impl NameNodeProcess {
     }
 
     /// Install Hadoop topology mapping from `net.topology.*` keys.
+    pub(crate) fn supergroup(&self) -> &str {
+        &self.supergroup
+    }
+
     pub fn apply_topology(&mut self, extra: &std::collections::BTreeMap<String, String>) {
         if let Some(val) = extra.get("dfs.namenode.acls.enabled") {
             self.acls_enabled = val.trim().eq_ignore_ascii_case("true");
@@ -4899,5 +4908,32 @@ mod tests {
         let mut body = String::new();
         stream.read_to_string(&mut body).unwrap();
         body
+    }
+
+    #[test]
+    fn rpc_delete_snapshot_releases_blocks_held_only_by_that_snapshot() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for uuid in ["dn-a", "dn-b", "dn-c"] {
+            nn.register_addr(uuid, "127.0.0.1", uuid, 9866);
+            nn.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        nn.mkdirs("/snaproot", 0o755).unwrap();
+        nn.allow_snapshot("/snaproot").unwrap();
+        nn.create("/snaproot/f", "writer", 3, 0o644, true, 134_217_728)
+            .unwrap();
+        let (block, _, _) = nn.add_block("/snaproot/f", "writer", None, &[]).unwrap();
+        nn.complete("/snaproot/f", "writer", None).unwrap();
+        nn.create_snapshot("/snaproot", Some("s1")).unwrap();
+        nn.delete("/snaproot/f", false).unwrap();
+        assert!(
+            nn.block_replication(block.id).is_some(),
+            "snapshot must keep the block after the live file is deleted"
+        );
+        nn.delete_snapshot("/snaproot", "s1").unwrap();
+        assert!(
+            nn.block_replication(block.id).is_none(),
+            "deleteSnapshot must release a block held only by the deleted snapshot"
+        );
     }
 }
