@@ -378,6 +378,7 @@ struct Snap {
     host_port: String,
     rpc_port: u16,
     block_health: crate::blockmap::BlockHealth,
+    corrupt_files: Vec<String>,
     admin_counts: crate::blockmap::AdminNodeCounts,
     vol_failures_total: u64,
     est_cap_lost_total: u64,
@@ -408,6 +409,10 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(8020);
     let block_health = nn.block_health();
+    let corrupt_files = nn
+        .list_corrupt_file_blocks("/", None)
+        .map(|(files, _)| files)
+        .unwrap_or_default();
     let admin_counts = nn.admin_node_counts();
     let (vol_failures_total, est_cap_lost_total) = nn.volume_failures_total();
     let metrics = crate::metrics::nn_metrics().snapshot();
@@ -439,6 +444,7 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         host_port,
         rpc_port,
         block_health,
+        corrupt_files,
         admin_counts,
         vol_failures_total,
         est_cap_lost_total,
@@ -582,6 +588,15 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
     ));
     let missing_blocks = snap.block_health.missing_blocks;
     let missing_repl_one = snap.block_health.missing_repl_one_blocks;
+    let corrupt_files_count = snap.corrupt_files.len();
+    let corrupt_files_json = json_escape(&format!(
+        "[{}]",
+        snap.corrupt_files
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape(p)))
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
     let storage_types = if snap.live == 0 {
         "[]".to_string()
     } else {
@@ -603,7 +618,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=FSNamesystemState",
             &format!(
-                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n    \"FilesTotal\" : {},\n    \"BlocksTotal\" : {},\n    \"CapacityTotal\" : {},\n    \"CapacityUsed\" : {},\n    \"CapacityRemaining\" : {},\n    \"NumLiveDataNodes\" : {},\n    \"NumStaleStorages\" : {},\n    \"NumDeadDataNodes\" : {},\n    \"NumDecomLiveDataNodes\" : {},\n    \"NumDecomDeadDataNodes\" : {},\n    \"NumDecommissioningDataNodes\" : {},\n    \"NumEnteringMaintenanceDataNodes\" : {},\n    \"NumInMaintenanceLiveDataNodes\" : {},\n    \"NumInMaintenanceDeadDataNodes\" : {},\n    \"NumInServiceLiveDataNodes\" : {},\n    \"NumStaleDataNodes\" : 0,\n    \"UnderReplicatedBlocks\" : {},\n    \"PendingDeletionBlocks\" : {},\n    \"PendingReplicationBlocks\" : {},\n    \"PendingReconstructionBlocks\" : {},\n    \"ScheduledReplicationBlocks\" : 0,\n    \"LowRedundancyBlocks\" : {},\n    \"VolumeFailuresTotal\" : {},\n    \"EstimatedCapacityLostTotal\" : {},\n    \"BlockDeletionStartTime\" : {},\n    \"FSState\" : \"{}\",\n    \"NumEncryptionZones\" : 0,\n    \"PendingSPSPaths\" : 0,\n    \"ProvidedCapacityTotal\" : 0,\n    \"ReconstructionQueuesInitProgress\" : 1.0,\n    \"MaxObjects\" : 0,\n    \"TotalLoad\" : {},\n    \"CurrentTokensCount\" : 0,\n    \"FsLockQueueLength\" : 0,\n    \"SnapshotStats\" : \"{{\\\"SnapshottableDirectories\\\":0,\\\"Snapshots\\\":0}}\",\n    \"TopUserOpCounts\" : \"{{\\\"windows\\\":[]}}\",\n    \"TotalSyncCount\" : {}",
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.FSNamesystem\",\n    \"FilesTotal\" : {},\n    \"BlocksTotal\" : {},\n    \"CapacityTotal\" : {},\n    \"CapacityUsed\" : {},\n    \"CapacityRemaining\" : {},\n    \"NumLiveDataNodes\" : {},\n    \"NumStaleStorages\" : {},\n    \"NumDeadDataNodes\" : {},\n    \"NumDecomLiveDataNodes\" : {},\n    \"NumDecomDeadDataNodes\" : {},\n    \"NumDecommissioningDataNodes\" : {},\n    \"NumEnteringMaintenanceDataNodes\" : {},\n    \"NumInMaintenanceLiveDataNodes\" : {},\n    \"NumInMaintenanceDeadDataNodes\" : {},\n    \"NumInServiceLiveDataNodes\" : {},\n    \"NumStaleDataNodes\" : 0,\n    \"UnderReplicatedBlocks\" : {},\n    \"PendingDeletionBlocks\" : {},\n    \"PendingReplicationBlocks\" : {},\n    \"PendingReconstructionBlocks\" : {},\n    \"ScheduledReplicationBlocks\" : {},\n    \"LowRedundancyBlocks\" : {},\n    \"VolumeFailuresTotal\" : {},\n    \"EstimatedCapacityLostTotal\" : {},\n    \"BlockDeletionStartTime\" : {},\n    \"FSState\" : \"{}\",\n    \"NumEncryptionZones\" : 0,\n    \"PendingSPSPaths\" : 0,\n    \"ProvidedCapacityTotal\" : 0,\n    \"ReconstructionQueuesInitProgress\" : 1.0,\n    \"MaxObjects\" : 0,\n    \"TotalLoad\" : {},\n    \"CurrentTokensCount\" : 0,\n    \"FsLockQueueLength\" : 0,\n    \"SnapshotStats\" : \"{{\\\"SnapshottableDirectories\\\":0,\\\"Snapshots\\\":0}}\",\n    \"TopUserOpCounts\" : \"{{\\\"windows\\\":[]}}\",\n    \"TotalSyncCount\" : {}",
                 snap.files,
                 snap.blocks,
                 snap.cap,
@@ -623,6 +638,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
                 snap.block_health.pending_deletion_blocks,
                 snap.block_health.pending_replication_blocks,
                 snap.block_health.pending_replication_blocks,
+                snap.block_health.scheduled_replication_blocks,
                 snap.block_health.under_replicated_blocks,
                 snap.vol_failures_total,
                 snap.est_cap_lost_total,
@@ -635,7 +651,7 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         bean(
             "Hadoop:service=NameNode,name=NameNodeInfo",
             &format!(
-                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"[]\",\n    \"CorruptFilesCount\" : 0,\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
+                "    \"modelerType\" : \"FSNamesystem\",\n    \"Threads\" : {threads},\n    \"Version\" : \"3.5.0, rhdfs-rs\",\n    \"SoftwareVersion\" : \"3.5.0\",\n    \"ClusterId\" : \"{}\",\n    \"BlockPoolId\" : \"{}\",\n    \"Used\" : {},\n    \"Free\" : {},\n    \"Total\" : {},\n    \"PercentUsed\" : {pct_used},\n    \"PercentRemaining\" : {pct_rem},\n    \"NonDfsUsedSpace\" : 0,\n    \"BlockPoolUsedSpace\" : {},\n    \"PercentBlockPoolUsed\" : {pct_used},\n    \"ProvidedCapacity\" : 0,\n    \"CacheCapacity\" : 0,\n    \"CacheUsed\" : 0,\n    \"TotalBlocks\" : {},\n    \"NumberOfMissingBlocks\" : {missing_blocks},\n    \"NumberOfMissingBlocksWithReplicationFactorOne\" : {missing_repl_one},\n    \"NumberOfBadlyDistributedBlocks\" : 0,\n    \"Safemode\" : \"{safemode}\",\n    \"UpgradeFinalized\" : true,\n    \"LiveNodes\" : \"{live}\",\n    \"DeadNodes\" : \"{dead}\",\n    \"DecomNodes\" : \"{{}}\",\n    \"EnteringMaintenanceNodes\" : \"{{}}\",\n    \"NameDirStatuses\" : \"{{\\\"active\\\":{{\\\"{name_dir}\\\":\\\"IMAGE_AND_EDITS\\\"}},\\\"failed\\\":{{}}}}\",\n    \"NodeUsage\" : \"{{\\\"nodeUsage\\\":{{\\\"min\\\":\\\"0.00%\\\",\\\"median\\\":\\\"0.00%\\\",\\\"max\\\":\\\"0.00%\\\",\\\"stdDev\\\":\\\"0.00%\\\"}}}}\",\n    \"NameJournalStatus\" : \"{journal}\",\n    \"JournalTransactionInfo\" : \"{{\\\"LastAppliedOrWrittenTxId\\\":\\\"{}\\\",\\\"MostRecentCheckpointTxId\\\":\\\"{}\\\"}}\",\n    \"NNStartedTimeInMillis\" : {},\n    \"CompileInfo\" : \"hdfs-rs\",\n    \"CorruptFiles\" : \"{corrupt_files_json}\",\n    \"CorruptFilesCount\" : {corrupt_files_count},\n    \"NumberOfSnapshottableDirs\" : 0,\n    \"DistinctVersionCount\" : 0,\n    \"DistinctVersions\" : [],\n    \"NameDirSize\" : \"{dir_size}\"",
                 json_escape(&snap.cluster_id),
                 json_escape(&snap.block_pool),
                 snap.used,
@@ -1715,6 +1731,7 @@ mod tests {
                 host_port: "127.0.0.1:8020".into(),
                 rpc_port: 8020,
                 block_health: crate::blockmap::BlockHealth::default(),
+                corrupt_files: Vec::new(),
                 admin_counts: crate::blockmap::AdminNodeCounts::default(),
                 vol_failures_total: 0,
                 est_cap_lost_total: 0,
@@ -1972,8 +1989,10 @@ mod tests {
                 corrupt_blocks: 1,
                 under_replicated_blocks: 3,
                 pending_replication_blocks: 2,
+                scheduled_replication_blocks: 1,
                 pending_deletion_blocks: 4,
             },
+            corrupt_files: Vec::new(),
             admin_counts: crate::blockmap::AdminNodeCounts::default(),
             vol_failures_total: 2,
             est_cap_lost_total: 4_000_000_000,

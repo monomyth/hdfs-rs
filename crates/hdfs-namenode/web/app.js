@@ -182,6 +182,7 @@
       $("cap-total-text").textContent = fmtBytes(total);
 
       var missing = fsn.MissingBlocks != null ? fsn.MissingBlocks : nn.NumberOfMissingBlocks;
+      var corrupt = fsn.CorruptBlocks != null ? fsn.CorruptBlocks : (repl.CorruptReplicatedBlocks || 0);
       var under = fs.UnderReplicatedBlocks != null ? fs.UnderReplicatedBlocks : fsn.UnderReplicatedBlocks;
       var dead = num(fs.NumDeadDataNodes);
       $("cards").innerHTML = [
@@ -190,6 +191,7 @@
         ["Live DataNodes", fmtCount(fs.NumLiveDataNodes), "of " + fmtCount(num(fs.NumLiveDataNodes) + dead) + " nodes", ""],
         ["Dead DataNodes", fmtCount(dead), "", dead ? "bad" : ""],
         ["Missing blocks", fmtCount(missing), "", num(missing) ? "bad" : ""],
+        ["Corrupt blocks", fmtCount(corrupt), "", num(corrupt) ? "bad" : ""],
         ["Under-replicated blocks", fmtCount(under), "", num(under) ? "warn" : ""]
       ].map(function (row) {
         return "<div class='card " + row[3] + "'><div class='k'>" + row[0] + "</div><div class='v'>" + row[1] + "</div>" +
@@ -200,6 +202,7 @@
         ["Files and directories", fmtCount(fs.FilesTotal)],
         ["Blocks", fmtCount(fs.BlocksTotal)],
         ["Missing blocks", fmtCount(missing)],
+        ["Corrupt blocks", fmtCount(corrupt)],
         ["Under-replicated blocks", fmtCount(under)],
         ["Low redundancy blocks", fmtCount(fs.LowRedundancyBlocks)],
         ["Corrupt files", fmtCount(nn.CorruptFilesCount)],
