@@ -237,7 +237,14 @@ pub fn dispatch_readonly_with_caller(
         }
         "getSnapshottableDirListing" => {
             let _ = GetSnapshottableDirListingRequestProto::decode(body).map_err(proto)?;
-            let list = process.get_snapshottable_dir_listing()?;
+            let mut list = process.get_snapshottable_dir_listing()?;
+            if crate::security::permissions_enabled()
+                && !crate::security::is_caller_superuser(caller, None, process.supergroup())
+            {
+                let user = caller.unwrap_or("");
+                list.snapshottable_dir_listing
+                    .retain(|entry| entry.dir_status.owner == user);
+            }
             let mut out = Vec::new();
             GetSnapshottableDirListingResponseProto {
                 snapshottable_dir_list: Some(list),

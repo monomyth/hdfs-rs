@@ -26,7 +26,19 @@ const MAX_JN_HTTP_CONNECTIONS: usize = 64;
 const MAX_JN_HTTP_PER_IP: usize = 16;
 const JN_HTTP_PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const JN_HTTP_IO_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_RECOVERY_SEGMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default recovered-segment cap: 64 GiB. 0 means unlimited.
+/// Configurable with `dfs.journalnode.recovery.max-bytes`.
+const DEFAULT_MAX_RECOVERY_SEGMENT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+static MAX_RECOVERY_SEGMENT_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_MAX_RECOVERY_SEGMENT_BYTES);
+
+pub(crate) fn set_max_recovery_segment_bytes(limit: u64) {
+    MAX_RECOVERY_SEGMENT_BYTES.store(limit, std::sync::atomic::Ordering::Release);
+}
+
+fn max_recovery_segment_bytes() -> u64 {
+    MAX_RECOVERY_SEGMENT_BYTES.load(std::sync::atomic::Ordering::Acquire)
+}
 
 struct HttpConnLimiter {
     state: std::sync::Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
@@ -1350,9 +1362,10 @@ fn write_limited(
     let next = written
         .checked_add(bytes.len() as u64)
         .ok_or_else(|| HdfsError::Protocol("recovered segment length overflows".into()))?;
-    if next > MAX_RECOVERY_SEGMENT_BYTES {
+    let limit = max_recovery_segment_bytes();
+    if limit > 0 && next > limit {
         return Err(HdfsError::Protocol(format!(
-            "recovered segment exceeds maximum allowed size of {MAX_RECOVERY_SEGMENT_BYTES} bytes"
+            "recovered segment exceeds maximum allowed size of {limit} bytes"
         )));
     }
     file.write_all(bytes).map_err(|err| io_err(dest, &err))?;

@@ -2702,6 +2702,8 @@ mod tests {
             "CREATE",
             "REPLACE",
             "PQE",
+            "FILE",
+            "SYMLINK",
         ];
         let storage = [
             "ALL_SSD",

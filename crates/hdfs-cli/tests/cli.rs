@@ -899,6 +899,16 @@ fn haadmin_failover_calls_zkfc_graceful_failover_when_auto_failover_enabled() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// `prepare_served` installs one process-wide NameNode. Two in-process servers
+/// started by parallel tests can steal that slot, and the loser serves a fresh
+/// process with no name directory. Hold this lock from `prepare_served` until
+/// the server has taken the installed process.
+static SERVED_NN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_served_nn() -> std::sync::MutexGuard<'static, ()> {
+    SERVED_NN.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 #[test]
 fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
     use hdfs_journalnode::{JournalFormat, Quorum};
@@ -940,6 +950,7 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
         ..Default::default()
     };
 
+    let served_guard = lock_served_nn();
     prepare_served(&name_dir, &[]).unwrap();
     set_served_settings(&settings);
 
@@ -975,6 +986,13 @@ fn rust_cli_put_cat_setrep_report_fsck_against_rust_namenode_and_datanode() {
             &stop_nn,
         );
     });
+    for _ in 0..200 {
+        if hdfs_namenode::peek_served().is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(served_guard);
 
     // Pick ephemeral free ports for DataNode
     let dn_xfer = TcpListener::bind("127.0.0.1:0")
@@ -1482,6 +1500,7 @@ fn balancer_bandwidth_and_rebalance_between_two_datanodes() {
         dfs_checksum_type: "CRC32C".into(),
         ..Default::default()
     };
+    let served_guard = lock_served_nn();
     prepare_served(&name_dir, &[]).unwrap();
     set_served_settings(&settings);
     let format = JournalFormat {
@@ -1510,6 +1529,13 @@ fn balancer_bandwidth_and_rebalance_between_two_datanodes() {
             &stop_nn,
         );
     });
+    for _ in 0..200 {
+        if hdfs_namenode::peek_served().is_none() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(served_guard);
 
     let ports = |dir: &std::path::Path, conf: &std::path::Path| {
         let xfer = TcpListener::bind("127.0.0.1:0")

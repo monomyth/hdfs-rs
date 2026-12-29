@@ -3646,7 +3646,7 @@ fn persist_image<C: FailoverController>(
     service: &RwLock<Service<C>>,
     txid: u64,
     head: &str,
-    body: &[u8],
+    body: &CheckpointBody,
 ) -> Result<(), HdfsError> {
     let current = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
@@ -3656,7 +3656,7 @@ fn persist_image<C: FailoverController>(
         };
         dir.to_path_buf().join("current")
     };
-    if body.is_empty() {
+    if body.len == 0 {
         return Err(HdfsError::Protocol(
             "uploaded checkpoint image is empty".into(),
         ));
@@ -3667,10 +3667,11 @@ fn persist_image<C: FailoverController>(
         return Err(HdfsError::Protocol("checkpoint txid already exists".into()));
     }
     let tmp = current.join(format!("{name}.tmp"));
-    std::fs::write(&tmp, body).map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    let mut digest = crate::md5::Md5::new();
-    digest.update(body);
-    let hex = crate::md5::hex(&digest.finish());
+    std::fs::rename(&body.path, &tmp)
+        .or_else(|_| std::fs::copy(&body.path, &tmp).map(|_| ()))
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let _ = std::fs::remove_file(&body.path);
+    let hex = body.md5.clone();
     if let Some(advertised) = header_value(head, "X-MD5-Digest") {
         if !advertised.eq_ignore_ascii_case(&hex) {
             let _ = std::fs::remove_file(&tmp);
@@ -3712,42 +3713,121 @@ fn persist_image<C: FailoverController>(
     Ok(())
 }
 
+struct CheckpointBody {
+    path: std::path::PathBuf,
+    md5: String,
+    len: u64,
+}
+
+fn checkpoint_limit_exceeded(total: u64) -> bool {
+    let limit = crate::security::max_checkpoint_bytes();
+    limit > 0 && total > limit
+}
+
 fn read_http_body(
     stream: &mut std::net::TcpStream,
     head: &str,
-    mut rest: Vec<u8>,
-) -> Result<Vec<u8>, HdfsError> {
-    if header_value(head, "Transfer-Encoding")
+    rest: Vec<u8>,
+) -> Result<CheckpointBody, HdfsError> {
+    let path = std::env::temp_dir().join(format!(
+        "hdfs-checkpoint-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let mut file =
+        std::fs::File::create(&path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    let mut digest = crate::md5::Md5::new();
+    let mut len = 0u64;
+    let result = if header_value(head, "Transfer-Encoding")
         .is_some_and(|value| value.eq_ignore_ascii_case("chunked"))
     {
-        return read_chunked(stream, rest);
+        read_chunked_to(stream, rest, &mut file, &mut digest, &mut len)
+    } else {
+        read_sized_to(stream, head, rest, &mut file, &mut digest, &mut len)
+    };
+    if let Err(err) = result {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
     }
-    let len = header_value(head, "Content-Length")
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(0);
-    if len > crate::security::MAX_CHECKPOINT_BYTES {
+    Ok(CheckpointBody {
+        path,
+        md5: crate::md5::hex(&digest.finish()),
+        len,
+    })
+}
+
+fn write_checkpoint_bytes(
+    file: &mut std::fs::File,
+    digest: &mut crate::md5::Md5,
+    len: &mut u64,
+    bytes: &[u8],
+) -> Result<(), HdfsError> {
+    use std::io::Write;
+    let next = len.saturating_add(bytes.len() as u64);
+    if checkpoint_limit_exceeded(next) {
         return Err(HdfsError::Protocol(format!(
-            "checkpoint Content-Length {len} exceeds maximum {}",
-            crate::security::MAX_CHECKPOINT_BYTES
+            "checkpoint body exceeds maximum {}",
+            crate::security::max_checkpoint_bytes()
         )));
     }
-    while rest.len() < len {
-        let want = (len - rest.len()).min(64 * 1024);
-        let mut buf = vec![0u8; want];
+    file.write_all(bytes)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    digest.update(bytes);
+    *len = next;
+    Ok(())
+}
+
+fn read_sized_to(
+    stream: &mut std::net::TcpStream,
+    head: &str,
+    mut rest: Vec<u8>,
+    file: &mut std::fs::File,
+    digest: &mut crate::md5::Md5,
+    len: &mut u64,
+) -> Result<(), HdfsError> {
+    let want = header_value(head, "Content-Length")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if checkpoint_limit_exceeded(want) {
+        return Err(HdfsError::Protocol(format!(
+            "checkpoint Content-Length {want} exceeds maximum {}",
+            crate::security::max_checkpoint_bytes()
+        )));
+    }
+    let mut remaining = want;
+    if !rest.is_empty() {
+        let take = (rest.len() as u64).min(remaining) as usize;
+        write_checkpoint_bytes(file, digest, len, &rest[..take])?;
+        remaining -= take as u64;
+        rest.clear();
+    }
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
         let n = stream
-            .read(&mut buf)
+            .read({
+                let cap = remaining.min(buf.len() as u64) as usize;
+                &mut buf[..cap]
+            })
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
         if n == 0 {
             break;
         }
-        rest.extend_from_slice(&buf[..n]);
+        write_checkpoint_bytes(file, digest, len, &buf[..n])?;
+        remaining -= n as u64;
     }
-    rest.truncate(len);
-    Ok(rest)
+    Ok(())
 }
 
-fn read_chunked(stream: &mut std::net::TcpStream, mut rest: Vec<u8>) -> Result<Vec<u8>, HdfsError> {
-    let mut body = Vec::new();
+fn read_chunked_to(
+    stream: &mut std::net::TcpStream,
+    mut rest: Vec<u8>,
+    file: &mut std::fs::File,
+    digest: &mut crate::md5::Md5,
+    len: &mut u64,
+) -> Result<(), HdfsError> {
     loop {
         while !rest.windows(2).any(|window| window == b"\r\n") {
             let mut byte = [0u8; 1];
@@ -3767,16 +3847,6 @@ fn read_chunked(stream: &mut std::net::TcpStream, mut rest: Vec<u8>) -> Result<V
         if size == 0 {
             break;
         }
-        if body
-            .len()
-            .checked_add(size)
-            .is_none_or(|total| total > crate::security::MAX_CHECKPOINT_BYTES)
-        {
-            return Err(HdfsError::Protocol(format!(
-                "chunked checkpoint body exceeds maximum {}",
-                crate::security::MAX_CHECKPOINT_BYTES
-            )));
-        }
         while rest.len() < size + 2 {
             let want = (size + 2 - rest.len()).min(64 * 1024);
             let mut buf = vec![0u8; want];
@@ -3791,10 +3861,10 @@ fn read_chunked(stream: &mut std::net::TcpStream, mut rest: Vec<u8>) -> Result<V
         if rest.len() < size {
             return Err(HdfsError::Protocol("chunked body is truncated".into()));
         }
-        body.extend_from_slice(&rest[..size]);
+        write_checkpoint_bytes(file, digest, len, &rest[..size])?;
         rest.drain(..size + 2);
     }
-    Ok(body)
+    Ok(())
 }
 
 fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {

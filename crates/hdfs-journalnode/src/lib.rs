@@ -68,6 +68,11 @@ pub fn run_with(
     settings: &HdfsSettings,
     extra: &BTreeMap<String, String>,
 ) -> Result<(), HdfsError> {
+    if let Some(raw) = extra.get("dfs.journalnode.recovery.max-bytes") {
+        if let Ok(limit) = raw.trim().parse::<u64>() {
+            http::set_max_recovery_segment_bytes(limit);
+        }
+    }
     service::run(settings, extra)
 }
 

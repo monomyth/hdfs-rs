@@ -24,7 +24,20 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 
 /// Maximum checkpoint image upload size (256 MiB).
-pub(crate) const MAX_CHECKPOINT_BYTES: usize = 256 * 1024 * 1024;
+/// Default checkpoint upload cap: 16 GiB. 0 means unlimited.
+/// Configurable with `dfs.namenode.checkpoint.max-bytes`.
+pub(crate) const DEFAULT_MAX_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+static MAX_CHECKPOINT_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_MAX_CHECKPOINT_BYTES);
+
+pub fn set_max_checkpoint_bytes(limit: u64) {
+    MAX_CHECKPOINT_BYTES.store(limit, std::sync::atomic::Ordering::Release);
+}
+
+pub(crate) fn max_checkpoint_bytes() -> u64 {
+    MAX_CHECKPOINT_BYTES.load(std::sync::atomic::Ordering::Acquire)
+}
 
 static PERMISSIONS_ENABLED: AtomicBool = AtomicBool::new(true);
 static WEB_USER: OnceLock<RwLock<String>> = OnceLock::new();
@@ -668,7 +681,51 @@ pub(crate) fn check_client_rpc_permissions(
                 }
             }
         }
+        "getQuotaUsage" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetQuotaUsageRequestProto::decode(body)
+            {
+                check_path_mode(nn, &req.path, 0o5, user, &groups)?;
+            }
+        }
+        "checkAccess" => {
+            if let Ok(req) = hdfs_proto::vendor::hadoop::hdfs::CheckAccessRequestProto::decode(body)
+            {
+                let mode = crate::acl::fs_action_from_proto(req.mode).unwrap_or(0);
+                check_path_mode(nn, &req.path, mode, user, &groups)?;
+            }
+        }
+        "listCorruptFileBlocks" | "listOpenFiles"
+            if !is_caller_superuser(caller, pqe_binding, supergroup) =>
+        {
+            return Err(access_denied(format!(
+                "Access denied for user {}: superuser privilege is required for {method}",
+                if user.is_empty() { "<anonymous>" } else { user }
+            )));
+        }
         _ => {}
+    }
+    Ok(())
+}
+
+/// Ancestor traverse plus `need` bits on the target, matching Hadoop checkPermission.
+fn check_path_mode(
+    nn: &crate::process::NameNodeProcess,
+    path: &str,
+    need: u8,
+    user: &str,
+    groups: &[String],
+) -> Result<(), HdfsError> {
+    check_path_access(nn, path, FsAccess::Traverse, user, groups)?;
+    let clean = normalize_path(path);
+    if let Ok(Some(st)) = nn.ui_status(&clean) {
+        if need != 0 && !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, u16::from(need))
+        {
+            return Err(access_denied(format!(
+                "Permission denied: user={user}, access={need:o}, inode='{clean}':{}:{}:{:o}",
+                st.owner, st.group, st.mode
+            )));
+        }
     }
     Ok(())
 }
