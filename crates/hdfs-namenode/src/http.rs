@@ -1895,6 +1895,7 @@ fn authorize_webhdfs_op<C: FailoverController>(
                 src: fs_path.clone(),
                 masked: FsPermissionProto { perm: 0o755 },
                 create_parent: true,
+                unmasked: None,
             }
             .encode_to_vec(),
         ),
@@ -1961,7 +1962,7 @@ fn authorize_webhdfs_op<C: FailoverController>(
             "setPermission",
             SetPermissionRequestProto {
                 src: fs_path.clone(),
-                permission: None,
+                permission: FsPermissionProto { perm: 0o644 },
             }
             .encode_to_vec(),
         ),

@@ -79,7 +79,7 @@ pub(crate) fn set_create_owner(owner: Option<String>) {
     CREATE_OWNER.with(|slot| *slot.borrow_mut() = owner);
 }
 
-fn create_owner() -> String {
+pub(crate) fn create_owner() -> String {
     CREATE_OWNER
         .with(|slot| slot.borrow().clone())
         .unwrap_or_else(|| OWNER.to_string())
