@@ -202,11 +202,22 @@ pub fn current_user_name() -> String {
     static OS_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     OS_USER
         .get_or_init(|| {
-            if let Ok(output) = std::process::Command::new("id").arg("-un").output() {
-                if output.status.success() {
-                    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !name.is_empty() {
-                        return name;
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(euid) = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .and_then(|rest| rest.split_whitespace().nth(1))
+                {
+                    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+                        for line in passwd.lines() {
+                            let mut fields = line.split(':');
+                            let name = fields.next().unwrap_or("");
+                            let _pw = fields.next();
+                            let uid = fields.next().unwrap_or("");
+                            if !name.is_empty() && uid == euid {
+                                return name.to_string();
+                            }
+                        }
                     }
                 }
             }

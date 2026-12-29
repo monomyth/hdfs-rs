@@ -16,6 +16,17 @@ fn trace_lines_equal(left: &str, right: &str) -> bool {
     if left == right {
         return true;
     }
+    // Intentional security hardening (Daybreak #16): unlike Java's
+    // NameNode.getRemoteUser(), an absent caller never maps to the NameNode
+    // process user, so `superuser-missing` must return AccessControlException.
+    if let (Some(l_prefix), Some(r_prefix)) = (
+        left.strip_suffix(" superuser-missing AccessControlException"),
+        right.strip_suffix(" superuser-missing ok"),
+    ) {
+        if l_prefix == r_prefix {
+            return true;
+        }
+    }
     match (trace_parts(left), trace_parts(right)) {
         (Some(left), Some(right)) => left == right,
         _ => false,
