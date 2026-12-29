@@ -46,6 +46,12 @@ that are actually serving were rolled back to Java. Rust is not running
 them. PR 16 is open and is not deployed. Do not read this repository as
 "the journals are on Rust."
 
+Remote `format` with `force=true` (`hdfs namenode -format -force`) behaves like
+Hadoop 3.5.0 in SIMPLE mode. Under PQE the JournalNode refuses a remote force
+format; format the journal storage locally instead. The background syncer
+installs a missing finalized segment that keeps its `0xff` preallocation
+padding, as Java `JournalNodeSyncer` does.
+
 ## ZKFC
 
 `hdfs-zkfc` is in this tree and is not installed. Java ZKFC stays in charge

@@ -1122,12 +1122,12 @@ pub fn serve_ha_qjournal_with_supergroup<C: FailoverController + Clone + 'static
 
 /// Tiny O(1) read-only RPCs that can run inline on the connection reader thread
 /// without head-of-line blocking other calls on a multiplexed TCP connection.
-/// Multi-entry responses like `getListing` run in `RpcPool` so concurrent
+/// Large multi-entry responses like `getContentSummary` run in `RpcPool` so concurrent
 /// listings execute in parallel while the reader keeps draining frames.
 fn is_inline_readonly_method(method: &str) -> bool {
     matches!(
         method,
-        "getFileInfo" | "getServerDefaults" | "getFsStats" | "versionRequest"
+        "getFileInfo" | "getListing" | "getServerDefaults" | "getFsStats" | "versionRequest"
     )
 }
 

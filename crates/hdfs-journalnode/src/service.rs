@@ -609,9 +609,12 @@ impl Node {
         storage::check_name("journal id", id).map_err(map_err)?;
         let spec = format_from_ns(&request.ns_info)?;
         let force = request.force.unwrap_or(false);
-        if force {
+        // Hadoop `JNStorage.format` (`JNStorage.java` 212-231) accepts a remote
+        // force format and clears the journal directory. SIMPLE keeps that
+        // behavior. Under PQE a remote force format stays refused.
+        if force && self.security.requires_pqe() {
             return Err(RpcError::Io(
-                "remote force-format is disabled; format journal storage locally".into(),
+                "remote force-format is disabled under PQE; format journal storage locally".into(),
             ));
         }
         let name_service = ns(&request.name_service_id);
@@ -2832,7 +2835,8 @@ mod tests {
             name_service_id: None,
             force: Some(true),
         });
-        assert!(err.is_err(), "remote force-format must be rejected");
+        // SIMPLE keeps Hadoop behavior: a remote force format succeeds.
+        err.unwrap();
         assert!(edits.join("ns1").join("current").join("VERSION").is_file());
         let _ = fs::remove_dir_all(&edits);
     }
@@ -2864,16 +2868,16 @@ mod tests {
         fs::rename(&journal_root, &aside).unwrap();
         fs::create_dir_all(journal_root.join("current")).unwrap();
         fs::write(journal_root.join("current").join("MARKER"), b"replacement").unwrap();
-        let err = node.format_journal(&qj::FormatRequestProto {
+        node.format_journal(&qj::FormatRequestProto {
             jid,
             ns_info: ns_info(),
             name_service_id: None,
             force: Some(true),
-        });
-        assert!(err.is_err(), "remote force-format must be rejected");
+        })
+        .unwrap();
         let cleared = aside.join("current");
         assert!(cleared.join("VERSION").is_file());
-        assert!(cleared.join(segment::in_progress_name(1)).exists());
+        assert!(!cleared.join(segment::in_progress_name(1)).exists());
         assert_eq!(
             fs::read(journal_root.join("current").join("MARKER")).unwrap(),
             b"replacement"
