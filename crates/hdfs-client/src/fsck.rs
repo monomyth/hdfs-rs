@@ -355,6 +355,7 @@ mod tests {
             racks: true,
             replica_details: true,
             maintenance: true,
+            include_snapshots: true,
             open_for_write: true,
             list_corrupt: true,
             show_progress: true,

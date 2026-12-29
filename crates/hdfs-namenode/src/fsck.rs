@@ -451,48 +451,19 @@ fn walk_snapshot_path(nn: &NameNodeProcess, path: &str, walk: &mut Walk<'_>) -> 
             walk.counts.symlinks += 1;
         }
         crate::namespace::Kind::File => {
-            let info = crate::client::FileInfo {
-                id: snap.id,
-                kind: "file",
-                len: snap.blocks.iter().map(|b| b.num_bytes).sum(),
-                replication: snap.replication,
-                block_size: snap.block_size,
-                mtime: snap.mtime,
-                atime: snap.atime,
-                mode: snap.mode,
-                user: snap.user.clone(),
-                group: snap.group.clone(),
-                under_construction: false,
-            };
-            check_file_blocks(nn, path, &info, &snap.blocks, walk)?;
+            let len: u64 = snap.blocks.iter().map(|b| b.num_bytes).sum();
+            walk.counts.files += 1;
+            walk.counts.size = walk.counts.size.saturating_add(len);
+            walk.counts.blocks = walk.counts.blocks.saturating_add(snap.blocks.len() as u64);
+            if walk.query.files {
+                walk.listing.push_str(&format!(
+                    "{path} {len} bytes, replicated: replication={}, {} block(s):  OK\n",
+                    snap.replication,
+                    snap.blocks.len()
+                ));
+            }
         }
     }
-    Ok(())
-}
-
-fn check_file_blocks(
-    nn: &NameNodeProcess,
-    path: &str,
-    info: &FileInfo,
-    blocks: &[crate::namespace::BlockMeta],
-    walk: &mut Walk<'_>,
-) -> Result<(), String> {
-    walk.counts.files += 1;
-    walk.counts.total_size = walk.counts.total_size.saturating_add(info.len);
-    walk.counts.total_blocks = walk.counts.total_blocks.saturating_add(blocks.len() as u64);
-    if walk.query.files {
-        walk.listing.push_str(&format!(
-            "{path} {} bytes, replicated: replication={}, {} block(s): ",
-            info.len,
-            info.replication,
-            blocks.len()
-        ));
-        walk.listing.push_str(
-            " OK
-",
-        );
-    }
-    let _ = (nn, walk);
     Ok(())
 }
 

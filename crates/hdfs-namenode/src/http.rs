@@ -1718,6 +1718,9 @@ mod tests {
                 admin_counts: crate::blockmap::AdminNodeCounts::default(),
                 vol_failures_total: 0,
                 est_cap_lost_total: 0,
+                snapshottable_dirs_count: 0,
+                snapshots_count: 0,
+                acls_enabled: true,
                 metrics: crate::metrics::NameNodeMetricsSnapshot::default(),
             };
             let beans = all_beans(&snap);
@@ -1974,6 +1977,9 @@ mod tests {
             admin_counts: crate::blockmap::AdminNodeCounts::default(),
             vol_failures_total: 2,
             est_cap_lost_total: 4_000_000_000,
+            snapshottable_dirs_count: 0,
+            snapshots_count: 0,
+            acls_enabled: true,
             metrics: m.snapshot(),
         };
         let beans = all_beans(&snap);

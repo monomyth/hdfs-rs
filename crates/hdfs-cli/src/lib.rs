@@ -707,7 +707,7 @@ fn run_ls_snapshottable_dir() -> Result<(), CliError> {
     let listing = hdfs_client::get_snapshottable_dir_listing(&mut names)?;
     let mut out = String::new();
     for dir in &listing.snapshottable_dir_listing {
-        let parent = String::from_utf8_lossy(&dir.parent_full_path);
+        let parent = String::from_utf8_lossy(&dir.parent_fullpath);
         let name = String::from_utf8_lossy(&dir.dir_status.path);
         let full = if parent == "/" && name.is_empty() {
             "/".to_string()

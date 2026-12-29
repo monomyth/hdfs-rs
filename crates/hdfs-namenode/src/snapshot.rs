@@ -141,11 +141,6 @@ pub(crate) fn parse_snapshot_path(path: &str) -> Option<ParsedSnapshotPath> {
     })
 }
 
-#[must_use]
-pub(crate) fn is_snapshot_path(path: &str) -> bool {
-    parse_snapshot_path(path).is_some()
-}
-
 /// Generate Hadoop default snapshot name `sYYYYMMDD-HHMMSS.mmm` from epoch ms.
 #[must_use]
 pub(crate) fn default_snapshot_name(now_ms: u64) -> String {
@@ -472,10 +467,11 @@ pub(crate) fn diff_report_listing(
         modified_entries,
         created_entries,
         deleted_entries,
-        cursor: SnapshotDiffReportCursorProto {
+        is_from_earlier: true,
+        cursor: Some(SnapshotDiffReportCursorProto {
             start_path: Vec::new(),
             index: -1,
-        },
+        }),
     })
 }
 

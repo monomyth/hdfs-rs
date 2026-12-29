@@ -1166,7 +1166,7 @@ fn load_snapshots(
             if entry.r#type == DiffType::Filediff as i32 {
                 for _ in 0..diffs {
                     let _ = read_message::<
-                        hdfs_proto::vendor::hadoop::hdfs::snapshot_diff_section::FileDiff,
+                        hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::FileDiff,
                     >(file, &mut remaining)?;
                 }
                 continue;
@@ -1182,7 +1182,7 @@ fn load_snapshots(
                 let created = diff.created_list_size.unwrap_or(0);
                 for _ in 0..created {
                     let _ = read_message::<
-                        hdfs_proto::vendor::hadoop::hdfs::snapshot_diff_section::CreatedListEntry,
+                        hdfs_proto::vendor::hadoop::hdfs::fsimage::snapshot_diff_section::CreatedListEntry,
                     >(file, &mut remaining)?;
                 }
                 if diff.is_snapshot_root == Some(true) {
