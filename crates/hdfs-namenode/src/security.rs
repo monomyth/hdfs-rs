@@ -429,6 +429,20 @@ pub(crate) fn check_client_rpc_permissions(
                 check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
             }
         }
+        "getSnapshotListing" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetSnapshotListingRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.snapshot_root, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "getSnapshotDiffReport" | "getSnapshotDiffReportListing" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetSnapshotDiffReportRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.snapshot_root, FsAccess::Read, user, &groups)?;
+            }
+        }
         "getBlockLocations" => {
             if let Ok(req) = GetBlockLocationsRequestProto::decode(body) {
                 check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
