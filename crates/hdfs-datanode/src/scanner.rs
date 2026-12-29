@@ -141,21 +141,32 @@ pub fn scan_once(replicas: &ReplicaSet, metrics: &DnMetrics) -> ScanReport {
 
     let mut missing_memory_blocks = 0u64;
     let mut mismatch_blocks = 0u64;
+    let mut bad_to_report: Vec<(u64, u64, u64)> = Vec::new();
     for (&id, &(disk_len, disk_gs)) in &disk_blocks {
         match mem_blocks.get(&id) {
             None => missing_memory_blocks += 1,
             Some(&(mem_len, mem_gs)) => {
                 if disk_len != mem_len || (disk_gs != 0 && mem_gs != 0 && disk_gs != mem_gs) {
                     mismatch_blocks += 1;
+                    bad_to_report.push((id, mem_gs, mem_len));
                 }
             }
         }
     }
 
     let mut missing_disk_blocks = 0u64;
-    for &id in mem_blocks.keys() {
+    for (&id, &(mem_len, mem_gs)) in &mem_blocks {
         if !disk_blocks.contains_key(&id) {
             missing_disk_blocks += 1;
+            bad_to_report.push((id, mem_gs, mem_len));
+        }
+    }
+    for (id, gs, len) in bad_to_report {
+        replicas.note_bad_block("", id, gs, len);
+    }
+    if !volume_healthy {
+        if let Some(err) = volume_error.as_deref() {
+            replicas.note_error_report(1, err);
         }
     }
 
@@ -209,10 +220,72 @@ pub fn scan_once(replicas: &ReplicaSet, metrics: &DnMetrics) -> ScanReport {
     report
 }
 
-/// Periodic background directory scanner loop.
+/// Verify on-disk block data checksums against stored checksum metadata
+/// (Hadoop `VolumeScanner` / block scanner). Any block whose data fails
+/// CRC verification is queued via `replicas.note_bad_block` for `reportBadBlocks`.
+/// Strictly read-only: never deletes block files.
+pub fn verify_block_checksums_once(replicas: &ReplicaSet) -> Vec<u64> {
+    let mut corrupt = Vec::new();
+    let finalized = replicas.finalized();
+    for block in finalized {
+        let (located, sidecar) = if let Some((loc, sc)) =
+            replica::locate_native_sidecar_for_read(&replicas.storage().root(), block.block_id)
+        {
+            (loc, sc)
+        } else if let Some(loc) = replicas.locate(block.block_id) {
+            let Some(sc) = replica::read_sidecar(&loc.meta) else {
+                corrupt.push(block.block_id);
+                replicas.note_bad_block(
+                    &loc.block_pool_id,
+                    block.block_id,
+                    block.generation,
+                    block.len,
+                );
+                continue;
+            };
+            (loc, sc)
+        } else {
+            continue;
+        };
+        if sidecar.kind == crate::checksum::ChecksumKind::Null {
+            continue;
+        }
+        let Ok(file) = replica::open_read_nofollow(&located.data) else {
+            corrupt.push(block.block_id);
+            replicas.note_bad_block(
+                &located.block_pool_id,
+                block.block_id,
+                sidecar.generation,
+                block.len,
+            );
+            continue;
+        };
+        match crate::checksum::checksum_reader(file, sidecar.kind, sidecar.bpc) {
+            Ok(computed) if computed == sidecar.crcs => {}
+            _ => {
+                warn!(
+                    block_id = block.block_id,
+                    generation = sidecar.generation,
+                    "block scanner checksum verification failed; queueing reportBadBlocks"
+                );
+                corrupt.push(block.block_id);
+                replicas.note_bad_block(
+                    &located.block_pool_id,
+                    block.block_id,
+                    sidecar.generation,
+                    block.len,
+                );
+            }
+        }
+    }
+    corrupt
+}
+
+/// Periodic background directory + block checksum scanner loop.
 pub fn scanner_loop(replicas: ReplicaSet, metrics: DnMetrics, interval: Duration) {
     loop {
         let _ = scan_once(&replicas, &metrics);
+        let _ = verify_block_checksums_once(&replicas);
         std::thread::sleep(interval);
     }
 }
@@ -344,5 +417,66 @@ mod tests {
         );
         extra.insert("dfs.datanode.directoryscan.interval".into(), "-1".into());
         assert_eq!(scan_interval_from_extra(&extra), None);
+    }
+
+    #[test]
+    fn verify_block_checksums_detects_bitrot_and_queues_report_bad_blocks() {
+        let root = std::env::temp_dir().join(format!(
+            "hdfs-dn-bitrot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let storage = BlockStorage::open(root.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let blocks_dir = storage.root().join("blocks");
+        fs::create_dir_all(&blocks_dir).unwrap();
+
+        let data = b"good payload for crc32c verification";
+        let crcs = crate::checksum::checksum_reader(
+            std::io::Cursor::new(data),
+            crate::checksum::ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap();
+        let b_path = blocks_dir.join("2001");
+        let m_path = blocks_dir.join("2001.chk");
+        fs::write(&b_path, data).unwrap();
+        write_sidecar(
+            &m_path,
+            &Sidecar {
+                generation: 42,
+                kind: crate::checksum::ChecksumKind::Crc32c,
+                bpc: 512,
+                len: data.len() as u64,
+                crcs,
+                block_pool_id: "BP-TEST".into(),
+            },
+        )
+        .unwrap();
+
+        let replicas = ReplicaSet::new(storage);
+        let _rx = replicas.register_actor("nn-1");
+        // Initially clean:
+        assert!(verify_block_checksums_once(&replicas).is_empty());
+        assert!(replicas.take_bad_blocks("nn-1").is_empty());
+
+        // Flip a byte on disk (bit-rot):
+        let mut flipped = data.to_vec();
+        flipped[0] ^= 0xff;
+        fs::write(&b_path, &flipped).unwrap();
+
+        let corrupt = verify_block_checksums_once(&replicas);
+        assert_eq!(corrupt, vec![2001]);
+        let queued = replicas.take_bad_blocks("nn-1");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].block_id, 2001);
+        assert_eq!(queued[0].generation_stamp, 42);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
