@@ -27,19 +27,22 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     GetBlockLocationsResponseProto, GetContentSummaryRequestProto, GetContentSummaryResponseProto,
     GetFileInfoRequestProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
     GetQuotaUsageRequestProto, GetQuotaUsageResponseProto, GetServerDefaultsRequestProto,
-    GetServerDefaultsResponseProto, HaServiceStateRequestProto, HaServiceStateResponseProto,
-    HdfsFileStatusProto, ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto,
-    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
-    ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, NnhaStatusHeartbeatProto,
-    QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
-    RefreshNodesRequestProto, RefreshNodesResponseProto, RemoveAclEntriesRequestProto,
-    RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
-    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RenewLeaseRequestProto,
+    GetServerDefaultsResponseProto, GetXAttrsRequestProto, GetXAttrsResponseProto,
+    HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
+    ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto, ListXAttrsRequestProto,
+    ListXAttrsResponseProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
+    MkdirsResponseProto, ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto,
+    NnhaStatusHeartbeatProto, QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
+    RecoveringBlockProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
+    RemoveAclEntriesRequestProto, RemoveAclEntriesResponseProto, RemoveAclRequestProto,
+    RemoveAclResponseProto, RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto,
+    RemoveXAttrRequestProto, RemoveXAttrResponseProto, RenewLeaseRequestProto,
     RenewLeaseResponseProto, SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto,
     SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
     SetQuotaRequestProto, SetQuotaResponseProto, SetReplicationRequestProto,
-    SetReplicationResponseProto, SetTimesRequestProto, SetTimesResponseProto, TruncateRequestProto,
-    TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    SetReplicationResponseProto, SetTimesRequestProto, SetTimesResponseProto, SetXAttrRequestProto,
+    SetXAttrResponseProto, TruncateRequestProto, TruncateResponseProto,
+    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -112,6 +115,10 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "removeDefaultAcl"
             | "removeAcl"
             | "setAcl"
+            | "setXAttr"
+            | "getXAttrs"
+            | "listXAttrs"
+            | "removeXAttr"
     )
 }
 
@@ -137,6 +144,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "isRollingUpgrade"
             | "getAclStatus"
             | "checkAccess"
+            | "getXAttrs"
+            | "listXAttrs"
     )
 }
 
@@ -164,6 +173,24 @@ pub fn dispatch_readonly_with_caller(
             let result = process.get_acl_status(&request.src)?;
             let mut out = Vec::new();
             GetAclStatusResponseProto { result }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "getXAttrs" => {
+            let request = GetXAttrsRequestProto::decode(body).map_err(proto)?;
+            let x_attrs = process.get_xattrs(&request.src, &request.x_attrs)?;
+            let mut out = Vec::new();
+            GetXAttrsResponseProto { x_attrs }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "listXAttrs" => {
+            let request = ListXAttrsRequestProto::decode(body).map_err(proto)?;
+            let x_attrs = process.list_xattrs(&request.src)?;
+            let mut out = Vec::new();
+            ListXAttrsResponseProto { x_attrs }
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok(out)
@@ -637,6 +664,30 @@ pub fn dispatch(
             let edits = process.set_acl(&request.src, &request.acl_spec)?;
             let mut out = Vec::new();
             SetAclResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "setXAttr" => {
+            let request = SetXAttrRequestProto::decode(body).map_err(proto)?;
+            let xattr = request
+                .x_attr
+                .as_ref()
+                .ok_or_else(|| HdfsError::InvalidArgument("setXAttr missing xAttr".into()))?;
+            let edits = process.set_xattr(&request.src, xattr, request.flag.unwrap_or(0))?;
+            let mut out = Vec::new();
+            SetXAttrResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "removeXAttr" => {
+            let request = RemoveXAttrRequestProto::decode(body).map_err(proto)?;
+            let xattr = request
+                .x_attr
+                .as_ref()
+                .ok_or_else(|| HdfsError::InvalidArgument("removeXAttr missing xAttr".into()))?;
+            let edits = process.remove_xattr(&request.src, xattr)?;
+            let mut out = Vec::new();
+            RemoveXAttrResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, edits))
         }
         "append" => {

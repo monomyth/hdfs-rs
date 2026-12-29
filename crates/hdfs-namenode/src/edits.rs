@@ -74,7 +74,7 @@ pub(crate) fn affected_paths(code: u8, body: &[u8]) -> Result<Vec<String>, HdfsE
         OP_ADD_BLOCK | OP_UPDATE_BLOCKS | OP_SET_REPLICATION | OP_DELETE | OP_TRUNCATE => {
             Ok(vec![cursor.utf8()?])
         }
-        OP_SET_ACL => Ok(Vec::new()),
+        OP_SET_ACL | OP_SET_XATTR | OP_REMOVE_XATTR => Ok(Vec::new()),
         OP_RENAME_OLD | OP_RENAME => {
             let src = cursor.utf8()?;
             let dst = cursor.utf8()?;
@@ -150,9 +150,9 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         OP_CREATE_SNAPSHOT | OP_DELETE_SNAPSHOT | OP_RENAME_SNAPSHOT | OP_ALLOW_SNAPSHOT
         | OP_DISALLOW_SNAPSHOT => refuse(code),
         OP_SET_ACL => set_acl(namespace, body),
-        OP_SET_XATTR
-        | OP_REMOVE_XATTR
-        | OP_ADD_ERASURE_CODING_POLICY
+        OP_SET_XATTR => set_xattr(namespace, body),
+        OP_REMOVE_XATTR => remove_xattr(namespace, body),
+        OP_ADD_ERASURE_CODING_POLICY
         | OP_ENABLE_ERASURE_CODING_POLICY
         | OP_DISABLE_ERASURE_CODING_POLICY
         | OP_REMOVE_ERASURE_CODING_POLICY => refuse(code),
@@ -182,11 +182,14 @@ fn mkdir(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let _atime = wire::non_negative_long(cursor.u64()?, "atime")?;
     let (user, group, mode) = cursor.permission()?;
     let acls = cursor.acl_entries()?;
-    cursor.empty_xattrs()?;
+    let xattrs = cursor.xattr_entries()?;
     cursor.finish()?;
     namespace.mkdir(inode_id, &path, timestamp, &user, &group, mode)?;
     if !acls.is_empty() {
         namespace.set_node_acls(&path, acls)?;
+    }
+    if !xattrs.is_empty() {
+        namespace.apply_set_xattrs_edit(&path, &xattrs)?;
     }
     Ok(())
 }
@@ -195,7 +198,7 @@ fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
     let file = read_add_prefix(&mut cursor, false)?;
     let acls = cursor.acl_entries()?;
-    cursor.empty_xattrs()?;
+    let xattrs = cursor.xattr_entries()?;
     let client_name = cursor.utf8()?;
     let client_machine = cursor.utf8()?;
     let overwrite = cursor.bool()?;
@@ -219,6 +222,9 @@ fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     })?;
     if !acls.is_empty() {
         namespace.set_node_acls(&path, acls)?;
+    }
+    if !xattrs.is_empty() {
+        namespace.apply_set_xattrs_edit(&path, &xattrs)?;
     }
     Ok(())
 }
@@ -356,6 +362,22 @@ fn rename(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
 fn set_acl(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let (path, entries) = crate::acl::decode_set_acl_edit(body)?;
     namespace.apply_acl_edit(&path, &entries)
+}
+
+fn set_xattr(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let (path, xattrs, consumed) = crate::xattr::decode_xattr_edit_proto(body)?;
+    let mut cursor = Cursor::new(&body[consumed..]);
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.apply_set_xattrs_edit(&path, &xattrs)
+}
+
+fn remove_xattr(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
+    let (path, xattrs, consumed) = crate::xattr::decode_xattr_edit_proto(body)?;
+    let mut cursor = Cursor::new(&body[consumed..]);
+    cursor.skip_rpc()?;
+    cursor.finish()?;
+    namespace.apply_remove_xattrs_edit(&path, &xattrs)
 }
 
 fn set_permissions(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
@@ -1027,8 +1049,6 @@ mod tests {
             (28, "OP_RENAME_SNAPSHOT"),
             (29, "OP_ALLOW_SNAPSHOT"),
             (30, "OP_DISALLOW_SNAPSHOT"),
-            (43, "OP_SET_XATTR"),
-            (44, "OP_REMOVE_XATTR"),
             (49, "OP_ADD_ERASURE_CODING_POLICY"),
             (50, "OP_ENABLE_ERASURE_CODING_POLICY"),
             (51, "OP_DISABLE_ERASURE_CODING_POLICY"),
