@@ -12,8 +12,8 @@ use hdfs_datanode::RpcClient;
 use hdfs_journalnode::{encode_marker, Epoch, JournalFormat, Quorum, SegmentMarker};
 use hdfs_namenode::{serve_ha, set_rpc_security, FailoverLease};
 use hdfs_pqe::{
-    install_presented_token, present_token, PqeCipher, PqeIdentityKeypair, PqeTrustStore,
-    RpcSecurity, CLASSICAL_TOKEN_KIND, TOKEN_KIND,
+    install_presented_token, present_token, PeerBinding, PeerRole, PqeCipher, PqeIdentityKeypair,
+    PqeTrustStore, RpcSecurity, TrustDomain, CLASSICAL_TOKEN_KIND, TOKEN_KIND,
 };
 use hdfs_proto::vendor::hadoop::common::{
     CancelDelegationTokenRequestProto, GetDelegationTokenRequestProto,
@@ -46,7 +46,17 @@ fn pair() -> (RpcSecurity, RpcSecurity) {
     let mut client_trust = PqeTrustStore::new();
     client_trust.pin(server.public_key().clone());
     let mut server_trust = PqeTrustStore::new();
-    server_trust.pin(client.public_key().clone());
+    server_trust
+        .pin_bound(
+            client.public_key().clone(),
+            PeerBinding::new(
+                process_user(),
+                TrustDomain::Daemon,
+                [PeerRole::Admin, PeerRole::Zkfc],
+            )
+            .unwrap(),
+        )
+        .unwrap();
     (
         RpcSecurity::pqe(client, client_trust, PqeCipher::Aes256Gcm).unwrap(),
         RpcSecurity::pqe(server, server_trust, PqeCipher::Aes256Gcm).unwrap(),
@@ -113,7 +123,20 @@ fn connect(port: u16, client_sec: &RpcSecurity) -> RpcClient<TcpStream> {
     .unwrap()
 }
 
+fn install_promotion_proof() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static GEN: AtomicU32 = AtomicU32::new(1);
+    let generation = GEN.fetch_add(1, Ordering::SeqCst);
+    let path = std::env::temp_dir().join(format!(
+        "hdfs-nn-promotion-{}-{generation}",
+        std::process::id()
+    ));
+    std::fs::write(&path, format!("{generation} 42\n")).unwrap();
+    std::env::set_var("HDFS_NN_PROMOTION_TOKEN", &path);
+}
+
 fn promote(port: u16, client_sec: &RpcSecurity) {
+    install_promotion_proof();
     let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))

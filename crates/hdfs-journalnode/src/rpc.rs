@@ -174,14 +174,14 @@ fn serve_connection(mut stream: std::net::TcpStream, node: &Node) -> Result<(), 
                 "journal rpc requires PQE SASL; SIMPLE and other mechanisms are rejected".into(),
             ));
         }
-        let mut wrapped = hdfs_pqe::server_handshake(stream, &node.security)
+        let (mut wrapped, binding) = hdfs_pqe::server_handshake_bound(stream, &node.security)
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
         loop {
             let frame = match read_frame(&mut wrapped) {
                 Ok(frame) => frame,
                 Err(_) => return Ok(()),
             };
-            handle_frame(&mut wrapped, &frame, node)?;
+            handle_frame(&mut wrapped, &frame, node, Some(&binding))?;
         }
     }
     if preamble[6] != AUTH_NONE && preamble[6] != AUTH_SASL {
@@ -195,11 +195,16 @@ fn serve_connection(mut stream: std::net::TcpStream, node: &Node) -> Result<(), 
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, node)?;
+        handle_frame(&mut stream, &frame, node, None)?;
     }
 }
 
-fn handle_frame(stream: &mut impl Write, frame: &[u8], node: &Node) -> Result<(), HdfsError> {
+fn handle_frame(
+    stream: &mut impl Write,
+    frame: &[u8],
+    node: &Node,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
+) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
@@ -232,6 +237,43 @@ fn handle_frame(stream: &mut impl Write, frame: &[u8], node: &Node) -> Result<()
     }
     let body_buf = rest.get(request_end..).unwrap_or_default();
     let (body, _) = split_delimited(body_buf)?;
+    if let Some(binding) = pqe_binding {
+        let mutating = matches!(
+            request.method_name.as_str(),
+            "format"
+                | "newEpoch"
+                | "journal"
+                | "startLogSegment"
+                | "finalizeLogSegment"
+                | "purgeLogsOlderThan"
+                | "prepareRecovery"
+                | "acceptRecovery"
+                | "discardSegments"
+                | "doPreUpgrade"
+                | "doUpgrade"
+                | "doFinalize"
+                | "canRollBack"
+                | "doRollback"
+        );
+        let allowed = if mutating {
+            binding.has_role(hdfs_pqe::PeerRole::NameNode)
+        } else {
+            binding.has_role(hdfs_pqe::PeerRole::NameNode)
+                || binding.has_role(hdfs_pqe::PeerRole::JournalNode)
+                || binding.is_admin()
+        };
+        if !allowed {
+            write_failure(
+                stream,
+                header.call_id,
+                &RpcError::Io(format!(
+                    "PQE peer {} is not authorized for QJournalProtocol.{}",
+                    binding.principal, request.method_name
+                )),
+            )?;
+            return Ok(());
+        }
+    }
     match node.dispatch(&request.method_name, &body) {
         Ok(bytes) => write_success(stream, header.call_id, &bytes),
         Err(failure) => write_failure(stream, header.call_id, &failure),
@@ -493,7 +535,7 @@ mod tests {
     fn a_ping_is_not_answered() {
         let mut frame = header(-4);
         let mut out = Vec::new();
-        handle_frame(&mut out, &frame, &node()).unwrap();
+        handle_frame(&mut out, &frame, &node(), None).unwrap();
         assert!(out.is_empty(), "ping wrote {} bytes", out.len());
         frame.clear();
     }
@@ -510,7 +552,7 @@ mod tests {
         .encode_length_delimited(&mut frame)
         .unwrap();
         let mut out = Vec::new();
-        handle_frame(&mut out, &frame, &node()).unwrap();
+        handle_frame(&mut out, &frame, &node(), None).unwrap();
         let payload = &out[4..];
         let header = RpcResponseHeaderProto::decode_length_delimited(payload).unwrap();
         assert_eq!(header.call_id, (-33i32) as u32);

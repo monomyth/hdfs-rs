@@ -643,7 +643,7 @@ fn resolve_user(query: &str) -> String {
     if let Some(user) = query_param_ci(query, "user.name").filter(|v| !v.is_empty()) {
         return user;
     }
-    std::env::var("USER").unwrap_or_else(|_| "hdfs".into())
+    "dr.who".to_string()
 }
 
 fn expects_continue(head: &str) -> bool {

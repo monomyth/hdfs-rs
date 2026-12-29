@@ -184,7 +184,46 @@ pub fn resolve_xml_files(
 
 #[must_use]
 pub fn current_user_name() -> String {
-    std::env::var("USER").unwrap_or_else(|_| "unknown".to_string())
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    if let Ok(user) = std::env::var("LOGNAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    static OS_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_USER
+        .get_or_init(|| {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                if let Some(euid) = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Uid:"))
+                    .and_then(|rest| rest.split_whitespace().nth(1))
+                {
+                    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+                        for line in passwd.lines() {
+                            let mut fields = line.split(':');
+                            let name = fields.next().unwrap_or("");
+                            let _pw = fields.next();
+                            let uid = fields.next().unwrap_or("");
+                            if !name.is_empty() && uid == euid {
+                                return name.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            "unknown".to_string()
+        })
+        .clone()
 }
 
 #[must_use]
@@ -658,6 +697,65 @@ fn parse_transfer_cipher_suites(raw: &str) -> Result<String, ConfigError> {
     Ok(cipher.as_str().to_string())
 }
 
+/// True when a Hadoop/HDFS configuration key may carry credentials or secret material
+/// and must be redacted before diagnostic output (such as `/conf`).
+#[must_use]
+pub fn is_secret_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "hadoop.security.authentication"
+            | "hadoop.security.authorization"
+            | "dfs.block.access.token.enable"
+            | "dfs.block.access.token.lifetime"
+            | "dfs.block.access.key.update.interval"
+            | "dfs.pqe.cipher"
+            | "dfs.encrypt.data.transfer"
+            | "dfs.encrypt.data.transfer.cipher.suites"
+            | "dfs.permissions.enabled"
+            | "dfs.permissions.superusergroup"
+    ) {
+        return false;
+    }
+    if lower == "ha.zookeeper.auth" || lower.ends_with(".zookeeper.auth") {
+        return true;
+    }
+    [
+        "password",
+        "passwd",
+        "secret",
+        "passphrase",
+        "credential",
+        "private",
+        "apikey",
+        "api_key",
+        "api-key",
+        ".auth",
+        "token",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Return `"<redacted>"` when `key` is a secret property, otherwise `value`.
+#[must_use]
+pub fn redact_value<'a>(key: &str, value: &'a str) -> &'a str {
+    if is_secret_key(key) {
+        "<redacted>"
+    } else {
+        value
+    }
+}
+
+/// Clone a property map with all secret values replaced by `"<redacted>"`.
+#[must_use]
+pub fn redacted_properties(props: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    props
+        .iter()
+        .map(|(k, v)| (k.clone(), redact_value(k, v).to_string()))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,5 +947,23 @@ mod tests {
             loaded.settings.dfs_encrypt_data_transfer_cipher_suites,
             "CHACHA20-POLY1305"
         );
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn redacts_secrets_in_conf_properties() {
+        assert!(is_secret_key("ha.zookeeper.auth"));
+        assert!(is_secret_key("ssl.server.keystore.password"));
+        assert!(is_secret_key("dfs.pqe.private.key"));
+        assert!(!is_secret_key("dfs.replication"));
+        assert_eq!(
+            redact_value("ha.zookeeper.auth", "digest:hdfs:s3cr3t"),
+            "<redacted>"
+        );
+        assert_eq!(redact_value("dfs.replication", "3"), "3");
     }
 }

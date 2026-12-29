@@ -36,6 +36,24 @@ impl PqePublicKey {
         &self.bytes
     }
 
+    /// SHA-512 fingerprint of the ML-DSA-87 public key bytes.
+    #[must_use]
+    pub fn fingerprint(&self) -> [u8; 64] {
+        crate::kdf::sha512(&self.bytes)
+    }
+
+    /// Lowercase hex encoding of the SHA-512 fingerprint.
+    #[must_use]
+    pub fn fingerprint_hex(&self) -> String {
+        let digest = self.fingerprint();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
     pub fn to_pem(&self) -> String {
         pem_encode(PUBLIC_PEM, &self.bytes)
     }

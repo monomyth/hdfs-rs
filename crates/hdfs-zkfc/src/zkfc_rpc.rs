@@ -213,6 +213,58 @@ impl ZkfcRpc {
     }
 }
 
+const MAX_ZKFC_CONNECTIONS: usize = 64;
+const MAX_ZKFC_PER_IP: usize = 16;
+const PRE_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const POST_AUTH_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct ConnLimiter {
+    state: Mutex<(usize, std::collections::HashMap<std::net::IpAddr, usize>)>,
+}
+
+impl ConnLimiter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new((0, std::collections::HashMap::new())),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: std::net::IpAddr) -> Option<ConnPermit> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 >= MAX_ZKFC_CONNECTIONS {
+            return None;
+        }
+        let per_ip = guard.1.get(&ip).copied().unwrap_or(0);
+        if per_ip >= MAX_ZKFC_PER_IP {
+            return None;
+        }
+        guard.0 += 1;
+        *guard.1.entry(ip).or_insert(0) += 1;
+        Some(ConnPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct ConnPermit {
+    limiter: Arc<ConnLimiter>,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        let mut guard = self.limiter.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = guard.0.saturating_sub(1);
+        if let Some(count) = guard.1.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.1.remove(&self.ip);
+            }
+        }
+    }
+}
+
 fn accept_loop(
     listener: TcpListener,
     tx: Sender<ZkfcCall>,
@@ -220,18 +272,33 @@ fn accept_loop(
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let tx = Arc::new(Mutex::new(tx));
+    let limiter = ConnLimiter::new();
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
+            continue;
+        };
+        let ip = stream
+            .peer_addr()
+            .map(|a| a.ip())
+            .unwrap_or_else(|_| std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        let Some(permit) = limiter.try_acquire(ip) else {
+            tracing::warn!(%ip, "zkfc rpc connection limit reached; dropping connection");
+            drop(stream);
             continue;
         };
         let tx = Arc::clone(&tx);
         let access = Arc::clone(&access);
         let wake = wake.clone();
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("zkfc-rpc-conn".into())
             .spawn(move || {
+                let _permit = permit;
                 let _ = serve_connection(stream, &tx, &access, wake.as_deref());
-            });
+            })
+            .is_err()
+        {
+            // permit dropped automatically
+        }
     }
 }
 
@@ -242,7 +309,7 @@ fn serve_connection(
     wake: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ZkfcError> {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_read_timeout(Some(PRE_AUTH_TIMEOUT));
     let remote = stream
         .peer_addr()
         .map(|addr| addr.to_string())
@@ -255,32 +322,63 @@ fn serve_connection(
         return Err(ZkfcError::msg("zkfc rpc preamble is not hrpc version 9"));
     }
     let mut caller = None;
+    let mut context_seen = false;
     if access.security.requires_pqe() {
-        let mut wrapped = hdfs_pqe::accept_server_stream(stream, preamble[6], &access.security)
-            .map_err(|err| ZkfcError::msg(err.to_string()))?;
+        let (mut wrapped, binding) =
+            hdfs_pqe::accept_server_stream_bound(stream, preamble[6], &access.security)
+                .map_err(|err| ZkfcError::msg(err.to_string()))?;
+        if let hdfs_pqe::RpcIo::Pqe(ref pqe_stream) = wrapped {
+            let _ = pqe_stream
+                .get_ref()
+                .set_read_timeout(Some(POST_AUTH_TIMEOUT));
+        }
         loop {
             let frame = match read_frame(&mut wrapped) {
                 Ok(frame) => frame,
                 Err(_) => return Ok(()),
             };
-            handle_frame(&mut wrapped, &frame, tx, access, &mut caller, &remote, wake)?;
+            handle_frame(
+                &mut wrapped,
+                &frame,
+                tx,
+                access,
+                &mut caller,
+                &mut context_seen,
+                binding.as_ref(),
+                &remote,
+                wake,
+            )?;
         }
     }
+    let _ = stream.set_read_timeout(Some(POST_AUTH_TIMEOUT));
     loop {
         let frame = match read_frame(&mut stream) {
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, tx, access, &mut caller, &remote, wake)?;
+        handle_frame(
+            &mut stream,
+            &frame,
+            tx,
+            access,
+            &mut caller,
+            &mut context_seen,
+            None,
+            &remote,
+            wake,
+        )?;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_frame(
     stream: &mut impl Write,
     frame: &[u8],
     tx: &Mutex<Sender<ZkfcCall>>,
     access: &RpcAccess,
     caller: &mut Option<String>,
+    context_seen: &mut bool,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
     remote: &str,
     wake: Option<&(dyn Fn() + Send + Sync)>,
 ) -> Result<(), ZkfcError> {
@@ -291,13 +389,25 @@ fn handle_frame(
         return write_success(stream, header.call_id, &[]);
     }
     if header.call_id == CONNECTION_CONTEXT_CALL_ID {
-        if let Some(user) = connection_user(frame) {
-            *caller = Some(user);
+        *context_seen = true;
+        // Under PQE, caller identity comes strictly from the bound PQE key, never client effective_user.
+        if pqe_binding.is_none() {
+            if let Some(user) = connection_user(frame) {
+                *caller = Some(user);
+            }
         }
         return Ok(());
     }
     if header.call_id < 0 {
         return Ok(());
+    }
+    if !*context_seen {
+        return write_failure(
+            stream,
+            header.call_id,
+            Some("org.apache.hadoop.security.AccessControlException".into()),
+            "RPC connection context is required before method calls",
+        );
     }
     let rest = frame.get(header_end..).unwrap_or_default();
     let (request_bytes, request_end) = split_delimited(rest)?;
@@ -308,7 +418,22 @@ fn handle_frame(
         request.method_name.as_str(),
         "cedeActive" | "gracefulFailover"
     ) {
-        if let Err(err) = check_rpc_admin_access(caller.as_deref(), &access.login_user, &access.acl)
+        if let Some(binding) = pqe_binding {
+            if !(binding.is_admin() || binding.has_role(hdfs_pqe::PeerRole::Zkfc)) {
+                let message = format!(
+                    "Disallowed ZKFC PQE RPC access from {} at {remote}: requires admin or zkfc role",
+                    binding.principal
+                );
+                tracing::warn!(%message, "refused ZKFC PQE RPC");
+                return write_failure(
+                    stream,
+                    header.call_id,
+                    Some("org.apache.hadoop.security.AccessControlException".into()),
+                    &message,
+                );
+            }
+        } else if let Err(err) =
+            check_rpc_admin_access(caller.as_deref(), &access.login_user, &access.acl)
         {
             let message = err.replace(" at unknown.", &format!(" at {remote}."));
             tracing::warn!(%message, "refused ZKFC RPC");

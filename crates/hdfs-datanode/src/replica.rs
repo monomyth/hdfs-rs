@@ -933,6 +933,26 @@ impl ReplicaSet {
         *pending = merged;
     }
 
+    /// Invalidate a block only when it belongs to `pool_id` (if non-empty).
+    pub fn invalidate_in_pool(&self, pool_id: &str, block_id: u64) -> bool {
+        if !pool_id.is_empty() {
+            let side = self.storage.sidecar_file(block_id).unwrap_or_default();
+            let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
+            if let Some(meta) = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side)) {
+                if !meta.block_pool_id.is_empty() && meta.block_pool_id != pool_id {
+                    tracing::warn!(
+                        block_id,
+                        requested_pool = %pool_id,
+                        stored_pool = %meta.block_pool_id,
+                        "refusing cross-pool block invalidation"
+                    );
+                    return false;
+                }
+            }
+        }
+        self.invalidate(block_id)
+    }
+
     pub fn invalidate(&self, block_id: u64) -> bool {
         if self.fresh_invalidate(block_id) {
             self.lock().deferred_invalidates.insert(block_id);

@@ -13,8 +13,9 @@ mod xml;
 
 pub use error::{ConfigError, ConfigWarning, XmlPolicy};
 pub use load::{
-    current_user_name, hadoop_conf_dir, load, load_from_flags, load_paths, resolve_xml_files,
-    to_json_pretty, ConfigFlags, JsonSource, LoadOptions, LoadPaths, LoadedConfig, XmlSource,
+    current_user_name, hadoop_conf_dir, is_secret_key, load, load_from_flags, load_paths,
+    redact_value, redacted_properties, resolve_xml_files, to_json_pretty, ConfigFlags, JsonSource,
+    LoadOptions, LoadPaths, LoadedConfig, XmlSource,
 };
 pub use model::{config_schema, HdfsSettings};
 
@@ -56,9 +57,12 @@ pub fn transfer_security(
     } else {
         rpc_security(settings)?
     };
+    // Under PQE authentication, block tokens and encrypted transfer fail closed.
+    let tokens_enabled = settings.dfs_block_access_token_enable || rpc.requires_pqe();
+    let encrypt = settings.dfs_encrypt_data_transfer || rpc.requires_pqe();
     Ok(hdfs_pqe::TransferSecurity::from_rpc(
-        settings.dfs_block_access_token_enable,
-        settings.dfs_encrypt_data_transfer,
+        tokens_enabled,
+        encrypt,
         cipher,
         &rpc,
     ))

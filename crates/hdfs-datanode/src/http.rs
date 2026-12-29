@@ -322,6 +322,40 @@ fn handle_request(stream: &mut TcpStream, state: &HttpState, head: &str, rest: &
             );
         }
         "/conf" => {
+            let sec = hdfs_pqe::current_rpc_security();
+            if sec.requires_pqe() {
+                let auth_ok = sec.trust.as_deref().and_then(|trust| {
+                    head.lines()
+                        .skip(1)
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case(hdfs_pqe::PQE_AUTH_HEADER)
+                                .then_some(v.trim())
+                        })
+                        .and_then(|hdr| {
+                            let empty = hdfs_pqe::body_sha512_hex(&[]);
+                            hdfs_pqe::verify_http_request(trust, hdr, method, raw_path, &empty).ok()
+                        })
+                });
+                match auth_ok {
+                    Some(b) if b.is_admin() || b.is_daemon() => {}
+                    Some(_) => {
+                        let _ = write_http(stream, 403, "text/plain", b"forbidden", head_only);
+                        return;
+                    }
+                    None => {
+                        let _ = write_http(
+                            stream,
+                            401,
+                            "text/plain",
+                            b"PQE authentication required",
+                            head_only,
+                        );
+                        return;
+                    }
+                }
+            }
             let body = conf_xml(state);
             let _ = write_http(
                 stream,
@@ -569,10 +603,11 @@ fn conf_xml(state: &HttpState) -> String {
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?><configuration>\n",
     );
     for (key, value) in &props {
+        let safe_val = hdfs_config::redact_value(key, value);
         out.push_str(&format!(
             "<property><name>{}</name><value>{}</value><final>false</final><source>programmatically</source></property>\n",
             xml_escape(key),
-            xml_escape(value)
+            xml_escape(safe_val)
         ));
     }
     out.push_str("</configuration>\n");

@@ -1990,16 +1990,36 @@ fn md5crc_bytes(meta: &Sidecar, requested: u64, path: &Path) -> io::Result<Vec<u
     Ok(out)
 }
 
+const MIN_COMPOSITE_CRC_STRIPE: u64 = 512;
+const MAX_COMPOSITE_CRC_COUNT: u64 = 65_536;
+
 /// `COMPOSITE_CRC`: one big-endian CRC per stripe of the block bytes.
 fn composite_crc(path: &Path, kind: ChecksumKind, len: u64, stripe: u64) -> io::Result<Vec<u8>> {
     if kind == ChecksumKind::Null || len == 0 {
         return Ok(Vec::new());
+    }
+    if stripe > 0 && stripe < MIN_COMPOSITE_CRC_STRIPE && stripe < len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "COMPOSITE_CRC stripe_length {stripe} is below safe minimum {MIN_COMPOSITE_CRC_STRIPE}"
+            ),
+        ));
     }
     let stripe = if stripe == 0 || stripe > len {
         len
     } else {
         stripe
     };
+    let crc_count = len.div_ceil(stripe);
+    if crc_count > MAX_COMPOSITE_CRC_COUNT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "COMPOSITE_CRC stripe count {crc_count} exceeds maximum {MAX_COMPOSITE_CRC_COUNT}"
+            ),
+        ));
+    }
     let mut file = File::open(path)?;
     let mut out = Vec::new();
     let mut left = len;

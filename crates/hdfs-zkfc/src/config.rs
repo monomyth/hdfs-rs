@@ -161,6 +161,9 @@ impl ZkfcConfig {
             i32::from(zkfc_port),
         )?;
         let parent = extra(map, ZK_PARENT, &nameservice, &namenode_id).unwrap_or(DEFAULT_PARENT);
+        let pqe_enabled = map
+            .get("hadoop.security.authentication")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("pqe"));
         Ok(Self {
             quorum: quorum.to_string(),
             working_dir: working_dir(parent, &nameservice),
@@ -224,9 +227,9 @@ impl ZkfcConfig {
             rpc_address: format!("{local_host}:{local_port}"),
             zkfc_port,
             zkfc_bind,
-            zk_acl: zk_acl_setting(map, &nameservice, &namenode_id),
-            zk_auth: zk_auth(map, &nameservice, &namenode_id)?,
-            promotion_token_path: promotion_token_path(map, &nameservice, &namenode_id),
+            zk_acl: zk_acl_setting(map, &nameservice, &namenode_id, pqe_enabled)?,
+            zk_auth: zk_auth_checked(map, &nameservice, &namenode_id, pqe_enabled)?,
+            promotion_token_path: promotion_token_path(map, &nameservice, &namenode_id, user),
             shared_edits,
             name_dirs,
             shell_env: shell_environment(map),
@@ -265,14 +268,29 @@ fn shell_environment(map: &BTreeMap<String, String>) -> Vec<(String, String)> {
         .collect()
 }
 
-fn promotion_token_path(map: &BTreeMap<String, String>, nameservice: &str, id: &str) -> PathBuf {
+fn promotion_token_path(
+    map: &BTreeMap<String, String>,
+    nameservice: &str,
+    id: &str,
+    user: &str,
+) -> PathBuf {
     if let Some(value) = extra(map, PROMOTION_TOKEN, nameservice, id) {
         let value = value.trim();
         if !value.is_empty() {
             return PathBuf::from(value);
         }
     }
-    std::env::temp_dir().join(format!("hdfs-zkfc-{nameservice}-{id}.promotion"))
+    let owner = if user.trim().is_empty() {
+        "hdfs"
+    } else {
+        user.trim()
+    };
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("hdfs-zkfc-private-{owner}"))
+        .join(format!("hdfs-zkfc-{nameservice}-{id}.promotion"))
 }
 
 fn one_nameservice(map: &BTreeMap<String, String>) -> Result<String, ZkfcError> {
@@ -393,23 +411,67 @@ fn scoped_true(
     extra(map, key, nameservice, namenode_id).is_some_and(parse_bool)
 }
 
+fn acl_has_world_write(spec: &str) -> bool {
+    for entry in spec.split(',') {
+        let entry = entry.trim();
+        let mut parts = entry.splitn(3, ':');
+        let scheme = parts.next().unwrap_or("").trim();
+        let id = parts.next().unwrap_or("").trim();
+        let perms = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        if scheme.eq_ignore_ascii_case("world")
+            && id.eq_ignore_ascii_case("anyone")
+            && perms.chars().any(|c| matches!(c, 'w' | 'c' | 'd' | 'a'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn zk_acl_setting(
     map: &BTreeMap<String, String>,
     nameservice: &str,
     namenode_id: &str,
-) -> ZkAclSetting {
+    pqe_enabled: bool,
+) -> Result<ZkAclSetting, ZkfcError> {
     match extra(map, ZK_ACL, nameservice, namenode_id) {
-        None => ZkAclSetting::World,
-        Some(value) if value.trim().is_empty() => ZkAclSetting::Creator,
+        None => {
+            if pqe_enabled {
+                Ok(ZkAclSetting::Creator)
+            } else {
+                Ok(ZkAclSetting::World)
+            }
+        }
+        Some(value) if value.trim().is_empty() => Ok(ZkAclSetting::Creator),
         Some(value) => {
             let trimmed = value.trim();
+            if pqe_enabled && acl_has_world_write(trimmed) {
+                return Err(ZkfcError::msg(
+                    "world-writable ha.zookeeper.acl is forbidden when hadoop.security.authentication=pqe",
+                ));
+            }
             if trimmed == ACL_DEFAULT || trimmed == "world:anyone:cdrwa" {
-                ZkAclSetting::World
+                Ok(ZkAclSetting::World)
             } else {
-                ZkAclSetting::Literal(trimmed.to_string())
+                Ok(ZkAclSetting::Literal(trimmed.to_string()))
             }
         }
     }
+}
+
+fn zk_auth_checked(
+    map: &BTreeMap<String, String>,
+    nameservice: &str,
+    namenode_id: &str,
+    pqe_enabled: bool,
+) -> Result<Option<ZkAuth>, ZkfcError> {
+    let auth = zk_auth(map, nameservice, namenode_id)?;
+    if pqe_enabled && auth.is_none() {
+        return Err(ZkfcError::msg(
+            "ha.zookeeper.auth is required when hadoop.security.authentication=pqe",
+        ));
+    }
+    Ok(auth)
 }
 
 fn required<'a>(

@@ -198,6 +198,47 @@ fn transition_to_active(port: u16) -> RpcResponseHeaderProto {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
     stream.write_all(b"hrpc").unwrap();
     stream.write_all(&[9, 0, 0]).unwrap();
+    let user = std::env::var("HADOOP_USER_NAME")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .or_else(|| {
+            std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|u| !u.is_empty())
+        })
+        .or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty()))
+        .unwrap_or_else(|| "hdfs".into());
+    let mut ctx = Vec::new();
+    RpcRequestHeaderProto {
+        rpc_kind: None,
+        rpc_op: None,
+        call_id: -3,
+        client_id: vec![0; 16],
+        retry_count: Some(-1),
+        trace_info: None,
+        caller_context: None,
+        state_id: None,
+        router_federated_state: None,
+        authorization_header: None,
+    }
+    .encode_length_delimited(&mut ctx)
+    .unwrap();
+    hdfs_proto::vendor::hadoop::common::IpcConnectionContextProto {
+        user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+            effective_user: Some(user),
+            real_user: None,
+        }),
+        protocol: Some("org.apache.hadoop.ha.HAServiceProtocol".into()),
+    }
+    .encode_length_delimited(&mut ctx)
+    .unwrap();
+    stream.write_all(&(ctx.len() as u32).to_be_bytes()).unwrap();
+    stream.write_all(&ctx).unwrap();
+    stream.flush().unwrap();
     let body = TransitionToActiveRequestProto {
         req_info: HaStateChangeRequestInfoProto {
             req_source: HaRequestSource::RequestByUser as i32,
