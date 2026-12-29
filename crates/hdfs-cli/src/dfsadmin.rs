@@ -31,6 +31,12 @@ pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
                 bandwidth: parse_bandwidth(bandwidth)?,
             })
         }
+        [cmd, path] if cmd == "-allowSnapshot" => {
+            Ok(AdminAction::AllowSnapshot { path: path.clone() })
+        }
+        [cmd, path] if cmd == "-disallowSnapshot" => {
+            Ok(AdminAction::DisallowSnapshot { path: path.clone() })
+        }
         [cmd, rest @ ..] if cmd == "-listOpenFiles" => parse_list_open_files(rest),
         [cmd, filename] if cmd == "-metasave" => Ok(AdminAction::MetaSave {
             filename: filename.clone(),

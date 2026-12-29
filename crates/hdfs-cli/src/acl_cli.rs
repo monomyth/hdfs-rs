@@ -204,6 +204,39 @@ pub fn getfacl_path<R: Rpc>(
     Ok(())
 }
 
+pub fn setfacl_path<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+    action: &SetFaclAction,
+    recursive: bool,
+) -> Result<(), HdfsError> {
+    match action {
+        SetFaclAction::RemoveAll => remove_acl(names, path)?,
+        SetFaclAction::RemoveDefault => remove_default_acl(names, path)?,
+        SetFaclAction::Modify(spec) => {
+            let entries = parse_acl_spec(spec, true).map_err(HdfsError::InvalidArgument)?;
+            modify_acl_entries(names, path, entries)?;
+        }
+        SetFaclAction::RemoveEntries(spec) => {
+            let entries = parse_acl_spec(spec, false).map_err(HdfsError::InvalidArgument)?;
+            remove_acl_entries(names, path, entries)?;
+        }
+        SetFaclAction::Set(spec) => {
+            let entries = parse_acl_spec(spec, true).map_err(HdfsError::InvalidArgument)?;
+            set_acl(names, path, entries)?;
+        }
+    }
+    if recursive {
+        let entry = file_stat(names, path)?;
+        if entry.kind == INodeKind::Directory {
+            for child in list_status(names, path)?.entries {
+                setfacl_path(names, &child.path, action, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,37 +276,4 @@ mod tests {
         assert!(text.contains("user:alice:rw-\t#effective:r--"));
         assert!(text.contains("mask::r--"));
     }
-}
-
-pub fn setfacl_path<R: Rpc>(
-    names: &mut Names<'_, R>,
-    path: &str,
-    action: &SetFaclAction,
-    recursive: bool,
-) -> Result<(), HdfsError> {
-    match action {
-        SetFaclAction::RemoveAll => remove_acl(names, path)?,
-        SetFaclAction::RemoveDefault => remove_default_acl(names, path)?,
-        SetFaclAction::Modify(spec) => {
-            let entries = parse_acl_spec(spec, true).map_err(HdfsError::InvalidArgument)?;
-            modify_acl_entries(names, path, entries)?;
-        }
-        SetFaclAction::RemoveEntries(spec) => {
-            let entries = parse_acl_spec(spec, false).map_err(HdfsError::InvalidArgument)?;
-            remove_acl_entries(names, path, entries)?;
-        }
-        SetFaclAction::Set(spec) => {
-            let entries = parse_acl_spec(spec, true).map_err(HdfsError::InvalidArgument)?;
-            set_acl(names, path, entries)?;
-        }
-    }
-    if recursive {
-        let entry = file_stat(names, path)?;
-        if entry.kind == INodeKind::Directory {
-            for child in list_status(names, path)?.entries {
-                setfacl_path(names, &child.path, action, true)?;
-            }
-        }
-    }
-    Ok(())
 }

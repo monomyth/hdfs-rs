@@ -264,7 +264,6 @@ fn dfs_help_and_usage_do_not_need_a_namenode() {
 #[test]
 fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
     for args in [
-        vec!["fsck", "/", "-includeSnapshots"],
         vec!["fsck", "/", "-storagepolicies"],
         vec!["fsck", "/", "-ec"],
     ] {
@@ -278,6 +277,7 @@ fn setrep_fsck_delete_and_failover_are_refused_before_a_connection() {
         vec!["dfs", "-setrep", "3", "/a"],
         vec!["dfsadmin", "-report"],
         vec!["fsck", "/"],
+        vec!["fsck", "/", "-includeSnapshots"],
         vec!["fsck", "/", "-delete"],
         vec!["fsck", "-move", "/"],
         vec!["haadmin", "-getAllServiceState"],

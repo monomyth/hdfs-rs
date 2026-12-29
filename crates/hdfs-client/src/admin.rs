@@ -87,6 +87,12 @@ pub enum AdminAction {
     SetBalancerBandwidth {
         bandwidth: u64,
     },
+    AllowSnapshot {
+        path: String,
+    },
+    DisallowSnapshot {
+        path: String,
+    },
     ListOpenFiles {
         blocking_decommission: bool,
         path: Option<String>,
@@ -190,6 +196,14 @@ pub fn admin_text<R: Rpc>(
         AdminAction::SetBalancerBandwidth { bandwidth } => {
             set_balancer_bandwidth(names, bandwidth)?;
             Ok(format!("Balancer bandwidth is set to {bandwidth}\n"))
+        }
+        AdminAction::AllowSnapshot { path } => {
+            crate::fsops::allow_snapshot(names, &path)?;
+            Ok(format!("Allowing snapshot on {path} succeeded\n"))
+        }
+        AdminAction::DisallowSnapshot { path } => {
+            crate::fsops::disallow_snapshot(names, &path)?;
+            Ok(format!("Disallowing snapshot on {path} succeeded\n"))
         }
         AdminAction::ListOpenFiles {
             blocking_decommission,

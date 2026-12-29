@@ -49,6 +49,7 @@ pub fn parse_xattr_value(raw: &str) -> Result<Vec<u8>, String> {
             return Err(format!("odd-length hex xattr value: {raw}"));
         }
         let mut out = Vec::with_capacity(hex.len() / 2);
+        #[allow(clippy::chunks_exact_to_as_chunks)]
         for chunk in hex.as_bytes().chunks_exact(2) {
             let s = std::str::from_utf8(chunk).map_err(|_| format!("invalid hex: {raw}"))?;
             let b = u8::from_str_radix(s, 16).map_err(|_| format!("invalid hex byte {s}"))?;

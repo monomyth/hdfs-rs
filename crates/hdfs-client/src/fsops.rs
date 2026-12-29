@@ -1,20 +1,30 @@
 use std::io::{Read, Write};
 
 use hdfs_proto::vendor::hadoop::hdfs::{
-    AclEntryProto, AclStatusProto, AppendRequestProto, AppendResponseProto,
-    CheckAccessRequestProto, CheckAccessResponseProto, ConcatRequestProto, ConcatResponseProto,
-    CreateRequestProto, CreateResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
-    GetContentSummaryRequestProto, GetContentSummaryResponseProto, GetFsStatsResponseProto,
-    GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    AclEntryProto, AclStatusProto, AllowSnapshotRequestProto, AllowSnapshotResponseProto,
+    AppendRequestProto, AppendResponseProto, CheckAccessRequestProto, CheckAccessResponseProto,
+    ConcatRequestProto, ConcatResponseProto, CreateRequestProto, CreateResponseProto,
+    CreateSnapshotRequestProto, CreateSnapshotResponseProto, DeleteSnapshotRequestProto,
+    DeleteSnapshotResponseProto, DisallowSnapshotRequestProto, DisallowSnapshotResponseProto,
+    GetAclStatusRequestProto, GetAclStatusResponseProto, GetContentSummaryRequestProto,
+    GetContentSummaryResponseProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
+    GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    GetSnapshotDiffReportListingRequestProto, GetSnapshotDiffReportListingResponseProto,
+    GetSnapshotDiffReportRequestProto, GetSnapshotDiffReportResponseProto,
+    GetSnapshotListingRequestProto, GetSnapshotListingResponseProto,
+    GetSnapshottableDirListingRequestProto, GetSnapshottableDirListingResponseProto,
     GetXAttrsRequestProto, GetXAttrsResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
     ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, RemoveAclEntriesRequestProto,
     RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
     RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
     RemoveXAttrResponseProto, Rename2RequestProto, Rename2ResponseProto, RenameRequestProto,
-    RenameResponseProto, SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto,
-    SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
-    SetTimesRequestProto, SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto,
-    TruncateRequestProto, TruncateResponseProto, XAttrProto,
+    RenameResponseProto, RenameSnapshotRequestProto, RenameSnapshotResponseProto,
+    SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto, SetOwnerResponseProto,
+    SetPermissionRequestProto, SetPermissionResponseProto, SetTimesRequestProto,
+    SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto,
+    SnapshotDiffReportCursorProto, SnapshotDiffReportListingProto, SnapshotDiffReportProto,
+    SnapshotListingProto, SnapshottableDirectoryListingProto, TruncateRequestProto,
+    TruncateResponseProto, XAttrProto,
 };
 use hdfs_proto::{HdfsError, INodeKind};
 
@@ -34,6 +44,8 @@ pub struct ContentSummary {
     pub space_consumed: u64,
     pub space_quota: u64,
     pub snapshot_length: u64,
+    pub snapshot_file_count: u64,
+    pub snapshot_directory_count: u64,
     pub snapshot_space_consumed: u64,
 }
 
@@ -308,8 +320,147 @@ pub fn content_summary<R: Rpc>(
         space_consumed: summary.space_consumed,
         space_quota: summary.space_quota,
         snapshot_length: summary.snapshot_length.unwrap_or(0),
+        snapshot_file_count: summary.snapshot_file_count.unwrap_or(0),
+        snapshot_directory_count: summary.snapshot_directory_count.unwrap_or(0),
         snapshot_space_consumed: summary.snapshot_space_consumed.unwrap_or(0),
     })
+}
+
+pub fn allow_snapshot<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let _: AllowSnapshotResponseProto = request(
+        names,
+        "allowSnapshot",
+        &AllowSnapshotRequestProto { snapshot_root },
+    )?;
+    Ok(())
+}
+
+pub fn disallow_snapshot<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let _: DisallowSnapshotResponseProto = request(
+        names,
+        "disallowSnapshot",
+        &DisallowSnapshotRequestProto { snapshot_root },
+    )?;
+    Ok(())
+}
+
+pub fn create_snapshot<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    snapshot_name: Option<&str>,
+) -> Result<String, HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let response: CreateSnapshotResponseProto = request(
+        names,
+        "createSnapshot",
+        &CreateSnapshotRequestProto {
+            snapshot_root,
+            snapshot_name: snapshot_name.map(str::to_string),
+        },
+    )?;
+    Ok(response.snapshot_path)
+}
+
+pub fn delete_snapshot<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    snapshot_name: &str,
+) -> Result<(), HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let _: DeleteSnapshotResponseProto = request(
+        names,
+        "deleteSnapshot",
+        &DeleteSnapshotRequestProto {
+            snapshot_root,
+            snapshot_name: snapshot_name.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn rename_snapshot<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let _: RenameSnapshotResponseProto = request(
+        names,
+        "renameSnapshot",
+        &RenameSnapshotRequestProto {
+            snapshot_root,
+            snapshot_old_name: old_name.to_string(),
+            snapshot_new_name: new_name.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+pub fn get_snapshottable_dir_listing<R: Rpc>(
+    names: &mut Names<'_, R>,
+) -> Result<SnapshottableDirectoryListingProto, HdfsError> {
+    let response: GetSnapshottableDirListingResponseProto = request(
+        names,
+        "getSnapshottableDirListing",
+        &GetSnapshottableDirListingRequestProto {},
+    )?;
+    Ok(response.snapshottable_dir_list.unwrap_or_default())
+}
+
+pub fn get_snapshot_listing<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+) -> Result<SnapshotListingProto, HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let response: GetSnapshotListingResponseProto = request(
+        names,
+        "getSnapshotListing",
+        &GetSnapshotListingRequestProto { snapshot_root },
+    )?;
+    Ok(response.snapshot_list.unwrap_or_default())
+}
+
+pub fn get_snapshot_diff_report<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    from_snapshot: &str,
+    to_snapshot: &str,
+) -> Result<SnapshotDiffReportProto, HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let response: GetSnapshotDiffReportResponseProto = request(
+        names,
+        "getSnapshotDiffReport",
+        &GetSnapshotDiffReportRequestProto {
+            snapshot_root,
+            from_snapshot: from_snapshot.to_string(),
+            to_snapshot: to_snapshot.to_string(),
+        },
+    )?;
+    Ok(response.diff_report)
+}
+
+pub fn get_snapshot_diff_report_listing<R: Rpc>(
+    names: &mut Names<'_, R>,
+    raw: &str,
+    from_snapshot: &str,
+    to_snapshot: &str,
+    cursor: Option<SnapshotDiffReportCursorProto>,
+) -> Result<SnapshotDiffReportListingProto, HdfsError> {
+    let snapshot_root = prepare(names, raw)?;
+    let response: GetSnapshotDiffReportListingResponseProto = request(
+        names,
+        "getSnapshotDiffReportListing",
+        &GetSnapshotDiffReportListingRequestProto {
+            snapshot_root,
+            from_snapshot: from_snapshot.to_string(),
+            to_snapshot: to_snapshot.to_string(),
+            cursor,
+        },
+    )?;
+    Ok(response.diff_report)
 }
 
 pub fn create_empty<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), HdfsError> {

@@ -1825,6 +1825,68 @@ storageType=NAME_NODE
     }
 
     #[test]
+    fn acl_xattr_and_snapshot_edits_checkpoint_cleanly() {
+        let scratch = Scratch::new("acl-xattr-snap");
+        let dir = scratch.0.join("jn");
+        let mut bytes = header();
+        let mut proc = crate::process::NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        let mut txid = 1u64;
+        let mut push_edits = |edits: Vec<crate::process::PendingEdit>| {
+            for e in edits {
+                bytes.extend(frame(e.code, txid, &e.body));
+                txid += 1;
+            }
+        };
+        push_edits(proc.mkdirs("/data", 0o755).unwrap());
+        push_edits(proc.allow_snapshot("/data").unwrap());
+        push_edits(
+            proc.create("/data/a.txt", "c1", 1, 0o644, false, 134_217_728)
+                .unwrap(),
+        );
+        let (_, close_edits) = proc.complete("/data/a.txt", "c1", Some(0)).unwrap();
+        push_edits(close_edits);
+        let xattr = hdfs_proto::vendor::hadoop::hdfs::XAttrProto {
+            namespace: hdfs_proto::vendor::hadoop::hdfs::x_attr_proto::XAttrNamespaceProto::User
+                as i32,
+            name: "k".into(),
+            value: Some(b"v".to_vec()),
+        };
+        push_edits(proc.set_xattr("/data/a.txt", &xattr, 1).unwrap());
+        let acl = hdfs_proto::vendor::hadoop::hdfs::AclEntryProto {
+            r#type: hdfs_proto::vendor::hadoop::hdfs::acl_entry_proto::AclEntryTypeProto::User
+                as i32,
+            scope: hdfs_proto::vendor::hadoop::hdfs::acl_entry_proto::AclEntryScopeProto::Access
+                as i32,
+            permissions: hdfs_proto::vendor::hadoop::hdfs::acl_entry_proto::FsActionProto::Read
+                as i32,
+            name: Some("bob".into()),
+        };
+        push_edits(proc.modify_acl_entries("/data/a.txt", &[acl]).unwrap());
+        let (_, snap_edits) = proc.create_snapshot("/data", Some("s1")).unwrap();
+        push_edits(snap_edits);
+        let (_, del_edits) = proc.delete("/data/a.txt", false).unwrap();
+        push_edits(del_edits);
+
+        let last_txid = txid - 1;
+        write_member(&dir, &bytes, last_txid);
+        let name = scratch.0.join("name");
+        seed_base(&name);
+        let ckpt = checkpoint(&[dir], &name).unwrap();
+        assert_eq!(ckpt.txid, last_txid);
+        let loaded = crate::fsimage::read_image(ckpt.image.as_ref().unwrap()).unwrap();
+        assert!(loaded.lookup("/data/a.txt").unwrap().is_none());
+        let snap_node = crate::snapshot::resolve_snapshot_path(&loaded, "/data/.snapshot/s1/a.txt")
+            .unwrap()
+            .expect("deleted file preserved in checkpointed snapshot");
+        let crate::snapshot::ResolvedSnapshot::Node(sn) = snap_node else {
+            panic!("expected file snapshot node");
+        };
+        assert!(sn.acls.iter().any(|a| a.name == "bob"));
+        assert!(sn.xattrs.iter().any(|x| x.name == "k" && x.value == b"v"));
+    }
+
+    #[test]
     fn an_unknown_opcode_does_not_publish_an_image() {
         // Erasure-coding policy opcodes and an unknown opcode are still unsupported.
         // Each one must refuse the checkpoint and leave the previous image.

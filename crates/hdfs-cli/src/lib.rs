@@ -140,6 +140,15 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
+    /// List snapshottable directories.
+    #[command(name = "lsSnapshottableDir")]
+    LsSnapshottableDir,
+    /// Print differences between two snapshots of a snapshottable directory.
+    #[command(name = "snapshotDiff")]
+    SnapshotDiff {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
 
 #[derive(Args, Clone, Debug, PartialEq, Eq)]
@@ -339,6 +348,8 @@ pub fn run() -> Result<(), CliError> {
         Command::Jmxget { args } => run_jmxget(&args),
         Command::Oiv { args } => run_oiv(&args),
         Command::Oev { args } => run_oev(&args),
+        Command::LsSnapshottableDir => run_ls_snapshottable_dir(),
+        Command::SnapshotDiff { args } => run_snapshot_diff(&args),
         Command::Config {
             command:
                 ConfigCommand::Convert {
@@ -1192,6 +1203,84 @@ fn run_oev(args: &[String]) -> Result<(), CliError> {
             .map_err(|err| CliError::Io(err.to_string()))?;
     }
     Ok(())
+}
+
+fn run_ls_snapshottable_dir() -> Result<(), CliError> {
+    let (nameservice, endpoints) = client_config()?;
+    let user = ha_login_user();
+    let mut peers = connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+    let client_name = format!("hdfs-rs-{}", std::process::id());
+    let mut dial = authority_dial(user.clone());
+    let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+    let listing = hdfs_client::get_snapshottable_dir_listing(&mut names)?;
+    let mut out = String::new();
+    for dir in &listing.snapshottable_dir_listing {
+        let parent = String::from_utf8_lossy(&dir.parent_fullpath);
+        let name = String::from_utf8_lossy(&dir.dir_status.path);
+        let full = if parent == "/" && name.is_empty() {
+            "/".to_string()
+        } else if parent == "/" {
+            format!("/{name}")
+        } else if name.is_empty() {
+            parent.into_owned()
+        } else {
+            format!("{parent}/{name}")
+        };
+        let perm = dir.dir_status.permission.perm;
+        let owner = &dir.dir_status.owner;
+        let group = &dir.dir_status.group;
+        out.push_str(&format!(
+            "d{:03o} 0 {owner} {group} 0 0 {} {} {full}\n",
+            perm & 0o777,
+            dir.snapshot_number,
+            dir.snapshot_quota,
+        ));
+    }
+    print_text(&out)
+}
+
+fn run_snapshot_diff(args: &[String]) -> Result<(), CliError> {
+    let [dir, from, to] = args else {
+        return Err(CliError::Usage(
+            "usage: hdfs snapshotDiff <snapshotDir> <from> <to>".into(),
+        ));
+    };
+    let (nameservice, endpoints) = client_config()?;
+    let user = ha_login_user();
+    let mut peers = connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+    let client_name = format!("hdfs-rs-{}", std::process::id());
+    let mut dial = authority_dial(user.clone());
+    let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+    let report = hdfs_client::get_snapshot_diff_report(&mut names, dir, from, to)?;
+    let mut out = format!(
+        "Difference between snapshot {} and snapshot {} under directory {}:\n",
+        if report.from_snapshot.is_empty() {
+            "current directory"
+        } else {
+            &report.from_snapshot
+        },
+        if report.to_snapshot.is_empty() {
+            "current directory"
+        } else {
+            &report.to_snapshot
+        },
+        report.snapshot_root
+    );
+    for entry in &report.diff_report_entries {
+        let path = String::from_utf8_lossy(&entry.fullpath);
+        let rel = if path.is_empty() {
+            ".".to_string()
+        } else {
+            format!("./{path}")
+        };
+        if let Some(target) = &entry.target_path {
+            let t = String::from_utf8_lossy(target);
+            out.push_str(&format!("{}\t{rel} -> ./{t}\n", entry.modification_label));
+        } else {
+            out.push_str(&format!("{}\t{rel}\n", entry.modification_label));
+        }
+    }
+    print_text(&out)
 }
 
 fn run_zkfc(args: &ServerArgs, namenode_id: Option<&str>) -> Result<(), CliError> {

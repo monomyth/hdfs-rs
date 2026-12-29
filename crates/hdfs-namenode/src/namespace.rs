@@ -113,7 +113,7 @@ pub struct Namespace {
     /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
-    children: HashMap<u64, BTreeMap<String, u64>>,
+    pub(crate) children: HashMap<u64, BTreeMap<String, u64>>,
     /// `DelegationTokenSecretManager.currentId`.
     pub(crate) delegation_key_id: u32,
     /// Next delegation sequence number (`delegationTokenSequenceNumber`).
@@ -187,6 +187,8 @@ pub(crate) struct TakenSnapshot {
     pub storage_policy: u32,
     pub acls: Vec<AclRecord>,
     pub xattrs: Vec<XAttrRecord>,
+    /// Frozen subtree captured at snapshot creation time (relative path -> SnapshotNode).
+    pub tree: BTreeMap<String, crate::snapshot::SnapshotNode>,
 }
 
 /// `DelegationKey.write`, then stored in `SecretManagerSection.DelegationKey`.
@@ -544,6 +546,7 @@ impl Namespace {
         let id = self
             .find(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        self.check_not_snapshottable_subtree(id, path)?;
         let parent = self.node(id)?.parent;
         self.unlink(id)?;
         if let Some(parent) = parent {
@@ -572,6 +575,7 @@ impl Namespace {
             if dest == id {
                 return Err(HdfsError::Protocol(format!("rename {src} onto itself")));
             }
+            self.check_not_snapshottable_subtree(dest, dst)?;
             self.unlink(dest)?;
         }
         let src_parent = self.node(id)?.parent;
@@ -701,6 +705,275 @@ impl Namespace {
                 node.xattrs.push(xattr.clone());
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn children_of(&self, id: u64) -> Option<&BTreeMap<String, u64>> {
+        self.children.get(&id)
+    }
+
+    #[must_use]
+    pub(crate) fn has_snapshots(&self) -> bool {
+        self.snapshot_counter > 0 && self.nodes.values().any(|n| !n.snapshots.is_empty())
+    }
+
+    pub(crate) fn check_not_snapshottable_subtree(
+        &self,
+        root_id: u64,
+        path: &str,
+    ) -> Result<(), HdfsError> {
+        let mut stack = vec![root_id];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = self.nodes.get(&id) {
+                if node.snapshottable || !node.snapshots.is_empty() {
+                    return Err(crate::snapshot::snapshot_exception(format!(
+                        "The directory {path} cannot be deleted since {} is snapshottable and already has snapshots",
+                        self.path_of(id).unwrap_or_else(|_| path.to_string())
+                    )));
+                }
+                if node.kind == Kind::Directory {
+                    stack.extend(node.child_ids.iter().copied());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the subset of `block_ids` that are no longer referenced by any
+    /// live inode or any snapshot. Fast path: O(1) when no snapshots exist.
+    #[must_use]
+    pub(crate) fn filter_unreferenced_blocks(&self, block_ids: &[u64]) -> Vec<u64> {
+        if block_ids.is_empty() || !self.has_snapshots() {
+            return block_ids.to_vec();
+        }
+        let mut referenced = std::collections::HashSet::new();
+        for node in self.nodes.values() {
+            for b in &node.blocks {
+                referenced.insert(b.id);
+            }
+            for snap in &node.snapshots {
+                for sn in snap.tree.values() {
+                    for b in &sn.blocks {
+                        referenced.insert(b.id);
+                    }
+                }
+            }
+        }
+        block_ids
+            .iter()
+            .copied()
+            .filter(|id| !referenced.contains(id))
+            .collect()
+    }
+
+    /// Collect all block IDs referenced by one snapshot before it is deleted.
+    pub(crate) fn collect_snapshot_block_ids(
+        &self,
+        root: &str,
+        name: &str,
+    ) -> Result<Vec<u64>, HdfsError> {
+        let id = self
+            .find(root)?
+            .ok_or_else(|| HdfsError::NotFound(root.to_string()))?;
+        let node = self.node(id)?;
+        let Some(snap) = node.snapshots.iter().find(|s| s.name == name) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for sn in snap.tree.values() {
+            for b in &sn.blocks {
+                out.push(b.id);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn snapshottable_dirs(&self) -> Vec<(String, &Node)> {
+        let mut out = Vec::new();
+        for (&id, node) in &self.nodes {
+            if node.snapshottable {
+                if let Ok(path) = self.path_of(id) {
+                    out.push((path, node));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    fn path_of(&self, id: u64) -> Result<String, HdfsError> {
+        if id == ROOT_INODE_ID {
+            return Ok("/".to_string());
+        }
+        let mut parts = Vec::new();
+        let mut cur = id;
+        let mut guard = 0usize;
+        while cur != ROOT_INODE_ID {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return Err(HdfsError::Protocol("namespace parent cycle".into()));
+            }
+            let node = self.node(cur)?;
+            parts.push(node.name.clone());
+            cur = node
+                .parent
+                .ok_or_else(|| HdfsError::Protocol(format!("inode {cur} has no parent")))?;
+        }
+        parts.reverse();
+        Ok(format!("/{}", parts.join("/")))
+    }
+
+    pub(crate) fn allow_snapshot(&mut self, root: &str) -> Result<(), HdfsError> {
+        let id = self
+            .find(root)?
+            .ok_or_else(|| HdfsError::NotFound(root.to_string()))?;
+        let node = self.node_mut(id)?;
+        if node.kind != Kind::Directory {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Directory does not exist: {root}"
+            )));
+        }
+        node.snapshottable = true;
+        Ok(())
+    }
+
+    pub(crate) fn disallow_snapshot(&mut self, root: &str) -> Result<(), HdfsError> {
+        let id = self
+            .find(root)?
+            .ok_or_else(|| HdfsError::NotFound(root.to_string()))?;
+        let node = self.node_mut(id)?;
+        if node.kind != Kind::Directory {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Directory does not exist: {root}"
+            )));
+        }
+        if !node.snapshots.is_empty() {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "The directory {root} cannot be deleted since {root} is snapshottable and already has snapshots"
+            )));
+        }
+        node.snapshottable = false;
+        Ok(())
+    }
+
+    pub(crate) fn create_snapshot(
+        &mut self,
+        root: &str,
+        name: &str,
+        mtime: u64,
+    ) -> Result<String, HdfsError> {
+        if name.is_empty()
+            || name.contains('/')
+            || name == "."
+            || name == ".."
+            || name == ".snapshot"
+        {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Invalid snapshot name: {name}"
+            )));
+        }
+        let id = self
+            .find(root)?
+            .ok_or_else(|| HdfsError::NotFound(root.to_string()))?;
+        let node = self.node(id)?;
+        if node.kind != Kind::Directory || !node.snapshottable {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Directory is not a snapshottable directory: {root}"
+            )));
+        }
+        if node.snapshots.iter().any(|s| s.name == name) {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Snapshot {name} already exists under {root}"
+            )));
+        }
+        let tree = crate::snapshot::capture_subtree(self, id)?;
+        let snap_id = self.snapshot_counter;
+        self.snapshot_counter = self.snapshot_counter.saturating_add(1);
+        let children = u32::try_from(
+            self.children
+                .get(&id)
+                .map_or(0, std::collections::BTreeMap::len),
+        )
+        .unwrap_or(u32::MAX);
+        let node = self.node_mut(id)?;
+        node.snapshots.push(TakenSnapshot {
+            id: snap_id,
+            name: name.to_string(),
+            mtime,
+            mode: node.mode,
+            user: node.user.clone(),
+            group: node.group.clone(),
+            ns_quota: node.ns_quota,
+            ds_quota: node.ds_quota,
+            children,
+            storage_policy: node.storage_policy,
+            acls: node.acls.clone(),
+            xattrs: node.xattrs.clone(),
+            tree,
+        });
+        let snap_path = if root == "/" {
+            format!("/.snapshot/{name}")
+        } else {
+            format!("{root}/.snapshot/{name}")
+        };
+        Ok(snap_path)
+    }
+
+    pub(crate) fn delete_snapshot(&mut self, root: &str, name: &str) -> Result<(), HdfsError> {
+        let id = self
+            .find(root)?
+            .ok_or_else(|| HdfsError::NotFound(root.to_string()))?;
+        let node = self.node_mut(id)?;
+        if !node.snapshottable {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Directory is not a snapshottable directory: {root}"
+            )));
+        }
+        let Some(pos) = node.snapshots.iter().position(|s| s.name == name) else {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Cannot delete snapshot {name} from path {root}: the snapshot does not exist."
+            )));
+        };
+        node.snapshots.remove(pos);
+        Ok(())
+    }
+
+    pub(crate) fn rename_snapshot(
+        &mut self,
+        root: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), HdfsError> {
+        if new_name.is_empty()
+            || new_name.contains('/')
+            || new_name == "."
+            || new_name == ".."
+            || new_name == ".snapshot"
+        {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Invalid snapshot name: {new_name}"
+            )));
+        }
+        let id = self
+            .find(root)?
+            .ok_or_else(|| HdfsError::NotFound(root.to_string()))?;
+        let node = self.node_mut(id)?;
+        if !node.snapshottable {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Directory is not a snapshottable directory: {root}"
+            )));
+        }
+        if node.snapshots.iter().any(|s| s.name == new_name) {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "The snapshot {new_name} already exists for directory {root}"
+            )));
+        }
+        let Some(snap) = node.snapshots.iter_mut().find(|s| s.name == old_name) else {
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "The snapshot {old_name} does not exist for directory {root}"
+            )));
+        };
+        snap.name = new_name.to_string();
         Ok(())
     }
 

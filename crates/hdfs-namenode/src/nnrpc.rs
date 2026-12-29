@@ -16,33 +16,40 @@ use hdfs_proto::vendor::hadoop::hdfs::datanode::{
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto,
-    AppendRequestProto, AppendResponseProto, BlockProto, CheckAccessRequestProto,
-    CheckAccessResponseProto, ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto,
-    ConcatRequestProto, ConcatResponseProto, ContentSummaryProto, CorruptFileBlocksProto,
-    CreateFlagProto, CreateRequestProto, CreateResponseProto, DatanodeIdProto, DatanodeInfoProto,
-    DatanodeInfosProto, DatanodeReportTypeProto, ExtendedBlockProto, FsPermissionProto,
-    FsServerDefaultsProto, FsyncRequestProto, FsyncResponseProto, GetAclStatusRequestProto,
-    GetAclStatusResponseProto, GetAdditionalDatanodeRequestProto,
-    GetAdditionalDatanodeResponseProto, GetBlockLocationsRequestProto,
-    GetBlockLocationsResponseProto, GetContentSummaryRequestProto, GetContentSummaryResponseProto,
-    GetFileInfoRequestProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    GetQuotaUsageRequestProto, GetQuotaUsageResponseProto, GetServerDefaultsRequestProto,
-    GetServerDefaultsResponseProto, GetXAttrsRequestProto, GetXAttrsResponseProto,
-    HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
-    ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto, ListXAttrsRequestProto,
-    ListXAttrsResponseProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
-    MkdirsResponseProto, ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto,
-    NnhaStatusHeartbeatProto, QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
-    RecoveringBlockProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
-    RemoveAclEntriesRequestProto, RemoveAclEntriesResponseProto, RemoveAclRequestProto,
-    RemoveAclResponseProto, RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto,
-    RemoveXAttrRequestProto, RemoveXAttrResponseProto, RenewLeaseRequestProto,
-    RenewLeaseResponseProto, SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto,
-    SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
-    SetQuotaRequestProto, SetQuotaResponseProto, SetReplicationRequestProto,
-    SetReplicationResponseProto, SetTimesRequestProto, SetTimesResponseProto, SetXAttrRequestProto,
-    SetXAttrResponseProto, TruncateRequestProto, TruncateResponseProto,
-    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    AllowSnapshotRequestProto, AllowSnapshotResponseProto, AppendRequestProto, AppendResponseProto,
+    BlockProto, CheckAccessRequestProto, CheckAccessResponseProto, ChecksumTypeProto,
+    CompleteRequestProto, CompleteResponseProto, ConcatRequestProto, ConcatResponseProto,
+    ContentSummaryProto, CorruptFileBlocksProto, CreateFlagProto, CreateRequestProto,
+    CreateResponseProto, CreateSnapshotRequestProto, CreateSnapshotResponseProto, DatanodeIdProto,
+    DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto, DeleteSnapshotRequestProto,
+    DeleteSnapshotResponseProto, DisallowSnapshotRequestProto, DisallowSnapshotResponseProto,
+    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto,
+    FsyncResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
+    GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
+    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
+    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
+    GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+    GetSnapshotDiffReportListingRequestProto, GetSnapshotDiffReportListingResponseProto,
+    GetSnapshotDiffReportRequestProto, GetSnapshotDiffReportResponseProto,
+    GetSnapshotListingRequestProto, GetSnapshotListingResponseProto,
+    GetSnapshottableDirListingRequestProto, GetSnapshottableDirListingResponseProto,
+    GetXAttrsRequestProto, GetXAttrsResponseProto, HaServiceStateRequestProto,
+    HaServiceStateResponseProto, HdfsFileStatusProto, ListCorruptFileBlocksRequestProto,
+    ListCorruptFileBlocksResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
+    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
+    ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, NnhaStatusHeartbeatProto,
+    QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
+    RefreshNodesRequestProto, RefreshNodesResponseProto, RemoveAclEntriesRequestProto,
+    RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
+    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
+    RemoveXAttrResponseProto, RenameSnapshotRequestProto, RenameSnapshotResponseProto,
+    RenewLeaseRequestProto, RenewLeaseResponseProto, SetAclRequestProto, SetAclResponseProto,
+    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
+    SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
+    SetReplicationRequestProto, SetReplicationResponseProto, SetTimesRequestProto,
+    SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto, TruncateRequestProto,
+    TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -134,6 +141,15 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getXAttrs"
             | "listXAttrs"
             | "removeXAttr"
+            | "allowSnapshot"
+            | "disallowSnapshot"
+            | "createSnapshot"
+            | "deleteSnapshot"
+            | "renameSnapshot"
+            | "getSnapshottableDirListing"
+            | "getSnapshotListing"
+            | "getSnapshotDiffReport"
+            | "getSnapshotDiffReportListing"
     )
 }
 
@@ -166,6 +182,10 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "checkAccess"
             | "getXAttrs"
             | "listXAttrs"
+            | "getSnapshottableDirListing"
+            | "getSnapshotListing"
+            | "getSnapshotDiffReport"
+            | "getSnapshotDiffReportListing"
     )
 }
 
@@ -211,6 +231,55 @@ pub fn dispatch_readonly_with_caller(
             let x_attrs = process.list_xattrs(&request.src)?;
             let mut out = Vec::new();
             ListXAttrsResponseProto { x_attrs }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "getSnapshottableDirListing" => {
+            let _ = GetSnapshottableDirListingRequestProto::decode(body).map_err(proto)?;
+            let list = process.get_snapshottable_dir_listing()?;
+            let mut out = Vec::new();
+            GetSnapshottableDirListingResponseProto {
+                snapshottable_dir_list: Some(list),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getSnapshotListing" => {
+            let request = GetSnapshotListingRequestProto::decode(body).map_err(proto)?;
+            let list = process.get_snapshot_listing(&request.snapshot_root)?;
+            let mut out = Vec::new();
+            GetSnapshotListingResponseProto {
+                snapshot_list: Some(list),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getSnapshotDiffReport" => {
+            let request = GetSnapshotDiffReportRequestProto::decode(body).map_err(proto)?;
+            let diff_report = process.get_snapshot_diff_report(
+                &request.snapshot_root,
+                &request.from_snapshot,
+                &request.to_snapshot,
+            )?;
+            let mut out = Vec::new();
+            GetSnapshotDiffReportResponseProto { diff_report }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "getSnapshotDiffReportListing" => {
+            let request = GetSnapshotDiffReportListingRequestProto::decode(body).map_err(proto)?;
+            let diff_report = process.get_snapshot_diff_report_listing(
+                &request.snapshot_root,
+                &request.from_snapshot,
+                &request.to_snapshot,
+                request.cursor.as_ref(),
+            )?;
+            let mut out = Vec::new();
+            GetSnapshotDiffReportListingResponseProto { diff_report }
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok(out)
@@ -426,6 +495,8 @@ pub fn dispatch_readonly_with_caller(
             process.require_readable("getContentSummary")?;
             let request = GetContentSummaryRequestProto::decode(body).map_err(proto)?;
             let summary = process.content_summary(&request.path)?;
+            let (snap_len, snap_files, snap_dirs, snap_space) =
+                process.snapshot_content_summary(&request.path);
             let mut out = Vec::new();
             GetContentSummaryResponseProto {
                 summary: ContentSummaryProto {
@@ -436,10 +507,10 @@ pub fn dispatch_readonly_with_caller(
                     space_consumed: summary.space_consumed,
                     space_quota: summary.space_quota as u64,
                     type_quota_infos: None,
-                    snapshot_length: Some(0),
-                    snapshot_file_count: Some(0),
-                    snapshot_directory_count: Some(0),
-                    snapshot_space_consumed: Some(0),
+                    snapshot_length: Some(snap_len),
+                    snapshot_file_count: Some(snap_files),
+                    snapshot_directory_count: Some(snap_dirs),
+                    snapshot_space_consumed: Some(snap_space),
                     erasure_coding_policy: Some("Replicated".into()),
                 },
             }
@@ -882,6 +953,56 @@ pub fn dispatch(
             let edits = process.remove_xattr(&request.src, xattr)?;
             let mut out = Vec::new();
             RemoveXAttrResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "allowSnapshot" => {
+            let request = AllowSnapshotRequestProto::decode(body).map_err(proto)?;
+            let edits = process.allow_snapshot(&request.snapshot_root)?;
+            let mut out = Vec::new();
+            AllowSnapshotResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "disallowSnapshot" => {
+            let request = DisallowSnapshotRequestProto::decode(body).map_err(proto)?;
+            let edits = process.disallow_snapshot(&request.snapshot_root)?;
+            let mut out = Vec::new();
+            DisallowSnapshotResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "createSnapshot" => {
+            let request = CreateSnapshotRequestProto::decode(body).map_err(proto)?;
+            let (snapshot_path, edits) = process
+                .create_snapshot(&request.snapshot_root, request.snapshot_name.as_deref())?;
+            let mut out = Vec::new();
+            CreateSnapshotResponseProto { snapshot_path }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "deleteSnapshot" => {
+            let request = DeleteSnapshotRequestProto::decode(body).map_err(proto)?;
+            let edits = process.delete_snapshot(&request.snapshot_root, &request.snapshot_name)?;
+            let mut out = Vec::new();
+            DeleteSnapshotResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "renameSnapshot" => {
+            let request = RenameSnapshotRequestProto::decode(body).map_err(proto)?;
+            let edits = process.rename_snapshot(
+                &request.snapshot_root,
+                &request.snapshot_old_name,
+                &request.snapshot_new_name,
+            )?;
+            let mut out = Vec::new();
+            RenameSnapshotResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, edits))
@@ -1911,6 +2032,19 @@ fn encode_get_file_info_response(
     src: &str,
 ) -> Result<Vec<u8>, HdfsError> {
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+    if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, src)? {
+        let temp_node = match resolved {
+            crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
+            crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
+        };
+        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[]);
+        let total = 1 + encoded_len_varint(status_len as u64) + status_len;
+        let mut out = Vec::with_capacity(total);
+        encode_key(1, WireType::LengthDelimited, &mut out);
+        encode_varint(status_len as u64, &mut out);
+        encode_node_status(&temp_node, &[], file_len, &mut out);
+        return Ok(out);
+    }
     let Some(id) = ns.lookup(src)? else {
         return Ok(Vec::new());
     };
@@ -1931,6 +2065,62 @@ fn encode_get_listing_response(
 ) -> Result<Vec<u8>, HdfsError> {
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
     use std::ops::Bound;
+
+    if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, src)? {
+        let temp_items: Vec<(String, crate::namespace::Node)> = match resolved {
+            crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
+                root_node,
+                snapshots,
+            } => snapshots
+                .into_iter()
+                .map(|s| {
+                    let mut n = root_node.clone();
+                    n.name = s.name.clone();
+                    n.mode = s.mode;
+                    n.mtime = s.mtime;
+                    n.user = s.user;
+                    n.group = s.group;
+                    (s.name, n)
+                })
+                .collect(),
+            crate::snapshot::ResolvedSnapshot::Node(snap) => {
+                if snap.kind != crate::namespace::Kind::Directory {
+                    return Ok(vec![0x0a, 0x02, 0x10, 0x00]);
+                }
+                let mut rows = Vec::new();
+                for child_name in &snap.children {
+                    let child_path = format!("{}/{child_name}", src.trim_end_matches('/'));
+                    if let Some(crate::snapshot::ResolvedSnapshot::Node(cn)) =
+                        crate::snapshot::resolve_snapshot_path(ns, &child_path)?
+                    {
+                        rows.push((child_name.clone(), cn.to_temp_node()));
+                    }
+                }
+                rows
+            }
+        };
+        let mut dir_list_len: usize = 2;
+        let mut encoded_items = Vec::new();
+        for (name, node) in &temp_items {
+            if !start_after.is_empty() && name.as_bytes() <= start_after {
+                continue;
+            }
+            let (slen, flen) = encoded_len_node_status(node, name.as_bytes());
+            dir_list_len += 1 + encoded_len_varint(slen as u64) + slen;
+            encoded_items.push((name.as_bytes(), node, slen, flen));
+        }
+        let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
+        let mut out = Vec::with_capacity(total);
+        encode_key(1, WireType::LengthDelimited, &mut out);
+        encode_varint(dir_list_len as u64, &mut out);
+        for (name_bytes, node, slen, flen) in encoded_items {
+            encode_key(1, WireType::LengthDelimited, &mut out);
+            encode_varint(slen as u64, &mut out);
+            encode_node_status(node, name_bytes, flen, &mut out);
+        }
+        out.extend_from_slice(&[0x10, 0x00]);
+        return Ok(out);
+    }
 
     let Some(entries) = ns.list_dir_entries(src)? else {
         // DirectoryListingProto { partial_listing: [], remaining_entries: 0 }
