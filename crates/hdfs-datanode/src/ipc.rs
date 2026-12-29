@@ -1,3 +1,81 @@
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
+
+static DN_PERMISSIONS_ENABLED: AtomicBool = AtomicBool::new(true);
+static DN_SUPERGROUP: OnceLock<RwLock<String>> = OnceLock::new();
+
+thread_local! {
+    static DN_CONTEXT_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Install `dfs.permissions.enabled` and `dfs.permissions.superusergroup` for DataNode admin RPCs.
+pub fn set_datanode_permission_policy(enabled: bool, supergroup: Option<&str>) {
+    DN_PERMISSIONS_ENABLED.store(enabled, Ordering::Release);
+    if let Some(group) = supergroup.map(str::trim).filter(|g| !g.is_empty()) {
+        *DN_SUPERGROUP
+            .get_or_init(|| RwLock::new("supergroup".to_string()))
+            .write()
+            .unwrap_or_else(|err| err.into_inner()) = group.to_string();
+    }
+}
+
+fn dn_supergroup() -> String {
+    DN_SUPERGROUP
+        .get_or_init(|| RwLock::new("supergroup".to_string()))
+        .read()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone()
+}
+
+fn dn_user_groups(user: &str) -> Vec<String> {
+    let Ok(output) = std::process::Command::new("id").arg("-Gn").arg(user).output() else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn dn_admin_allowed(user: &str) -> bool {
+    if !DN_PERMISSIONS_ENABLED.load(Ordering::Acquire) {
+        return true;
+    }
+    if !DN_CONTEXT_SEEN.with(std::cell::Cell::get) {
+        return false;
+    }
+    let user = if user.is_empty() {
+        process_user()
+    } else {
+        user.to_string()
+    };
+    if user == process_user() {
+        return true;
+    }
+    let group = dn_supergroup();
+    dn_user_groups(&user).iter().any(|g| g == &group)
+}
+
+fn is_datanode_admin_method(method: &str) -> bool {
+    matches!(
+        method,
+        "refreshNamenodes"
+            | "deleteBlockPool"
+            | "shutdownDatanode"
+            | "evictWriters"
+            | "triggerBlockReport"
+            | "startReconfiguration"
+            | "getReconfigurationStatus"
+            | "listReconfigurableProperties"
+            | "refreshServiceAcl"
+            | "refreshUserToGroupsMappings"
+            | "refreshSuperUserGroupsConfiguration"
+            | "refreshCallQueue"
+            | "refresh"
+    )
+}
+
 //! Hadoop RPC v9 server on `dfs.datanode.ipc.address`.
 //!
 //! A reader of an open file calls `getReplicaVisibleLength`. Lease recovery
@@ -158,6 +236,7 @@ pub fn serve_connection_with_security(
             preamble[6] as i8
         )));
     }
+    DN_CONTEXT_SEEN.with(|seen| seen.set(false));
     let mut user = process_user();
     loop {
         let frame = match read_frame(&mut stream) {
@@ -224,6 +303,7 @@ fn handle_frame(
         return Ok(());
     }
     if header.call_id == CONNECTION_CONTEXT_CALL_ID {
+        DN_CONTEXT_SEEN.with(|seen| seen.set(true));
         if pqe_binding.is_none() {
             if let Some(parsed) = connection_user(frame.get(header_end..).unwrap_or_default()) {
                 *user = parsed;
@@ -286,6 +366,22 @@ fn handle_frame(
                 ),
             );
         }
+    }
+    if pqe_binding.is_none()
+        && is_datanode_admin_method(&request.method_name)
+        && !dn_admin_allowed(user)
+    {
+        return write_failure(
+            stream,
+            header.call_id,
+            IpcFailure::application(
+                "org.apache.hadoop.security.AccessControlException",
+                format!(
+                    "Access denied for user {user}: superuser privilege is required for {}",
+                    request.method_name
+                ),
+            ),
+        );
     }
     match dispatch(
         &request.method_name,
