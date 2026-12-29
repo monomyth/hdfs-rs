@@ -1813,9 +1813,6 @@ fn authorize_webhdfs_op<C: FailoverController>(
 
     let admin = matches!(op.as_str(), "ALLOWSNAPSHOT" | "DISALLOWSNAPSHOT");
     if admin {
-        let guard = service.read().unwrap_or_else(|err| err.into_inner());
-        let nn = guard.namesystem_read();
-        let _ = nn;
         return crate::security::check_method_policy(
             if op == "ALLOWSNAPSHOT" {
                 "allowSnapshot"
