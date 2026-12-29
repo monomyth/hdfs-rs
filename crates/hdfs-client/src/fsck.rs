@@ -21,6 +21,7 @@ pub struct FsckOptions {
     pub racks: bool,
     pub replica_details: bool,
     pub maintenance: bool,
+    pub include_snapshots: bool,
     pub open_for_write: bool,
     pub list_corrupt: bool,
     pub show_progress: bool,
@@ -39,6 +40,7 @@ impl Default for FsckOptions {
             racks: false,
             replica_details: false,
             maintenance: false,
+            include_snapshots: false,
             open_for_write: false,
             list_corrupt: false,
             show_progress: false,
@@ -76,6 +78,9 @@ pub fn fsck_query(options: &FsckOptions, user: &str) -> String {
     }
     if options.replica_details {
         query.push_str("&replicadetails=1");
+    }
+    if options.include_snapshots {
+        query.push_str("&includeSnapshots=1");
     }
     if options.maintenance {
         query.push_str("&maintenance=1");

@@ -381,6 +381,9 @@ struct Snap {
     admin_counts: crate::blockmap::AdminNodeCounts,
     vol_failures_total: u64,
     est_cap_lost_total: u64,
+    snapshottable_dirs_count: usize,
+    snapshots_count: usize,
+    acls_enabled: bool,
     metrics: crate::metrics::NameNodeMetricsSnapshot,
 }
 
@@ -390,6 +393,8 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
     nn.absorb_published();
     let (files, blocks, cap, used, rem, live) = nn.stats();
     let stale = u64::try_from(nn.stale_storages()).unwrap_or(u64::MAX);
+    let (snapshottable_dirs_count, snapshots_count) = nn.snapshot_summary_counts();
+    let acls_enabled = nn.acls_enabled();
     let meta = HTTP_META.lock().unwrap_or_else(|err| err.into_inner());
     let host_port = if meta.rpc.is_empty() {
         "0.0.0.0:8020".to_string()
@@ -437,6 +442,9 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         admin_counts,
         vol_failures_total,
         est_cap_lost_total,
+        snapshottable_dirs_count,
+        snapshots_count,
+        acls_enabled,
         metrics,
     }
 }
@@ -689,7 +697,12 @@ fn all_beans(snap: &Snap) -> Vec<(String, String)> {
         ),
         bean(
             "Hadoop:service=NameNode,name=SnapshotInfo",
-            "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectories\" : [],\n    \"Snapshots\" : []",
+            &format!(
+                "    \"modelerType\" : \"org.apache.hadoop.hdfs.server.namenode.snapshot.SnapshotManager\",\n    \"SnapshottableDirectoriesCount\" : {},\n    \"SnapshotsCount\" : {},\n    \"AclsEnabled\" : {},\n    \"XAttrsEnabled\" : true,\n    \"SnapshottableDirectories\" : [],\n    \"Snapshots\" : []",
+                snap.snapshottable_dirs_count,
+                snap.snapshots_count,
+                snap.acls_enabled,
+            ),
         ),
         bean(
             "Hadoop:service=NameNode,name=NameNode",

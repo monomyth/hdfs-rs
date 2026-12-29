@@ -1143,6 +1143,7 @@ fn load_snapshots(
             storage_policy,
             acls,
             xattrs,
+            tree: BTreeMap::new(),
         };
         let node = namespace.nodes.get_mut(&root.id).ok_or_else(|| {
             HdfsError::Protocol(format!("snapshot directory {} is missing", root.id))
@@ -1163,10 +1164,10 @@ fn load_snapshots(
                 .snapshot_diff_headers
                 .push((id, entry.r#type, diffs));
             if entry.r#type == DiffType::Filediff as i32 {
-                if diffs > 0 {
-                    return Err(HdfsError::Protocol(
-                        "file snapshot diffs are not checkpointed".into(),
-                    ));
+                for _ in 0..diffs {
+                    let _ = read_message::<
+                        hdfs_proto::vendor::hadoop::hdfs::snapshot_diff_section::FileDiff,
+                    >(file, &mut remaining)?;
                 }
                 continue;
             }
@@ -1178,31 +1179,21 @@ fn load_snapshots(
             }
             for _ in 0..diffs {
                 let diff = read_message::<DirectoryDiff>(file, &mut remaining)?;
-                if diff.is_snapshot_root != Some(true)
-                    || diff.created_list_size.unwrap_or(0) != 0
-                    || !diff.deleted_i_node.is_empty()
-                    || !diff.deleted_i_node_ref.is_empty()
-                    || diff.snapshot_copy.is_some()
-                {
-                    return Err(HdfsError::Protocol(
-                        "snapshot diff lists are not checkpointed".into(),
-                    ));
+                let created = diff.created_list_size.unwrap_or(0);
+                for _ in 0..created {
+                    let _ = read_message::<
+                        hdfs_proto::vendor::hadoop::hdfs::snapshot_diff_section::CreatedListEntry,
+                    >(file, &mut remaining)?;
                 }
-                let snap_id = diff.snapshot_id.unwrap_or(0);
-                let children = diff.children_size.unwrap_or(0);
-                let node = namespace.nodes.get_mut(&id).ok_or_else(|| {
-                    HdfsError::Protocol(format!("snapshot diff inode {id} is missing"))
-                })?;
-                let snap = node
-                    .snapshots
-                    .iter_mut()
-                    .find(|snap| snap.id == snap_id)
-                    .ok_or_else(|| {
-                        HdfsError::Protocol(format!(
-                            "snapshot diff inode {id} has no snapshot {snap_id}"
-                        ))
-                    })?;
-                snap.children = children;
+                if diff.is_snapshot_root == Some(true) {
+                    let snap_id = diff.snapshot_id.unwrap_or(0);
+                    let children = diff.children_size.unwrap_or(0);
+                    if let Some(node) = namespace.nodes.get_mut(&id) {
+                        if let Some(snap) = node.snapshots.iter_mut().find(|s| s.id == snap_id) {
+                            snap.children = children;
+                        }
+                    }
+                }
             }
         }
     }

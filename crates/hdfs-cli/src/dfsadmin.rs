@@ -31,6 +31,12 @@ pub fn parse_dfsadmin(args: &[String]) -> Result<AdminAction, String> {
                 bandwidth: parse_bandwidth(bandwidth)?,
             })
         }
+        [cmd, path] if cmd == "-allowSnapshot" => {
+            Ok(AdminAction::AllowSnapshot { path: path.clone() })
+        }
+        [cmd, path] if cmd == "-disallowSnapshot" => {
+            Ok(AdminAction::DisallowSnapshot { path: path.clone() })
+        }
         [cmd] if cmd == "-help" || cmd == "help" => Ok(AdminAction::Help),
         [] => Err(usage()),
         [cmd, ..] => Err(format!("unknown dfsadmin command {cmd}; {}", usage())),

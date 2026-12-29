@@ -1409,10 +1409,119 @@ impl ClientNamesystem {
     }
 
     pub fn get_file_info(&self, path: &str) -> Result<Option<FileInfo>, HdfsError> {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(&self.namespace, path)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => {
+                    Ok(Some(FileInfo {
+                        path: path.to_string(),
+                        kind: "dir",
+                        len: 0,
+                        replication: 0,
+                        block_size: 0,
+                        mode: root_node.mode,
+                        owner: root_node.user,
+                        group: root_node.group,
+                        under_construction: false,
+                        lease: String::new(),
+                        blocks: Vec::new(),
+                    }))
+                }
+                crate::snapshot::ResolvedSnapshot::Node(snap) => Ok(Some(FileInfo {
+                    path: path.to_string(),
+                    kind: if snap.kind == Kind::Directory {
+                        "dir"
+                    } else {
+                        "file"
+                    },
+                    len: snap.file_len(),
+                    replication: snap.replication,
+                    block_size: snap.block_size,
+                    mode: snap.mode,
+                    owner: snap.user,
+                    group: snap.group,
+                    under_construction: false,
+                    lease: String::new(),
+                    blocks: snap.blocks.iter().map(|b| b.id).collect(),
+                })),
+            };
+        }
         let Some(id) = self.namespace.lookup(path)? else {
             return Ok(None);
         };
         Ok(Some(self.describe(id)?))
+    }
+
+    /// Snapshot-only content summary (length, files, dirs, space) for a subtree.
+    #[must_use]
+    pub fn snapshot_content_summary_subtree(&self, id: u64) -> (u64, u64, u64, u64) {
+        let Ok(node) = self.namespace.node(id) else {
+            return (0, 0, 0, 0);
+        };
+        let mut length = 0u64;
+        let mut files = 0u64;
+        let mut dirs = 0u64;
+        let mut space = 0u64;
+        for snap in &node.snapshots {
+            for (rel, entry) in &snap.tree {
+                if rel.is_empty() {
+                    dirs = dirs.saturating_add(1);
+                    continue;
+                }
+                if entry.kind == Kind::Directory {
+                    dirs = dirs.saturating_add(1);
+                } else {
+                    let flen = entry.file_len();
+                    length = length.saturating_add(flen);
+                    files = files.saturating_add(1);
+                    space = space.saturating_add(flen.saturating_mul(u64::from(entry.replication)));
+                }
+            }
+        }
+        if node.kind == Kind::Directory {
+            for &child in &node.child_ids {
+                let (cl, cf, cd, cs) = self.snapshot_content_summary_subtree(child);
+                length = length.saturating_add(cl);
+                files = files.saturating_add(cf);
+                dirs = dirs.saturating_add(cd);
+                space = space.saturating_add(cs);
+            }
+        }
+        (length, files, dirs, space)
+    }
+
+    pub(crate) fn allow_snapshot(&mut self, root: &str) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.allow_snapshot(root)
+    }
+
+    pub(crate) fn disallow_snapshot(&mut self, root: &str) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.disallow_snapshot(root)
+    }
+
+    pub(crate) fn create_snapshot(
+        &mut self,
+        root: &str,
+        name: &str,
+        mtime: u64,
+    ) -> Result<String, HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.create_snapshot(root, name, mtime)
+    }
+
+    pub(crate) fn delete_snapshot(&mut self, root: &str, name: &str) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.delete_snapshot(root, name)
+    }
+
+    pub(crate) fn rename_snapshot(
+        &mut self,
+        root: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(root)?;
+        self.namespace.rename_snapshot(root, old_name, new_name)
     }
 
     pub fn get_listing(&self, path: &str) -> Result<Vec<String>, HdfsError> {
@@ -2459,6 +2568,20 @@ impl ClientNamesystem {
         &self,
         path: &str,
     ) -> Result<Vec<(crate::namespace::BlockMeta, Vec<String>)>, HdfsError> {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(&self.namespace, path)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::Node(snap)
+                    if snap.kind == crate::namespace::Kind::File =>
+                {
+                    Ok(snap
+                        .blocks
+                        .iter()
+                        .map(|block| (block.clone(), self.blocks.readable_holders(block.id)))
+                        .collect())
+                }
+                _ => Err(HdfsError::InvalidArgument(format!("not a file: {path}"))),
+            };
+        }
         let id = self.namespace.file_id_of(path)?;
         let node = self.namespace.node(id)?;
         Ok(node
@@ -2786,6 +2909,11 @@ impl ClientNamesystem {
         if self.in_safemode() {
             return Err(HdfsError::Protocol(format!(
                 "safe mode: refusing to change {path}"
+            )));
+        }
+        if crate::snapshot::parse_snapshot_path(path).is_some() {
+            return Err(HdfsError::Protocol(format!(
+                "Modification on a read-only snapshot is disallowed: {path}"
             )));
         }
         Ok(())

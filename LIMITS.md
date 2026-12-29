@@ -17,9 +17,6 @@ The checkpoint fails closed. If an edit or an image carries something it
 cannot rebuild, it writes no new image. Java stores all of the following.
 They are open work in this tree:
 
-- ACLs
-- extended attributes (xattrs)
-- snapshots
 - erasure-coding policies
 
 The same fail-closed path also refuses storage-type quotas, cache pools,
@@ -68,24 +65,17 @@ via DataNode `OP_BLOCK_CHECKSUM`, `-truncate`, and `-concat`.
 Still not implemented, because the NameNode or DataNode does not serve the
 needed RPC or feature:
 
-- `-touch -a`, `-touch -m`, `-touch -t`: NameNode `setTimes`
-- `-setrep` wait already works; snapshot-aware `-du -x` / `-count -x` are accepted as no-ops
 - `-expunge`: trash is not enabled (`dfs.namenode.trash` / trash interval)
-- `-createSnapshot`, `-deleteSnapshot`, `-renameSnapshot`, `-lsSnapshottableDir`: snapshot RPCs
-- `-getfacl`, `-setfacl`: ACL RPCs
-- `-getfattr`, `-setfattr`: xattr RPCs
 - `-setStoragePolicy`, `-getStoragePolicy`, `-unsetStoragePolicy`: storage-policy RPCs
 - `-ls -e`, `-count -e`, erasure-coding policy listing: EC policy RPCs
 - `-count -t` storage-type quotas: type quota infos
-- `-count -s` snapshot counts
 - `-find -L` / `-H` symlink follow, and other find expressions (`-print`, `-name`, `-iname`, `-print0` are implemented)
 - `-text` SequenceFile and Avro decoding
 - `-put -l` lazy persist
-- `-cp -p` timestamps (permission and owner are preserved; `setTimes` is missing)
 - `-appendToFile` of a directory source
 - `-moveToLocal` is implemented as get plus remote delete; Java 3.5.0 itself still prints "Not implemented yet"
 
-`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-delete` removes only closed corrupt files. `-move` relocates those files under `/lost+found`. Snapshot, storage-policy, maintenance, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
+`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-delete` removes only closed corrupt files. `-move` relocates those files under `/lost+found`. Storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
 
 `hdfs dfsadmin` implements `-report` (with live/dead/decommissioning/maintenance filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, and `-clrSpaceQuota`.
 

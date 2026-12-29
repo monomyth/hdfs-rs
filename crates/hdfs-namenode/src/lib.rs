@@ -46,6 +46,7 @@ mod registry;
 #[cfg(test)]
 mod replication_gate;
 mod roll;
+pub mod snapshot;
 mod standby;
 mod statecheck;
 mod token;

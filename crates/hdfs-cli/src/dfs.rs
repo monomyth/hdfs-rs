@@ -4,17 +4,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hdfs_client::{
-    append_bytes, cat, concat_files, content_summary, create_empty, file_checksum, file_stat,
-    fs_stats, get, list_status, mkdir, put_with, quota_usage, read_local, read_range, remove,
-    rename, set_owner, set_permission, set_replication, set_times, truncate_file, write_local,
-    Blocks, Entry, Names, Rpc,
+    append_bytes, cat, concat_files, content_summary, create_empty, create_snapshot,
+    delete_snapshot, file_checksum, file_stat, fs_stats, get, list_status, mkdir, put_with,
+    quota_usage, read_local, read_range, remove, rename, rename_snapshot, set_owner,
+    set_permission, set_replication, set_times, truncate_file, write_local, Blocks, Entry, Names,
+    Rpc,
 };
 use hdfs_proto::HdfsError;
 use hdfs_proto::INodeKind;
 
 use crate::acl_cli::{getfacl_path, setfacl_path, SetFaclAction};
 use crate::dfs_fmt::{
-    basename, count_header, format_count, format_df, format_du_table, format_entry_sized,
+    basename, count_header, format_count_opts, format_df, format_du_table, format_entry_sized,
     format_ls_line, format_quota_usage, format_size, format_stat, hex_bytes, join_path, parse_mode,
     parse_owner_group, quota_usage_header,
 };
@@ -120,6 +121,7 @@ pub enum DfsOp {
         summary: bool,
         human: bool,
         header: bool,
+        exclude_snapshots: bool,
         paths: Vec<String>,
     },
     Count {
@@ -127,6 +129,8 @@ pub enum DfsOp {
         human: bool,
         header: bool,
         usage_only: bool,
+        exclude_snapshots: bool,
+        show_snapshots: bool,
         paths: Vec<String>,
     },
     Df {
@@ -208,6 +212,19 @@ pub enum DfsOp {
         action: SetFattrAction,
         paths: Vec<String>,
     },
+    CreateSnapshot {
+        path: String,
+        snapshot_name: Option<String>,
+    },
+    DeleteSnapshot {
+        path: String,
+        snapshot_name: String,
+    },
+    RenameSnapshot {
+        path: String,
+        old_name: String,
+        new_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +290,32 @@ pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
         "-setfacl" => parse_setfacl(rest),
         "-getfattr" => parse_getfattr(rest),
         "-setfattr" => parse_setfattr(rest),
+        "-createSnapshot" => match rest {
+            [path] => Ok(DfsOp::CreateSnapshot {
+                path: path.clone(),
+                snapshot_name: None,
+            }),
+            [path, name] => Ok(DfsOp::CreateSnapshot {
+                path: path.clone(),
+                snapshot_name: Some(name.clone()),
+            }),
+            _ => Err("usage: -createSnapshot <snapshotDir> [<snapshotName>]".into()),
+        },
+        "-deleteSnapshot" => match rest {
+            [path, name] => Ok(DfsOp::DeleteSnapshot {
+                path: path.clone(),
+                snapshot_name: name.clone(),
+            }),
+            _ => Err("usage: -deleteSnapshot <snapshotDir> <snapshotName>".into()),
+        },
+        "-renameSnapshot" => match rest {
+            [path, old_name, new_name] => Ok(DfsOp::RenameSnapshot {
+                path: path.clone(),
+                old_name: old_name.clone(),
+                new_name: new_name.clone(),
+            }),
+            _ => Err("usage: -renameSnapshot <snapshotDir> <oldName> <newName>".into()),
+        },
         other => Err(format!(
             "unknown dfs command {other}; run hdfs dfs -help for the implemented verbs"
         )),
@@ -422,12 +465,21 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             summary,
             human,
             header,
+            exclude_snapshots,
             paths,
         } => {
             let paths = default_paths(paths);
             let expanded = expand_paths(names, &paths, false)?;
             Ok(DfsOutput::ok(
-                du_text(names, &expanded, *summary, *human, *header)?.into_bytes(),
+                du_text(
+                    names,
+                    &expanded,
+                    *summary,
+                    *human,
+                    *header,
+                    *exclude_snapshots,
+                )?
+                .into_bytes(),
             ))
         }
         DfsOp::Count {
@@ -435,11 +487,23 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             human,
             header,
             usage_only,
+            exclude_snapshots,
+            show_snapshots,
             paths,
         } => {
             let expanded = expand_paths(names, paths, false)?;
             Ok(DfsOutput::ok(
-                count_text(names, &expanded, *quota, *human, *header, *usage_only)?.into_bytes(),
+                count_text(
+                    names,
+                    &expanded,
+                    *quota,
+                    *human,
+                    *header,
+                    *usage_only,
+                    *exclude_snapshots,
+                    *show_snapshots,
+                )?
+                .into_bytes(),
             ))
         }
         DfsOp::Df { human, paths } => {
@@ -540,6 +604,30 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             for path in expand_paths(names, paths, false)? {
                 setfattr_path(names, &path, action)?;
             }
+            Ok(DfsOutput::ok(Vec::new()))
+        }
+        DfsOp::CreateSnapshot {
+            path,
+            snapshot_name,
+        } => {
+            let created = create_snapshot(names, path, snapshot_name.as_deref())?;
+            Ok(DfsOutput::ok(
+                format!("Created snapshot {created}\n").into_bytes(),
+            ))
+        }
+        DfsOp::DeleteSnapshot {
+            path,
+            snapshot_name,
+        } => {
+            delete_snapshot(names, path, snapshot_name)?;
+            Ok(DfsOutput::ok(Vec::new()))
+        }
+        DfsOp::RenameSnapshot {
+            path,
+            old_name,
+            new_name,
+        } => {
+            rename_snapshot(names, path, old_name, new_name)?;
             Ok(DfsOutput::ok(Vec::new()))
         }
         DfsOp::Rmdir {
@@ -1079,16 +1167,17 @@ fn du_text<R: Rpc>(
     summary: bool,
     human: bool,
     header: bool,
+    exclude_snapshots: bool,
 ) -> Result<String, HdfsError> {
     let mut rows = Vec::new();
     for path in paths {
         let entry = file_stat(names, path)?;
         if !summary && entry.kind == INodeKind::Directory {
             for child in list_status(names, path)?.entries {
-                rows.push(du_row(names, &child.path, human)?);
+                rows.push(du_row(names, &child.path, human, exclude_snapshots)?);
             }
         } else {
-            rows.push(du_row(names, path, human)?);
+            rows.push(du_row(names, path, human, exclude_snapshots)?);
         }
     }
     Ok(format_du_table(&rows, header))
@@ -1098,15 +1187,29 @@ fn du_row<R: Rpc>(
     names: &mut Names<'_, R>,
     path: &str,
     human: bool,
+    exclude_snapshots: bool,
 ) -> Result<(String, String, String), HdfsError> {
     let summary = content_summary(names, path)?;
+    let len = if exclude_snapshots {
+        summary.length.saturating_sub(summary.snapshot_length)
+    } else {
+        summary.length
+    };
+    let space = if exclude_snapshots {
+        summary
+            .space_consumed
+            .saturating_sub(summary.snapshot_space_consumed)
+    } else {
+        summary.space_consumed
+    };
     Ok((
-        format_size(summary.length, human),
-        format_size(summary.space_consumed, human),
+        format_size(len, human),
+        format_size(space, human),
         path.to_string(),
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn count_text<R: Rpc>(
     names: &mut Names<'_, R>,
     paths: &[String],
@@ -1114,11 +1217,21 @@ fn count_text<R: Rpc>(
     human: bool,
     header: bool,
     usage_only: bool,
+    exclude_snapshots: bool,
+    show_snapshots: bool,
 ) -> Result<String, HdfsError> {
     let mut out = String::new();
     if header {
         if usage_only {
             out.push_str(&quota_usage_header());
+        } else if show_snapshots {
+            out.push_str(&format!(
+                "{:>12} {:>12} {:>18} {}",
+                "SNAP_DIRS",
+                "SNAP_FILES",
+                "SNAP_SIZE",
+                count_header(quota)
+            ));
         } else {
             out.push_str(&count_header(quota));
         }
@@ -1130,7 +1243,20 @@ fn count_text<R: Rpc>(
             out.push_str(&format_quota_usage(&usage, human));
         } else {
             let summary = content_summary(names, path)?;
-            out.push_str(&format_count(&summary, quota, human));
+            if show_snapshots {
+                out.push_str(&format!(
+                    "{:>12} {:>12} {:>18} ",
+                    format_size(summary.snapshot_directory_count, human),
+                    format_size(summary.snapshot_file_count, human),
+                    format_size(summary.snapshot_length, human),
+                ));
+            }
+            out.push_str(&format_count_opts(
+                &summary,
+                quota,
+                human,
+                exclude_snapshots,
+            ));
         }
         out.push_str(path);
         out.push('\n');
@@ -2001,13 +2127,14 @@ fn parse_du(args: &[String], summary_alias: bool) -> Result<DfsOp, String> {
     let mut summary = summary_alias;
     let mut human = false;
     let mut header = false;
+    let mut exclude_snapshots = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-s" => summary = true,
             "-h" => human = true,
             "-v" => header = true,
-            "-x" => {}
+            "-x" => exclude_snapshots = true,
             flag if flag.starts_with('-') => return Err(format!("unknown du flag {flag}")),
             path => paths.push(path.to_string()),
         }
@@ -2016,6 +2143,7 @@ fn parse_du(args: &[String], summary_alias: bool) -> Result<DfsOp, String> {
         summary,
         human,
         header,
+        exclude_snapshots,
         paths,
     })
 }
@@ -2025,6 +2153,8 @@ fn parse_count(args: &[String]) -> Result<DfsOp, String> {
     let mut human = false;
     let mut header = false;
     let mut usage_only = false;
+    let mut exclude_snapshots = false;
+    let mut show_snapshots = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
@@ -2032,19 +2162,22 @@ fn parse_count(args: &[String]) -> Result<DfsOp, String> {
             "-h" => human = true,
             "-v" => header = true,
             "-u" => usage_only = true,
-            "-x" => {}
+            "-x" => exclude_snapshots = true,
+            "-s" => show_snapshots = true,
             flag if flag.starts_with('-') => return Err(format!("unknown count flag {flag}")),
             path => paths.push(path.to_string()),
         }
     }
     if paths.is_empty() {
-        return Err("usage: hdfs dfs -count [-q] [-h] [-v] [-u] [-x] <path>...".into());
+        return Err("usage: hdfs dfs -count [-q] [-h] [-v] [-u] [-x] [-s] <path>...".into());
     }
     Ok(DfsOp::Count {
         quota,
         human,
         header,
         usage_only,
+        exclude_snapshots,
+        show_snapshots,
         paths,
     })
 }
@@ -2498,6 +2631,7 @@ mod tests {
                 summary: true,
                 human: true,
                 header: false,
+                exclude_snapshots: false,
                 paths: vec!["/a".into()],
             }
         );
