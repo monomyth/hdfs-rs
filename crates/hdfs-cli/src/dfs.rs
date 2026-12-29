@@ -6,12 +6,13 @@ use std::time::{Duration, Instant};
 use hdfs_client::{
     append_bytes, cat, concat_files, content_summary, create_empty, file_checksum, file_stat,
     fs_stats, get, list_status, mkdir, put_with, quota_usage, read_local, read_range, remove,
-    rename, set_owner, set_permission, set_replication, truncate_file, write_local, Blocks, Entry,
-    Names, Rpc,
+    rename, set_owner, set_permission, set_replication, set_times, truncate_file, write_local,
+    Blocks, Entry, Names, Rpc,
 };
 use hdfs_proto::HdfsError;
 use hdfs_proto::INodeKind;
 
+use crate::acl_cli::{getfacl_path, setfacl_path, SetFaclAction};
 use crate::dfs_fmt::{
     basename, count_header, format_count, format_df, format_du_table, format_entry_sized,
     format_ls_line, format_quota_usage, format_size, format_stat, hex_bytes, join_path, parse_mode,
@@ -187,6 +188,15 @@ pub enum DfsOp {
         target: String,
         sources: Vec<String>,
     },
+    Getfacl {
+        recursive: bool,
+        paths: Vec<String>,
+    },
+    Setfacl {
+        recursive: bool,
+        action: SetFaclAction,
+        paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +258,8 @@ pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
         "-find" => parse_find(rest),
         "-truncate" => parse_truncate(rest),
         "-concat" => parse_concat(rest),
+        "-getfacl" => parse_getfacl(rest),
+        "-setfacl" => parse_setfacl(rest),
         other => Err(format!(
             "unknown dfs command {other}; run hdfs dfs -help for the implemented verbs"
         )),
@@ -458,13 +470,37 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             change_mtime,
             timestamp,
         } => {
-            if *change_atime || *change_mtime || timestamp.is_some() {
-                return Err(HdfsError::Unimplemented(
-                    "touch -a/-m/-t needs NameNode setTimes",
-                ));
-            }
+            let ts = match timestamp {
+                Some(raw) => parse_touch_timestamp(raw).map_err(HdfsError::InvalidArgument)?,
+                None => std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0),
+            };
+            let (mtime, atime) = match (*change_mtime, *change_atime) {
+                (false, false) | (true, true) => (ts, ts),
+                (true, false) => (ts, -1),
+                (false, true) => (-1, ts),
+            };
             for path in paths {
-                touch_path(names, path, *no_create)?;
+                touch_path(names, path, *no_create, mtime, atime)?;
+            }
+            Ok(DfsOutput::ok(Vec::new()))
+        }
+        DfsOp::Getfacl { recursive, paths } => {
+            let mut out = String::new();
+            for path in expand_paths(names, paths, false)? {
+                getfacl_path(names, &path, *recursive, &mut out)?;
+            }
+            Ok(DfsOutput::ok(out.into_bytes()))
+        }
+        DfsOp::Setfacl {
+            recursive,
+            action,
+            paths,
+        } => {
+            for path in expand_paths(names, paths, false)? {
+                setfacl_path(names, &path, action, *recursive)?;
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
@@ -938,6 +974,7 @@ fn copy_one<R: Rpc, B: Blocks>(
         }
         if preserve {
             set_permission(names, dest, status.permission)?;
+            set_times(names, dest, status.mtime_ms as i64, status.atime_ms as i64)?;
         }
         return Ok(());
     }
@@ -957,6 +994,7 @@ fn copy_one<R: Rpc, B: Blocks>(
     if preserve {
         set_permission(names, dest, status.permission)?;
         set_owner(names, dest, Some(&status.owner), Some(&status.group))?;
+        set_times(names, dest, status.mtime_ms as i64, status.atime_ms as i64)?;
     }
     Ok(())
 }
@@ -1095,13 +1133,134 @@ fn touch_path<R: Rpc>(
     names: &mut Names<'_, R>,
     path: &str,
     no_create: bool,
+    mtime: i64,
+    atime: i64,
 ) -> Result<(), HdfsError> {
     match file_stat(names, path) {
-        Ok(_) => Ok(()),
+        Ok(_) => set_times(names, path, mtime, atime),
         Err(HdfsError::NotFound(_)) if no_create => Ok(()),
-        Err(HdfsError::NotFound(_)) => create_empty(names, path),
+        Err(HdfsError::NotFound(_)) => {
+            create_empty(names, path)?;
+            set_times(names, path, mtime, atime)
+        }
         Err(err) => Err(err),
     }
+}
+
+/// Parse Hadoop `-touch -t yyyyMMdd:HHmmss` (UTC) to epoch milliseconds.
+fn parse_touch_timestamp(raw: &str) -> Result<i64, String> {
+    let (date, time) = raw
+        .split_once(':')
+        .ok_or_else(|| format!("invalid timestamp {raw:?}, expected yyyyMMdd:HHmmss"))?;
+    if date.len() != 8 || time.len() != 6 {
+        return Err(format!(
+            "invalid timestamp {raw:?}, expected yyyyMMdd:HHmmss"
+        ));
+    }
+    let y: i64 = date[0..4]
+        .parse()
+        .map_err(|_| format!("invalid year in {raw:?}"))?;
+    let m: i64 = date[4..6]
+        .parse()
+        .map_err(|_| format!("invalid month in {raw:?}"))?;
+    let d: i64 = date[6..8]
+        .parse()
+        .map_err(|_| format!("invalid day in {raw:?}"))?;
+    let hh: i64 = time[0..2]
+        .parse()
+        .map_err(|_| format!("invalid hour in {raw:?}"))?;
+    let mm: i64 = time[2..4]
+        .parse()
+        .map_err(|_| format!("invalid minute in {raw:?}"))?;
+    let ss: i64 = time[4..6]
+        .parse()
+        .map_err(|_| format!("invalid second in {raw:?}"))?;
+    if !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=59).contains(&ss)
+    {
+        return Err(format!("timestamp out of range: {raw:?}"));
+    }
+    // Howard Hinnant civil-from-days inverse (UTC epoch days).
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    Ok(secs * 1000)
+}
+
+fn parse_getfacl(args: &[String]) -> Result<DfsOp, String> {
+    let mut recursive = false;
+    let mut paths = Vec::new();
+    for arg in args {
+        if arg == "-R" && paths.is_empty() {
+            recursive = true;
+        } else if arg.starts_with('-') && paths.is_empty() {
+            return Err(format!("unknown option {arg} for -getfacl"));
+        } else {
+            paths.push(arg.clone());
+        }
+    }
+    if paths.is_empty() {
+        return Err("-getfacl requires at least one path".to_string());
+    }
+    Ok(DfsOp::Getfacl { recursive, paths })
+}
+
+fn parse_setfacl(args: &[String]) -> Result<DfsOp, String> {
+    let mut recursive = false;
+    let mut action: Option<SetFaclAction> = None;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" if paths.is_empty() => recursive = true,
+            "-b" if paths.is_empty() => action = Some(SetFaclAction::RemoveAll),
+            "-k" if paths.is_empty() => action = Some(SetFaclAction::RemoveDefault),
+            "-m" if paths.is_empty() => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| "-setfacl -m requires an ACL spec".to_string())?;
+                action = Some(SetFaclAction::Modify(spec.clone()));
+            }
+            "-x" if paths.is_empty() => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| "-setfacl -x requires an ACL spec".to_string())?;
+                action = Some(SetFaclAction::RemoveEntries(spec.clone()));
+            }
+            "--set" if paths.is_empty() => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| "-setfacl --set requires an ACL spec".to_string())?;
+                action = Some(SetFaclAction::Set(spec.clone()));
+            }
+            other if other.starts_with('-') && paths.is_empty() => {
+                return Err(format!("unknown option {other} for -setfacl"));
+            }
+            path => paths.push(path.to_string()),
+        }
+        i += 1;
+    }
+    let action = action.ok_or_else(|| {
+        "-setfacl requires one of -b, -k, -m <spec>, -x <spec>, or --set <spec>".to_string()
+    })?;
+    if paths.is_empty() {
+        return Err("-setfacl requires at least one path".to_string());
+    }
+    Ok(DfsOp::Setfacl {
+        recursive,
+        action,
+        paths,
+    })
 }
 
 fn rmdir_path<R: Rpc>(

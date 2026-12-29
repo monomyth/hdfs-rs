@@ -8,6 +8,7 @@
 //! ACL, xattr, snapshot, and erasure-coding policy edits fail that checkpoint.
 //! PQE delegation-token edits are applied. Java classical tokens are rejected.
 
+mod acl;
 mod active;
 mod block_tokens;
 mod blockmap;
