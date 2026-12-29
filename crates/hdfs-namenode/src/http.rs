@@ -1824,11 +1824,14 @@ fn authorize_webhdfs_write<C: FailoverController>(
     ) {
         return Ok(());
     }
-    let Some(user) = auth.caller.as_deref().filter(|u| !u.is_empty()) else {
-        return Err((
-            403,
-            r#"{"RemoteException":{"exception":"AccessControlException","message":"user.name is required for mutating WebHDFS operations"}}"#.into(),
-        ));
+    // Hadoop WebHDFS in SIMPLE mode uses the process user when user.name is absent.
+    let process_user;
+    let user = match auth.caller.as_deref().filter(|u| !u.is_empty()) {
+        Some(user) => user,
+        None => {
+            process_user = crate::ha::process_user();
+            process_user.as_str()
+        }
     };
     let op = query_param(query, "op")
         .unwrap_or_default()
