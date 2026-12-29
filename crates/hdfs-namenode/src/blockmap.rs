@@ -202,6 +202,12 @@ pub struct BlockManager {
     mode: Mode,
     queues_ready: bool,
     blocks: BTreeMap<u64, Tracked>,
+    /// Blocks whose replication state may need `schedule_one`.
+    dirty_blocks: BTreeSet<u64>,
+    /// Blocks that currently have non-empty `pending` transfers.
+    pending_blocks: BTreeSet<u64>,
+    /// Set on global topology/mode transitions so the next `schedule` scans once.
+    all_dirty: bool,
     nodes: BTreeMap<String, Node>,
     errors: Vec<DatanodeError>,
 }
@@ -225,6 +231,9 @@ impl BlockManager {
             mode: Mode::Unset,
             queues_ready: false,
             blocks: BTreeMap::new(),
+            dirty_blocks: BTreeSet::new(),
+            pending_blocks: BTreeSet::new(),
+            all_dirty: false,
             nodes: BTreeMap::new(),
             errors: Vec::new(),
         }
@@ -297,6 +306,7 @@ impl BlockManager {
     /// Install the configured `dfs.replication` after the process loads config.
     pub fn set_default_replication(&mut self, default_replication: u32) {
         self.default_replication = default_replication;
+        self.all_dirty = true;
     }
 
     /// `(long)(total * threshold)` with Java's `float` multiply.
@@ -353,6 +363,7 @@ impl BlockManager {
             if stamp != 0 {
                 tracked.stamp = stamp;
             }
+            self.dirty_blocks.insert(block);
         }
     }
 
@@ -393,6 +404,7 @@ impl BlockManager {
                 );
             }
         }
+        self.dirty_blocks.insert(block);
     }
 
     /// Drop blocks the namespace no longer owns and invalidate their replicas.
@@ -414,6 +426,8 @@ impl BlockManager {
                 self.queue_invalidate(&uuid, *id);
             }
             self.blocks.remove(id);
+            self.dirty_blocks.remove(id);
+            self.pending_blocks.remove(id);
         }
     }
 
@@ -431,6 +445,7 @@ impl BlockManager {
     pub fn set_block_replication(&mut self, block: u64, replication: u32) {
         if let Some(tracked) = self.blocks.get_mut(&block) {
             tracked.replication = replication;
+            self.dirty_blocks.insert(block);
         }
     }
 
@@ -463,6 +478,9 @@ impl BlockManager {
     /// 1234). The next report diffs those replicas off.
     pub fn register_datanode(&mut self, uuid: &str) {
         if let Some(node) = self.nodes.get_mut(uuid) {
+            if !node.alive {
+                self.all_dirty = true;
+            }
             node.alive = true;
             node.last = self.now_ms;
             node.open_reports.clone_from(&node.reported);
@@ -471,6 +489,7 @@ impl BlockManager {
             }
             return;
         }
+        self.all_dirty = true;
         self.nodes.insert(
             uuid.to_string(),
             Node {
@@ -664,6 +683,7 @@ impl BlockManager {
                 if on_storage && !reported.contains(&id) {
                     block.replicas.remove(uuid);
                     block.excess.remove(uuid);
+                    self.dirty_blocks.insert(id);
                 }
             }
             for &(id, bytes, stamp) in blocks {
@@ -702,6 +722,7 @@ impl BlockManager {
                 if let Some(tracked) = self.blocks.get_mut(&block) {
                     tracked.replicas.remove(uuid);
                     tracked.excess.remove(uuid);
+                    self.dirty_blocks.insert(block);
                 }
                 Ok(())
             }
@@ -739,7 +760,15 @@ impl BlockManager {
         if self.in_safemode() {
             return;
         }
-        let ids: Vec<u64> = self.blocks.keys().copied().collect();
+        let ids: Vec<u64> = if self.all_dirty {
+            self.all_dirty = false;
+            self.dirty_blocks.clear();
+            self.blocks.keys().copied().collect()
+        } else if self.dirty_blocks.is_empty() {
+            return;
+        } else {
+            std::mem::take(&mut self.dirty_blocks).into_iter().collect()
+        };
         for id in ids {
             self.schedule_one(id);
         }
@@ -778,6 +807,7 @@ impl BlockManager {
             return;
         }
         node.admin = AdminState::DecommissionInProgress;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode decommission in progress");
     }
 
@@ -790,6 +820,7 @@ impl BlockManager {
             return;
         }
         node.admin = AdminState::Normal;
+        self.all_dirty = true;
         tracing::info!(datanode = %uuid, "datanode recommissioned");
     }
 
@@ -1176,6 +1207,7 @@ impl BlockManager {
             };
             if self.mode == Mode::Off {
                 self.queues_ready = true;
+                self.all_dirty = true;
             }
         }
         if self.mode == Mode::Pending && self.thresholds_met() {
@@ -1184,12 +1216,14 @@ impl BlockManager {
                 self.mode = Mode::Extension(self.now_ms.saturating_add(self.extension_ms));
             } else {
                 self.mode = Mode::Off;
+                self.all_dirty = true;
             }
             self.queues_ready = true;
         }
         if let Mode::Extension(until) = self.mode {
             if self.now_ms >= until && self.thresholds_met() {
                 self.mode = Mode::Off;
+                self.all_dirty = true;
             }
         }
     }
@@ -1217,6 +1251,7 @@ impl BlockManager {
                 corrupt,
             },
         );
+        self.dirty_blocks.insert(id);
     }
 
     fn drop_satisfied_corrupt_for(&mut self, id: u64) {
@@ -1226,7 +1261,11 @@ impl BlockManager {
         if block.live_count() < block.replication as usize {
             return;
         }
+        let before = block.replicas.len();
         block.replicas.retain(|_, replica| !replica.corrupt);
+        if block.replicas.len() != before {
+            self.dirty_blocks.insert(id);
+        }
     }
 
     /// `DatanodeManager.setDatanodeDead` for a disallowed heartbeat.
@@ -1247,6 +1286,7 @@ impl BlockManager {
             node.transfers.clear();
             node.invalidates.clear();
         }
+        self.all_dirty = true;
     }
 
     /// `pendingReconstruction.decrement` when the target reports the block
@@ -1259,6 +1299,9 @@ impl BlockManager {
             return;
         }
         tracked.pending.retain(|pending| pending.target != uuid);
+        if tracked.pending.is_empty() {
+            self.pending_blocks.remove(&block);
+        }
         let block_id = block;
         for node in self.nodes.values_mut() {
             node.transfers.retain(|command| match command {
@@ -1271,12 +1314,30 @@ impl BlockManager {
     }
 
     fn expire_pending(&mut self) {
+        if self.pending_blocks.is_empty() {
+            return;
+        }
         let now = self.now_ms;
         let timeout = self.pending_ms;
-        for block in self.blocks.values_mut() {
-            block
-                .pending
-                .retain(|pending| now.saturating_sub(pending.at) < timeout);
+        let mut finished = Vec::new();
+        for &id in &self.pending_blocks {
+            if let Some(block) = self.blocks.get_mut(&id) {
+                let before = block.pending.len();
+                block
+                    .pending
+                    .retain(|pending| now.saturating_sub(pending.at) < timeout);
+                if block.pending.len() != before {
+                    self.dirty_blocks.insert(id);
+                }
+                if block.pending.is_empty() {
+                    finished.push(id);
+                }
+            } else {
+                finished.push(id);
+            }
+        }
+        for id in finished {
+            self.pending_blocks.remove(&id);
         }
     }
 
@@ -1305,6 +1366,14 @@ impl BlockManager {
                 block.excess.insert(victim.clone());
             }
             self.queue_invalidate(&victim, id);
+        }
+        if let Some(block) = self.blocks.get(&id) {
+            let still_under =
+                self.service_replicas(block) + block.pending.len() < block.replication as usize;
+            let still_over = self.live_replicas(id) > block.replication as usize;
+            if still_under || still_over {
+                self.dirty_blocks.insert(id);
+            }
         }
     }
 
@@ -1414,6 +1483,7 @@ impl BlockManager {
                 target: target.to_string(),
                 at: now,
             });
+            self.pending_blocks.insert(block);
         }
     }
 
