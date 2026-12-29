@@ -15,6 +15,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     AbandonBlockRequestProto, AbandonBlockResponseProto, AddBlockRequestProto,
     AddBlockResponseProto, AppendRequestProto, AppendResponseProto, ChecksumTypeProto,
     CompleteRequestProto, CompleteResponseProto, CreateRequestProto, CreateResponseProto,
-    DeleteRequestProto, DeleteResponseProto, ExtendedBlockProto, FsPermissionProto,
+    ExtendedBlockProto, FsPermissionProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetFileInfoRequestProto,
     GetFileInfoResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
     LocatedBlockProto,
@@ -47,6 +48,13 @@ const NN_POOL_MAX_IDLE: usize = 32;
 const NN_POOL_TTL: Duration = Duration::from_secs(30);
 const DEFAULTS_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CHUNK_LINE_BYTES: usize = 1024;
+
+static WEBHDFS_CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_webhdfs_client_name(uuid: &str) -> String {
+    let seq = WEBHDFS_CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("WebHDFS_DN_{uuid}_{seq}")
+}
 
 pub(crate) fn handle_request(
     stream: &mut TcpStream,
@@ -147,7 +155,7 @@ fn on_create(
         }
     }
 
-    let client_name = format!("WebHDFS_DN_{}", state.uuid);
+    let client_name = next_webhdfs_client_name(&state.uuid);
     let create_req = CreateRequestProto {
         src: fs_path.to_string(),
         masked: FsPermissionProto { perm },
@@ -251,12 +259,17 @@ fn on_create(
                 },
             );
         }
-        let _: Result<DeleteResponseProto, _> = rpc_call(
+        // Release only this request's lease (matching Hadoop WebHdfsHandler / DFSOutputStream):
+        // NameNode complete() enforces the unique lease holder, so it cannot affect a file
+        // overwritten by another client at the same path.
+        let _: Result<CompleteResponseProto, _> = rpc_call(
             &mut conn.client,
-            "delete",
-            &DeleteRequestProto {
+            "complete",
+            &CompleteRequestProto {
                 src: fs_path.to_string(),
-                recursive: false,
+                client_name,
+                last: previous,
+                file_id,
             },
         );
         return Err(err);
@@ -301,7 +314,7 @@ fn on_append(
     let user = resolve_user(query);
     let mut conn = checkout_nn(&nn_addr, &user)?;
     let defaults = get_cached_server_defaults(&nn_addr, &user, &mut conn)?;
-    let client_name = format!("WebHDFS_DN_{}", state.uuid);
+    let client_name = next_webhdfs_client_name(&state.uuid);
 
     let append_req = AppendRequestProto {
         src: fs_path.to_string(),
@@ -1591,5 +1604,10 @@ mod tests {
             "PUT /webhdfs/v1/x?op=CREATE HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5\r\n"
         )
         .is_err());
+
+        // 6. Each WebHDFS write request gets a distinct lease holder name
+        let a = next_webhdfs_client_name("dn-1");
+        let b = next_webhdfs_client_name("dn-1");
+        assert_ne!(a, b);
     }
 }
