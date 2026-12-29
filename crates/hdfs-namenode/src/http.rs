@@ -203,9 +203,14 @@ fn route<C: FailoverController>(
                 }
             }
         }
-        other if other.starts_with("/webhdfs/v1") => {
-            crate::webhdfs::handle_request(stream, service, if head_only { "HEAD" } else { "GET" }, other, query, "")
-        }
+        other if other.starts_with("/webhdfs/v1") => crate::webhdfs::handle_request(
+            stream,
+            service,
+            if head_only { "HEAD" } else { "GET" },
+            other,
+            query,
+            "",
+        ),
         _ => {
             write_resp(stream, 404, "text/plain", b"")?;
             Ok(true)

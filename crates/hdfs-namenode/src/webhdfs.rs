@@ -18,6 +18,7 @@ use std::net::TcpStream;
 use std::sync::RwLock;
 
 use hdfs_proto::vendor::hadoop::common::TokenProto;
+use hdfs_proto::vendor::hadoop::hdfs::{AclEntryProto, AclStatusProto};
 use hdfs_proto::HdfsError;
 
 use crate::active::FailoverController;
@@ -134,7 +135,10 @@ fn handle_get<C: FailoverController>(
                     token.kind = token_kind;
                 }
                 let encoded = encode_token_url_string(&token);
-                let body = format!("{{\"Token\":{{\"urlString\":\"{}\"}}}}", json_escape(&encoded));
+                let body = format!(
+                    "{{\"Token\":{{\"urlString\":\"{}\"}}}}",
+                    json_escape(&encoded)
+                );
                 write_text(stream, "application/json", &body, head_only)
             }
             Err(err) => write_webhdfs_hdfs_error(stream, &err),
@@ -214,7 +218,9 @@ fn handle_get<C: FailoverController>(
                     &format!("Path is not a file: {fs_path}"),
                 );
             }
-            let Some((host, info_port)) = nn.choose_webhdfs_datanode(&fs_path, Some(offset), &excluded) else {
+            let Some((host, info_port)) =
+                nn.choose_webhdfs_datanode(&fs_path, Some(offset), &excluded)
+            else {
                 return write_webhdfs_error(
                     stream,
                     403,
@@ -224,7 +230,7 @@ fn handle_get<C: FailoverController>(
                 );
             };
             let mut params = vec![
-                format!("op=OPEN"),
+                "op=OPEN".to_string(),
                 format!("namenoderpcaddress={}", url_encode_query(&nn_rpc)),
                 format!("offset={offset}"),
             ];
@@ -270,7 +276,8 @@ fn handle_get<C: FailoverController>(
                     &format!("Path is not a file: {fs_path}"),
                 );
             }
-            let Some((host, info_port)) = nn.choose_webhdfs_datanode(&fs_path, Some(0), &excluded) else {
+            let Some((host, info_port)) = nn.choose_webhdfs_datanode(&fs_path, Some(0), &excluded)
+            else {
                 return write_webhdfs_error(
                     stream,
                     403,
@@ -280,7 +287,7 @@ fn handle_get<C: FailoverController>(
                 );
             };
             let mut params = vec![
-                format!("op=GETFILECHECKSUM"),
+                "op=GETFILECHECKSUM".to_string(),
                 format!("namenoderpcaddress={}", url_encode_query(&nn_rpc)),
             ];
             append_auth_redirect_params(&mut params, query, &caller);
@@ -299,7 +306,8 @@ fn handle_get<C: FailoverController>(
                 Ok(Some(mut item)) => {
                     // Hadoop JsonUtil.toJsonString(HdfsFileStatus, true) uses empty pathSuffix for getFileInfo.
                     item.path_suffix.clear();
-                    let body = format!("{{\"FileStatus\":{}}}", file_status_json(&item, started_ms));
+                    let body =
+                        format!("{{\"FileStatus\":{}}}", file_status_json(&item, started_ms));
                     write_text(stream, "application/json", &body, head_only)
                 }
                 Ok(None) => write_webhdfs_error(
@@ -552,7 +560,10 @@ fn handle_get<C: FailoverController>(
             let nn = guard.namesystem_read();
             match nn.storage_policy_of(&fs_path) {
                 Ok(policy_id) => {
-                    let body = format!("{{\"BlockStoragePolicy\":{}}}", storage_policy_json(policy_id));
+                    let body = format!(
+                        "{{\"BlockStoragePolicy\":{}}}",
+                        storage_policy_json(policy_id)
+                    );
                     write_text(stream, "application/json", &body, head_only)
                 }
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
@@ -590,11 +601,50 @@ fn handle_get<C: FailoverController>(
             "{\"ErasureCodingCodecs\":{}}",
             head_only,
         ),
-        // Ops waiting on parallel Tier 2 server support (ACLs, xattrs, snapshots, checkAccess):
-        "GETACLSTATUS"
-        | "GETXATTRS"
+        "GETACLSTATUS" => {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_acl_status(&fs_path) {
+                Ok(status) => {
+                    let body = acl_status_json(&status);
+                    write_text(stream, "application/json", &body, head_only)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "CHECKACCESS" => {
+            let Some(action_raw) = query_param_ci(query, "fsaction").filter(|v| !v.is_empty())
+            else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "CHECKACCESS requires fsaction parameter",
+                );
+            };
+            let Some(mode) = parse_fs_action(&action_raw) else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    &format!("Invalid fsaction: {action_raw}"),
+                );
+            };
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.check_access(&fs_path, mode, Some(&caller)) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        // Ops waiting on parallel Tier 2 server support (xattrs, snapshots):
+        "GETXATTRS"
         | "LISTXATTRS"
-        | "CHECKACCESS"
         | "GETSNAPSHOTDIFF"
         | "GETSNAPSHOTDIFFLISTING"
         | "GETSNAPSHOTTABLEDIRECTORYLIST"
@@ -650,7 +700,7 @@ fn handle_put<C: FailoverController>(
             match redirect_res {
                 Ok(Some((host, info_port))) => {
                     let mut params = vec![
-                        format!("op=CREATE"),
+                        "op=CREATE".to_string(),
                         format!("namenoderpcaddress={}", url_encode_query(&nn_rpc)),
                     ];
                     for key in [
@@ -999,14 +1049,167 @@ fn handle_put<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
+        "SETTIMES" => {
+            let mtime = match parse_optional_i64(query, "modificationtime") {
+                Ok(v) => v.unwrap_or(-1),
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    )
+                }
+            };
+            let atime = match parse_optional_i64(query, "accesstime") {
+                Ok(v) => v.unwrap_or(-1),
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    )
+                }
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.set_times(&fs_path, mtime, atime)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "SETACL" => {
+            let Some(spec_raw) = query_param_ci(query, "aclspec").filter(|v| !v.is_empty()) else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "SETACL requires aclspec parameter",
+                );
+            };
+            let entries = match parse_acl_spec(&spec_raw, true) {
+                Ok(e) => e,
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    )
+                }
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.set_acl(&fs_path, &entries)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "MODIFYACLENTRIES" => {
+            let Some(spec_raw) = query_param_ci(query, "aclspec").filter(|v| !v.is_empty()) else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "MODIFYACLENTRIES requires aclspec parameter",
+                );
+            };
+            let entries = match parse_acl_spec(&spec_raw, true) {
+                Ok(e) => e,
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    )
+                }
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.modify_acl_entries(&fs_path, &entries)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "REMOVEACLENTRIES" => {
+            let Some(spec_raw) = query_param_ci(query, "aclspec").filter(|v| !v.is_empty()) else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "REMOVEACLENTRIES requires aclspec parameter",
+                );
+            };
+            let entries = match parse_acl_spec(&spec_raw, false) {
+                Ok(e) => e,
+                Err(msg) => {
+                    return write_webhdfs_error(
+                        stream,
+                        400,
+                        "IllegalArgumentException",
+                        "java.lang.IllegalArgumentException",
+                        &msg,
+                    )
+                }
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.remove_acl_entries(&fs_path, &entries)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "REMOVEDEFAULTACL" => {
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.remove_default_acl(&fs_path)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "REMOVEACL" => {
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.remove_acl(&fs_path)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         // Ops waiting on parallel Tier 2 server support or not yet implemented:
-        "SETTIMES"
-        | "MODIFYACLENTRIES"
-        | "REMOVEACLENTRIES"
-        | "REMOVEDEFAULTACL"
-        | "REMOVEACL"
-        | "SETACL"
-        | "SETXATTR"
+        "SETXATTR"
         | "REMOVEXATTR"
         | "ALLOWSNAPSHOT"
         | "DISALLOWSNAPSHOT"
@@ -1067,7 +1270,9 @@ fn handle_post<C: FailoverController>(
                         return Err(HdfsError::NotFound(fs_path.clone()));
                     };
                     if st.kind == "DIRECTORY" {
-                        return Err(HdfsError::NotFound(format!("Path is not a file: {fs_path}")));
+                        return Err(HdfsError::NotFound(format!(
+                            "Path is not a file: {fs_path}"
+                        )));
                     }
                     Ok((
                         nn.choose_webhdfs_datanode(&fs_path, None, &excluded)
@@ -1078,7 +1283,7 @@ fn handle_post<C: FailoverController>(
             match redirect_res {
                 Ok(Some((host, info_port))) => {
                     let mut params = vec![
-                        format!("op=APPEND"),
+                        "op=APPEND".to_string(),
                         format!("namenoderpcaddress={}", url_encode_query(&nn_rpc)),
                     ];
                     if let Some(bs) = query_param_ci(query, "buffersize").filter(|v| !v.is_empty())
@@ -1339,13 +1544,7 @@ fn write_webhdfs_hdfs_error(stream: &mut TcpStream, err: &HdfsError) -> Result<b
                 text,
             )
         }
-        _ => write_webhdfs_error(
-            stream,
-            403,
-            "IOException",
-            "java.io.IOException",
-            &msg,
-        ),
+        _ => write_webhdfs_error(stream, 403, "IOException", "java.io.IOException", &msg),
     }
 }
 
@@ -1358,12 +1557,13 @@ fn wall_stamp(started_ms: u64, stamp: u64) -> u64 {
 }
 
 fn file_status_json(item: &UiStatus, started_ms: u64) -> String {
+    let acl_field = if item.has_acl { ",\"aclBit\":true" } else { "" };
     let symlink_field = match item.symlink.as_deref() {
         Some(target) => format!(",\"symlink\":\"{}\"", json_escape(target)),
         None => String::new(),
     };
     format!(
-        "{{\"accessTime\":{},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"storagePolicy\":{}{},\"type\":\"{}\"}}",
+        "{{\"accessTime\":{}{acl_field},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"storagePolicy\":{}{},\"type\":\"{}\"}}",
         wall_stamp(started_ms, item.atime),
         item.block_size,
         item.children,
@@ -1434,7 +1634,9 @@ fn located_blocks_json(
         let bj = located_block_json(nn, pool_id, block, block_start, dns);
         last_block_json = bj.clone();
         is_last_complete = nn.block_complete_flag(block.id);
-        if block_end > offset && block_start < end || (block.num_bytes == 0 && block_start == offset) {
+        if block_end > offset && block_start < end
+            || (block.num_bytes == 0 && block_start == offset)
+        {
             filtered.push(bj);
         }
     }
@@ -1512,7 +1714,9 @@ fn block_locations_array_json(
         let block_start = cur_off;
         let block_end = cur_off.saturating_add(block.num_bytes);
         cur_off = block_end;
-        if !(block_end > offset && block_start < end) && !(block.num_bytes == 0 && block_start == offset) {
+        if !(block_end > offset && block_start < end)
+            && !(block.num_bytes == 0 && block_start == offset)
+        {
             continue;
         }
         let corrupt = nn.block_corrupt(block.id);
@@ -1559,10 +1763,38 @@ fn storage_policy_json(id: u8) -> String {
     let (pid, name, types, create_fb, repl_fb, copy_on_create) = match id {
         1 => (1, "PROVIDED", r#"["PROVIDED"]"#, "[]", "[]", false),
         2 => (2, "COLD", r#"["ARCHIVE"]"#, "[]", "[]", false),
-        5 => (5, "WARM", r#"["DISK","ARCHIVE"]"#, r#"["DISK","ARCHIVE"]"#, r#"["DISK","ARCHIVE"]"#, false),
-        10 => (10, "ONE_SSD", r#"["SSD","DISK"]"#, r#"["SSD","DISK"]"#, r#"["SSD","DISK"]"#, false),
-        12 => (12, "ALL_SSD", r#"["SSD"]"#, r#"["DISK"]"#, r#"["DISK"]"#, false),
-        15 => (15, "LAZY_PERSIST", r#"["RAM_DISK","DISK"]"#, r#"["DISK"]"#, r#"["DISK"]"#, true),
+        5 => (
+            5,
+            "WARM",
+            r#"["DISK","ARCHIVE"]"#,
+            r#"["DISK","ARCHIVE"]"#,
+            r#"["DISK","ARCHIVE"]"#,
+            false,
+        ),
+        10 => (
+            10,
+            "ONE_SSD",
+            r#"["SSD","DISK"]"#,
+            r#"["SSD","DISK"]"#,
+            r#"["SSD","DISK"]"#,
+            false,
+        ),
+        12 => (
+            12,
+            "ALL_SSD",
+            r#"["SSD"]"#,
+            r#"["DISK"]"#,
+            r#"["DISK"]"#,
+            false,
+        ),
+        15 => (
+            15,
+            "LAZY_PERSIST",
+            r#"["RAM_DISK","DISK"]"#,
+            r#"["DISK"]"#,
+            r#"["DISK"]"#,
+            true,
+        ),
         _ => (7, "HOT", r#"["DISK"]"#, "[]", r#"["ARCHIVE"]"#, false),
     };
     format!(
@@ -1759,7 +1991,11 @@ fn write_writable_vint(out: &mut Vec<u8>, value: i64) {
         len -= 1;
     }
     out.push(len as u8);
-    let nbytes = if len < -120 { -(len + 120) } else { -(len + 112) } as usize;
+    let nbytes = if len < -120 {
+        -(len + 120)
+    } else {
+        -(len + 112)
+    } as usize;
     for idx in (0..nbytes).rev() {
         out.push(((i >> (idx * 8)) & 0xff) as u8);
     }
@@ -1781,7 +2017,9 @@ fn read_writable_vint(raw: &[u8], pos: &mut usize) -> Result<i64, HdfsError> {
         (false, (-(first + 112)) as usize)
     };
     if len > 8 || *pos + len > raw.len() {
-        return Err(HdfsError::InvalidArgument("invalid VInt length in token".into()));
+        return Err(HdfsError::InvalidArgument(
+            "invalid VInt length in token".into(),
+        ));
     }
     let mut val = 0i64;
     for _ in 0..len {
@@ -1844,6 +2082,108 @@ fn base64url_decode(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
+fn acl_status_json(status: &AclStatusProto) -> String {
+    let mut entries = Vec::with_capacity(status.entries.len());
+    for e in &status.entries {
+        entries.push(format!("\"{}\"", json_escape(&format_acl_entry(e))));
+    }
+    let perm_field = match status.permission.as_ref() {
+        Some(p) => format!(",\"permission\":\"{:o}\"", p.perm),
+        None => String::new(),
+    };
+    format!(
+        "{{\"AclStatus\":{{\"entries\":[{}],\"group\":\"{}\",\"owner\":\"{}\"{},\"stickyBit\":{}}}}}",
+        entries.join(","),
+        json_escape(&status.group),
+        json_escape(&status.owner),
+        perm_field,
+        status.sticky
+    )
+}
+
+fn format_acl_entry(e: &AclEntryProto) -> String {
+    let prefix = if e.scope == 1 { "default:" } else { "" };
+    let kind = match e.r#type {
+        0 => "user",
+        1 => "group",
+        2 => "mask",
+        _ => "other",
+    };
+    let name = e.name.as_deref().unwrap_or("");
+    let p = e.permissions & 7;
+    let r = if p & 4 != 0 { 'r' } else { '-' };
+    let w = if p & 2 != 0 { 'w' } else { '-' };
+    let x = if p & 1 != 0 { 'x' } else { '-' };
+    format!("{prefix}{kind}:{name}:{r}{w}{x}")
+}
+
+fn parse_acl_spec(spec: &str, include_perm: bool) -> Result<Vec<AclEntryProto>, String> {
+    let mut out = Vec::new();
+    for raw in spec.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = item.split(':').collect();
+        let (scope, rest) = if parts
+            .first()
+            .map(|s| s.eq_ignore_ascii_case("default"))
+            .unwrap_or(false)
+        {
+            (1i32, &parts[1..])
+        } else {
+            (0i32, &parts[..])
+        };
+        if rest.len() < 2 || rest.len() > 3 {
+            return Err(format!("Invalid ACL entry: {item}"));
+        }
+        let kind = match rest[0].to_ascii_lowercase().as_str() {
+            "user" => 0i32,
+            "group" => 1i32,
+            "mask" => 2i32,
+            "other" => 3i32,
+            _ => return Err(format!("Invalid ACL entry type in: {item}")),
+        };
+        let name = if rest[1].is_empty() {
+            None
+        } else {
+            Some(rest[1].to_string())
+        };
+        let perm = if rest.len() == 3 && !rest[2].is_empty() {
+            parse_fs_action(rest[2]).ok_or_else(|| format!("Invalid ACL permission in: {item}"))?
+                as i32
+        } else if include_perm {
+            return Err(format!("Missing permission in ACL entry: {item}"));
+        } else {
+            0i32
+        };
+        out.push(AclEntryProto {
+            r#type: kind,
+            scope,
+            permissions: perm,
+            name,
+        });
+    }
+    if out.is_empty() {
+        return Err("ACL specification is empty".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_fs_action(raw: &str) -> Option<u8> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "---" | "none" => Some(0),
+        "--x" | "x" | "execute" => Some(1),
+        "-w-" | "w" | "write" => Some(2),
+        "-wx" | "wx" | "write_execute" => Some(3),
+        "r--" | "r" | "read" => Some(4),
+        "r-x" | "rx" | "read_execute" => Some(5),
+        "rw-" | "rw" | "read_write" => Some(6),
+        "rwx" | "all" => Some(7),
+        _ => None,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1858,7 +2198,8 @@ mod tests {
     ) -> (String, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let req = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let req =
+            format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
         let client = thread::spawn(move || {
             let mut s = TcpStream::connect(addr).unwrap();
             s.write_all(req.as_bytes()).unwrap();
@@ -1917,113 +2258,320 @@ mod tests {
         }
 
         // GETHOMEDIRECTORY & GETTRASHROOT
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETHOMEDIRECTORY&user.name=alice");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETHOMEDIRECTORY&user.name=alice",
+        );
         assert!(h.contains("200 OK"), "{h} {b}");
         assert_eq!(b, "{\"Path\":\"/user/alice\"}");
 
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETTRASHROOT&user.name=alice");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETTRASHROOT&user.name=alice",
+        );
         assert!(h.contains("200 OK"), "{h} {b}");
         assert_eq!(b, "{\"Path\":\"/user/alice/.Trash\"}");
 
         // GETTRASHROOTS empty -> null, then after mkdir -> array
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETTRASHROOTS&user.name=alice");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETTRASHROOTS&user.name=alice",
+        );
         assert!(h.contains("200 OK"), "{h} {b}");
         assert_eq!(b, "{\"Paths\":null}");
         let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/user/alice/.Trash?op=MKDIRS");
         assert!(h.contains("200 OK"), "{h}");
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETTRASHROOTS&allusers=true");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETTRASHROOTS&allusers=true",
+        );
         assert!(h.contains("200 OK"), "{h} {b}");
         assert!(b.contains("/user/alice/.Trash"), "{b}");
 
         // GETSERVERDEFAULTS & GETSTATUS
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETSERVERDEFAULTS");
         assert!(h.contains("200 OK"), "{h} {b}");
-        assert!(b.contains("\"FsServerDefaults\"") && b.contains("\"blockSize\""), "{b}");
+        assert!(
+            b.contains("\"FsServerDefaults\"") && b.contains("\"blockSize\""),
+            "{b}"
+        );
 
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETSTATUS");
         assert!(h.contains("200 OK"), "{h} {b}");
-        assert!(b.contains("\"FsStatus\"") && b.contains("\"capacity\":200000"), "{b}");
+        assert!(
+            b.contains("\"FsStatus\"") && b.contains("\"capacity\":200000"),
+            "{b}"
+        );
 
         // GETALLSTORAGEPOLICY, GETSTORAGEPOLICY, GETECPOLICY, GETECPOLICIES, GETECCODECS
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETALLSTORAGEPOLICY");
-        assert!(h.contains("200 OK") && b.contains("\"HOT\"") && b.contains("\"COLD\""), "{h} {b}");
+        assert!(
+            h.contains("200 OK") && b.contains("\"HOT\"") && b.contains("\"COLD\""),
+            "{h} {b}"
+        );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETSTORAGEPOLICY");
-        assert!(h.contains("200 OK") && b.contains("\"BlockStoragePolicy\""), "{h} {b}");
+        assert!(
+            h.contains("200 OK") && b.contains("\"BlockStoragePolicy\""),
+            "{h} {b}"
+        );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETECPOLICY");
-        assert!(h.contains("200 OK") && b == "{\"ErasureCodingPolicy\":null}", "{h} {b}");
+        assert!(
+            h.contains("200 OK") && b == "{\"ErasureCodingPolicy\":null}",
+            "{h} {b}"
+        );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETECPOLICIES");
-        assert!(h.contains("200 OK") && b.contains("\"ErasureCodingPolicies\""), "{h} {b}");
+        assert!(
+            h.contains("200 OK") && b.contains("\"ErasureCodingPolicies\""),
+            "{h} {b}"
+        );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETECCODECS");
-        assert!(h.contains("200 OK") && b == "{\"ErasureCodingCodecs\":{}}", "{h} {b}");
+        assert!(
+            h.contains("200 OK") && b == "{\"ErasureCodingCodecs\":{}}",
+            "{h} {b}"
+        );
 
         // SETQUOTA + GETQUOTAUSAGE + GETCONTENTSUMMARY
         let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir?op=MKDIRS");
         assert!(h.contains("200 OK"), "{h}");
-        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir?op=SETQUOTA&namespacequota=42&storagespacequota=1048576");
+        let (h, _) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir?op=SETQUOTA&namespacequota=42&storagespacequota=1048576",
+        );
         assert!(h.contains("200 OK"), "{h}");
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=GETQUOTAUSAGE");
-        assert!(h.contains("200 OK") && b.contains("\"quota\":42") && b.contains("\"spaceQuota\":1048576"), "{h} {b}");
+        assert!(
+            h.contains("200 OK")
+                && b.contains("\"quota\":42")
+                && b.contains("\"spaceQuota\":1048576"),
+            "{h} {b}"
+        );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=GETCONTENTSUMMARY");
-        assert!(h.contains("200 OK") && b.contains("\"quota\":42") && b.contains("\"ecPolicy\":\"Replicated\""), "{h} {b}");
+        assert!(
+            h.contains("200 OK")
+                && b.contains("\"quota\":42")
+                && b.contains("\"ecPolicy\":\"Replicated\""),
+            "{h} {b}"
+        );
 
         // LISTSTATUS_BATCH with startAfter
         for name in ["a", "b", "c"] {
-            let (h, _) = send_req(&service, "PUT", &format!("/webhdfs/v1/qdir/{name}?op=MKDIRS"));
+            let (h, _) = send_req(
+                &service,
+                "PUT",
+                &format!("/webhdfs/v1/qdir/{name}?op=MKDIRS"),
+            );
             assert!(h.contains("200 OK"), "{h}");
         }
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=LISTSTATUS_BATCH&startAfter=a");
-        assert!(h.contains("200 OK") && b.contains("\"DirectoryListing\"") && !b.contains("\"pathSuffix\":\"a\"") && b.contains("\"pathSuffix\":\"b\""), "{h} {b}");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir?op=LISTSTATUS_BATCH&startAfter=a",
+        );
+        assert!(
+            h.contains("200 OK")
+                && b.contains("\"DirectoryListing\"")
+                && !b.contains("\"pathSuffix\":\"a\"")
+                && b.contains("\"pathSuffix\":\"b\""),
+            "{h} {b}"
+        );
 
         // CREATESYMLINK + GETLINKTARGET + GETFILELINKSTATUS
-        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir/link1?op=CREATESYMLINK&destination=/qdir/a");
+        let (h, _) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir/link1?op=CREATESYMLINK&destination=/qdir/a",
+        );
         assert!(h.contains("200 OK"), "{h}");
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir/link1?op=GETLINKTARGET");
-        assert!(h.contains("200 OK") && b == "{\"Path\":\"/qdir/a\"}", "{h} {b}");
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir/link1?op=GETFILELINKSTATUS");
-        assert!(h.contains("200 OK") && b.contains("\"type\":\"SYMLINK\"") && b.contains("\"symlink\":\"/qdir/a\""), "{h} {b}");
+        assert!(
+            h.contains("200 OK") && b == "{\"Path\":\"/qdir/a\"}",
+            "{h} {b}"
+        );
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir/link1?op=GETFILELINKSTATUS",
+        );
+        assert!(
+            h.contains("200 OK")
+                && b.contains("\"type\":\"SYMLINK\"")
+                && b.contains("\"symlink\":\"/qdir/a\""),
+            "{h} {b}"
+        );
 
         // RENAME with renameoptions=OVERWRITE
-        let (h, b) = send_req(&service, "PUT", "/webhdfs/v1/qdir/b?op=RENAME&destination=/qdir/c&renameoptions=OVERWRITE");
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir/b?op=RENAME&destination=/qdir/c&renameoptions=OVERWRITE",
+        );
         assert!(h.contains("200 OK") && b.is_empty(), "{h} {b}");
 
         // CREATE / OPEN / APPEND / GETFILECHECKSUM redirects + excludedatanodes + noredirect
-        let (h, b) = send_req(&service, "PUT", "/webhdfs/v1/qdir/f.bin?op=CREATE&noredirect=true&excludedatanodes=dn1.local");
-        assert!(h.contains("200 OK") && b.contains("dn2.local:9865"), "{h} {b}");
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir/f.bin?op=CREATE&noredirect=true&excludedatanodes=dn1.local",
+        );
+        assert!(
+            h.contains("200 OK") && b.contains("dn2.local:9865"),
+            "{h} {b}"
+        );
 
         // Create an empty file directly in namesystem to test OPEN/APPEND/GETFILECHECKSUM/GET_BLOCK_LOCATIONS/GETFILEBLOCKLOCATIONS/TRUNCATE
         {
-            let _ = crate::ha::run_write_op(&service, |nn| {
+            crate::ha::run_write_op(&service, |nn| {
                 let edits = nn.create("/qdir/f.bin", "c1", 0o644, 1, true, 65536)?;
                 Ok(((), edits))
-            }).unwrap();
-            let _ = crate::ha::run_write_op(&service, |nn| {
+            })
+            .unwrap();
+            crate::ha::run_write_op(&service, |nn| {
                 let (_, edits) = nn.complete("/qdir/f.bin", "c1", None)?;
                 Ok(((), edits))
-            }).unwrap();
+            })
+            .unwrap();
         }
-        let (h, _) = send_req(&service, "GET", "/webhdfs/v1/qdir/f.bin?op=OPEN&offset=0&length=10");
-        assert!(h.contains("307 Temporary Redirect") && h.contains("op=OPEN") && h.contains("length=10"), "{h}");
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir/f.bin?op=GETFILECHECKSUM&noredirect=true");
-        assert!(h.contains("200 OK") && b.contains("op=GETFILECHECKSUM"), "{h} {b}");
-        let (h, _) = send_req(&service, "POST", "/webhdfs/v1/qdir/f.bin?op=APPEND&buffersize=8192");
-        assert!(h.contains("307 Temporary Redirect") && h.contains("op=APPEND") && h.contains("buffersize=8192"), "{h}");
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir/f.bin?op=GET_BLOCK_LOCATIONS");
-        assert!(h.contains("200 OK") && b.contains("\"LocatedBlocks\"") && b.contains("\"fileLength\":0"), "{h} {b}");
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir/f.bin?op=GETFILEBLOCKLOCATIONS");
-        assert!(h.contains("200 OK") && b.contains("\"BlockLocations\""), "{h} {b}");
-        let (h, b) = send_req(&service, "POST", "/webhdfs/v1/qdir/f.bin?op=TRUNCATE&newlength=0");
+        let (h, _) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir/f.bin?op=OPEN&offset=0&length=10",
+        );
+        assert!(
+            h.contains("307 Temporary Redirect")
+                && h.contains("op=OPEN")
+                && h.contains("length=10"),
+            "{h}"
+        );
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir/f.bin?op=GETFILECHECKSUM&noredirect=true",
+        );
+        assert!(
+            h.contains("200 OK") && b.contains("op=GETFILECHECKSUM"),
+            "{h} {b}"
+        );
+        let (h, _) = send_req(
+            &service,
+            "POST",
+            "/webhdfs/v1/qdir/f.bin?op=APPEND&buffersize=8192",
+        );
+        assert!(
+            h.contains("307 Temporary Redirect")
+                && h.contains("op=APPEND")
+                && h.contains("buffersize=8192"),
+            "{h}"
+        );
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir/f.bin?op=GET_BLOCK_LOCATIONS",
+        );
+        assert!(
+            h.contains("200 OK")
+                && b.contains("\"LocatedBlocks\"")
+                && b.contains("\"fileLength\":0"),
+            "{h} {b}"
+        );
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir/f.bin?op=GETFILEBLOCKLOCATIONS",
+        );
+        assert!(
+            h.contains("200 OK") && b.contains("\"BlockLocations\""),
+            "{h} {b}"
+        );
+        let (h, b) = send_req(
+            &service,
+            "POST",
+            "/webhdfs/v1/qdir/f.bin?op=TRUNCATE&newlength=0",
+        );
         assert!(h.contains("200 OK") && b == "{\"boolean\":true}", "{h} {b}");
 
         // Under SIMPLE auth, GETDELEGATIONTOKEN is refused with PQE-only IOException;
         // passing delegation= to GETDELEGATIONTOKEN is refused with 400 IllegalArgumentException.
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETDELEGATIONTOKEN&renewer=alice");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETDELEGATIONTOKEN&renewer=alice",
+        );
         assert!(h.contains("403 ") && b.contains("PQE"), "{h} {b}");
-        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETDELEGATIONTOKEN&delegation=abc");
-        assert!(h.contains("400 ") && b.contains("IllegalArgumentException"), "{h} {b}");
+        let (h, b) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/?op=GETDELEGATIONTOKEN&delegation=abc",
+        );
+        assert!(
+            h.contains("400 ") && b.contains("IllegalArgumentException"),
+            "{h} {b}"
+        );
+
+        // SETTIMES + CHECKACCESS
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir/f.bin?op=SETTIMES&modificationtime=1700000000000&accesstime=1700000001000");
+        assert!(h.contains("200 OK"), "{h}");
+        let (_, b) = send_req(&service, "GET", "/webhdfs/v1/qdir/f.bin?op=GETFILESTATUS");
+        assert!(
+            b.contains("\"modificationTime\":1700000000000")
+                && b.contains("\"accessTime\":1700000001000"),
+            "{b}"
+        );
+        let (h, _) = send_req(
+            &service,
+            "GET",
+            "/webhdfs/v1/qdir/f.bin?op=CHECKACCESS&fsaction=r--&user.name=hdfs",
+        );
+        assert!(h.contains("200 OK"), "{h}");
+
+        // ACLs: enable ACLs on test service, then SETACL, GETACLSTATUS, MODIFYACLENTRIES, REMOVEACLENTRIES, REMOVEDEFAULTACL, REMOVEACL
+        {
+            let guard = service.read().unwrap();
+            guard.namesystem().set_acls_enabled(true);
+        }
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir?op=SETACL&aclspec=user::rwx,user:alice:r-x,group::r-x,mask::r-x,other::r-x,default:user::rwx,default:user:alice:r-x,default:group::r-x,default:mask::r-x,default:other::r-x");
+        assert!(h.contains("200 OK"), "{h}");
+        let (h, b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=GETACLSTATUS");
+        assert!(
+            h.contains("200 OK")
+                && b.contains("\"AclStatus\"")
+                && b.contains("user:alice:r-x")
+                && b.contains("default:user:alice:r-x"),
+            "{h} {b}"
+        );
+        let (_, st_b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=GETFILESTATUS");
+        assert!(st_b.contains("\"aclBit\":true"), "{st_b}");
+        let (h, _) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir?op=MODIFYACLENTRIES&aclspec=user:bob:r--",
+        );
+        assert!(h.contains("200 OK"), "{h}");
+        let (_, b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=GETACLSTATUS");
+        assert!(b.contains("user:bob:r--"), "{b}");
+        let (h, _) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir?op=REMOVEACLENTRIES&aclspec=user:bob:",
+        );
+        assert!(h.contains("200 OK"), "{h}");
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir?op=REMOVEDEFAULTACL");
+        assert!(h.contains("200 OK"), "{h}");
+        let (_, b) = send_req(&service, "GET", "/webhdfs/v1/qdir?op=GETACLSTATUS");
+        assert!(!b.contains("default:"), "{b}");
+        let (h, _) = send_req(&service, "PUT", "/webhdfs/v1/qdir?op=REMOVEACL");
+        assert!(h.contains("200 OK"), "{h}");
 
         // RemoteException includes javaClassName and exact status
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/no-such-file?op=GETFILESTATUS");
-        assert!(h.contains("404 ") && b.contains("\"javaClassName\":\"java.io.FileNotFoundException\""), "{h} {b}");
+        assert!(
+            h.contains("404 ") && b.contains("\"javaClassName\":\"java.io.FileNotFoundException\""),
+            "{h} {b}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -3064,6 +3064,17 @@ fn bump(coverage: &mut std::collections::BTreeMap<&str, u32>, name: &'static str
     *coverage.entry(name).or_insert(0) += 1;
 }
 
+fn is_excluded_dn(addr: &NodeAddr, excluded: &[String]) -> bool {
+    excluded.iter().any(|entry| {
+        let e = entry.trim();
+        !e.is_empty()
+            && (e.eq_ignore_ascii_case(&addr.host)
+                || e == addr.ip
+                || e.eq_ignore_ascii_case(&format!("{}:{}", addr.host, addr.xfer))
+                || e == format!("{}:{}", addr.ip, addr.xfer))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4262,15 +4273,4 @@ mod tests {
         stream.read_to_string(&mut body).unwrap();
         body
     }
-}
-
-fn is_excluded_dn(addr: &NodeAddr, excluded: &[String]) -> bool {
-    excluded.iter().any(|entry| {
-        let e = entry.trim();
-        !e.is_empty()
-            && (e.eq_ignore_ascii_case(&addr.host)
-                || e == addr.ip
-                || e.eq_ignore_ascii_case(&format!("{}:{}", addr.host, addr.xfer))
-                || e == format!("{}:{}", addr.ip, addr.xfer))
-    })
 }

@@ -190,19 +190,30 @@ pub fn execute_webhdfs(
                     if options.path_only {
                         let _ = writeln!(out, "{}", entry.path);
                     } else {
-                        let line = format_ls_line(entry, options.human, options.use_atime, options.hide_non_printable);
+                        let line = format_ls_line(
+                            entry,
+                            options.human,
+                            options.use_atime,
+                            options.hide_non_printable,
+                        );
                         let _ = writeln!(out, "{line}");
                     }
                 }
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Cat { paths } => {
             for target in paths {
                 let bytes = client.open_bytes(target)?;
                 out.extend_from_slice(&bytes);
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Put {
             locals,
@@ -215,7 +226,10 @@ pub fn execute_webhdfs(
                     .map_err(|e| HdfsError::Protocol(format!("cannot read {local}: {e}")))?;
                 client.create_bytes(remote, &data, options.overwrite)?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Get { remotes, local, .. } => {
             for remote in remotes {
@@ -227,13 +241,19 @@ pub fn execute_webhdfs(
                         .map_err(|e| HdfsError::Protocol(format!("cannot write {local}: {e}")))?;
                 }
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Mkdir { paths, .. } => {
             for p in paths {
                 client.call_json("PUT", p, "MKDIRS", &[])?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Rm {
             recursive,
@@ -247,23 +267,34 @@ pub fn execute_webhdfs(
                     return Err(HdfsError::NotFound(p.clone()));
                 }
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Mv { sources, dest } => {
             let (_, dest_path) = resolve_target(default_authority, dest);
             for src in sources {
                 let doc = client.call_json("PUT", src, "RENAME", &[("destination", &dest_path)])?;
                 if !doc["boolean"].as_bool().unwrap_or(false) {
-                    return Err(HdfsError::Protocol(format!("failed to rename {src} to {dest}")));
+                    return Err(HdfsError::Protocol(format!(
+                        "failed to rename {src} to {dest}"
+                    )));
                 }
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Chmod { mode, paths, .. } => {
             for p in paths {
                 client.call_json("PUT", p, "SETPERMISSION", &[("permission", mode)])?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Chown {
             owner,
@@ -281,13 +312,19 @@ pub fn execute_webhdfs(
             for p in paths {
                 client.call_json("PUT", p, "SETOWNER", &params)?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Chgrp { group, paths, .. } => {
             for p in paths {
                 client.call_json("PUT", p, "SETOWNER", &[("group", group)])?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::SetRep {
             replication, paths, ..
@@ -296,7 +333,10 @@ pub fn execute_webhdfs(
             for p in paths {
                 client.call_json("PUT", p, "SETREPLICATION", &[("replication", &rep)])?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Stat { format, paths } => {
             for p in paths {
@@ -306,7 +346,10 @@ pub fn execute_webhdfs(
                 let formatted = format_stat(&entry, format).map_err(HdfsError::InvalidArgument)?;
                 let _ = writeln!(out, "{formatted}");
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Checksum { paths, .. } => {
             for p in paths {
@@ -315,7 +358,10 @@ pub fn execute_webhdfs(
                 let bytes = doc["FileChecksum"]["bytes"].as_str().unwrap_or("");
                 let _ = writeln!(out, "{p}\t{algo}\t{bytes}");
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Count { paths, .. } => {
             for p in paths {
@@ -326,18 +372,20 @@ pub fn execute_webhdfs(
                 let len = cs["length"].as_u64().unwrap_or(0);
                 let _ = writeln!(out, "{dirs:>12} {files:>12} {len:>18} {p}");
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
-        DfsOp::Truncate {
-            length,
-            paths,
-            ..
-        } => {
+        DfsOp::Truncate { length, paths, .. } => {
             let len_s = length.to_string();
             for p in paths {
                 client.call_json("POST", p, "TRUNCATE", &[("newlength", &len_s)])?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::AppendToFile { sources, dest, .. } => {
             for local in sources {
@@ -345,13 +393,19 @@ pub fn execute_webhdfs(
                     .map_err(|e| HdfsError::Protocol(format!("cannot read {local}: {e}")))?;
                 client.append_bytes(dest, &data)?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Touchz { paths } => {
             for p in paths {
                 client.create_bytes(p, &[], false)?;
             }
-            Ok(DfsOutput { stdout: out, code: 0 })
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         DfsOp::Df { .. } => {
             let doc = client.call_json("GET", "/", "GETSTATUS", &[])?;
@@ -361,8 +415,14 @@ pub fn execute_webhdfs(
             let rem = st["remaining"].as_u64().unwrap_or(0);
             let pct = if cap > 0 { (used * 100) / cap } else { 0 };
             let _ = writeln!(out, "Filesystem\tSize\tUsed\tAvailable\tUse%");
-            let _ = writeln!(out, "webhdfs://{default_authority}\t{cap}\t{used}\t{rem}\t{pct}%");
-            Ok(DfsOutput { stdout: out, code: 0 })
+            let _ = writeln!(
+                out,
+                "webhdfs://{default_authority}\t{cap}\t{used}\t{rem}\t{pct}%"
+            );
+            Ok(DfsOutput {
+                stdout: out,
+                code: 0,
+            })
         }
         _ => Err(HdfsError::InvalidArgument(
             "this hdfs dfs subcommand is not yet supported over webhdfs://".into(),

@@ -59,9 +59,7 @@ pub(crate) fn handle_request(
     let res = match (method, op_upper.as_str()) {
         ("PUT", "CREATE") => on_create(stream, state, &fs_path, query, head, rest),
         ("POST", "APPEND") => on_append(stream, state, &fs_path, query, head, rest),
-        ("GET" | "HEAD", "OPEN") => {
-            on_open(stream, state, &fs_path, query, method == "HEAD")
-        }
+        ("GET" | "HEAD", "OPEN") => on_open(stream, state, &fs_path, query, method == "HEAD"),
         ("GET" | "HEAD", "GETFILECHECKSUM") => {
             on_get_file_checksum(stream, state, &fs_path, query, method == "HEAD")
         }
@@ -350,18 +348,16 @@ fn on_open(
     let offset = query_param_ci(query, "offset")
         .filter(|v| !v.is_empty())
         .map(|v| {
-            v.parse::<u64>().map_err(|_| {
-                HdfsError::InvalidArgument(format!("Invalid offset: {v}"))
-            })
+            v.parse::<u64>()
+                .map_err(|_| HdfsError::InvalidArgument(format!("Invalid offset: {v}")))
         })
         .transpose()?
         .unwrap_or(0);
     let req_len = query_param_ci(query, "length")
         .filter(|v| !v.is_empty())
         .map(|v| {
-            v.parse::<u64>().map_err(|_| {
-                HdfsError::InvalidArgument(format!("Invalid length: {v}"))
-            })
+            v.parse::<u64>()
+                .map_err(|_| HdfsError::InvalidArgument(format!("Invalid length: {v}")))
         })
         .transpose()?;
 
@@ -378,7 +374,9 @@ fn on_open(
         },
     )?;
     let Some(fs) = info.fs else {
-        return Err(HdfsError::NotFound(format!("File does not exist: {fs_path}")));
+        return Err(HdfsError::NotFound(format!(
+            "File does not exist: {fs_path}"
+        )));
     };
     let file_len = fs.length;
     if offset > file_len {
@@ -411,10 +409,7 @@ fn on_open(
             length: to_read,
         },
     )?;
-    let blocks = loc_resp
-        .locations
-        .map(|l| l.blocks)
-        .unwrap_or_default();
+    let blocks = loc_resp.locations.map(|l| l.blocks).unwrap_or_default();
 
     let mut out = Vec::with_capacity(to_read as usize);
     let mut remaining = to_read;
@@ -444,7 +439,10 @@ fn on_open(
         let bpc = 512u64;
         let chunk_start = (in_block_off / bpc) * bpc;
         let lead = (in_block_off - chunk_start) as usize;
-        let aligned_end = (in_block_off + take).div_ceil(bpc).saturating_mul(bpc).min(b_len);
+        let aligned_end = (in_block_off + take)
+            .div_ceil(bpc)
+            .saturating_mul(bpc)
+            .min(b_len);
         let aligned_len = aligned_end.saturating_sub(chunk_start);
         let data = client_read_block(
             &client_name,
@@ -456,7 +454,11 @@ fn on_open(
             aligned_len,
         )?;
         let slice_end = (lead + take as usize).min(data.len());
-        let slice = if lead < slice_end { &data[lead..slice_end] } else { &[] };
+        let slice = if lead < slice_end {
+            &data[lead..slice_end]
+        } else {
+            &[]
+        };
         out.extend_from_slice(slice);
         cur += slice.len() as u64;
         remaining = remaining.saturating_sub(slice.len() as u64);
@@ -493,7 +495,9 @@ fn on_get_file_checksum(
         },
     )?;
     let Some(fs) = info.fs else {
-        return Err(HdfsError::NotFound(format!("File does not exist: {fs_path}")));
+        return Err(HdfsError::NotFound(format!(
+            "File does not exist: {fs_path}"
+        )));
     };
 
     let loc_resp: GetBlockLocationsResponseProto = rpc_call(
@@ -505,10 +509,7 @@ fn on_get_file_checksum(
             length: fs.length,
         },
     )?;
-    let blocks = loc_resp
-        .locations
-        .map(|l| l.blocks)
-        .unwrap_or_default();
+    let blocks = loc_resp.locations.map(|l| l.blocks).unwrap_or_default();
 
     let mut combined = Vec::new();
     let mut bytes_per_crc = defaults.bytes_per_checksum;
@@ -558,7 +559,11 @@ fn on_get_file_checksum(
         "{{\"FileChecksum\":{{\"algorithm\":\"{algorithm}\",\"bytes\":\"{hex}\",\"length\":{}}}}}",
         writable.len()
     );
-    let payload = if head_only { b"".as_slice() } else { body.as_bytes() };
+    let payload = if head_only {
+        b"".as_slice()
+    } else {
+        body.as_bytes()
+    };
     let header = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         payload.len()
@@ -576,11 +581,8 @@ struct ServerDefaults {
 }
 
 fn get_server_defaults(rpc: &mut RpcClient<TcpStream>) -> Result<ServerDefaults, HdfsError> {
-    let resp: GetServerDefaultsResponseProto = rpc_call(
-        rpc,
-        "getServerDefaults",
-        &GetServerDefaultsRequestProto {},
-    )?;
+    let resp: GetServerDefaultsResponseProto =
+        rpc_call(rpc, "getServerDefaults", &GetServerDefaultsRequestProto {})?;
     let d = resp.server_defaults;
     let _ = ChecksumTypeProto::try_from(d.checksum_type.unwrap_or(2));
     Ok(ServerDefaults {
@@ -695,7 +697,9 @@ fn read_request_body(
             .read(&mut tmp)
             .map_err(|e| HdfsError::Protocol(e.to_string()))?;
         if n == 0 {
-            return Err(HdfsError::Protocol("unexpected EOF reading WebHDFS body".into()));
+            return Err(HdfsError::Protocol(
+                "unexpected EOF reading WebHDFS body".into(),
+            ));
         }
         buf.extend_from_slice(&tmp[..n]);
     }
@@ -731,7 +735,9 @@ fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, 
             break;
         }
         if out.len().saturating_add(chunk_size) > MAX_WEBHDFS_BODY_BYTES {
-            return Err(HdfsError::InvalidArgument("chunked body exceeds limit".into()));
+            return Err(HdfsError::InvalidArgument(
+                "chunked body exceeds limit".into(),
+            ));
         }
         while pending.len() - pos < chunk_size + 2 {
             let mut tmp = vec![0u8; 64 * 1024];
@@ -739,7 +745,9 @@ fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, 
                 .read(&mut tmp)
                 .map_err(|e| HdfsError::Protocol(e.to_string()))?;
             if n == 0 {
-                return Err(HdfsError::Protocol("unexpected EOF in chunk payload".into()));
+                return Err(HdfsError::Protocol(
+                    "unexpected EOF in chunk payload".into(),
+                ));
             }
             pending.extend_from_slice(&tmp[..n]);
         }
@@ -904,15 +912,69 @@ fn md5_digest(data: &[u8]) -> [u8; 16] {
         15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
     ];
     const K: [u32; 64] = [
-        0xd76a_a478, 0xe8c7_b756, 0x2420_70db, 0xc1bd_ceee, 0xf57c_0faf, 0x4787_c62a, 0xa830_4613,
-        0xfd46_9501, 0x6980_98d8, 0x8b44_f7af, 0xffff_5bb1, 0x895c_d7be, 0x6b90_1122, 0xfd98_7193,
-        0xa679_438e, 0x49b4_0821, 0xf61e_2562, 0xc040_b340, 0x265e_5a51, 0xe9b6_c7aa, 0xd62f_105d,
-        0x0244_1453, 0xd8a1_e681, 0xe7d3_fbc8, 0x21e1_cde6, 0xc337_07d6, 0xf4d5_0d87, 0x455a_14ed,
-        0xa9e3_e905, 0xfcef_a3f8, 0x676f_02d9, 0x8d2a_4c8a, 0xfffa_3942, 0x8771_f681, 0x6d9d_6122,
-        0xfde5_380c, 0xa4be_ea44, 0x4bde_cfa9, 0xf6bb_4b60, 0xbebf_bc70, 0x289b_7ec6, 0xeaa1_27fa,
-        0xd4ef_3085, 0x0488_1d05, 0xd9d4_d039, 0xe6db_99e5, 0x1fa2_7cf8, 0xc4ac_5665, 0xf429_2244,
-        0x432a_ff97, 0xab94_23a7, 0xfc93_a039, 0x655b_59c3, 0x8f0c_cc92, 0xffef_f47d, 0x8584_5dd1,
-        0x6fa8_7e4f, 0xfe2c_e6e0, 0xa301_4314, 0x4e08_11a1, 0xf753_7e82, 0xbd3a_f235, 0x2ad7_d2bb,
+        0xd76a_a478,
+        0xe8c7_b756,
+        0x2420_70db,
+        0xc1bd_ceee,
+        0xf57c_0faf,
+        0x4787_c62a,
+        0xa830_4613,
+        0xfd46_9501,
+        0x6980_98d8,
+        0x8b44_f7af,
+        0xffff_5bb1,
+        0x895c_d7be,
+        0x6b90_1122,
+        0xfd98_7193,
+        0xa679_438e,
+        0x49b4_0821,
+        0xf61e_2562,
+        0xc040_b340,
+        0x265e_5a51,
+        0xe9b6_c7aa,
+        0xd62f_105d,
+        0x0244_1453,
+        0xd8a1_e681,
+        0xe7d3_fbc8,
+        0x21e1_cde6,
+        0xc337_07d6,
+        0xf4d5_0d87,
+        0x455a_14ed,
+        0xa9e3_e905,
+        0xfcef_a3f8,
+        0x676f_02d9,
+        0x8d2a_4c8a,
+        0xfffa_3942,
+        0x8771_f681,
+        0x6d9d_6122,
+        0xfde5_380c,
+        0xa4be_ea44,
+        0x4bde_cfa9,
+        0xf6bb_4b60,
+        0xbebf_bc70,
+        0x289b_7ec6,
+        0xeaa1_27fa,
+        0xd4ef_3085,
+        0x0488_1d05,
+        0xd9d4_d039,
+        0xe6db_99e5,
+        0x1fa2_7cf8,
+        0xc4ac_5665,
+        0xf429_2244,
+        0x432a_ff97,
+        0xab94_23a7,
+        0xfc93_a039,
+        0x655b_59c3,
+        0x8f0c_cc92,
+        0xffef_f47d,
+        0x8584_5dd1,
+        0x6fa8_7e4f,
+        0xfe2c_e6e0,
+        0xa301_4314,
+        0x4e08_11a1,
+        0xf753_7e82,
+        0xbd3a_f235,
+        0x2ad7_d2bb,
         0xeb86_d391,
     ];
     let mut state = [0x6745_2301_u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
@@ -924,7 +986,7 @@ fn md5_digest(data: &[u8]) -> [u8; 16] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_le_bytes());
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut words = [0u32; 16];
         for (index, word) in words.iter_mut().enumerate() {
             let start = index * 4;

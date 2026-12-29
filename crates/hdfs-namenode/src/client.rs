@@ -109,6 +109,7 @@ pub struct UiStatus {
     pub children: u64,
     pub storage_policy: u8,
     pub symlink: Option<String>,
+    pub has_acl: bool,
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -685,6 +686,7 @@ impl ClientNamesystem {
             } else {
                 None
             },
+            has_acl: !node.acls.is_empty(),
         })
     }
 
@@ -707,7 +709,10 @@ impl ClientNamesystem {
         let filtered: Vec<String> = if start_str.is_empty() {
             names
         } else {
-            names.into_iter().filter(|n| n.as_str() > start_str).collect()
+            names
+                .into_iter()
+                .filter(|n| n.as_str() > start_str)
+                .collect()
         };
         let total = filtered.len();
         let take = total.min(limit.max(1));
