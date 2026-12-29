@@ -417,13 +417,95 @@ where
     }
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const PROMO_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const PROMO_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const PROMO_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const PROMO_O_NOFOLLOW: i32 = 0;
+
 pub fn write_promotion_token(path: &Path, token: &PromotionToken) -> Result<(), ZkfcError> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
+            let parent_meta = std::fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                return Err(ZkfcError::msg(format!(
+                    "promotion token parent {} is not a real directory",
+                    parent.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
     }
-    std::fs::write(path, format!("{} {}\n", token.generation, token.session_id))?;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(ZkfcError::msg(format!(
+                "refusing to write promotion token through symlink {}",
+                path.display()
+            )));
+        }
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("promotion");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{fname}.tmp.{}.{nanos}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(PROMO_O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp)?;
+    let content = format!("{} {}\n", token.generation, token.session_id);
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    drop(file);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(ZkfcError::msg(format!(
+                "refusing to replace symlink {}",
+                path.display()
+            )));
+        }
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 

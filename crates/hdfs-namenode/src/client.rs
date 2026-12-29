@@ -69,6 +69,21 @@ const DEFAULT_CHECKSUM: u32 = 512;
 const DEFAULT_REPLICATION: u32 = 3;
 const DEFAULT_CHECKSUM_TYPE: &str = "CRC32C";
 const OWNER: &str = "hdfs";
+
+thread_local! {
+    static CREATE_OWNER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Owner stamped on inodes created while a WebHDFS request is handled.
+pub(crate) fn set_create_owner(owner: Option<String>) {
+    CREATE_OWNER.with(|slot| *slot.borrow_mut() = owner);
+}
+
+pub(crate) fn create_owner() -> String {
+    CREATE_OWNER
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| OWNER.to_string())
+}
 const GROUP: &str = "supergroup";
 
 /// Values `getServerDefaults` returns and `create` uses when the client
@@ -775,7 +790,7 @@ impl ClientNamesystem {
             target: target.to_string(),
             mtime: now,
             atime: now,
-            user: OWNER.to_string(),
+            user: create_owner(),
             group: GROUP.to_string(),
             mode,
         })?;
@@ -810,7 +825,8 @@ impl ClientNamesystem {
                 .verify_quota(parent, QuotaCounts { ns: 1, ss: 0 }, None)?;
         }
         let id = self.namespace.alloc_inode();
-        self.namespace.mkdir(id, path, self.now, OWNER, GROUP, mode)
+        self.namespace
+            .mkdir(id, path, self.now, &create_owner(), GROUP, mode)
     }
 
     pub fn create(
@@ -891,7 +907,7 @@ impl ClientNamesystem {
             atime: self.now,
             block_size: self.default_block_size,
             blocks: Vec::new(),
-            user: OWNER.to_string(),
+            user: create_owner(),
             group: GROUP.to_string(),
             mode,
             client_name: client.to_string(),

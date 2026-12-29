@@ -224,6 +224,11 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
 
 /// Install Hadoop topology mapping on the served process.
 pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
+    let configured = extra
+        .get("dfs.ha.zkfc.promotion-token")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    crate::security::set_promotion_token_path(configured);
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
     };
@@ -500,6 +505,12 @@ impl NameNodeProcess {
         }
         if let Some(val) = extra.get("dfs.namenode.posix.acl.inheritance.enabled") {
             self.posix_acl_inheritance = val.trim().eq_ignore_ascii_case("true");
+        }
+        if let Some(val) = extra
+            .get("hadoop.http.staticuser.user")
+            .or_else(|| extra.get("dfs.web.ugi"))
+        {
+            crate::security::set_default_web_user(val);
         }
         if let Some(val) = extra.get("dfs.permissions.superusergroup") {
             let trimmed = val.trim();
@@ -3411,7 +3422,7 @@ fn put_utf8(body: &mut Vec<u8>, value: &str) {
 }
 
 fn put_perm(body: &mut Vec<u8>, mode: u16) {
-    put_text(body, "hdfs");
+    put_text(body, &crate::client::create_owner());
     put_text(body, "supergroup");
     body.extend_from_slice(&mode.to_be_bytes());
 }
@@ -4386,6 +4397,36 @@ mod tests {
         let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
         client.write_all(b"hrpc").unwrap();
         client.write_all(&[9, 0, 0]).unwrap();
+        {
+            let user = crate::security::process_user();
+            let mut ctx = Vec::new();
+            hdfs_proto::vendor::hadoop::common::RpcRequestHeaderProto {
+                rpc_kind: None,
+                rpc_op: None,
+                call_id: -3,
+                client_id: vec![0; 16],
+                retry_count: Some(-1),
+                trace_info: None,
+                caller_context: None,
+                state_id: None,
+                router_federated_state: None,
+                authorization_header: None,
+            }
+            .encode_length_delimited(&mut ctx)
+            .unwrap();
+            hdfs_proto::vendor::hadoop::common::IpcConnectionContextProto {
+                user_info: Some(hdfs_proto::vendor::hadoop::common::UserInformationProto {
+                    effective_user: Some(user),
+                    real_user: None,
+                }),
+                protocol: Some("org.apache.hadoop.hdfs.protocol.ClientProtocol".into()),
+            }
+            .encode_length_delimited(&mut ctx)
+            .unwrap();
+            client.write_all(&(ctx.len() as u32).to_be_bytes()).unwrap();
+            client.write_all(&ctx).unwrap();
+            client.flush().unwrap();
+        }
         let version = rpc_bytes(
             &mut client,
             1,

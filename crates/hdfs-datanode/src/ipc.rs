@@ -129,15 +129,27 @@ pub fn serve_connection_with_security(
         ));
     }
     if security.requires_pqe() {
-        let mut wrapped = hdfs_pqe::accept_server_stream(stream, preamble[6], security)
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        let mut user = process_user();
+        let (mut wrapped, binding) =
+            hdfs_pqe::accept_server_stream_bound(stream, preamble[6], security)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        let mut user = binding
+            .as_ref()
+            .map(|b| b.principal.clone())
+            .unwrap_or_default();
         loop {
             let frame = match read_frame(&mut wrapped) {
                 Ok(frame) => frame,
                 Err(_) => return Ok(()),
             };
-            handle_frame(&mut wrapped, &frame, replicas, identity, config, &mut user)?;
+            handle_frame(
+                &mut wrapped,
+                &frame,
+                replicas,
+                identity,
+                config,
+                &mut user,
+                binding.as_ref(),
+            )?;
         }
     }
     if preamble[6] != AUTH_NONE && preamble[6] != AUTH_SASL {
@@ -152,16 +164,45 @@ pub fn serve_connection_with_security(
             Ok(frame) => frame,
             Err(_) => return Ok(()),
         };
-        handle_frame(&mut stream, &frame, replicas, identity, config, &mut user)?;
+        handle_frame(
+            &mut stream,
+            &frame,
+            replicas,
+            identity,
+            config,
+            &mut user,
+            None,
+        )?;
     }
 }
 
 fn process_user() -> String {
-    std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "hdfs".into())
+    if let Ok(user) = std::env::var("HADOOP_USER_NAME") {
+        if !user.is_empty() {
+            return user;
+        }
+    }
+    static OS_USER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OS_USER
+        .get_or_init(|| {
+            if let Ok(output) = std::process::Command::new("id").arg("-un").output() {
+                if output.status.success() {
+                    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                    if !name.is_empty() {
+                        return name;
+                    }
+                }
+            }
+            std::env::var("USER")
+                .ok()
+                .filter(|u| !u.is_empty())
+                .or_else(|| std::env::var("LOGNAME").ok().filter(|u| !u.is_empty()))
+                .unwrap_or_else(|| "hdfs".into())
+        })
+        .clone()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_frame(
     stream: &mut impl Write,
     frame: &[u8],
@@ -169,6 +210,7 @@ fn handle_frame(
     identity: &Registration,
     config: &ShortCircuitConfig,
     user: &mut String,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
 ) -> Result<(), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes.as_slice())
@@ -182,8 +224,10 @@ fn handle_frame(
         return Ok(());
     }
     if header.call_id == CONNECTION_CONTEXT_CALL_ID {
-        if let Some(parsed) = connection_user(frame.get(header_end..).unwrap_or_default()) {
-            *user = parsed;
+        if pqe_binding.is_none() {
+            if let Some(parsed) = connection_user(frame.get(header_end..).unwrap_or_default()) {
+                *user = parsed;
+            }
         }
         return Ok(());
     }
@@ -196,6 +240,53 @@ fn handle_frame(
         .map_err(|err| HdfsError::Protocol(format!("RPC request: {err}")))?;
     let body_buf = rest.get(request_end..).unwrap_or_default();
     let (body, _) = split_delimited(body_buf)?;
+    if let Some(binding) = pqe_binding {
+        let namenode_admin = matches!(
+            request.method_name.as_str(),
+            "refreshNamenodes"
+                | "deleteBlockPool"
+                | "shutdownDatanode"
+                | "evictWriters"
+                | "triggerBlockReport"
+                | "startReconfiguration"
+                | "refreshServiceAcl"
+                | "refreshUserToGroupsMappings"
+                | "refreshSuperUserGroupsConfiguration"
+                | "refreshCallQueue"
+                | "refresh"
+        );
+        if namenode_admin && !(binding.has_role(hdfs_pqe::PeerRole::NameNode) || binding.is_admin())
+        {
+            return write_failure(
+                stream,
+                header.call_id,
+                IpcFailure::application(
+                    "org.apache.hadoop.security.AccessControlException",
+                    format!(
+                        "PQE peer {} lacks NameNode or admin role required for {}",
+                        binding.principal, request.method_name
+                    ),
+                ),
+            );
+        }
+        if matches!(
+            request.method_name.as_str(),
+            "initReplicaRecovery" | "updateReplicaUnderRecovery"
+        ) && !binding.has_role(hdfs_pqe::PeerRole::NameNode)
+        {
+            return write_failure(
+                stream,
+                header.call_id,
+                IpcFailure::application(
+                    "org.apache.hadoop.security.AccessControlException",
+                    format!(
+                        "PQE peer {} lacks NameNode role required for {}",
+                        binding.principal, request.method_name
+                    ),
+                ),
+            );
+        }
+    }
     match dispatch(
         &request.method_name,
         &body,

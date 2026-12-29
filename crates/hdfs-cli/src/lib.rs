@@ -941,6 +941,118 @@ fn get_balancer_bandwidth_command(args: &[String]) -> Result<(), CliError> {
     ))
 }
 
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "arm", target_arch = "aarch64"))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(target_os = "macos")]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+/// Atomically write sensitive token material with mode 0600, O_NOFOLLOW|O_CREAT|O_EXCL,
+/// and post-write permission verification so secrets never inherit ambient umask or follow symlinks.
+fn write_secret_file_0600(path: &std::path::Path, contents: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write as _;
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write secret token through a symlink",
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write secret token to a non-regular file",
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("token");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}"));
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(UNIX_O_NOFOLLOW);
+    }
+    let mut file = opts.open(&tmp_path)?;
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            }
+            let verified = file.metadata()?.permissions().mode() & 0o777;
+            if verified != 0o600 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("token file mode {verified:o} is not 0600"),
+                ));
+            }
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to replace a symlink with a secret token",
+            ));
+        }
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "token file is not a regular file after rename",
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("final token file mode {mode:o} is not 0600"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_fetchdt(args: &[String]) -> Result<(), CliError> {
     let op = fetchdt::parse_fetchdt(args).map_err(CliError::Usage)?;
     match op {
@@ -962,8 +1074,11 @@ fn run_fetchdt(args: &[String]) -> Result<(), CliError> {
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
             let token = get_delegation_token(&mut names, &renewer)?;
             let serialized = SerializedPqeToken::from_token(&token)?;
-            fs::write(&file, serialized.to_json()?)
-                .map_err(|err| CliError::Io(format!("cannot write {file}: {err}")))?;
+            write_secret_file_0600(
+                std::path::Path::new(&file),
+                serialized.to_json()?.as_bytes(),
+            )
+            .map_err(|err| CliError::Io(format!("cannot write {file}: {err}")))?;
             print_text(&format!(
                 "Fetched PQE delegation token ({}) for {}\n",
                 serialized.algorithm, serialized.service
@@ -1528,4 +1643,27 @@ pub(crate) fn run_server(
     report_warnings(&loaded.warnings);
     start(&loaded.settings)?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod secret_file_tests {
+    use super::write_secret_file_0600;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn write_secret_file_0600_refuses_symlinks_and_sets_0600() {
+        let dir = std::env::temp_dir().join(format!("hdfs-cli-dt-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("token.dt");
+        write_secret_file_0600(&target, b"secret-token-bytes").unwrap();
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret-token-bytes");
+
+        let link = dir.join("link.dt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_secret_file_0600(&link, b"overwrite").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

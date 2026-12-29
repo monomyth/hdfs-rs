@@ -256,7 +256,21 @@ impl Coordination for ZkSession {
         let client = self.client()?;
         let path = self.parent_path.clone();
         match self.run(async move { client.check_stat(&path).await }) {
-            Ok(stat) => Ok(stat.is_some()),
+            Ok(Some(_)) => {
+                if !matches!(self.acl, AclMode::World) {
+                    let client2 = self.client()?;
+                    let path2 = self.parent_path.clone();
+                    let (acls, _) = self.run(async move { client2.get_acl(&path2).await })?;
+                    if acls_have_world_write(&acls) {
+                        return Err(ZkErr::Other(format!(
+                            "refusing world-writable ZooKeeper HA parent znode {}",
+                            self.parent_path
+                        )));
+                    }
+                }
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
             Err(ZkErr::NoNode) => Ok(false),
             Err(err) => Err(err),
         }
@@ -376,4 +390,16 @@ fn parse_acl(setting: &ZkAclSetting) -> Result<AclMode, ZkfcError> {
         return Ok(AclMode::Creator);
     }
     Ok(AclMode::Custom(acls))
+}
+
+fn acls_have_world_write(acls: &[zk::Acl]) -> bool {
+    let write_mask = zk::Permission::WRITE
+        | zk::Permission::CREATE
+        | zk::Permission::DELETE
+        | zk::Permission::ADMIN;
+    acls.iter().any(|acl| {
+        acl.auth_id().scheme().eq_ignore_ascii_case("world")
+            && acl.auth_id().id().eq_ignore_ascii_case("anyone")
+            && (acl.permission() & write_mask) != zk::Permission::NONE
+    })
 }

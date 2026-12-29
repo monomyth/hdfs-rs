@@ -609,6 +609,11 @@ impl Node {
         storage::check_name("journal id", id).map_err(map_err)?;
         let spec = format_from_ns(&request.ns_info)?;
         let force = request.force.unwrap_or(false);
+        if force {
+            return Err(RpcError::Io(
+                "remote force-format is disabled; format journal storage locally".into(),
+            ));
+        }
         let name_service = ns(&request.name_service_id);
         // `JournalNode.getOrCreateJournal` (`JournalNode.java` 98-109) is
         // synchronized. The id is bound to one directory before `Journal.format`
@@ -644,8 +649,23 @@ impl Node {
 
     // java: JournalNodeRpcServer.newEpoch
     fn new_epoch(&self, request: &qj::NewEpochRequestProto) -> Result<Vec<u8>, RpcError> {
+        const MAX_ALLOWED_EPOCH: u64 = (i64::MAX as u64) - 1_000_000;
+        const MAX_EPOCH_JUMP: u64 = 1_000_000;
+        if request.epoch == 0 || request.epoch > MAX_ALLOWED_EPOCH {
+            return Err(RpcError::IllegalArgument(format!(
+                "requested epoch {} exceeds allowed ceiling {MAX_ALLOWED_EPOCH}",
+                request.epoch
+            )));
+        }
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
             ensure_same_namespace(&live.journal, &request.ns_info)?;
+            let current = live.journal.last_promised_epoch();
+            if request.epoch > current.saturating_add(MAX_EPOCH_JUMP) {
+                return Err(RpcError::IllegalArgument(format!(
+                    "requested epoch {} jumps too far ahead of current epoch {current}",
+                    request.epoch
+                )));
+            }
             let id = live.journal.state().journal_id;
             live.journal
                 .new_epoch(Epoch::new(request.epoch), &id)
@@ -2806,13 +2826,13 @@ mod tests {
             force: None,
         })
         .unwrap();
-        node.format_journal(&qj::FormatRequestProto {
+        let err = node.format_journal(&qj::FormatRequestProto {
             jid,
             ns_info: ns_info(),
             name_service_id: None,
             force: Some(true),
-        })
-        .unwrap();
+        });
+        assert!(err.is_err(), "remote force-format must be rejected");
         assert!(edits.join("ns1").join("current").join("VERSION").is_file());
         let _ = fs::remove_dir_all(&edits);
     }
@@ -2844,16 +2864,16 @@ mod tests {
         fs::rename(&journal_root, &aside).unwrap();
         fs::create_dir_all(journal_root.join("current")).unwrap();
         fs::write(journal_root.join("current").join("MARKER"), b"replacement").unwrap();
-        node.format_journal(&qj::FormatRequestProto {
+        let err = node.format_journal(&qj::FormatRequestProto {
             jid,
             ns_info: ns_info(),
             name_service_id: None,
             force: Some(true),
-        })
-        .unwrap();
+        });
+        assert!(err.is_err(), "remote force-format must be rejected");
         let cleared = aside.join("current");
         assert!(cleared.join("VERSION").is_file());
-        assert!(!cleared.join(segment::in_progress_name(1)).exists());
+        assert!(cleared.join(segment::in_progress_name(1)).exists());
         assert_eq!(
             fs::read(journal_root.join("current").join("MARKER")).unwrap(),
             b"replacement"
