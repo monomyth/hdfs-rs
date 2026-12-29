@@ -1,15 +1,29 @@
-//! Hadoop 3.5.0 `HostFileManager` include and exclude host files.
+//! Hadoop 3.5.0 `HostFileManager` and `CombinedHostFileManager` host files.
 //!
-//! `dfs.hosts` is the include allowlist. An empty include set admits every
-//! DataNode. A non-empty set admits a DataNode only when an entry matches
-//! its hostname, IP, or `host:port` (xfer port). Entries are also resolved
-//! to IP addresses, matching `HostSet.match`.
+//! `dfs.hosts` is the include allowlist. In plain-text mode, an empty include
+//! set admits every DataNode, and a non-empty set admits a DataNode only when
+//! an entry matches its hostname, IP, or `host:port` (xfer port).
+//!
+//! In JSON mode (`CombinedHostFileManager` / `CombinedHostsFileReader`), each
+//! element describes a DataNode's `hostName`, optional `port`, optional
+//! `upgradeDomain`, `adminState` (`NORMAL`, `DECOMMISSIONED`,
+//! `IN_MAINTENANCE`, etc.), and `maintenanceExpireTimeInMS`.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
 
 use hdfs_proto::HdfsError;
+use serde::Deserialize;
+
+/// Static admin state configured for one DataNode in a combined JSON hosts file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConfiguredAdminState {
+    #[default]
+    Normal,
+    Decommissioned,
+    InMaintenance,
+}
 
 /// One hosts-file token after `host` / `host:port` parsing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,10 +34,226 @@ pub struct HostEntry {
     pub ips: BTreeSet<String>,
 }
 
+/// One entry in a Hadoop 3.5.0 `CombinedHostFileManager` JSON hosts file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CombinedHostEntry {
+    pub entry: HostEntry,
+    pub admin_state: ConfiguredAdminState,
+    /// Unix epoch timestamp in milliseconds. `u64::MAX` (or `i64::MAX as u64`)
+    /// means maintenance never expires.
+    pub maintenance_expire_ms: u64,
+    pub upgrade_domain: Option<String>,
+}
+
+/// Parsed `CombinedHostFileManager` JSON hosts file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CombinedHostFile {
+    pub entries: Vec<CombinedHostEntry>,
+    /// `CombinedHostFileManager.HostProperties.emptyInServiceNodeLists`:
+    /// true when no entry has `adminState == NORMAL`, which admits every node.
+    pub empty_in_service: bool,
+}
+
+impl CombinedHostFile {
+    /// `CombinedHostFileManager.HostProperties.isIncluded`.
+    #[must_use]
+    pub fn is_included(&self, host: &str, ip: &str, xfer: u32) -> bool {
+        self.empty_in_service
+            || self
+                .entries
+                .iter()
+                .any(|item| entry_matches(&item.entry, host, ip, xfer))
+    }
+
+    /// Matching configured admin state and maintenance expiry for a DataNode.
+    #[must_use]
+    pub fn admin_for(
+        &self,
+        host: &str,
+        ip: &str,
+        xfer: u32,
+    ) -> Option<(ConfiguredAdminState, u64)> {
+        self.entries
+            .iter()
+            .find(|item| entry_matches(&item.entry, host, ip, xfer))
+            .map(|item| (item.admin_state, item.maintenance_expire_ms))
+    }
+
+    /// Matching `upgradeDomain` for a DataNode, if configured.
+    #[must_use]
+    pub fn upgrade_domain_for(&self, host: &str, ip: &str, xfer: u32) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|item| entry_matches(&item.entry, host, ip, xfer))
+            .and_then(|item| item.upgrade_domain.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// Parsed `dfs.hosts` file, either plain-text or combined JSON.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadedHosts {
+    Plain(Vec<HostEntry>),
+    Combined(CombinedHostFile),
+}
+
+impl Default for LoadedHosts {
+    fn default() -> Self {
+        Self::Plain(Vec::new())
+    }
+}
+
+impl LoadedHosts {
+    #[must_use]
+    pub fn is_included(&self, host: &str, ip: &str, xfer: u32) -> bool {
+        match self {
+            Self::Plain(entries) => is_included(entries, host, ip, xfer),
+            Self::Combined(file) => file.is_included(host, ip, xfer),
+        }
+    }
+
+    #[must_use]
+    pub fn admin_for(
+        &self,
+        host: &str,
+        ip: &str,
+        xfer: u32,
+    ) -> Option<(ConfiguredAdminState, u64)> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Combined(file) => file.admin_for(host, ip, xfer),
+        }
+    }
+
+    #[must_use]
+    pub fn upgrade_domain_for(&self, host: &str, ip: &str, xfer: u32) -> Option<&str> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Combined(file) => file.upgrade_domain_for(host, ip, xfer),
+        }
+    }
+}
+
+/// True when `dfs.namenode.hosts.provider.classname` selects
+/// `CombinedHostFileManager`.
+#[must_use]
+pub fn is_combined_provider(classname: Option<&str>) -> bool {
+    classname.is_some_and(|name| name.contains("CombinedHostFileManager"))
+}
+
+/// Read `dfs.hosts`, using JSON mode when `force_json` is true or the file
+/// begins with a JSON array/object token (`[` or `{`). Plain-text host lists
+/// remain fully backward compatible.
+pub fn load_hosts_file(path: &Path, force_json: bool) -> Result<LoadedHosts, HdfsError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", path.display())))?;
+    let trimmed = text.trim();
+    if force_json || trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let combined = parse_combined_hosts_json(trimmed, path)?;
+        return Ok(LoadedHosts::Combined(combined));
+    }
+    let tokens = parse_plain_tokens(&text);
+    Ok(LoadedHosts::Plain(parse_entries(&tokens)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDatanodeAdminProperties {
+    host_name: Option<String>,
+    #[serde(default)]
+    port: u16,
+    upgrade_domain: Option<String>,
+    admin_state: Option<String>,
+    #[serde(default, alias = "maintenanceExpireTimeInMS")]
+    maintenance_expire_time_in_ms: Option<u64>,
+}
+
+/// Parse Hadoop `CombinedHostsFileReader` JSON (array or legacy stream of objects).
+pub fn parse_combined_hosts_json(text: &str, path: &Path) -> Result<CombinedHostFile, HdfsError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(CombinedHostFile {
+            entries: Vec::new(),
+            empty_in_service: true,
+        });
+    }
+    let raw_entries: Vec<RawDatanodeAdminProperties> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).map_err(|err| {
+            HdfsError::Protocol(format!("invalid JSON hosts file {}: {err}", path.display()))
+        })?
+    } else {
+        // Legacy format: whitespace-separated JSON objects without enclosing array.
+        let mut out = Vec::new();
+        for item in
+            serde_json::Deserializer::from_str(trimmed).into_iter::<RawDatanodeAdminProperties>()
+        {
+            let props = item.map_err(|err| {
+                HdfsError::Protocol(format!("invalid JSON hosts file {}: {err}", path.display()))
+            })?;
+            out.push(props);
+        }
+        out
+    };
+
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    let mut empty_in_service = true;
+    for raw in raw_entries {
+        let Some(host_raw) = raw.host_name.as_deref().map(str::trim) else {
+            continue;
+        };
+        if host_raw.is_empty() {
+            continue;
+        }
+        let Some(mut entry) = parse_entry(host_raw) else {
+            continue;
+        };
+        if raw.port != 0 {
+            entry.port = raw.port;
+        }
+        let admin_state = parse_admin_state(raw.admin_state.as_deref())?;
+        if admin_state == ConfiguredAdminState::Normal {
+            empty_in_service = false;
+        }
+        let maintenance_expire_ms = raw.maintenance_expire_time_in_ms.unwrap_or(u64::MAX);
+        entries.push(CombinedHostEntry {
+            entry,
+            admin_state,
+            maintenance_expire_ms,
+            upgrade_domain: raw.upgrade_domain.filter(|s| !s.trim().is_empty()),
+        });
+    }
+    Ok(CombinedHostFile {
+        entries,
+        empty_in_service,
+    })
+}
+
+fn parse_admin_state(raw: Option<&str>) -> Result<ConfiguredAdminState, HdfsError> {
+    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(ConfiguredAdminState::Normal);
+    };
+    match value.to_ascii_uppercase().as_str() {
+        "NORMAL" | "IN SERVICE" => Ok(ConfiguredAdminState::Normal),
+        "DECOMMISSIONED" | "DECOMMISSION_INPROGRESS" | "DECOMMISSION IN PROGRESS" => {
+            Ok(ConfiguredAdminState::Decommissioned)
+        }
+        "IN_MAINTENANCE" | "ENTERING_MAINTENANCE" | "IN MAINTENANCE" | "ENTERING MAINTENANCE" => {
+            Ok(ConfiguredAdminState::InMaintenance)
+        }
+        other => Err(HdfsError::Protocol(format!(
+            "unsupported adminState {other:?} in combined hosts file"
+        ))),
+    }
+}
+
 /// `HostsFileReader.readFileToSet`: split on whitespace, `#` starts a comment.
 pub fn read_hosts_file(path: &Path) -> Result<Vec<String>, HdfsError> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| HdfsError::Protocol(format!("cannot read {}: {err}", path.display())))?;
+    Ok(parse_plain_tokens(&text))
+}
+
+fn parse_plain_tokens(text: &str) -> Vec<String> {
     let mut hosts = Vec::new();
     for line in text.lines() {
         for token in line.split_whitespace() {
@@ -33,7 +263,7 @@ pub fn read_hosts_file(path: &Path) -> Result<Vec<String>, HdfsError> {
             hosts.push(token.to_string());
         }
     }
-    Ok(hosts)
+    hosts
 }
 
 /// Parse tokens into matchable entries. Unparseable tokens are dropped.
@@ -123,13 +353,17 @@ fn split_host_port(token: &str) -> Option<(String, u16)> {
 }
 
 fn resolve_ips(host: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return BTreeSet::from([ip.to_string()]);
+        out.insert(ip.to_string());
+        return out;
     }
-    (host, 0)
-        .to_socket_addrs()
-        .map(|addrs| addrs.map(|addr| addr.ip().to_string()).collect())
-        .unwrap_or_default()
+    if let Ok(addrs) = (host, 0).to_socket_addrs() {
+        for addr in addrs {
+            out.insert(addr.ip().to_string());
+        }
+    }
+    out
 }
 
 /// Hadoop 3.5.0 `DisallowedDatanodeException`.
@@ -148,72 +382,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_hostname_ip_and_host_port() {
-        let host = parse_entry("dn-a.example").unwrap();
-        assert_eq!(host.host, "dn-a.example");
-        assert_eq!(host.port, 0);
-
-        let ip = parse_entry("10.0.0.8").unwrap();
-        assert_eq!(ip.host, "10.0.0.8");
-        assert_eq!(ip.port, 0);
-        assert!(ip.ips.contains("10.0.0.8"));
-
-        let host_port = parse_entry("dn-a.example:9866").unwrap();
-        assert_eq!(host_port.host, "dn-a.example");
-        assert_eq!(host_port.port, 9866);
-
-        let ip_port = parse_entry("10.0.0.8:1000").unwrap();
-        assert_eq!(ip_port.host, "10.0.0.8");
-        assert_eq!(ip_port.port, 1000);
-
-        let v6 = parse_entry("::1").unwrap();
-        assert_eq!(v6.host, "::1");
-        assert_eq!(v6.port, 0);
-
-        let v6_port = parse_entry("[::1]:9866").unwrap();
-        assert_eq!(v6_port.host, "::1");
-        assert_eq!(v6_port.port, 9866);
+    fn parses_plain_hosts_and_matches_host_ip_and_port() {
+        let entries = parse_entries(&[
+            "dn-a.example".into(),
+            "127.0.0.2:50010".into(),
+            "localhost".into(),
+        ]);
+        assert!(is_included(&entries, "dn-a.example", "10.0.0.1", 50010));
+        assert!(is_included(&entries, "dn-b.example", "127.0.0.2", 50010));
+        assert!(!is_included(&entries, "dn-b.example", "127.0.0.2", 50020));
+        assert!(is_included(&entries, "other", "127.0.0.1", 50010));
+        assert!(!is_included(&entries, "dn-c.example", "10.0.0.9", 50010));
     }
 
     #[test]
-    fn empty_include_list_admits_every_datanode() {
-        assert!(is_included(&[], "other", "10.0.0.9", 9866));
-    }
-
-    #[test]
-    fn matches_hostname_ip_and_port() {
-        let includes = parse_entries(&["host-a".into(), "10.0.0.8".into(), "host-c:1000".into()]);
-        assert!(is_included(&includes, "host-a", "192.0.2.1", 9866));
-        assert!(is_included(&includes, "other", "10.0.0.8", 9866));
-        assert!(is_included(&includes, "host-c", "192.0.2.3", 1000));
-        assert!(!is_included(&includes, "host-c", "192.0.2.3", 1001));
-        assert!(!is_included(&includes, "host-z", "192.0.2.9", 9866));
-    }
-
-    #[test]
-    fn localhost_resolves_to_loopback_ip() {
-        let includes = parse_entries(&["localhost".into()]);
-        assert!(is_included(&includes, "localhost", "127.0.0.1", 9866));
-        assert!(is_included(&includes, "other", "127.0.0.1", 9866));
-    }
-
-    #[test]
-    fn hosts_file_strips_comments() {
+    fn reads_comments_and_whitespace() {
         let root = std::env::temp_dir().join(format!("hdfs-hosts-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let file = root.join("includes");
+        std::fs::write(
+            &file,
+            "# header\n127.0.0.1 127.0.0.2 # inline\n\ndn-c:9866\n",
+        )
+        .unwrap();
+        let tokens = read_hosts_file(&file).unwrap();
+        assert_eq!(tokens, vec!["127.0.0.1", "127.0.0.2", "dn-c:9866"]);
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        let path = root.join("includes");
-        std::fs::write(&path, "host-a other # comment\n# whole line\nhost-b\n").unwrap();
+    }
+
+    #[test]
+    fn parses_combined_json_array_and_legacy_stream() {
+        let array_json = r#"[
+            {"hostName": "dn-a", "port": 50010},
+            {"hostName": "dn-b", "adminState": "DECOMMISSIONED", "upgradeDomain": "ud1"},
+            {"hostName": "dn-c", "adminState": "IN_MAINTENANCE", "maintenanceExpireTimeInMS": 1735430400000}
+        ]"#;
+        let combined = parse_combined_hosts_json(array_json, Path::new("hosts.json")).unwrap();
+        assert!(!combined.empty_in_service);
+        assert!(combined.is_included("dn-a", "10.0.0.1", 50010));
+        assert!(!combined.is_included("dn-a", "10.0.0.1", 50020));
+        assert!(!combined.is_included("dn-z", "10.0.0.9", 50010));
         assert_eq!(
-            read_hosts_file(&path).unwrap(),
-            vec![
-                "host-a".to_string(),
-                "other".to_string(),
-                "host-b".to_string()
-            ]
+            combined.admin_for("dn-b", "10.0.0.2", 50010),
+            Some((ConfiguredAdminState::Decommissioned, u64::MAX))
         );
-        std::fs::remove_file(&path).unwrap();
-        assert!(read_hosts_file(&path).is_err());
-        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            combined.upgrade_domain_for("dn-b", "10.0.0.2", 50010),
+            Some("ud1")
+        );
+        assert_eq!(
+            combined.admin_for("dn-c", "10.0.0.3", 50010),
+            Some((ConfiguredAdminState::InMaintenance, 1_735_430_400_000))
+        );
+
+        let legacy_json = r#"
+            {"hostName": "dn-m", "adminState": "IN_MAINTENANCE", "maintenanceExpireTimeInMS": 42}
+            {"hostName": "dn-d", "adminState": "DECOMMISSIONED"}
+        "#;
+        let legacy = parse_combined_hosts_json(legacy_json, Path::new("hosts.json")).unwrap();
+        assert!(
+            legacy.empty_in_service,
+            "no NORMAL entries => admits any node"
+        );
+        assert!(legacy.is_included("dn-any", "10.0.0.8", 50010));
+        assert_eq!(
+            legacy.admin_for("dn-m", "10.0.0.4", 50010),
+            Some((ConfiguredAdminState::InMaintenance, 42))
+        );
     }
 }

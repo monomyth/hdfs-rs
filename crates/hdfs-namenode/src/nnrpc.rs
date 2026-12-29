@@ -517,6 +517,8 @@ pub fn dispatch_readonly_with_caller(
                         info.dfs_used = Some(used);
                         info.remaining = Some(remaining);
                         info.admin_state = Some(process.admin_state(&uuid));
+                        info.num_blocks = Some(process.node_blocks(&uuid) as u32);
+                        info.upgrade_domain = process.node_upgrade_domain(&uuid);
                         info
                     })
                     .collect(),

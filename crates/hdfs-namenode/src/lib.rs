@@ -84,8 +84,9 @@ pub use offline::{
 };
 pub use process::{
     install_served, peek_served, prepare_served, process_walk, set_served_exclude_file,
-    set_served_hard_limit_ms, set_served_include_file, set_served_replication_timing,
-    set_served_settings, set_served_topology, NameNodeProcess,
+    set_served_hard_limit_ms, set_served_hosts_provider, set_served_include_file,
+    set_served_min_maintenance_replication, set_served_replication_timing, set_served_settings,
+    set_served_topology, NameNodeProcess,
 };
 pub use qwriter::{transition_to_active_qjournal, QJournal, RemoteActiveWriter};
 pub use registry::DatanodeRegistry;
