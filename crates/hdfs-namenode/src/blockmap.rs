@@ -185,6 +185,7 @@ pub struct BlockHealth {
     pub corrupt_blocks: u64,
     pub under_replicated_blocks: u64,
     pub pending_replication_blocks: u64,
+    pub scheduled_replication_blocks: u64,
     pub pending_deletion_blocks: u64,
 }
 
@@ -1054,8 +1055,11 @@ impl BlockManager {
     /// Live block health counters matching Hadoop `FSNamesystem` / `FSNamesystemState`.
     #[must_use]
     pub fn block_health(&self) -> BlockHealth {
+        let scheduled_replication_blocks: u64 =
+            self.nodes.values().map(|n| n.transfers.len() as u64).sum();
         let mut health = BlockHealth {
             pending_deletion_blocks: self.pending_deletion_blocks(),
+            scheduled_replication_blocks,
             ..BlockHealth::default()
         };
         for (&id, tracked) in &self.blocks {
@@ -1421,14 +1425,59 @@ impl BlockManager {
         );
     }
 
-    fn drop_satisfied_corrupt_for(&mut self, id: u64) {
-        let Some(block) = self.blocks.get_mut(&id) else {
-            return;
+    /// `BlockManager.findAndMarkBlockAsCorrupt`: mark a specific replica on
+    /// `uuid` corrupt (e.g. from `reportBadBlocks`), invalidate it once enough
+    /// good copies exist, or schedule re-replication immediately.
+    pub fn mark_replica_corrupt(&mut self, id: u64, uuid: &str) -> bool {
+        self.tick();
+        let marked = if let Some(block) = self.blocks.get_mut(&id) {
+            if let Some(replica) = block.replicas.get_mut(uuid) {
+                replica.corrupt = true;
+                block.excess.remove(uuid);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
         };
-        if block.live_count() < block.replication as usize {
+        if !marked {
+            return false;
+        }
+        self.drop_satisfied_corrupt_for(id);
+        if !self.in_safemode() {
+            self.schedule_one(id);
+        }
+        true
+    }
+
+    fn drop_satisfied_corrupt_for(&mut self, id: u64) {
+        let corrupt_uuids: Vec<String> = {
+            let Some(block) = self.blocks.get(&id) else {
+                return;
+            };
+            if self.service_replicas(block) < block.replication as usize {
+                return;
+            }
+            block
+                .replicas
+                .iter()
+                .filter(|(_, replica)| replica.corrupt)
+                .map(|(uuid, _)| uuid.clone())
+                .collect()
+        };
+        if corrupt_uuids.is_empty() {
             return;
         }
-        block.replicas.retain(|_, replica| !replica.corrupt);
+        if let Some(block) = self.blocks.get_mut(&id) {
+            for uuid in &corrupt_uuids {
+                block.replicas.remove(uuid);
+                block.excess.remove(uuid);
+            }
+        }
+        for uuid in corrupt_uuids {
+            self.queue_invalidate(&uuid, id);
+        }
     }
 
     /// `DatanodeManager.setDatanodeDead` for a disallowed heartbeat.

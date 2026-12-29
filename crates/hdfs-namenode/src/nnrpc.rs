@@ -677,6 +677,53 @@ pub fn dispatch(
             ConcatResponseProto {}.encode(&mut out).map_err(proto)?;
             Ok((out, edits))
         }
+        "reportBadBlocks" => {
+            let request =
+                hdfs_proto::vendor::hadoop::hdfs::ReportBadBlocksRequestProto::decode(body)
+                    .map_err(proto)?;
+            let mut reports = Vec::with_capacity(request.blocks.len());
+            for lb in &request.blocks {
+                let mut uuids = Vec::with_capacity(lb.locs.len());
+                for loc in &lb.locs {
+                    let id = &loc.id;
+                    if let Some(uuid) =
+                        process.datanode_uuid_for(&id.datanode_uuid, &id.ip_addr, id.xfer_port)
+                    {
+                        uuids.push(uuid);
+                    } else if !id.datanode_uuid.is_empty() {
+                        uuids.push(id.datanode_uuid.clone());
+                    }
+                }
+                reports.push((lb.b.block_id, uuids));
+            }
+            process.report_bad_blocks(&reports)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::ReportBadBlocksResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
+        "errorReport" => {
+            let request =
+                hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportRequestProto::decode(body)
+                    .map_err(proto)?;
+            let id = &request.registartion.datanode_id;
+            let uuid = process
+                .datanode_uuid_for(&id.datanode_uuid, &id.ip_addr, id.xfer_port)
+                .unwrap_or_else(|| id.datanode_uuid.clone());
+            tracing::warn!(
+                datanode = %uuid,
+                error_code = request.error_code,
+                msg = %request.msg,
+                "datanode errorReport"
+            );
+            process.error_report(&uuid, request.error_code, &request.msg)?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, Vec::new()))
+        }
         "refreshNodes" => {
             let _ = RefreshNodesRequestProto::decode(body);
             let exclude = process.exclude_hosts()?;
@@ -4185,5 +4232,188 @@ mod tests {
         let registered = RegisterDatanodeResponseProto::decode(reg.as_slice()).unwrap();
         assert!(registered.registration.keys.is_block_token_enabled);
         crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
+    }
+
+    #[test]
+    fn report_bad_blocks_rereplicates_invalidates_and_updates_corrupt_listing() {
+        use crate::blockmap::DatanodeCommand;
+
+        let mut process = NameNodeProcess::new();
+        process.become_active_logged().unwrap();
+        for (uuid, ip) in [
+            ("dn-1", "10.0.0.1"),
+            ("dn-2", "10.0.0.2"),
+            ("dn-3", "10.0.0.3"),
+        ] {
+            process.register_addr(uuid, ip, uuid, 50010);
+            process.heartbeat(uuid, 10_000, 0, 10_000);
+        }
+        let _ = process
+            .create("/corrupt-test.bin", "hdfs", 2, 0o644, false, 1024)
+            .unwrap();
+        let (block, _, _) = process
+            .add_block("/corrupt-test.bin", "hdfs", None, &[])
+            .unwrap();
+        let (bid, stamp) = (block.id, block.gen_stamp);
+        for uuid in ["dn-1", "dn-2"] {
+            process
+                .full_report(uuid, &format!("stor-{uuid}"), &[(bid, 64, stamp)])
+                .unwrap();
+        }
+        process
+            .complete("/corrupt-test.bin", "hdfs", Some(64))
+            .unwrap();
+        assert_eq!(process.block_health().corrupt_blocks, 0);
+
+        // Client/DataNode reports dn-1's replica as bad via reportBadBlocks RPC.
+        let bad_req = hdfs_proto::vendor::hadoop::hdfs::ReportBadBlocksRequestProto {
+            blocks: vec![LocatedBlockProto {
+                b: ExtendedBlockProto {
+                    pool_id: "BP-TEST".into(),
+                    block_id: bid,
+                    generation_stamp: stamp,
+                    num_bytes: Some(64),
+                },
+                offset: 0,
+                locs: vec![datanode_with(
+                    "dn-1",
+                    "10.0.0.1",
+                    "dn-1",
+                    50010,
+                    "/default-rack",
+                )],
+                corrupt: true,
+                block_token: hdfs_proto::vendor::hadoop::common::TokenProto {
+                    identifier: Vec::new(),
+                    password: Vec::new(),
+                    kind: String::new(),
+                    service: String::new(),
+                },
+                is_cached: Vec::new(),
+                storage_types: Vec::new(),
+                storage_i_ds: Vec::new(),
+                block_indices: None,
+                block_tokens: Vec::new(),
+            }],
+        }
+        .encode_to_vec();
+        let (resp, _) = dispatch("reportBadBlocks", &bad_req, &mut process, None).unwrap();
+        let _ =
+            hdfs_proto::vendor::hadoop::hdfs::ReportBadBlocksResponseProto::decode(resp.as_slice())
+                .unwrap();
+
+        assert!(process.replica_corrupt(bid, "dn-1"));
+        assert!(!process.block_corrupt(bid), "dn-2 still has a good copy");
+        assert_eq!(process.block_health().corrupt_blocks, 1);
+        assert_eq!(process.block_health().pending_replication_blocks, 1);
+        assert_eq!(process.block_health().scheduled_replication_blocks, 1);
+
+        // dn-2 should have a Transfer command to copy the block to dn-3.
+        let cmds_2 = process.take_datanode_commands("dn-2");
+        assert!(
+            cmds_2.iter().any(|c| matches!(c, DatanodeCommand::Transfer { block, target } if *block == bid && target == "dn-3")),
+            "expected re-replication transfer to dn-3, got {cmds_2:?}"
+        );
+
+        // Once dn-3 reports the new copy, dn-1's corrupt replica is dropped and invalidated!
+        process
+            .full_report("dn-3", "stor-dn-3", &[(bid, 64, stamp)])
+            .unwrap();
+        assert!(!process.replica_corrupt(bid, "dn-1"));
+        assert_eq!(process.block_health().corrupt_blocks, 0);
+        let cmds_1 = process.take_datanode_commands("dn-1");
+        assert!(
+            cmds_1
+                .iter()
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
+            "expected DNA_INVALIDATE for corrupt replica on dn-1, got {cmds_1:?}"
+        );
+
+        // Now report BOTH dn-2 and dn-3 corrupt -> whole block is corrupt and appears in listCorruptFileBlocks & fsck.
+        let bad_all = hdfs_proto::vendor::hadoop::hdfs::ReportBadBlocksRequestProto {
+            blocks: vec![LocatedBlockProto {
+                b: ExtendedBlockProto {
+                    pool_id: "BP-TEST".into(),
+                    block_id: bid,
+                    generation_stamp: stamp,
+                    num_bytes: Some(64),
+                },
+                offset: 0,
+                locs: vec![
+                    datanode_with("dn-2", "10.0.0.2", "dn-2", 50010, "/default-rack"),
+                    datanode_with("dn-3", "10.0.0.3", "dn-3", 50010, "/default-rack"),
+                ],
+                corrupt: true,
+                block_token: hdfs_proto::vendor::hadoop::common::TokenProto {
+                    identifier: Vec::new(),
+                    password: Vec::new(),
+                    kind: String::new(),
+                    service: String::new(),
+                },
+                is_cached: Vec::new(),
+                storage_types: Vec::new(),
+                storage_i_ds: Vec::new(),
+                block_indices: None,
+                block_tokens: Vec::new(),
+            }],
+        }
+        .encode_to_vec();
+        dispatch("reportBadBlocks", &bad_all, &mut process, None).unwrap();
+        assert!(process.block_corrupt(bid));
+        let (files, _) = process.list_corrupt_file_blocks("/", None).unwrap();
+        assert_eq!(files, vec!["/corrupt-test.bin".to_string()]);
+        let fsck_q = crate::fsck::FsckQuery::parse("path=/&listcorruptfileblocks=1");
+        let (fsck_out, _) = crate::fsck::run(&mut process, &fsck_q);
+        assert!(fsck_out.contains("/corrupt-test.bin"), "{fsck_out}");
+    }
+
+    #[test]
+    fn error_report_rpc_handles_fatal_disk_error() {
+        let mut process = NameNodeProcess::new();
+        process.become_active_logged().unwrap();
+        process.register_addr("dn-err", "10.0.0.9", "dn-err", 50010);
+        process.heartbeat("dn-err", 10_000, 0, 10_000);
+        assert!(process.node_alive("dn-err"));
+
+        let req = hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportRequestProto {
+            registartion: hdfs_proto::vendor::hadoop::hdfs::datanode::DatanodeRegistrationProto {
+                datanode_id: DatanodeIdProto {
+                    ip_addr: "10.0.0.9".into(),
+                    host_name: "dn-err".into(),
+                    datanode_uuid: "dn-err".into(),
+                    xfer_port: 50010,
+                    info_port: 9864,
+                    ipc_port: 9867,
+                    info_secure_port: None,
+                },
+                storage_info: hdfs_proto::vendor::hadoop::hdfs::StorageInfoProto {
+                    layout_version: 0,
+                    namespce_id: 1,
+                    cluster_id: "CID".into(),
+                    c_time: 0,
+                },
+                keys: hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+                    is_block_token_enabled: false,
+                    key_update_interval: 0,
+                    token_life_time: 0,
+                    current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                        key_id: 0,
+                        expiry_date: 0,
+                        key_bytes: None,
+                    },
+                    all_keys: Vec::new(),
+                },
+                software_version: "3.5.0".into(),
+            },
+            error_code: 3, // FATAL_DISK_ERROR
+            msg: "all volumes failed".into(),
+        }
+        .encode_to_vec();
+        let (resp, _) = dispatch("errorReport", &req, &mut process, None).unwrap();
+        let _ = hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportResponseProto::decode(
+            resp.as_slice(),
+        )
+        .unwrap();
+        assert!(!process.node_alive("dn-err"));
     }
 }

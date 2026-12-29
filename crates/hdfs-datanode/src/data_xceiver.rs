@@ -1710,6 +1710,12 @@ fn read_block(
         };
         let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
         if meta.crcs.len() < first.saturating_add(need) {
+            replicas.note_bad_block(
+                &op.header.base_header.block.pool_id,
+                block_id,
+                meta.generation,
+                file_len,
+            );
             write_response(stream, Status::ErrorChecksum, None, None, Some("checksum"))?;
             return Ok(());
         }

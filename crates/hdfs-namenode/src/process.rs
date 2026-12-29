@@ -1450,6 +1450,22 @@ impl NameNodeProcess {
         }
     }
 
+    /// `ClientProtocol.reportBadBlocks` and `DatanodeProtocol.reportBadBlocks`.
+    pub fn report_bad_blocks(&mut self, reports: &[(u64, Vec<String>)]) -> Result<(), HdfsError> {
+        self.require_active("reportBadBlocks")?;
+        self.touch_clock();
+        self.ns.report_bad_blocks(reports);
+        Ok(())
+    }
+
+    /// `DatanodeProtocol.errorReport`.
+    pub fn error_report(&mut self, uuid: &str, code: u32, message: &str) -> Result<(), HdfsError> {
+        self.require_active("errorReport")?;
+        self.touch_clock();
+        self.ns.error_report(uuid, code, message);
+        Ok(())
+    }
+
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
         self.ns.set_min_maintenance_replication(min_repl);
     }

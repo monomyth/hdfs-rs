@@ -317,6 +317,100 @@ pub fn decode_incremental_ack(bytes: &[u8]) -> Result<(), HdfsError> {
         .map_err(|err| HdfsError::Protocol(format!("blockReceivedAndDeleted response: {err}")))
 }
 
+pub fn encode_report_bad_blocks(
+    reg: &Registration,
+    bad_blocks: &[crate::replica::BadBlockReport],
+) -> Vec<u8> {
+    use hdfs_proto::vendor::hadoop::common::TokenProto;
+    use hdfs_proto::vendor::hadoop::hdfs::datanode::ReportBadBlocksRequestProto;
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        DatanodeInfoProto, ExtendedBlockProto, LocatedBlockProto, StorageTypeProto,
+    };
+
+    let dn_info = DatanodeInfoProto {
+        id: DatanodeIdProto {
+            ip_addr: reg.ip_addr.clone(),
+            host_name: reg.hostname.clone(),
+            datanode_uuid: reg.uuid.clone(),
+            xfer_port: reg.xfer_port,
+            info_port: reg.info_port,
+            ipc_port: reg.ipc_port,
+            info_secure_port: None,
+        },
+        capacity: None,
+        dfs_used: None,
+        remaining: None,
+        block_pool_used: None,
+        last_update: None,
+        xceiver_count: None,
+        location: None,
+        non_dfs_used: None,
+        admin_state: None,
+        cache_capacity: None,
+        cache_used: None,
+        last_update_monotonic: None,
+        upgrade_domain: None,
+        last_block_report_time: None,
+        last_block_report_monotonic: None,
+        num_blocks: None,
+        software_version: None,
+    };
+    let blocks = bad_blocks
+        .iter()
+        .map(|item| {
+            let pool_id = if item.pool_id.is_empty() {
+                reg.block_pool_id.clone()
+            } else {
+                item.pool_id.clone()
+            };
+            LocatedBlockProto {
+                b: ExtendedBlockProto {
+                    pool_id,
+                    block_id: item.block_id,
+                    generation_stamp: item.generation_stamp,
+                    num_bytes: Some(item.num_bytes),
+                },
+                offset: 0,
+                locs: vec![dn_info.clone()],
+                corrupt: true,
+                block_token: TokenProto {
+                    identifier: Vec::new(),
+                    password: Vec::new(),
+                    kind: String::new(),
+                    service: String::new(),
+                },
+                is_cached: Vec::new(),
+                storage_types: vec![StorageTypeProto::Disk as i32],
+                storage_i_ds: vec![reg.storage_uuid.clone()],
+                block_indices: None,
+                block_tokens: Vec::new(),
+            }
+        })
+        .collect();
+    ReportBadBlocksRequestProto { blocks }.encode_to_vec()
+}
+
+pub fn decode_report_bad_blocks_ack(bytes: &[u8]) -> Result<(), HdfsError> {
+    hdfs_proto::vendor::hadoop::hdfs::datanode::ReportBadBlocksResponseProto::decode(bytes)
+        .map(|_| ())
+        .map_err(|err| HdfsError::Protocol(format!("reportBadBlocks response: {err}")))
+}
+
+pub fn encode_error_report(reg: &Registration, error_code: u32, msg: &str) -> Vec<u8> {
+    hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportRequestProto {
+        registartion: registration_proto(reg),
+        error_code,
+        msg: msg.to_string(),
+    }
+    .encode_to_vec()
+}
+
+pub fn decode_error_report_ack(bytes: &[u8]) -> Result<(), HdfsError> {
+    hdfs_proto::vendor::hadoop::hdfs::datanode::ErrorReportResponseProto::decode(bytes)
+        .map(|_| ())
+        .map_err(|err| HdfsError::Protocol(format!("errorReport response: {err}")))
+}
+
 pub fn ha_role(status: &NnhaStatusHeartbeatProto) -> (HaRole, u64) {
     let role = match nnha_status_heartbeat_proto::State::try_from(status.state) {
         Ok(nnha_status_heartbeat_proto::State::Active) => HaRole::Active,
