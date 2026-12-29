@@ -372,8 +372,10 @@ fn handle_get<C: FailoverController>(
             let nn = guard.namesystem_read();
             match nn.content_summary(&fs_path) {
                 Ok(s) => {
+                    let (snap_len, snap_files, snap_dirs, snap_space) =
+                        nn.snapshot_content_summary(&fs_path);
                     let body = format!(
-                        "{{\"ContentSummary\":{{\"directoryCount\":{},\"ecPolicy\":\"Replicated\",\"fileCount\":{},\"length\":{},\"quota\":{},\"snapshotDirectoryCount\":0,\"snapshotFileCount\":0,\"snapshotLength\":0,\"snapshotSpaceConsumed\":0,\"spaceConsumed\":{},\"spaceQuota\":{},\"typeQuota\":{{}}}}}}",
+                        "{{\"ContentSummary\":{{\"directoryCount\":{},\"ecPolicy\":\"Replicated\",\"fileCount\":{},\"length\":{},\"quota\":{},\"snapshotDirectoryCount\":{snap_dirs},\"snapshotFileCount\":{snap_files},\"snapshotLength\":{snap_len},\"snapshotSpaceConsumed\":{snap_space},\"spaceConsumed\":{},\"spaceQuota\":{},\"typeQuota\":{{}}}}}}",
                         s.directory_count,
                         s.file_count,
                         s.length,
@@ -1549,7 +1551,7 @@ fn handle_post<C: FailoverController>(
             let nn_rpc = http_rpc_addr();
             let redirect_res: Result<Option<(String, u32)>, HdfsError> =
                 crate::ha::run_write_op(service, |nn| {
-                    let Some(st) = web_ui_status(&nn, &fs_path)? else {
+                    let Some(st) = web_ui_status(nn, &fs_path)? else {
                         return Err(HdfsError::NotFound(fs_path.clone()));
                     };
                     if st.kind == "DIRECTORY" {
@@ -1857,8 +1859,6 @@ fn wall_stamp(started_ms: u64, stamp: u64) -> u64 {
     }
 }
 
-
-
 fn bytes_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -2025,7 +2025,6 @@ fn snapshot_diff_listing_json(
     )
 }
 
-
 fn node_ui_status(node: &crate::namespace::Node, path: &str, children: u64) -> UiStatus {
     let kind = match node.kind {
         crate::namespace::Kind::Directory => "DIRECTORY",
@@ -2034,11 +2033,7 @@ fn node_ui_status(node: &crate::namespace::Node, path: &str, children: u64) -> U
     };
     let suffix = path.rsplit('/').next().unwrap_or("").to_string();
     UiStatus {
-        path_suffix: if path == "/" {
-            String::new()
-        } else {
-            suffix
-        },
+        path_suffix: if path == "/" { String::new() } else { suffix },
         kind,
         length: node.blocks.iter().map(|block| block.num_bytes).sum(),
         replication: node.replication,
@@ -2061,10 +2056,7 @@ fn node_ui_status(node: &crate::namespace::Node, path: &str, children: u64) -> U
 }
 
 /// File status that also resolves Hadoop \`.snapshot\` paths, like RPC getFileInfo.
-fn web_ui_status(
-    nn: &NameNodeProcess,
-    path: &str,
-) -> Result<Option<UiStatus>, HdfsError> {
+fn web_ui_status(nn: &NameNodeProcess, path: &str) -> Result<Option<UiStatus>, HdfsError> {
     if let Some(resolved) = crate::snapshot::resolve_snapshot_path(nn.namespace(), path)? {
         let (node, children) = match resolved {
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
@@ -3422,7 +3414,10 @@ mod tests {
         );
         assert!(h.contains("200 OK"), "{h} {b}");
         let j: serde_json::Value = serde_json::from_str(&b).unwrap();
-        assert_eq!(j["SnapshottableDirectoryList"][0]["snapshotNumber"], 1, "{b}");
+        assert_eq!(
+            j["SnapshottableDirectoryList"][0]["snapshotNumber"], 1,
+            "{b}"
+        );
 
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/snapdir?op=GETSNAPSHOTLIST");
         assert!(h.contains("200 OK"), "{h} {b}");
@@ -3458,7 +3453,10 @@ mod tests {
         );
         assert!(h.contains("200 OK"), "{h} {b}");
         let j: serde_json::Value = serde_json::from_str(&b).unwrap();
-        assert!(j["SnapshotDiffReportListing"]["createList"].is_array(), "{b}");
+        assert!(
+            j["SnapshotDiffReportListing"]["createList"].is_array(),
+            "{b}"
+        );
 
         let (h, b) = send_req(
             &service,
