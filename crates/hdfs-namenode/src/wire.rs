@@ -7,7 +7,7 @@
 
 use hdfs_proto::HdfsError;
 
-use crate::namespace::BlockMeta;
+use crate::namespace::{AclRecord, BlockMeta};
 
 const MAX_TEXT: usize = 8 * 1024;
 const MAX_BLOCKS: usize = 1_048_576;
@@ -130,15 +130,34 @@ impl<'a> Cursor<'a> {
         Ok((user, group, mode))
     }
 
-    pub(crate) fn empty_acl(&mut self) -> Result<(), HdfsError> {
-        let count = self.u32()?;
-        if count == 0 {
-            Ok(())
-        } else {
-            Err(HdfsError::Protocol(format!(
-                "edit carries {count} ACL entries; this standby does not checkpoint ACLs"
-            )))
+    /// `FSEditLogOp.AclEditLogUtil.read`
+    pub(crate) fn acl_entries(&mut self) -> Result<Vec<AclRecord>, HdfsError> {
+        let count = self.u32()? as usize;
+        if count > 1024 {
+            return Err(HdfsError::Protocol(format!(
+                "edit carries {count} ACL entries, exceeding limit"
+            )));
         }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let bits = self.u8()?;
+            let perm = bits & 7;
+            let kind = (bits >> 3) & 3;
+            let scope = (bits >> 5) & 1;
+            let has_name = ((bits >> 6) & 1) == 1;
+            let name = if has_name {
+                self.utf8()?
+            } else {
+                String::new()
+            };
+            out.push(AclRecord {
+                scope,
+                kind,
+                perm,
+                name,
+            });
+        }
+        Ok(out)
     }
 
     pub(crate) fn empty_xattrs(&mut self) -> Result<(), HdfsError> {

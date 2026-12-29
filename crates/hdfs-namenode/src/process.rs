@@ -23,6 +23,8 @@ const OP_DELETE: u8 = 2;
 const OP_SET_REPLICATION: u8 = 4;
 const OP_SET_PERMISSIONS: u8 = 7;
 const OP_SET_OWNER: u8 = 8;
+const OP_TIMES: u8 = 13;
+const OP_SET_ACL: u8 = 40;
 const OP_RENAME_OLD: u8 = 1;
 const OP_RENAME: u8 = 15;
 const OP_CONCAT_DELETE: u8 = 16;
@@ -101,6 +103,13 @@ pub struct NameNodeProcess {
     balancer_bandwidth: BTreeMap<String, u64>,
     /// PQE delegation-token identity, caller, and lifetimes.
     tokens: crate::token::TokenRuntime,
+    /// `dfs.namenode.acls.enabled` (Hadoop 3.5.0 default: true).
+    acls_enabled: bool,
+    /// `dfs.namenode.posix.acl.inheritance.enabled` (Hadoop 3.5.0 default: true).
+    posix_acl_inheritance: bool,
+    /// Superuser name and `dfs.permissions.superusergroup`.
+    superuser: String,
+    supergroup: String,
 }
 
 /// `NamespaceInfo.Capability.STORAGE_BLOCK_REPORT_BUFFERS` is ordinal 1,
@@ -292,6 +301,10 @@ impl NameNodeProcess {
             disallowed: BTreeSet::new(),
             balancer_bandwidth: BTreeMap::new(),
             tokens: crate::token::TokenRuntime::default(),
+            acls_enabled: true,
+            posix_acl_inheritance: true,
+            superuser: "hdfs".to_string(),
+            supergroup: "supergroup".to_string(),
         };
         process.touch_clock();
         process
@@ -402,6 +415,18 @@ impl NameNodeProcess {
 
     /// Install Hadoop topology mapping from `net.topology.*` keys.
     pub fn apply_topology(&mut self, extra: &std::collections::BTreeMap<String, String>) {
+        if let Some(val) = extra.get("dfs.namenode.acls.enabled") {
+            self.acls_enabled = val.trim().eq_ignore_ascii_case("true");
+        }
+        if let Some(val) = extra.get("dfs.namenode.posix.acl.inheritance.enabled") {
+            self.posix_acl_inheritance = val.trim().eq_ignore_ascii_case("true");
+        }
+        if let Some(val) = extra.get("dfs.permissions.superusergroup") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                self.supergroup = trimmed.to_string();
+            }
+        }
         self.topology
             .configure(crate::topology::TopologyConfig::from_extra(extra));
         let registered: Vec<(String, String, String)> = self
@@ -1106,6 +1131,177 @@ impl NameNodeProcess {
         }])
     }
 
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        mtime: i64,
+        atime: i64,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setTimes")?;
+        self.ns.set_times(path, mtime, atime)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        body.extend_from_slice(&(mtime as u64).to_be_bytes());
+        body.extend_from_slice(&(atime as u64).to_be_bytes());
+        Ok(vec![PendingEdit {
+            code: OP_TIMES,
+            body,
+        }])
+    }
+
+    /// Check whether `caller` has `mode` (3-bit FsAction) access on `path`.
+    /// Exposed for both ClientProtocol `checkAccess` and WebHDFS.
+    pub fn check_access(
+        &self,
+        path: &str,
+        mode: u8,
+        caller: Option<&str>,
+    ) -> Result<(), HdfsError> {
+        self.require_readable("checkAccess")?;
+        let node = self.ns.node_by_path(path)?;
+        let Some(user) = caller.filter(|u| !u.is_empty()) else {
+            return Ok(());
+        };
+        let groups = crate::ha::unix_groups(user);
+        crate::acl::check_inode_access(
+            node,
+            path,
+            user,
+            &groups,
+            mode,
+            self.acls_enabled,
+            &self.superuser,
+            &self.supergroup,
+        )
+    }
+
+    /// `dfs.namenode.acls.enabled` setting.
+    #[must_use]
+    pub fn acls_enabled(&self) -> bool {
+        self.acls_enabled
+    }
+
+    pub fn set_acls_enabled(&mut self, enabled: bool) {
+        self.acls_enabled = enabled;
+    }
+
+    fn require_acls_enabled(&self) -> Result<(), HdfsError> {
+        if self.acls_enabled {
+            Ok(())
+        } else {
+            Err(crate::acl::acl_exception(
+                "The ACL operation has been rejected. Support for ACLs has been disabled by setting dfs.namenode.acls.enabled to false.",
+            ))
+        }
+    }
+
+    /// `ClientProtocol.getAclStatus` (also exposed for WebHDFS).
+    pub fn get_acl_status(
+        &self,
+        path: &str,
+    ) -> Result<hdfs_proto::vendor::hadoop::hdfs::AclStatusProto, HdfsError> {
+        self.require_readable("getAclStatus")?;
+        self.require_acls_enabled()?;
+        let node = self.ns.node_by_path(path)?;
+        Ok(crate::acl::acl_status_proto(node))
+    }
+
+    /// `ClientProtocol.modifyAclEntries` (also exposed for WebHDFS).
+    pub fn modify_acl_entries(
+        &mut self,
+        path: &str,
+        spec: &[hdfs_proto::vendor::hadoop::hdfs::AclEntryProto],
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("modifyAclEntries")?;
+        self.require_acls_enabled()?;
+        let parsed: Vec<_> = spec
+            .iter()
+            .map(crate::acl::proto_to_record)
+            .collect::<Result<_, _>>()?;
+        let node = self.ns.node_by_path(path)?;
+        let is_dir = node.kind == crate::namespace::Kind::Directory;
+        let (new_mode, feature, full) =
+            crate::acl::modify_acl_entries(node.mode, &node.acls, &parsed, is_dir)?;
+        self.ns.set_acl(path, new_mode, feature)?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_ACL,
+            body: crate::acl::encode_set_acl_edit(path, &full),
+        }])
+    }
+
+    /// `ClientProtocol.removeAclEntries` (also exposed for WebHDFS).
+    pub fn remove_acl_entries(
+        &mut self,
+        path: &str,
+        spec: &[hdfs_proto::vendor::hadoop::hdfs::AclEntryProto],
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("removeAclEntries")?;
+        self.require_acls_enabled()?;
+        let parsed: Vec<_> = spec
+            .iter()
+            .map(crate::acl::proto_to_record)
+            .collect::<Result<_, _>>()?;
+        let node = self.ns.node_by_path(path)?;
+        let is_dir = node.kind == crate::namespace::Kind::Directory;
+        let (new_mode, feature, full) =
+            crate::acl::remove_acl_entries(node.mode, &node.acls, &parsed, is_dir)?;
+        self.ns.set_acl(path, new_mode, feature)?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_ACL,
+            body: crate::acl::encode_set_acl_edit(path, &full),
+        }])
+    }
+
+    /// `ClientProtocol.removeDefaultAcl` (also exposed for WebHDFS).
+    pub fn remove_default_acl(&mut self, path: &str) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("removeDefaultAcl")?;
+        self.require_acls_enabled()?;
+        let node = self.ns.node_by_path(path)?;
+        let is_dir = node.kind == crate::namespace::Kind::Directory;
+        let (new_mode, feature, full) =
+            crate::acl::remove_default_acl(node.mode, &node.acls, is_dir)?;
+        self.ns.set_acl(path, new_mode, feature)?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_ACL,
+            body: crate::acl::encode_set_acl_edit(path, &full),
+        }])
+    }
+
+    /// `ClientProtocol.removeAcl` (also exposed for WebHDFS).
+    pub fn remove_acl(&mut self, path: &str) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("removeAcl")?;
+        self.require_acls_enabled()?;
+        let node = self.ns.node_by_path(path)?;
+        let (new_mode, feature, full) = crate::acl::remove_acl(node.mode, &node.acls);
+        self.ns.set_acl(path, new_mode, feature)?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_ACL,
+            body: crate::acl::encode_set_acl_edit(path, &full),
+        }])
+    }
+
+    /// `ClientProtocol.setAcl` (also exposed for WebHDFS).
+    pub fn set_acl(
+        &mut self,
+        path: &str,
+        spec: &[hdfs_proto::vendor::hadoop::hdfs::AclEntryProto],
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setAcl")?;
+        self.require_acls_enabled()?;
+        let parsed: Vec<_> = spec
+            .iter()
+            .map(crate::acl::proto_to_record)
+            .collect::<Result<_, _>>()?;
+        let node = self.ns.node_by_path(path)?;
+        let is_dir = node.kind == crate::namespace::Kind::Directory;
+        let (new_mode, feature, full) = crate::acl::set_acl(node.mode, &parsed, is_dir)?;
+        self.ns.set_acl(path, new_mode, feature)?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_ACL,
+            body: crate::acl::encode_set_acl_edit(path, &full),
+        }])
+    }
+
     pub fn set_owner(
         &mut self,
         path: &str,
@@ -1782,11 +1978,34 @@ impl NameNodeProcess {
             if self.ns.path_exists(&built)? {
                 continue;
             }
-            self.ns.mkdirs(&built, mode)?;
+            let parent_path = built
+                .rsplit_once('/')
+                .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                .unwrap_or("/");
+            let (eff_mode, inherited_acls) = if self.acls_enabled {
+                self.ns
+                    .node_by_path(parent_path)
+                    .ok()
+                    .map(|p| {
+                        crate::acl::inherit_default_acl(
+                            &p.acls,
+                            mode,
+                            true,
+                            self.posix_acl_inheritance,
+                        )
+                    })
+                    .unwrap_or((mode, Vec::new()))
+            } else {
+                (mode, Vec::new())
+            };
+            self.ns.mkdirs(&built, eff_mode)?;
+            if !inherited_acls.is_empty() {
+                self.ns.set_node_acls(&built, inherited_acls.clone())?;
+            }
             let id = self.ns.inode_id(&built)?;
             edits.push(PendingEdit {
                 code: OP_MKDIR,
-                body: mkdir_body(id, &built, mode),
+                body: mkdir_body_with_acls(id, &built, eff_mode, &inherited_acls),
             });
         }
         Ok(edits)
@@ -1847,8 +2066,31 @@ impl NameNodeProcess {
         } else {
             block_size
         };
+        let parent_path = path
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("/");
+        let (eff_mode, inherited_acls) = if self.acls_enabled {
+            self.ns
+                .node_by_path(parent_path)
+                .ok()
+                .map(|p| {
+                    crate::acl::inherit_default_acl(
+                        &p.acls,
+                        mode,
+                        false,
+                        self.posix_acl_inheritance,
+                    )
+                })
+                .unwrap_or((mode, Vec::new()))
+        } else {
+            (mode, Vec::new())
+        };
         self.ns
-            .open_file(path, client, machine, replication, mode, false)?;
+            .open_file(path, client, machine, replication, eff_mode, false)?;
+        if !inherited_acls.is_empty() {
+            self.ns.set_node_acls(path, inherited_acls.clone())?;
+        }
         self.ns.set_block_size(path, block_size)?;
         let id = self.ns.inode_id(path)?;
         let stored = self
@@ -1857,13 +2099,14 @@ impl NameNodeProcess {
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
         edits.push(PendingEdit {
             code: OP_ADD,
-            body: add_body(
+            body: add_body_with_acls(
                 id,
                 path,
                 stored.replication,
-                mode,
+                eff_mode,
                 client,
                 stored.block_size,
+                &inherited_acls,
             ),
         });
         Ok(edits)
@@ -2250,25 +2493,46 @@ impl Default for NameNodeProcess {
     }
 }
 
-fn mkdir_body(id: u64, path: &str, mode: u16) -> Vec<u8> {
+fn put_acl_edit_entries(body: &mut Vec<u8>, acls: &[crate::namespace::AclRecord]) {
+    body.extend_from_slice(&(acls.len() as u32).to_be_bytes());
+    for entry in acls {
+        let has_name = !entry.name.is_empty();
+        let bits = (entry.perm & 7)
+            | ((entry.kind & 3) << 3)
+            | ((entry.scope & 1) << 5)
+            | (u8::from(has_name) << 6);
+        body.push(bits);
+        if has_name {
+            put_utf8(body, &entry.name);
+        }
+    }
+}
+
+fn mkdir_body_with_acls(
+    id: u64,
+    path: &str,
+    mode: u16,
+    acls: &[crate::namespace::AclRecord],
+) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
     put_utf8(&mut body, path);
     body.extend_from_slice(&0u64.to_be_bytes());
     body.extend_from_slice(&0u64.to_be_bytes());
     put_perm(&mut body, mode);
-    body.extend_from_slice(&0u32.to_be_bytes());
+    put_acl_edit_entries(&mut body, acls);
     body.push(0);
     body
 }
 
-fn add_body(
+fn add_body_with_acls(
     id: u64,
     path: &str,
     replication: u32,
     mode: u16,
     client: &str,
     block_size: u64,
+    acls: &[crate::namespace::AclRecord],
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
@@ -2279,7 +2543,7 @@ fn add_body(
     body.extend_from_slice(&block_size.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
     put_perm(&mut body, mode);
-    body.extend_from_slice(&0u32.to_be_bytes());
+    put_acl_edit_entries(&mut body, acls);
     body.push(0);
     put_utf8(&mut body, client);
     put_utf8(&mut body, "127.0.0.1");

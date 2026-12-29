@@ -16,24 +16,29 @@ use hdfs_proto::vendor::hadoop::hdfs::datanode::{
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto,
-    AppendRequestProto, AppendResponseProto, BlockProto, ChecksumTypeProto, CompleteRequestProto,
-    CompleteResponseProto, ConcatRequestProto, ConcatResponseProto, ContentSummaryProto,
-    CorruptFileBlocksProto, CreateFlagProto, CreateRequestProto, CreateResponseProto,
-    DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto,
-    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto,
-    FsyncResponseProto, GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
-    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
-    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
-    GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
-    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, HaServiceStateRequestProto,
-    HaServiceStateResponseProto, HdfsFileStatusProto, ListCorruptFileBlocksRequestProto,
-    ListCorruptFileBlocksResponseProto, LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto,
-    MkdirsResponseProto, NnhaStatusHeartbeatProto, QuotaUsageProto, RecoverLeaseRequestProto,
-    RecoverLeaseResponseProto, RecoveringBlockProto, RefreshNodesRequestProto,
-    RefreshNodesResponseProto, RenewLeaseRequestProto, RenewLeaseResponseProto,
-    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
-    SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
-    SetReplicationRequestProto, SetReplicationResponseProto, TruncateRequestProto,
+    AppendRequestProto, AppendResponseProto, BlockProto, CheckAccessRequestProto,
+    CheckAccessResponseProto, ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto,
+    ConcatRequestProto, ConcatResponseProto, ContentSummaryProto, CorruptFileBlocksProto,
+    CreateFlagProto, CreateRequestProto, CreateResponseProto, DatanodeIdProto, DatanodeInfoProto,
+    DatanodeInfosProto, DatanodeReportTypeProto, ExtendedBlockProto, FsPermissionProto,
+    FsServerDefaultsProto, FsyncRequestProto, FsyncResponseProto, GetAclStatusRequestProto,
+    GetAclStatusResponseProto, GetAdditionalDatanodeRequestProto,
+    GetAdditionalDatanodeResponseProto, GetBlockLocationsRequestProto,
+    GetBlockLocationsResponseProto, GetContentSummaryRequestProto, GetContentSummaryResponseProto,
+    GetFileInfoRequestProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
+    GetQuotaUsageRequestProto, GetQuotaUsageResponseProto, GetServerDefaultsRequestProto,
+    GetServerDefaultsResponseProto, HaServiceStateRequestProto, HaServiceStateResponseProto,
+    HdfsFileStatusProto, ListCorruptFileBlocksRequestProto, ListCorruptFileBlocksResponseProto,
+    LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
+    ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, NnhaStatusHeartbeatProto,
+    QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
+    RefreshNodesRequestProto, RefreshNodesResponseProto, RemoveAclEntriesRequestProto,
+    RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
+    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RenewLeaseRequestProto,
+    RenewLeaseResponseProto, SetAclRequestProto, SetAclResponseProto, SetOwnerRequestProto,
+    SetOwnerResponseProto, SetPermissionRequestProto, SetPermissionResponseProto,
+    SetQuotaRequestProto, SetQuotaResponseProto, SetReplicationRequestProto,
+    SetReplicationResponseProto, SetTimesRequestProto, SetTimesResponseProto, TruncateRequestProto,
     TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
@@ -99,6 +104,14 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getDelegationToken"
             | "renewDelegationToken"
             | "cancelDelegationToken"
+            | "setTimes"
+            | "checkAccess"
+            | "getAclStatus"
+            | "modifyAclEntries"
+            | "removeAclEntries"
+            | "removeDefaultAcl"
+            | "removeAcl"
+            | "setAcl"
     )
 }
 
@@ -122,6 +135,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getDataEncryptionKey"
             | "isUpgradeFinalized"
             | "isRollingUpgrade"
+            | "getAclStatus"
+            | "checkAccess"
     )
 }
 
@@ -132,7 +147,37 @@ pub fn dispatch_readonly(
     process: &NameNodeProcess,
     peer_ip: Option<&str>,
 ) -> Result<Vec<u8>, HdfsError> {
+    dispatch_readonly_with_caller(method, body, process, peer_ip, None)
+}
+
+/// Handle one read-only namesystem RPC with an authenticated caller identity.
+pub fn dispatch_readonly_with_caller(
+    method: &str,
+    body: &[u8],
+    process: &NameNodeProcess,
+    peer_ip: Option<&str>,
+    caller: Option<&str>,
+) -> Result<Vec<u8>, HdfsError> {
     match method {
+        "getAclStatus" => {
+            let request = GetAclStatusRequestProto::decode(body).map_err(proto)?;
+            let result = process.get_acl_status(&request.src)?;
+            let mut out = Vec::new();
+            GetAclStatusResponseProto { result }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "checkAccess" => {
+            let request = CheckAccessRequestProto::decode(body).map_err(proto)?;
+            let mode = crate::acl::fs_action_from_proto(request.mode)?;
+            process.check_access(&request.path, mode, caller)?;
+            let mut out = Vec::new();
+            CheckAccessResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
         "getServerDefaults" => {
             process.require_readable("getServerDefaults")?;
             let _ = GetServerDefaultsRequestProto::decode(body);
@@ -541,6 +586,55 @@ pub fn dispatch(
             )?;
             let mut out = Vec::new();
             SetOwnerResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "setTimes" => {
+            let request = SetTimesRequestProto::decode(body).map_err(proto)?;
+            let edits =
+                process.set_times(&request.src, request.mtime as i64, request.atime as i64)?;
+            let mut out = Vec::new();
+            SetTimesResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "modifyAclEntries" => {
+            let request = ModifyAclEntriesRequestProto::decode(body).map_err(proto)?;
+            let edits = process.modify_acl_entries(&request.src, &request.acl_spec)?;
+            let mut out = Vec::new();
+            ModifyAclEntriesResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "removeAclEntries" => {
+            let request = RemoveAclEntriesRequestProto::decode(body).map_err(proto)?;
+            let edits = process.remove_acl_entries(&request.src, &request.acl_spec)?;
+            let mut out = Vec::new();
+            RemoveAclEntriesResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "removeDefaultAcl" => {
+            let request = RemoveDefaultAclRequestProto::decode(body).map_err(proto)?;
+            let edits = process.remove_default_acl(&request.src)?;
+            let mut out = Vec::new();
+            RemoveDefaultAclResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "removeAcl" => {
+            let request = RemoveAclRequestProto::decode(body).map_err(proto)?;
+            let edits = process.remove_acl(&request.src)?;
+            let mut out = Vec::new();
+            RemoveAclResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok((out, edits))
+        }
+        "setAcl" => {
+            let request = SetAclRequestProto::decode(body).map_err(proto)?;
+            let edits = process.set_acl(&request.src, &request.acl_spec)?;
+            let mut out = Vec::new();
+            SetAclResponseProto {}.encode(&mut out).map_err(proto)?;
             Ok((out, edits))
         }
         "append" => {
@@ -1355,13 +1449,17 @@ fn encoded_len_node_status(node: &crate::namespace::Node, local_name: &[u8]) -> 
         + (1 + encoded_len_varint(perm_inner_len as u64) + perm_inner_len)
         + (1 + encoded_len_varint(node.user.len() as u64) + node.user.len())
         + (1 + encoded_len_varint(node.group.len() as u64) + node.group.len())
-        + 2
-        + 2;
+        + (1 + encoded_len_varint(node.mtime))
+        + (1 + encoded_len_varint(node.atime));
     if node.replication != 0 {
         total += 1 + encoded_len_varint(u64::from(node.replication));
     }
     if node.block_size != 0 {
         total += 1 + encoded_len_varint(node.block_size);
+    }
+    let flags = node_status_flags(node);
+    if flags != 0 {
+        total += prost::encoding::key_len(18) + encoded_len_varint(u64::from(flags));
     }
     (total, len)
 }
@@ -1403,10 +1501,12 @@ fn encode_node_status(
     encode_key(6, WireType::LengthDelimited, out);
     encode_varint(node.group.len() as u64, out);
     out.extend_from_slice(node.group.as_bytes());
-    // tag 7: modification_time = 0 (required)
-    out.extend_from_slice(&[0x38, 0x00]);
-    // tag 8: access_time = 0 (required)
-    out.extend_from_slice(&[0x40, 0x00]);
+    // tag 7: modification_time (required)
+    encode_key(7, WireType::Varint, out);
+    encode_varint(node.mtime, out);
+    // tag 8: access_time (required)
+    encode_key(8, WireType::Varint, out);
+    encode_varint(node.atime, out);
     // tag 10: block_replication (optional, default 0)
     if node.replication != 0 {
         encode_key(10, WireType::Varint, out);
@@ -1416,6 +1516,12 @@ fn encode_node_status(
     if node.block_size != 0 {
         encode_key(11, WireType::Varint, out);
         encode_varint(node.block_size, out);
+    }
+    // tag 18: flags (HAS_ACL = 0x01, SNAPSHOT_ENABLED = 0x08)
+    let flags = node_status_flags(node);
+    if flags != 0 {
+        encode_key(18, WireType::Varint, out);
+        encode_varint(u64::from(flags), out);
     }
     // tags 13 (file_id, default 0), 14 (children_num, default -1), and
     // 16 (storage_policy, default 0) are omitted when equal to their proto2
@@ -1501,6 +1607,17 @@ fn encode_get_listing_response(
     // DirectoryListingProto tag 2: remaining_entries = 0
     out.extend_from_slice(&[0x10, 0x00]);
     Ok(out)
+}
+
+fn node_status_flags(node: &crate::namespace::Node) -> u32 {
+    let mut flags = 0u32;
+    if !node.acls.is_empty() {
+        flags |= 0x01; // HdfsFileStatusProto.Flags.HAS_ACL
+    }
+    if node.snapshottable {
+        flags |= 0x08; // HdfsFileStatusProto.Flags.SNAPSHOT_ENABLED
+    }
+    flags
 }
 
 fn status(info: &crate::client::FileInfo, listing: bool) -> HdfsFileStatusProto {

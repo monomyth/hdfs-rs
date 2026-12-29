@@ -1327,6 +1327,32 @@ impl ClientNamesystem {
         self.namespace.set_times(path, mtime, atime)
     }
 
+    pub(crate) fn set_acl(
+        &mut self,
+        path: &str,
+        mode: u16,
+        feature: Vec<crate::namespace::AclRecord>,
+    ) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_acl(path, mode, feature)
+    }
+
+    pub(crate) fn set_node_acls(
+        &mut self,
+        path: &str,
+        acls: Vec<crate::namespace::AclRecord>,
+    ) -> Result<(), HdfsError> {
+        self.namespace.set_node_acls(path, acls)
+    }
+
+    pub(crate) fn node_by_path(&self, path: &str) -> Result<&crate::namespace::Node, HdfsError> {
+        let id = self
+            .namespace
+            .lookup(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        self.namespace.node(id)
+    }
+
     pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
         let id = self.namespace.file_id_of(path)?;
         Ok(self.namespace.node(id)?.block_size)
