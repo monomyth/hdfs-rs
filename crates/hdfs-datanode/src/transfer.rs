@@ -154,6 +154,28 @@ impl<W: Write> PacketWriter<W> {
         self.write_data(data, false)
     }
 
+    /// Test helper: empty packet with `syncBlock` that does not end the block,
+    /// like a repeated Java `hsync` with no new data.
+    #[cfg(test)]
+    fn write_empty_non_last(&mut self) -> io::Result<()> {
+        let offset = i64::try_from(self.offset).unwrap();
+        let header = PacketHeaderProto {
+            offset_in_block: offset,
+            seqno: self.next_seqno,
+            last_packet_in_block: false,
+            data_len: 0,
+            sync_block: Some(true),
+        };
+        let mut header_buf = Vec::new();
+        header.encode(&mut header_buf).unwrap();
+        self.inner.write_all(&4u32.to_be_bytes())?;
+        self.inner
+            .write_all(&u16::try_from(header_buf.len()).unwrap().to_be_bytes())?;
+        self.inner.write_all(&header_buf)?;
+        self.next_seqno += 1;
+        Ok(())
+    }
+
     /// Empty packet with `lastPacketInBlock`. Hadoop sends this after the data.
     pub fn finish(&mut self, sync_block: bool) -> io::Result<()> {
         self.write_data(&[], sync_block)?;
@@ -828,6 +850,7 @@ pub struct PacketReader<R> {
     kind: ChecksumKind,
     bytes_per_checksum: u32,
     prev_seqno: Option<i64>,
+    allow_seqno_gaps: bool,
     finished: bool,
     wire: Vec<u8>,
 }
@@ -845,6 +868,7 @@ impl<R: Read> PacketReader<R> {
             kind,
             bytes_per_checksum,
             prev_seqno: None,
+            allow_seqno_gaps: false,
             finished: false,
             wire: Vec::new(),
         })
@@ -858,6 +882,14 @@ impl<R: Read> PacketReader<R> {
     /// Return a raw wire buffer so the next read can reuse the allocation.
     pub fn recycle_wire(&mut self, wire: Vec<u8>) {
         self.wire = wire;
+    }
+
+    /// Accept nonconsecutive sequence numbers only for incoming block writes.
+    /// Reads and replication pulls concatenate packet data and still require
+    /// consecutive sequence numbers, as Hadoop's BlockReaderRemote does.
+    pub fn for_block_writes(mut self) -> Self {
+        self.allow_seqno_gaps = true;
+        self
     }
 
     /// Prepare this reader for the next block on a reused connection.
@@ -886,16 +918,23 @@ impl<R: Read> PacketReader<R> {
         if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
             return Ok(Some(packet));
         }
-        if let Some(prev) = self.prev_seqno {
-            if packet.seqno != prev.saturating_add(1) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("packet seqno {} does not follow {prev}", packet.seqno),
-                ));
+        // Hadoop `BlockReceiver.receivePacket` does not require consecutive
+        // sequence numbers. A repeated hsync with no new data can skip one:
+        // `DFSOutputStream.flushOrSync` re-checksums the kept partial chunk into
+        // a new packet, then replaces that unsent packet with an empty sync
+        // packet whose seqno is one higher.
+        if !self.allow_seqno_gaps {
+            if let Some(prev) = self.prev_seqno {
+                if packet.seqno != prev.saturating_add(1) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("packet seqno {} does not follow {prev}", packet.seqno),
+                    ));
+                }
             }
-        }
-        if packet.seqno >= 0 {
-            self.prev_seqno = Some(packet.seqno);
+            if packet.seqno >= 0 {
+                self.prev_seqno = Some(packet.seqno);
+            }
         }
         if packet.last_in_block {
             if !packet.data().is_empty() {
@@ -1389,5 +1428,113 @@ mod tests {
         packet.wire[at] ^= 0xff;
         let err = reader.verify_packet(&packet).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn accepts_seqno_gap_from_repeated_hsync_empty_sync_packet() {
+        // Java DFSOutputStream, second hsync with no new data after a partial
+        // chunk: packet seqno 0 carries the data, then the
+        // empty sync packet arrives with seqno 2 (seqno 1 was allocated for a
+        // packet that was never sent).
+        let mut writer =
+            PacketWriter::with_packet_size(Vec::new(), ChecksumKind::Crc32c, 512, 64 * 1024)
+                .unwrap();
+        writer.write_slice(&[7u8; 1000]).unwrap();
+        writer.next_seqno = 2;
+        writer.write_empty_non_last().unwrap();
+        writer.finish(false).unwrap();
+        let mut reader = PacketReader::new(
+            std::io::Cursor::new(writer.inner),
+            ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap()
+        .for_block_writes();
+        let mut seqnos = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            seqnos.push((packet.seqno, packet.sync_block, packet.last_in_block));
+            let last = packet.last_in_block;
+            reader.recycle(packet);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(
+            seqnos,
+            vec![(0, false, false), (2, true, false), (3, false, true)]
+        );
+    }
+    #[test]
+    fn read_packets_still_reject_gaps_duplicates_and_out_of_order_seqnos() {
+        for bad in [0, 1, 3] {
+            let mut writer =
+                PacketWriter::with_packet_size(Vec::new(), ChecksumKind::Crc32c, 512, 512).unwrap();
+            writer.write_slice(&[1u8; 512]).unwrap();
+            writer.write_slice(&[2u8; 512]).unwrap();
+            writer.next_seqno = bad;
+            writer.write_slice(&[3u8; 512]).unwrap();
+            writer.finish(false).unwrap();
+            let mut reader = PacketReader::new(
+                std::io::Cursor::new(writer.inner),
+                ChecksumKind::Crc32c,
+                512,
+            )
+            .unwrap();
+            for expected in 0..2 {
+                let packet = reader.read_packet().unwrap().unwrap();
+                assert_eq!(packet.seqno, expected);
+                reader.recycle(packet);
+            }
+            let err = reader.read_packet().unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(
+                err.to_string(),
+                format!("packet seqno {bad} does not follow 1")
+            );
+
+            // An empty final packet on a read is also checked.
+            let mut writer =
+                PacketWriter::with_packet_size(Vec::new(), ChecksumKind::Crc32c, 512, 512).unwrap();
+            writer.write_slice(&[1u8; 512]).unwrap();
+            writer.write_slice(&[2u8; 512]).unwrap();
+            writer.next_seqno = bad;
+            writer.finish(false).unwrap();
+            let mut out = Vec::new();
+            let mut reader = PacketReader::new(
+                std::io::Cursor::new(writer.inner),
+                ChecksumKind::Crc32c,
+                512,
+            )
+            .unwrap();
+            assert_eq!(
+                reader.copy_to(&mut out).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[test]
+    fn block_write_accepts_duplicate_and_out_of_order_seqnos_and_stops_at_last() {
+        let mut writer =
+            PacketWriter::with_packet_size(Vec::new(), ChecksumKind::Crc32c, 512, 512).unwrap();
+        for seqno in [0, 0, 5, 2] {
+            writer.next_seqno = seqno;
+            writer.write_slice(&[seqno as u8; 512]).unwrap();
+        }
+        writer.next_seqno = 9;
+        writer.finish(false).unwrap();
+        writer.write_slice(&[8u8; 512]).unwrap();
+        let mut reader = PacketReader::new(
+            std::io::Cursor::new(writer.inner),
+            ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap()
+        .for_block_writes();
+        let mut seqnos = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            seqnos.push(packet.seqno);
+        }
+        assert_eq!(seqnos, vec![0, 0, 5, 2, 9]);
     }
 }

@@ -648,7 +648,7 @@ fn write_block(
         None
     };
 
-    let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?;
+    let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?.for_block_writes();
     // `sums` and `RbwMeta` track every chunk CRC across create, append, and
     // recovery (via verified packet CRCs or incremental `sums.push`), so
     // finalize can reuse the open `.meta` without re-reading the whole block.
@@ -704,7 +704,12 @@ fn write_block(
                 // hflush keeps a short chunk, and the next packet (or a retry, or
                 // close) starts again at that chunk boundary and repeats the tail.
                 let starts_mid_chunk = chunk > 1 && packet.offset_in_block % chunk != 0;
-                if packet.offset_in_block > on_disk || end > block_size {
+                // Hadoop `BlockReceiver.receivePacket` only rejects a packet
+                // whose offset is past the bytes already received. It does not
+                // cap the packet at `dfs.blocksize`: the write request carries
+                // no block size, and a file's block size can exceed the
+                // DataNode's configured default.
+                if packet.offset_in_block > on_disk {
                     write_buf.flush_to(&file)?;
                     if !transfer {
                         write_ack(upstream, packet.seqno, &[Status::Error as i32])?;
@@ -6420,6 +6425,10 @@ mod tests {
     }
 
     fn serve_with_config(dir: &std::path::Path, config: XceiverConfig) -> u16 {
+        serve_with_block_size(dir, config, 128 * 1024 * 1024)
+    }
+
+    fn serve_with_block_size(dir: &std::path::Path, config: XceiverConfig, block_size: u64) -> u16 {
         let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C");
         let replicas = ReplicaSet::new(storage);
         let metrics = DnMetrics::new();
@@ -6436,12 +6445,7 @@ mod tests {
                 let ident = ident.clone();
                 thread::spawn(move || {
                     handle_connection_with_config(
-                        sock,
-                        &replicas,
-                        &metrics,
-                        &ident,
-                        128 * 1024 * 1024,
-                        config,
+                        sock, &replicas, &metrics, &ident, block_size, config,
                     );
                 });
             }
@@ -7228,6 +7232,59 @@ mod tests {
         client.join().unwrap();
         peer.join().unwrap();
     }
+    #[test]
+    fn write_past_configured_block_size_when_file_block_is_larger() {
+        // The DataNode's dfs.blocksize is 64 KiB, but the file was created
+        // with a 256 KiB block. Hadoop does not cap packets at dfs.blocksize.
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-block-size-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        fs::create_dir_all(dir.join("rbw")).unwrap();
+        let port = serve_with_block_size(&dir, XceiverConfig::default(), 64 * 1024);
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        client
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let op = write_op(91, STAGE_CREATE, 0);
+        write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+        assert_eq!(
+            read_response_status(&mut client).unwrap(),
+            Status::Success as i32
+        );
+        let mut acks = client.try_clone().unwrap();
+        let mut writer =
+            PacketWriter::with_packet_size(&mut client, ChecksumKind::Crc32c, 512, 64 * 1024)
+                .unwrap();
+        let payload: Vec<u8> = (0..130_000u32).map(|i| (i % 251) as u8).collect();
+        writer.write_from(&mut payload.as_slice()).unwrap();
+        writer.finish(false).unwrap();
+        // 130,000 bytes is two data packets (seqno 0 and 1) plus the empty
+        // last packet (seqno 2).
+        let mut seqnos = Vec::new();
+        for _ in 0..3 {
+            let ack = read_ack(&mut acks).unwrap();
+            assert_eq!(ack.reply[0], Status::Success as i32, "ack {ack:?}");
+            seqnos.push(ack.seqno);
+        }
+        assert_eq!(seqnos, vec![0, 1, 2]);
+        drop(writer);
+        drop(client);
+        let stored = fs::read(dir.join("blocks").join("91")).unwrap();
+        assert_eq!(stored, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn small_and_medium_replicas_do_not_leak_preallocated_disk_blocks() {

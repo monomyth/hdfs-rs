@@ -31,6 +31,14 @@ Checkpoints read only uncompressed images. Loading an image refuses the
 sections, as well as unknown sections. A partial image is not published over
 a Java checkpoint.
 
+Appending to a file whose last block is in a snapshot starts a new block.
+Hadoop `FSDirAppendOp.prepareFileForAppend` reuses the last block unless
+`NEW_BLOCK` is set or the block is full, and the DataNode copies that replica
+before changing it, so the snapshot keeps the old bytes. Here the DataNode
+cannot yet keep the snapshot's copy of a reused block across an append: reusing
+it made the snapshot unreadable. The appended file's content is correct either
+way; only the block layout differs. With `NEW_BLOCK` both behave the same.
+
 ## DataNode
 
 Registering a new DataNode UUID at a transfer address the NameNode already
