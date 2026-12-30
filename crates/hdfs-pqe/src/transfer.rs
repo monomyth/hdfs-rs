@@ -767,6 +767,8 @@ mod tests {
     use crate::identity::PqeIdentityKeypair;
     use crate::trust::PqeTrustStore;
     use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Instant;
 
     fn security(cipher: PqeCipher) -> (TransferSecurity, TransferSecurity) {
         let client = PqeIdentityKeypair::generate();
@@ -961,5 +963,62 @@ mod tests {
             drop(direct);
             server.join().unwrap();
         }
+    }
+
+    /// A clone blocked in `read` must not stop another clone from writing on
+    /// the same PQE connection (pipelined packet writer vs ACK reader), and
+    /// `shutdown(Both)` from a third clone must wake the blocked reader.
+    #[test]
+    fn blocked_pqe_read_does_not_block_write_and_shutdown_wakes_reader() {
+        let (client_sec, server_sec) = security(PqeCipher::Aes256Gcm);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut s = maybe_encrypt_server_stream_with(stream, &server_sec).unwrap();
+            let mut buf = [0u8; 5];
+            s.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"hello");
+            // Send nothing until told, so the client reader stays blocked.
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = s.write_all(b"late");
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let direct = maybe_encrypt_client_stream_with(stream, &client_sec).unwrap();
+        let mut reader = direct.try_clone().unwrap();
+        let mut writer = direct.try_clone().unwrap();
+        let reader_thread = thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf)
+        });
+        thread::sleep(Duration::from_millis(200));
+        let started = Instant::now();
+        writer.write_all(b"hello").unwrap();
+        writer.flush().unwrap();
+        let write_elapsed = started.elapsed();
+        assert!(
+            write_elapsed < Duration::from_secs(2),
+            "write waited {write_elapsed:?} behind a blocked read"
+        );
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !reader_thread.is_finished(),
+            "reader should still be blocked"
+        );
+        let started = Instant::now();
+        direct.shutdown(Shutdown::Both).unwrap();
+        let read_result = reader_thread.join().unwrap();
+        let wake_elapsed = started.elapsed();
+        assert!(
+            wake_elapsed < Duration::from_secs(2),
+            "shutdown did not wake blocked reader in {wake_elapsed:?}"
+        );
+        assert!(
+            matches!(&read_result, Ok(0) | Err(_)),
+            "unexpected read result {read_result:?}"
+        );
+        let _ = release_tx.send(());
+        server.join().unwrap();
     }
 }
