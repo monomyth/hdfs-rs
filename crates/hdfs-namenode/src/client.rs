@@ -2469,6 +2469,9 @@ impl ClientNamesystem {
         for block in blocks {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
+            if let Some(expected) = self.pipeline.get(&block.id) {
+                self.blocks.add_expected_pending(block.id, expected);
+            }
         }
         self.namespace.clear_pending_truncate(id);
         let node = self.namespace.node_mut_of(id)?;
@@ -2716,7 +2719,15 @@ impl ClientNamesystem {
             } else if last.num_bytes < block_size && !last_in_snapshot {
                 let replication = self.file_replication(path)?;
                 self.blocks.mark_under_construction(last.id, replication);
-                let holders = self.blocks.holders(last.id);
+                let mut holders: Vec<String> = self
+                    .blocks
+                    .holders(last.id)
+                    .into_iter()
+                    .filter(|uuid| !self.blocks.replica_excess(last.id, uuid))
+                    .collect();
+                if holders.is_empty() {
+                    holders = self.blocks.holders(last.id);
+                }
                 if !holders.is_empty() {
                     self.pipeline.insert(last.id, holders.clone());
                 }

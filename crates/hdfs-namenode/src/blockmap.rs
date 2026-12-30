@@ -499,6 +499,36 @@ impl BlockManager {
         }
     }
 
+    /// Hadoop 3.5.0 `BlockManager.addExpectedReplicasToPending`: when a block
+    /// completes before every pipeline DataNode has reported `Received`, record
+    /// the remaining pipeline targets as pending so `schedule` does not queue a
+    /// duplicate `DNA_TRANSFER` before their incremental reports arrive.
+    pub fn add_expected_pending(&mut self, block: u64, expected: &[String]) {
+        let now = self.now_ms;
+        let Some(tracked) = self.blocks.get_mut(&block) else {
+            return;
+        };
+        let mut added = false;
+        for target in expected {
+            if tracked.replicas.contains_key(target)
+                || tracked.pending.iter().any(|item| item.target == *target)
+            {
+                continue;
+            }
+            if !self.nodes.get(target).is_some_and(|node| node.alive) {
+                continue;
+            }
+            tracked.pending.push(Pending {
+                target: target.clone(),
+                at: now,
+            });
+            added = true;
+        }
+        if added {
+            self.pending_blocks.insert(block);
+        }
+    }
+
     /// Record the namespace's replication, length, stamp, and completion.
     /// Replicas already reported stay in place.
     pub fn remember_block(
@@ -869,6 +899,25 @@ impl BlockManager {
             node.open_reports.remove(storage);
         }
         if first {
+            let reported: BTreeSet<u64> = blocks.iter().map(|item| item.0).collect();
+            let known: Vec<u64> = self.blocks.keys().copied().collect();
+            for id in known {
+                let Some(block) = self.blocks.get_mut(&id) else {
+                    continue;
+                };
+                if !block.complete {
+                    continue;
+                }
+                let on_storage = block
+                    .replicas
+                    .get(uuid)
+                    .is_some_and(|replica| replica.storage == storage);
+                if on_storage && !reported.contains(&id) {
+                    block.replicas.remove(uuid);
+                    block.excess.remove(uuid);
+                    self.dirty_blocks.insert(id);
+                }
+            }
             for &(id, bytes, stamp) in blocks {
                 self.add_replica(uuid, storage, id, bytes, stamp, false);
             }
@@ -1405,18 +1454,27 @@ impl BlockManager {
             return Vec::new();
         };
         let all_corrupt = self.block_corrupt(block);
-        tracked
-            .replicas
-            .iter()
-            .filter(|(uuid, replica)| {
-                (all_corrupt || !replica.corrupt)
-                    && self
-                        .nodes
-                        .get(*uuid)
-                        .is_none_or(|n| n.alive && n.admin != AdminState::InMaintenance)
-            })
-            .map(|(uuid, _)| uuid.clone())
-            .collect()
+        let mut non_excess = Vec::new();
+        let mut excess = Vec::new();
+        for (uuid, replica) in &tracked.replicas {
+            if (all_corrupt || !replica.corrupt)
+                && self
+                    .nodes
+                    .get(uuid)
+                    .is_none_or(|n| n.alive && n.admin != AdminState::InMaintenance)
+            {
+                if tracked.excess.contains(uuid) {
+                    excess.push(uuid.clone());
+                } else {
+                    non_excess.push(uuid.clone());
+                }
+            }
+        }
+        if !non_excess.is_empty() {
+            non_excess
+        } else {
+            excess
+        }
     }
 
     /// Replicas stored on one DataNode.
@@ -3471,5 +3529,74 @@ mod tests {
         assert_eq!(blocks.nodes["dn1"].invalidates_set.capacity(), 0);
         blocks.queue_invalidate("dn1", 0);
         assert!(blocks.nodes["dn1"].invalidates_set.contains(&0));
+    }
+
+    #[test]
+    fn readable_holders_excludes_excess_replicas() {
+        let mut blocks = BlockMap::new(1);
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            blocks.register_datanode(uuid);
+            blocks.send_heartbeat(uuid).unwrap();
+        }
+        blocks.initialize_repl_queues();
+        blocks.remember_block(42, 3, 1024, 1001, true);
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            blocks
+                .block_received_and_deleted(
+                    uuid,
+                    &format!("stor-{uuid}"),
+                    42,
+                    1024,
+                    1001,
+                    BlockChange::Received,
+                )
+                .unwrap();
+        }
+        blocks.schedule();
+        assert!(blocks.replica_excess(42, "dn1"));
+        let readable = blocks.readable_holders(42);
+        assert!(
+            !readable.iter().any(|u| u == "dn1"),
+            "excess replica dn1 must be excluded from readable_holders: {readable:?}"
+        );
+        assert_eq!(readable.len(), 3);
+    }
+
+    #[test]
+    fn add_expected_pending_suppresses_spurious_transfer_until_timeout() {
+        let mut blocks = BlockMap::new(1);
+        blocks.set_pending_timeout_ms(5_000);
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            blocks.register_datanode(uuid);
+            blocks.send_heartbeat(uuid).unwrap();
+        }
+        blocks.initialize_repl_queues();
+        blocks.remember_block(77, 3, 1024, 1001, false);
+        blocks
+            .block_received_and_deleted("dn1", "stor-dn1", 77, 1024, 1001, BlockChange::Received)
+            .unwrap();
+        blocks.mark_complete(77, 1024, 1001);
+        blocks.add_expected_pending(77, &["dn1".into(), "dn2".into(), "dn3".into()]);
+        blocks.schedule();
+        let cmds = blocks.send_heartbeat("dn1").unwrap();
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, DatanodeCommand::Transfer { .. })),
+            "expected pipeline targets in pending must suppress immediate DNA_TRANSFER: {cmds:?}"
+        );
+
+        // dn2 reports on time; dn3 never reports, so after pending timeout transfer schedules.
+        blocks
+            .block_received_and_deleted("dn2", "stor-dn2", 77, 1024, 1001, BlockChange::Received)
+            .unwrap();
+        blocks.advance_ms(6_000);
+        blocks.schedule();
+        let cmds = blocks.send_heartbeat("dn1").unwrap();
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, DatanodeCommand::Transfer { block: 77, .. })),
+            "after pending timeout, missing replica must schedule DNA_TRANSFER: {cmds:?}"
+        );
     }
 }

@@ -1389,7 +1389,21 @@ impl ReplicaSet {
                 }
             }
         }
-        self.invalidate(block_id)
+        let existed = self.invalidate(block_id);
+        if !existed
+            && !pool_id.is_empty()
+            && !self.fresh_invalidate(block_id)
+            && !self.storage.is_protected(block_id)
+        {
+            self.publish(BlockEvent {
+                block_id,
+                generation: 0,
+                num_bytes: 0,
+                change: BlockChange::Deleted,
+                block_pool_id: pool_id.to_string(),
+            });
+        }
+        existed
     }
 
     pub fn invalidate(&self, block_id: u64) -> bool {
@@ -6052,6 +6066,23 @@ mod tests {
             set.update_replica_under_recovery(7801, "BP-rur", Some(600), 1012, None, 500, true),
             Err(RecoveryError::Io(_))
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_in_pool_reports_deleted_for_absent_block() {
+        let dir = scratch("inv_absent");
+        let storage = BlockStorage::open(dir.to_str().unwrap(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let set = ReplicaSet::new(storage);
+        let _wake = set.register_actor("nn1:8020");
+        assert!(!set.invalidate_in_pool("BP-test-pool", 999_001));
+        let events = set.take("nn1:8020");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].block_id, 999_001);
+        assert_eq!(events[0].change, crate::BlockChange::Deleted);
+        assert_eq!(events[0].block_pool_id, "BP-test-pool");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
