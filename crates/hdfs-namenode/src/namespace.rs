@@ -354,7 +354,7 @@ impl Namespace {
                 group: group.to_string(),
                 mode,
                 mtime: timestamp,
-                atime: timestamp,
+                atime: 0,
                 replication: 0,
                 block_size: 0,
                 blocks: Vec::new(),

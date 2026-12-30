@@ -803,7 +803,16 @@ impl ClientNamesystem {
                 }
             }
         }
-        let parent_id = self.namespace.parent_path_id(link)?;
+        let parent_id = self
+            .namespace
+            .parent_path_id(link)
+            .map_err(|err| match err {
+                HdfsError::NotFound(_) => HdfsError::Remote {
+                    class: "java.io.FileNotFoundException".into(),
+                    message: format!("Parent directory doesn't exist: {link}"),
+                },
+                other => other,
+            })?;
         self.namespace
             .verify_quota(parent_id, QuotaCounts { ns: 1, ss: 0 }, None)?;
         let id = self.namespace.alloc_inode();
@@ -827,9 +836,10 @@ impl ClientNamesystem {
         };
         let node = self.namespace.node(id)?;
         if node.kind != Kind::Symlink {
-            return Err(HdfsError::Protocol(format!(
-                "Path {path} is not a symbolic link"
-            )));
+            return Err(HdfsError::Remote {
+                class: "java.io.IOException".into(),
+                message: format!("Path {path} is not a symbolic link"),
+            });
         }
         Ok(node.target.clone())
     }

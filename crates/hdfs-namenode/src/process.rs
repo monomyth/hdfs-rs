@@ -1202,6 +1202,13 @@ impl NameNodeProcess {
         self.ns.get_quota_usage(path)
     }
 
+    pub fn type_quotas_of(&self, path: &str) -> Vec<(u32, i64)> {
+        self.ns
+            .node_by_path(path)
+            .map(|n| n.type_quotas.clone())
+            .unwrap_or_default()
+    }
+
     /// Hadoop 3.5.0 `FSNamesystem.setQuota`. Logs `OP_SET_QUOTA` with the
     /// merged namespace and diskspace quotas, or `OP_SET_QUOTA_BY_STORAGETYPE`.
     pub fn set_quota(
@@ -2675,6 +2682,7 @@ impl NameNodeProcess {
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("mkdirs")?;
+        self.touch_clock();
         let mut edits = Vec::new();
         let mut built = String::new();
         for part in path.split('/').filter(|part| !part.is_empty()) {
@@ -2714,6 +2722,8 @@ impl NameNodeProcess {
                 body: mkdir_body_with_acls(
                     id,
                     &built,
+                    created.mtime,
+                    created.atime,
                     &created.user,
                     &created.group,
                     eff_mode,
@@ -3205,6 +3215,8 @@ impl NameNodeProcess {
                 body: mkdir_body_with_acls(
                     id,
                     dir,
+                    created.mtime,
+                    created.atime,
                     &created.user,
                     &created.group,
                     created.mode,
@@ -3444,9 +3456,12 @@ fn put_acl_edit_entries(body: &mut Vec<u8>, acls: &[crate::namespace::AclRecord]
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mkdir_body_with_acls(
     id: u64,
     path: &str,
+    mtime: u64,
+    atime: u64,
     owner: &str,
     group: &str,
     mode: u16,
@@ -3455,8 +3470,8 @@ fn mkdir_body_with_acls(
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
     put_utf8(&mut body, path);
-    body.extend_from_slice(&0u64.to_be_bytes());
-    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&mtime.to_be_bytes());
+    body.extend_from_slice(&atime.to_be_bytes());
     put_perm(&mut body, owner, group, mode);
     put_acl_edit_entries(&mut body, acls);
     body.push(0);
@@ -3806,9 +3821,9 @@ pub fn process_walk() -> String {
 }
 
 fn monotonic_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    static START: OnceLock<(u64, Instant)> = OnceLock::new();
+    let (origin_ms, start) = START.get_or_init(|| (wall_ms(), Instant::now()));
+    origin_ms.saturating_add(u64::try_from(start.elapsed().as_millis()).unwrap_or(0))
 }
 
 fn image_checkpoint(name_dir: &Path) -> Option<(u64, u64)> {

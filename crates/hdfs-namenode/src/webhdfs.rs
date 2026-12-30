@@ -1082,15 +1082,7 @@ fn handle_put<C: FailoverController>(
         "SETQUOTABYSTORAGETYPE" => {
             let ss_quota = match parse_optional_i64(query, "storagespacequota") {
                 Ok(Some(v)) => v,
-                Ok(None) => {
-                    return write_webhdfs_error(
-                        stream,
-                        400,
-                        "IllegalArgumentException",
-                        "java.lang.IllegalArgumentException",
-                        "SETQUOTABYSTORAGETYPE requires storagespacequota parameter",
-                    )
-                }
+                Ok(None) => crate::quota::QUOTA_RESET,
                 Err(msg) => {
                     return write_webhdfs_error(
                         stream,

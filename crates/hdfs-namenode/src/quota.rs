@@ -85,12 +85,13 @@ pub(crate) fn valid_quota_value(value: i64) -> bool {
     value >= 0 || value == QUOTA_DONT_SET || value == QUOTA_RESET
 }
 
-/// Java `StorageType` ordinal written by `OP_SET_QUOTA_BY_STORAGETYPE`.
+/// Java `StorageType` ordinal written by `OP_SET_QUOTA_BY_STORAGETYPE`:
+/// RAM_DISK=0, SSD=1, DISK=2, ARCHIVE=3, PROVIDED=4, NVDIMM=5.
 pub(crate) fn storage_type_ordinal(proto: i32) -> Result<u32, HdfsError> {
     match proto {
-        1 => Ok(0), // DISK
+        1 => Ok(2), // DISK
         2 => Ok(1), // SSD
-        3 => Ok(2), // ARCHIVE
+        3 => Ok(3), // ARCHIVE
         4 => Err(HdfsError::Remote {
             class: "java.lang.UnsupportedOperationException".into(),
             message: "RAM_DISK does not support a storage-type quota".into(),
@@ -100,6 +101,21 @@ pub(crate) fn storage_type_ordinal(proto: i32) -> Result<u32, HdfsError> {
         other => Err(HdfsError::Protocol(format!(
             "storage type proto {other} is not a Hadoop type"
         ))),
+    }
+}
+
+/// Inverse of `storage_type_ordinal`: maps Java `StorageType` ordinal back to
+/// `StorageTypeProto` wire enum value.
+#[must_use]
+pub(crate) fn storage_type_to_proto(ordinal: u32) -> Option<i32> {
+    match ordinal {
+        0 => Some(4), // RAM_DISK
+        1 => Some(2), // SSD
+        2 => Some(1), // DISK
+        3 => Some(3), // ARCHIVE
+        4 => Some(5), // PROVIDED
+        5 => Some(6), // NVDIMM
+        _ => None,
     }
 }
 

@@ -53,8 +53,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
     SetReplicationRequestProto, SetReplicationResponseProto, SetTimesRequestProto,
     SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto, StorageTypeProto,
-    StorageTypesProto, TruncateRequestProto, TruncateResponseProto,
-    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    StorageTypeQuotaInfoProto, StorageTypeQuotaInfosProto, StorageTypesProto, TruncateRequestProto,
+    TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -594,6 +594,7 @@ pub fn dispatch_readonly_with_auth(
             let summary = process.content_summary(&request.path)?;
             let (snap_len, snap_files, snap_dirs, snap_space) =
                 process.snapshot_content_summary(&request.path);
+            let type_quota_infos = build_type_quota_infos(&process.type_quotas_of(&request.path));
             let mut out = Vec::new();
             GetContentSummaryResponseProto {
                 summary: ContentSummaryProto {
@@ -603,7 +604,7 @@ pub fn dispatch_readonly_with_auth(
                     quota: summary.quota as u64,
                     space_consumed: summary.space_consumed,
                     space_quota: summary.space_quota as u64,
-                    type_quota_infos: None,
+                    type_quota_infos,
                     snapshot_length: Some(snap_len),
                     snapshot_file_count: Some(snap_files),
                     snapshot_directory_count: Some(snap_dirs),
@@ -619,6 +620,7 @@ pub fn dispatch_readonly_with_auth(
             process.require_readable("getQuotaUsage")?;
             let request = GetQuotaUsageRequestProto::decode(body).map_err(proto)?;
             let usage = process.get_quota_usage(&request.path)?;
+            let type_quota_infos = build_type_quota_infos(&process.type_quotas_of(&request.path));
             let mut out = Vec::new();
             GetQuotaUsageResponseProto {
                 usage: QuotaUsageProto {
@@ -626,7 +628,7 @@ pub fn dispatch_readonly_with_auth(
                     quota: usage.quota as u64,
                     space_consumed: usage.space_consumed,
                     space_quota: usage.space_quota as u64,
-                    type_quota_infos: None,
+                    type_quota_infos,
                 },
             }
             .encode(&mut out)
@@ -2053,6 +2055,27 @@ fn map_file_not_found(err: HdfsError) -> HdfsError {
             message,
         },
         other => other,
+    }
+}
+
+fn build_type_quota_infos(type_quotas: &[(u32, i64)]) -> Option<StorageTypeQuotaInfosProto> {
+    let entries: Vec<StorageTypeQuotaInfoProto> = type_quotas
+        .iter()
+        .filter_map(|&(ordinal, quota)| {
+            let proto_type = crate::quota::storage_type_to_proto(ordinal)?;
+            Some(StorageTypeQuotaInfoProto {
+                r#type: Some(proto_type),
+                quota: quota as u64,
+                consumed: 0,
+            })
+        })
+        .collect();
+    if entries.is_empty() {
+        None
+    } else {
+        Some(StorageTypeQuotaInfosProto {
+            type_quota_info: entries,
+        })
     }
 }
 
@@ -6359,5 +6382,124 @@ mod tests {
         }
         segment.push(0xff);
         std::fs::write(out, segment).unwrap();
+    }
+
+    #[test]
+    fn review3_diff_fixes_mkdir_times_type_quotas_and_error_classes() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+
+        // 1. mkdirs records real wall-clock mtime, atime=0, and preserves both across OP_MKDIR replay.
+        let mkdir_edits = nn.mkdirs("/r3/sub", 0o755).unwrap();
+        let id = nn.namespace().lookup("/r3/sub").unwrap().unwrap();
+        let node = nn.namespace().node(id).unwrap();
+        assert!(
+            node.mtime > 1_000_000_000_000,
+            "live mtime should be unix epoch ms: {}",
+            node.mtime
+        );
+        assert_eq!(node.atime, 0, "directory atime should be 0");
+        let mut replay = crate::namespace::Namespace::new();
+        for edit in &mkdir_edits {
+            crate::edits::apply(&mut replay, edit.code, &edit.body).unwrap();
+        }
+        let rid = replay.lookup("/r3/sub").unwrap().unwrap();
+        let replayed = replay.node(rid).unwrap();
+        assert_eq!(
+            replayed.mtime, node.mtime,
+            "replayed OP_MKDIR mtime must match live"
+        );
+        assert_eq!(replayed.atime, 0, "replayed OP_MKDIR atime must be 0");
+
+        // 2. setQuotaByStorageType returns type_quota_infos in getContentSummary & getQuotaUsage
+        //    using Java StorageType ordinals (DISK=2, SSD=1).
+        rpc(
+            "setQuota",
+            &SetQuotaRequestProto {
+                path: "/r3".into(),
+                namespace_quota: crate::quota::QUOTA_DONT_SET as u64,
+                storagespace_quota: 1_048_576,
+                storage_type: Some(StorageTypeProto::Ssd as i32),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        rpc(
+            "setQuota",
+            &SetQuotaRequestProto {
+                path: "/r3".into(),
+                namespace_quota: crate::quota::QUOTA_DONT_SET as u64,
+                storagespace_quota: 2_097_152,
+                storage_type: Some(StorageTypeProto::Disk as i32),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let (cs_bytes, _) = rpc(
+            "getContentSummary",
+            &GetContentSummaryRequestProto { path: "/r3".into() }.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let cs = GetContentSummaryResponseProto::decode(cs_bytes.as_slice()).unwrap();
+        let infos = cs
+            .summary
+            .type_quota_infos
+            .expect("type_quota_infos present")
+            .type_quota_info;
+        assert!(infos
+            .iter()
+            .any(|e| e.r#type == Some(StorageTypeProto::Ssd as i32) && e.quota == 1_048_576));
+        assert!(infos
+            .iter()
+            .any(|e| e.r#type == Some(StorageTypeProto::Disk as i32) && e.quota == 2_097_152));
+
+        let (qu_bytes, _) = rpc(
+            "getQuotaUsage",
+            &GetQuotaUsageRequestProto { path: "/r3".into() }.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let qu = GetQuotaUsageResponseProto::decode(qu_bytes.as_slice()).unwrap();
+        let qinfos = qu
+            .usage
+            .type_quota_infos
+            .expect("quota usage type_quota_infos present")
+            .type_quota_info;
+        assert!(qinfos
+            .iter()
+            .any(|e| e.r#type == Some(StorageTypeProto::Ssd as i32) && e.quota == 1_048_576));
+
+        // 3. getLinkTarget on a non-symlink returns Remote java.io.IOException.
+        let err = rpc(
+            "getLinkTarget",
+            &GetLinkTargetRequestProto { path: "/r3".into() }.encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap_err();
+        match err {
+            HdfsError::Remote { class, .. } => assert_eq!(class, "java.io.IOException"),
+            other => panic!("expected Remote IOException, got {other:?}"),
+        }
+
+        // 4. createSymlink with create_parent=false and missing parent returns FileNotFoundException.
+        let err = rpc(
+            "createSymlink",
+            &CreateSymlinkRequestProto {
+                target: "/x".into(),
+                link: "/r3/no_such_parent/link".into(),
+                dir_perm: FsPermissionProto { perm: 0o755 },
+                create_parent: false,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap_err();
+        match err {
+            HdfsError::Remote { class, .. } => assert_eq!(class, "java.io.FileNotFoundException"),
+            other => panic!("expected Remote FileNotFoundException, got {other:?}"),
+        }
     }
 }
