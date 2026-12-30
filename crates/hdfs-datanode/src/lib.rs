@@ -56,6 +56,7 @@ pub use domain::{
 pub use endpoints::{namenode_endpoints, registration_from_settings, NamenodeEndpoint};
 pub use hdfs_pqe::{current_rpc_security, install_rpc_security, RpcSecurity};
 pub use heartbeat::{ActorBeat, BpOfferService, BpServiceActor};
+pub use ipc::client_replica_visible_length;
 pub use messages::{BlockChange, BlockEvent, HaRole, Registration, StorageStats};
 pub use metrics::DnMetrics;
 pub use replica::ReplicaSet;

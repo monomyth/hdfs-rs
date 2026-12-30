@@ -362,6 +362,80 @@ pub(crate) fn locations_at<R: Rpc>(
         .collect()
 }
 
+/// Resolve the blocks a reader can see, including a block still being written.
+pub(crate) fn visible_locations_at<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    path: &str,
+    length: u64,
+) -> Result<(Vec<BlockLoc>, bool), HdfsError> {
+    let fetch =
+        |names: &mut Names<'_, R>, length| -> Result<GetBlockLocationsResponseProto, HdfsError> {
+            request(
+                names,
+                "getBlockLocations",
+                &GetBlockLocationsRequestProto {
+                    src: path.to_string(),
+                    offset: 0,
+                    length,
+                },
+            )
+        };
+    let Some(mut locations) = fetch(names, length)?.locations else {
+        return Ok((Vec::new(), false));
+    };
+    // The NameNode's length can lag behind the DataNode. Fetch the complete
+    // list if the initial range omitted any blocks of an open file.
+    if locations.under_construction && length != i64::MAX as u64 {
+        let covered = match (locations.blocks.last(), locations.last_block.as_ref()) {
+            (Some(a), Some(b)) => a.b.block_id == b.b.block_id,
+            (None, None) => true,
+            _ => false,
+        };
+        if !covered {
+            let Some(full) = fetch(names, i64::MAX as u64)?.locations else {
+                return Ok((Vec::new(), false));
+            };
+            locations = full;
+        }
+    }
+    let mut open = locations.under_construction;
+    if !locations.is_last_block_complete {
+        if let Some(mut last) = locations.last_block.take() {
+            let initial = block_loc(&last, 0)?;
+            let visible = blocks.visible_length(&initial)?;
+            last.b.num_bytes = Some(visible);
+            locations
+                .blocks
+                .retain(|b| b.b.block_id != last.b.block_id && b.offset < last.offset);
+            if visible > 0 {
+                locations.blocks.push(last);
+            }
+            open = true;
+        }
+    }
+    let result = locations
+        .blocks
+        .iter()
+        .map(|block| block_loc(block, 0))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((result, open))
+}
+
+pub(crate) fn read_located<B: Blocks>(
+    blocks: &mut B,
+    loc: &BlockLoc,
+    offset: u64,
+    length: u64,
+    open: bool,
+) -> Result<Vec<u8>, HdfsError> {
+    if open {
+        blocks.read_under_construction(loc, offset, length)
+    } else {
+        blocks.read(loc, offset, length)
+    }
+}
+
 fn read_file<R: Rpc, B: Blocks>(
     names: &mut Names<'_, R>,
     blocks: &mut B,
@@ -374,10 +448,33 @@ fn read_file<R: Rpc, B: Blocks>(
         return Err(HdfsError::NotAFile(remote.clone()));
     }
     let mut out = Vec::new();
-    for loc in locations_at(names, &remote, status.length)? {
-        out.extend(blocks.read(&loc, 0, loc.length)?);
+    let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
+    for loc in locations {
+        out.extend(read_located(blocks, &loc, 0, loc.length, open)?);
     }
     Ok(out)
+}
+
+/// Length currently readable from a file, including bytes on a DataNode that
+/// the NameNode has not recorded yet.
+pub fn visible_file_length<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    remote: &str,
+) -> Result<u64, HdfsError> {
+    let remote = prepare(names, remote)?;
+    let status = file_info(names, &remote)?;
+    if inode_kind(status.file_type)? != INodeKind::File {
+        return Err(HdfsError::NotAFile(remote));
+    }
+    let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
+    if !open {
+        return Ok(status.length);
+    }
+    Ok(locations
+        .last()
+        .map(|loc| loc.offset.saturating_add(loc.length))
+        .unwrap_or(0))
 }
 
 pub(crate) fn server_defaults<R: Rpc>(names: &mut Names<'_, R>) -> Result<Defaults, HdfsError> {
@@ -1386,5 +1483,165 @@ mod tests {
         assert_eq!(defaults.block_size, 1_048_576);
         assert_eq!(defaults.replication, 3);
         hdfs_pqe::install_transfer_security(prev);
+    }
+
+    struct OpenReader {
+        visible: u64,
+        queries: usize,
+        open_reads: usize,
+        closed_reads: usize,
+    }
+
+    impl Blocks for OpenReader {
+        fn write(&mut self, _: &BlockLoc, _: &[u8]) -> Result<(), HdfsError> {
+            unreachable!()
+        }
+
+        fn read(&mut self, loc: &BlockLoc, offset: u64, length: u64) -> Result<Vec<u8>, HdfsError> {
+            self.closed_reads += 1;
+            self.content(loc, offset, length)
+        }
+
+        fn visible_length(&mut self, loc: &BlockLoc) -> Result<u64, HdfsError> {
+            assert_eq!(loc.block_id, 11);
+            self.queries += 1;
+            Ok(self.visible)
+        }
+
+        fn read_under_construction(
+            &mut self,
+            loc: &BlockLoc,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, HdfsError> {
+            self.open_reads += 1;
+            self.content(loc, offset, length)
+        }
+    }
+
+    impl OpenReader {
+        fn content(&self, loc: &BlockLoc, offset: u64, length: u64) -> Result<Vec<u8>, HdfsError> {
+            let data: &[u8] = if loc.block_id == 10 {
+                b"abcdefgh"
+            } else {
+                &b"ijklmn"[..self.visible as usize]
+            };
+            let start = offset as usize;
+            let end = start + length as usize;
+            Ok(data[start..end].to_vec())
+        }
+    }
+
+    #[test]
+    fn reads_visible_bytes_of_open_files_and_normal_closed_files() {
+        use std::sync::{Arc, Mutex};
+        let mut mem = Mem::new();
+        mem.nodes.insert(
+            "/open".into(),
+            Node {
+                dir: false,
+                replication: 1,
+                block_size: 8,
+                blocks: vec![
+                    ExtendedBlockProto {
+                        pool_id: "BP".into(),
+                        block_id: 10,
+                        generation_stamp: 7,
+                        num_bytes: Some(8),
+                    },
+                    ExtendedBlockProto {
+                        pool_id: "BP".into(),
+                        block_id: 11,
+                        generation_stamp: 7,
+                        num_bytes: Some(0),
+                    },
+                ],
+                file_id: 2,
+                permission: 0o644,
+            },
+        );
+        let state = Arc::new(Mutex::new((mem, true)));
+        let shared = Arc::clone(&state);
+        let mut seq = Seq::new(move |method, request| {
+            let mut guard = shared.lock().unwrap();
+            let (mem, open) = &mut *guard;
+            let body = mem.handle(method, request)?;
+            if method != "getBlockLocations" {
+                return Ok(body);
+            }
+            let req = GetBlockLocationsRequestProto::decode(request).unwrap();
+            let mut response = GetBlockLocationsResponseProto::decode(body.as_slice()).unwrap();
+            let locations = response.locations.as_mut().unwrap();
+            locations.last_block = locations.blocks.last().cloned();
+            if *open {
+                locations.file_length = 8;
+                locations.under_construction = true;
+                locations.is_last_block_complete = false;
+                // Like Hadoop, omit a last block whose recorded length is zero
+                // unless the client asks for the whole file.
+                if req.length != i64::MAX as u64 {
+                    locations.blocks.pop();
+                }
+            }
+            Ok(response.encode_to_vec())
+        });
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            nameservice: String::new(),
+            rpc: &mut seq,
+        }];
+        let mut names = Names {
+            client_name: "hdfs-rs-test",
+            user: "hdfs",
+            nameservice: "ns1",
+            open_authority: None,
+            direct: None,
+            peers: &mut peers,
+        };
+        let mut reader = OpenReader {
+            visible: 0,
+            queries: 0,
+            open_reads: 0,
+            closed_reads: 0,
+        };
+        assert_eq!(cat(&mut names, &mut reader, "/open").unwrap(), b"abcdefgh");
+
+        // The DataNode has more bytes than the NameNode recorded.
+        reader.visible = 6;
+        assert_eq!(
+            cat(&mut names, &mut reader, "/open").unwrap(),
+            b"abcdefghijklmn"
+        );
+        assert_eq!(
+            visible_file_length(&mut names, &mut reader, "/open").unwrap(),
+            14
+        );
+        assert_eq!(
+            crate::fsops::read_range(&mut names, &mut reader, "/open", 6, 6).unwrap(),
+            b"ghijkl"
+        );
+        assert_eq!(
+            crate::fsops::read_range(&mut names, &mut reader, "/open", 12, 100).unwrap(),
+            b"mn"
+        );
+        assert!(
+            crate::fsops::read_range(&mut names, &mut reader, "/open", 14, 1)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reader.closed_reads, 0);
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard.1 = false;
+            guard.0.nodes.get_mut("/open").unwrap().blocks[1].num_bytes = Some(6);
+        }
+        let queries = reader.queries;
+        assert_eq!(
+            cat(&mut names, &mut reader, "/open").unwrap(),
+            b"abcdefghijklmn"
+        );
+        assert_eq!(reader.queries, queries);
+        assert_eq!(reader.closed_reads, 2);
     }
 }

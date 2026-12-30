@@ -1553,36 +1553,38 @@ fn webhdfs<C: FailoverController>(
                 }
             }
         }
-        "GETBLOCKLOCATIONS" | "GET_BLOCK_LOCATIONS" => match nn.block_locations(&fs_path) {
-            Ok(blocks) => {
-                let mut body = String::from("{\"LocatedBlocks\":{\"locatedBlocks\":[");
-                let mut offset = 0u64;
-                for (index, (block, dns)) in blocks.iter().enumerate() {
-                    if index > 0 {
-                        body.push(',');
-                    }
-                    body.push_str(&format!(
+        "GETBLOCKLOCATIONS" | "GET_BLOCK_LOCATIONS" => {
+            match nn.reader_block_locations(&fs_path).map(|view| view.blocks) {
+                Ok(blocks) => {
+                    let mut body = String::from("{\"LocatedBlocks\":{\"locatedBlocks\":[");
+                    let mut offset = 0u64;
+                    for (index, (block, dns)) in blocks.iter().enumerate() {
+                        if index > 0 {
+                            body.push(',');
+                        }
+                        body.push_str(&format!(
                         "{{\"offset\":{},\"block\":{{\"blockId\":{},\"numBytes\":{},\"generationStamp\":{}}},\"locations\":[",
                         offset, block.id, block.num_bytes, block.gen_stamp
                     ));
-                    for (loc_index, uuid) in dns.iter().enumerate() {
-                        if loc_index > 0 {
-                            body.push(',');
+                        for (loc_index, uuid) in dns.iter().enumerate() {
+                            if loc_index > 0 {
+                                body.push(',');
+                            }
+                            let host = nn.node(uuid).map(|node| node.host.as_str()).unwrap_or("");
+                            body.push_str(&format!("{{\"hostName\":\"{}\"}}", json_escape(host)));
                         }
-                        let host = nn.node(uuid).map(|node| node.host.as_str()).unwrap_or("");
-                        body.push_str(&format!("{{\"hostName\":\"{}\"}}", json_escape(host)));
+                        body.push_str("]}");
+                        offset = offset.saturating_add(block.num_bytes);
                     }
-                    body.push_str("]}");
-                    offset = offset.saturating_add(block.num_bytes);
+                    body.push_str("]}}");
+                    write_text(stream, "application/json", &body, head_only)
                 }
-                body.push_str("]}}");
-                write_text(stream, "application/json", &body, head_only)
+                Err(_) => {
+                    write_resp(stream, 404, "application/json", b"{}")?;
+                    Ok(true)
+                }
             }
-            Err(_) => {
-                write_resp(stream, 404, "application/json", b"{}")?;
-                Ok(true)
-            }
-        },
+        }
         _ => write_text(stream, "application/json", "{}", head_only),
     }
 }

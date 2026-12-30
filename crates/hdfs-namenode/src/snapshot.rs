@@ -813,7 +813,10 @@ mod tests {
         assert!(closed);
 
         // Block must STILL be known and locatable via .snapshot/s1/pre.txt!
-        let locs = proc.block_locations("/data/.snapshot/s1/pre.txt").unwrap();
+        let locs = proc
+            .reader_block_locations("/data/.snapshot/s1/pre.txt")
+            .unwrap()
+            .blocks;
         assert_eq!(locs.len(), 1);
         assert_eq!(locs[0].0.id, blk.id);
         assert_eq!(locs[0].1, vec!["dn1".to_string()]);
@@ -906,7 +909,9 @@ mod tests {
 
         // Deleting snapshot s1 releases the now-unreferenced block from BlockMap
         let _ = proc.delete_snapshot("/data", "s1").unwrap();
-        assert!(proc.block_locations("/data/.snapshot/s1/pre.txt").is_err());
+        assert!(proc
+            .reader_block_locations("/data/.snapshot/s1/pre.txt")
+            .is_err());
     }
 
     #[test]
@@ -1030,11 +1035,14 @@ mod tests {
         let (b_ow2, _, _) = proc.add_block("/data/ow.txt", "c2", None, &[]).unwrap();
         let _ = proc.received("dn1", "s1", b_ow2.id, 200, b_ow2.gen_stamp);
         let _ = proc.complete("/data/ow.txt", "c2", Some(200)).unwrap();
-        let snap_ow = proc.block_locations("/data/.snapshot/s1/ow.txt").unwrap();
+        let snap_ow = proc
+            .reader_block_locations("/data/.snapshot/s1/ow.txt")
+            .unwrap()
+            .blocks;
         assert_eq!(snap_ow.len(), 1);
         assert_eq!(snap_ow[0].0.id, b_ow1.id);
         assert_eq!(snap_ow[0].1, vec!["dn1".to_string()]);
-        let live_ow = proc.block_locations("/data/ow.txt").unwrap();
+        let live_ow = proc.reader_block_locations("/data/ow.txt").unwrap().blocks;
         assert_eq!(live_ow[0].0.id, b_ow2.id);
 
         // Truncate /data/tr.txt to 1024 B (drops b_tr2 from live, must keep b_tr2 for s1)
@@ -1042,11 +1050,14 @@ mod tests {
             .truncate("/data/tr.txt", 1024, "c3", "127.0.0.1")
             .unwrap();
         assert!(ready);
-        let snap_tr = proc.block_locations("/data/.snapshot/s1/tr.txt").unwrap();
+        let snap_tr = proc
+            .reader_block_locations("/data/.snapshot/s1/tr.txt")
+            .unwrap()
+            .blocks;
         assert_eq!(snap_tr.len(), 2);
         assert_eq!(snap_tr[1].0.id, b_tr2.id);
         assert_eq!(snap_tr[1].1, vec!["dn1".to_string()]);
-        let live_tr = proc.block_locations("/data/tr.txt").unwrap();
+        let live_tr = proc.reader_block_locations("/data/tr.txt").unwrap().blocks;
         assert_eq!(live_tr.len(), 1);
 
         // Append /data/ap.txt without NEW_BLOCK: must NOT mutate partial snapshotted block b_ap1
@@ -1060,11 +1071,14 @@ mod tests {
         let (b_ap2, _, _) = proc.add_block("/data/ap.txt", "c4", None, &[]).unwrap();
         let _ = proc.received("dn1", "s1", b_ap2.id, 50, b_ap2.gen_stamp);
         let _ = proc.complete("/data/ap.txt", "c4", Some(50)).unwrap();
-        let snap_ap = proc.block_locations("/data/.snapshot/s1/ap.txt").unwrap();
+        let snap_ap = proc
+            .reader_block_locations("/data/.snapshot/s1/ap.txt")
+            .unwrap()
+            .blocks;
         assert_eq!(snap_ap.len(), 1);
         assert_eq!(snap_ap[0].0.id, b_ap1.id);
         assert_eq!(snap_ap[0].0.num_bytes, 100);
-        let live_ap = proc.block_locations("/data/ap.txt").unwrap();
+        let live_ap = proc.reader_block_locations("/data/ap.txt").unwrap().blocks;
         assert_eq!(live_ap.len(), 2);
         assert_eq!(live_ap[1].0.id, b_ap2.id);
 

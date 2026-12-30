@@ -248,6 +248,12 @@ pub struct FileInfo {
     pub blocks: Vec<u64>,
 }
 
+pub(crate) struct ReaderBlockLocations {
+    pub blocks: Vec<(crate::namespace::BlockMeta, Vec<String>)>,
+    pub under_construction: bool,
+    pub in_snapshot: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Located {
     pub id: u64,
@@ -2668,6 +2674,9 @@ impl ClientNamesystem {
                 let replication = self.file_replication(path)?;
                 self.blocks.mark_under_construction(last.id, replication);
                 let holders = self.blocks.holders(last.id);
+                if !holders.is_empty() {
+                    self.pipeline.insert(last.id, holders.clone());
+                }
                 Some(AppendBlock {
                     block: last,
                     offset,
@@ -3283,6 +3292,56 @@ impl ClientNamesystem {
             .iter()
             .map(|block| (block.clone(), self.blocks.readable_holders(block.id)))
             .collect())
+    }
+
+    /// Hadoop 3.5.0 BlockManager.createLocatedBlock: an incomplete block is
+    /// read from its expected pipeline locations. After a restart or on a
+    /// standby, DataNode reports supply those locations.
+    pub(crate) fn reader_holders(&self, block: u64) -> Vec<String> {
+        if self.blocks.block_complete(block) == Some(false) {
+            if let Some(expected) = self.pipeline.get(&block) {
+                if !expected.is_empty() {
+                    return expected.clone();
+                }
+            }
+        }
+        self.blocks.readable_holders(block)
+    }
+
+    /// Locations and construction state for a file that a client wants to read.
+    pub(crate) fn reader_block_locations(
+        &self,
+        path: &str,
+    ) -> Result<ReaderBlockLocations, HdfsError> {
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(&self.namespace, path)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::Node(snap)
+                    if snap.kind == crate::namespace::Kind::File =>
+                {
+                    Ok(ReaderBlockLocations {
+                        blocks: snap
+                            .blocks
+                            .iter()
+                            .map(|block| (block.clone(), self.reader_holders(block.id)))
+                            .collect(),
+                        under_construction: false,
+                        in_snapshot: true,
+                    })
+                }
+                _ => Err(HdfsError::InvalidArgument(format!("not a file: {path}"))),
+            };
+        }
+        let id = self.namespace.file_id_of(path)?;
+        let node = self.namespace.node(id)?;
+        Ok(ReaderBlockLocations {
+            blocks: node
+                .blocks
+                .iter()
+                .map(|block| (block.clone(), self.reader_holders(block.id)))
+                .collect(),
+            under_construction: node.client_name.is_some(),
+            in_snapshot: false,
+        })
     }
 
     #[must_use]
