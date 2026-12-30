@@ -1637,6 +1637,19 @@ pub fn dispatch(
                 remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
             }
             process.try_heartbeat(&uuid, capacity, used, remaining)?;
+            let writable: Vec<u64> = request
+                .reports
+                .iter()
+                .filter(|report| {
+                    !report.failed.unwrap_or(false)
+                        && report
+                            .storage
+                            .as_ref()
+                            .is_none_or(|storage| storage.state.unwrap_or(0) == 0)
+                })
+                .map(|report| report.remaining.unwrap_or(0))
+                .collect();
+            process.set_placement_storages(&uuid, writable);
             let failed_volumes = request.failed_volumes.unwrap_or(0);
             let vol_report = match &request.volume_failure_summary {
                 Some(summary) => crate::blockmap::VolumeFailureReport {
@@ -4190,7 +4203,7 @@ mod tests {
             &mut nn,
         )
         .unwrap();
-        nn.heartbeat("dn-1", 10_000, 1_000, 9_000);
+        nn.heartbeat("dn-1", 1_000_001_000, 1_000, 1_000_000_000);
 
         let mut all_edits = Vec::new();
         create_closed_file(
@@ -4248,6 +4261,7 @@ mod tests {
         assert_eq!(corrupt.cookie, "0");
 
         // getDatanodeReport: Live has dn-1 with capacity, Dead is empty
+        nn.heartbeat("dn-1", 10_000, 1_000, 9_000);
         let (live_bytes, _) = rpc(
             "getDatanodeReport",
             &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto {
@@ -4351,7 +4365,7 @@ mod tests {
             &mut nn,
         )
         .unwrap();
-        nn.heartbeat("dn-a", 10_000, 0, 10_000);
+        nn.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
 
         let mut all_edits = Vec::new();
         create_closed_file(&mut nn, "/work/t", "c1", 1, &[1024], "dn-a", &mut all_edits);
@@ -6718,7 +6732,7 @@ mod tests {
                 &mut nn,
             )
             .unwrap();
-            nn.heartbeat(uuid, 10_000, 0, 10_000);
+            nn.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
         }
         let mut all_edits = Vec::new();
         let (_, e) = rpc(

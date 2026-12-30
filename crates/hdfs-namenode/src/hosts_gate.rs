@@ -687,7 +687,7 @@ fn maintenance_mode_combined_json_min_repl_expiry_and_fsck() {
         ("dn-c", "dn-c", "10.0.0.3"),
     ] {
         process.register_addr(uuid, ip, host, 50010);
-        process.heartbeat(uuid, 1000, 0, 1000);
+        process.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
     }
     assert_eq!(process.node_upgrade_domain("dn-c").as_deref(), Some("ud-c"));
 
@@ -754,8 +754,8 @@ fn maintenance_mode_combined_json_min_repl_expiry_and_fsck() {
     // Simulate dn-c going dead while IN_MAINTENANCE: replicas are preserved, still no re-replication.
     process.advance_ms(700_000);
     process.set_wall_clock_ms(Some(1_700_000_010_000));
-    process.heartbeat("dn-a", 1000, 0, 1000);
-    process.heartbeat("dn-b", 1000, 0, 1000);
+    process.heartbeat("dn-a", 1_000_000_000, 0, 1_000_000_000);
+    process.heartbeat("dn-b", 1_000_000_000, 0, 1_000_000_000);
     process.redundancy_tick();
     assert!(!process.node_alive("dn-c"));
     assert_eq!(
@@ -809,7 +809,7 @@ fn maintenance_mode_min_replication_forces_entering_until_replicated() {
         ("dn-c", "10.0.1.3"),
     ] {
         process.register_addr(uuid, ip, uuid, 50010);
-        process.heartbeat(uuid, 1000, 0, 1000);
+        process.heartbeat(uuid, 1_000_000_000, 0, 1_000_000_000);
     }
 
     // Create a 2-replica block on dn-a and dn-b (dn-c has no copy yet).
