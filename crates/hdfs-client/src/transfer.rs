@@ -45,10 +45,6 @@ fn tcp_read_one(
     length: u64,
 ) -> Result<Vec<u8>, HdfsError> {
     let mut stream = connect_dn(node)?;
-    stream
-        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
-        .map_err(io_err)?;
-    stream.write_all(&[OP_READ_BLOCK]).map_err(io_err)?;
     let op = OpReadBlockProto {
         header: ClientOperationHeaderProto {
             base_header: BaseHeaderProto {
@@ -68,7 +64,7 @@ fn tcp_read_one(
         send_checksums: Some(true),
         caching_strategy: None,
     };
-    write_delimited(&mut stream, &op.encode_to_vec()).map_err(io_err)?;
+    write_op_header(&mut stream, OP_READ_BLOCK, &op.encode_to_vec()).map_err(io_err)?;
     let bytes = read_delimited(&mut stream).map_err(io_err)?;
     let resp = BlockOpResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -81,21 +77,11 @@ fn tcp_read_one(
     let info = resp.read_op_checksum_info.ok_or_else(|| {
         HdfsError::Protocol(format!("read block {} omitted checksum info", loc.block_id))
     })?;
-    let mut raw = read_packets(&mut stream, &info)?;
     let skip = usize::try_from(offset.saturating_sub(info.chunk_offset))
         .map_err(|_| HdfsError::Protocol("read offset does not fit this platform".into()))?;
     let take = usize::try_from(length)
         .map_err(|_| HdfsError::Protocol("read length does not fit this platform".into()))?;
-    let end = skip
-        .checked_add(take)
-        .ok_or_else(|| HdfsError::Protocol("read length overflow".into()))?;
-    if end > raw.len() {
-        return Err(HdfsError::Protocol(format!(
-            "read {offset}+{length} returned {} bytes",
-            raw.len()
-        )));
-    }
-    Ok(raw.drain(skip..end).collect())
+    read_packets_into(&mut stream, &info, offset, length, skip, take)
 }
 
 fn connect_dn(node: &DataNode) -> Result<hdfs_pqe::TransferStream, HdfsError> {
@@ -114,9 +100,34 @@ fn connect_dn(node: &DataNode) -> Result<hdfs_pqe::TransferStream, HdfsError> {
         .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
-fn read_packets(
+fn write_op_header(output: &mut impl Write, opcode: u8, bytes: &[u8]) -> std::io::Result<()> {
+    let mut frame = Vec::with_capacity(3 + 10 + bytes.len());
+    frame.extend_from_slice(&DATA_TRANSFER_VERSION.to_be_bytes());
+    frame.push(opcode);
+    let mut len = bytes.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        frame.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    frame.extend_from_slice(bytes);
+    output.write_all(&frame)?;
+    output.flush()
+}
+
+fn read_packets_into(
     stream: &mut impl Read,
     info: &ReadOpChecksumInfoProto,
+    offset: u64,
+    length: u64,
+    mut skip: usize,
+    want: usize,
 ) -> Result<Vec<u8>, HdfsError> {
     let kind = match ChecksumTypeProto::try_from(info.checksum.r#type) {
         Ok(ChecksumTypeProto::ChecksumCrc32) => ChecksumKind::Crc32,
@@ -124,30 +135,45 @@ fn read_packets(
         _ => ChecksumKind::Null,
     };
     let bpc = info.checksum.bytes_per_checksum.max(1);
-    let mut raw = Vec::new();
+    let mut out = Vec::with_capacity(want);
+    let mut rest = Vec::new();
+    let mut total_received = 0usize;
     loop {
-        let packet = read_one_packet(stream, kind, bpc)?;
-        if packet.seqno != -1 {
-            raw.extend_from_slice(&packet.data);
+        let (seqno, last, data_range) = read_one_packet_into(stream, kind, bpc, &mut rest)?;
+        if seqno != -1 {
+            let data = &rest[data_range];
+            total_received = total_received.saturating_add(data.len());
+            if out.len() < want {
+                if skip >= data.len() {
+                    skip -= data.len();
+                } else {
+                    let slice = &data[skip..];
+                    skip = 0;
+                    let take = (want - out.len()).min(slice.len());
+                    if take > 0 {
+                        out.extend_from_slice(&slice[..take]);
+                    }
+                }
+            }
         }
-        if packet.last {
+        if last {
             break;
         }
     }
-    Ok(raw)
+    if out.len() < want {
+        return Err(HdfsError::Protocol(format!(
+            "read {offset}+{length} returned {total_received} bytes"
+        )));
+    }
+    Ok(out)
 }
 
-struct Packet {
-    seqno: i64,
-    last: bool,
-    data: Vec<u8>,
-}
-
-fn read_one_packet(
+fn read_one_packet_into(
     stream: &mut impl Read,
     kind: ChecksumKind,
     bpc: u32,
-) -> Result<Packet, HdfsError> {
+    rest: &mut Vec<u8>,
+) -> Result<(i64, bool, std::ops::Range<usize>), HdfsError> {
     let mut prefix = [0u8; 6];
     stream.read_exact(&mut prefix).map_err(io_err)?;
     let payload_len = u32::from_be_bytes(prefix[0..4].try_into().unwrap_or([0; 4]));
@@ -162,9 +188,12 @@ fn read_one_packet(
     if total > MAX_PACKET_SIZE {
         return Err(HdfsError::Protocol(format!("packet is {total} bytes")));
     }
-    let mut rest = vec![0u8; usize::from(header_len) + data_and_checksum];
-    stream.read_exact(&mut rest).map_err(io_err)?;
-    let header = PacketHeaderProto::decode(&rest[..usize::from(header_len)])
+    if rest.len() < total {
+        rest.resize(total, 0);
+    }
+    stream.read_exact(&mut rest[..total]).map_err(io_err)?;
+    let hlen = usize::from(header_len);
+    let header = PacketHeaderProto::decode(&rest[..hlen])
         .map_err(|err| HdfsError::Protocol(format!("packet header: {err}")))?;
     let data_len = usize::try_from(header.data_len.max(0)).unwrap_or(0);
     let checksum_len = if kind == ChecksumKind::Null || bpc == 0 {
@@ -172,13 +201,15 @@ fn read_one_packet(
     } else {
         data_len.div_ceil(bpc as usize).saturating_mul(kind.width())
     };
-    let body = &rest[usize::from(header_len)..];
-    if body.len() < checksum_len + data_len {
+    let body_len = total - hlen;
+    if body_len < checksum_len + data_len {
         return Err(HdfsError::Protocol("packet body is truncated".into()));
     }
-    let checksums = &body[..checksum_len];
-    let data = body[checksum_len..checksum_len + data_len].to_vec();
+    let data_start = hlen + checksum_len;
+    let data_end = data_start + data_len;
     if kind != ChecksumKind::Null {
+        let checksums = &rest[hlen..data_start];
+        let data = &rest[data_start..data_end];
         let mut at = 0usize;
         let mut crc_at = 0usize;
         while at < data.len() {
@@ -192,11 +223,11 @@ fn read_one_packet(
             crc_at += 4;
         }
     }
-    Ok(Packet {
-        seqno: header.seqno,
-        last: header.last_packet_in_block,
-        data,
-    })
+    Ok((
+        header.seqno,
+        header.last_packet_in_block,
+        data_start..data_end,
+    ))
 }
 
 pub fn read_delimited(input: &mut impl Read) -> std::io::Result<Vec<u8>> {

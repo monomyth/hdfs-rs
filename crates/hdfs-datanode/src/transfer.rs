@@ -30,6 +30,10 @@ pub const MAX_PACKET_SIZE: usize = 1024 * 1024 + 64 * 1024;
 pub const DEFAULT_BYTES_PER_CHECKSUM: u32 = 512;
 /// `dfs.client-write-packet-size` default. This is one packet, not a block.
 pub const DEFAULT_PACKET_DATA: usize = 65_536;
+/// Larger packet payload for PQE-encrypted DataTransfer streams (512 x 512 B chunks).
+/// Fits comfortably within `MAX_PACKET_SIZE` (1 MiB + 64 KiB) for wire compatibility
+/// with `03fc4fb` peers and Java Hadoop 3.5.0.
+pub const PQE_PACKET_DATA: usize = 256 * 1024;
 
 /// Writes packets to `inner`. The reusable buffer is one packet of payload.
 #[derive(Debug)]
@@ -138,6 +142,14 @@ impl<W: Write> PacketWriter<W> {
             total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         }
         Ok(total)
+    }
+
+    /// Write a single packet directly from `data` without copying through `read_buf`.
+    pub fn write_slice(&mut self, data: &[u8]) -> io::Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.write_data(data, false)
     }
 
     /// Empty packet with `lastPacketInBlock`. Hadoop sends this after the data.
@@ -279,27 +291,96 @@ pub fn write_block_packets_stream(
             return write_block_packets_sendfile(tcp, file, request);
         }
     }
-    write_block_packets_buffered(stream, file, request)
+    let packet_data = if stream.is_encrypted() {
+        PQE_PACKET_DATA
+    } else {
+        DEFAULT_PACKET_DATA
+    };
+    write_block_packets_buffered_sized(stream, file, request, packet_data)
 }
 
+#[cfg(test)]
 fn write_block_packets_buffered<W: Write>(
     stream: &mut W,
     file: &mut File,
     request: BlockPacketRead<'_>,
 ) -> io::Result<u64> {
+    write_block_packets_buffered_sized(stream, file, request, DEFAULT_PACKET_DATA)
+}
+
+fn write_block_packets_buffered_sized<W: Write>(
+    stream: &mut W,
+    file: &mut File,
+    request: BlockPacketRead<'_>,
+    packet_data: usize,
+) -> io::Result<u64> {
     file.seek(SeekFrom::Start(request.start))?;
-    let mut limited = (&mut *file).take(request.len);
+    #[cfg(target_os = "linux")]
+    let (readahead_file, mut readahead_to) = {
+        let ra = if request.len >= READAHEAD_MIN_LEN
+            && file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+        {
+            let _ = rustix::fs::fadvise(
+                &*file,
+                request.start,
+                std::num::NonZeroU64::new(request.len),
+                rustix::fs::Advice::Sequential,
+            );
+            file.try_clone().ok().map(Arc::new)
+        } else {
+            None
+        };
+        let mut to = request.start;
+        if let Some(ra_file) = ra.as_ref() {
+            let first = request.len.min(READAHEAD_BYTES);
+            submit_readahead(ra_file, request.start, first);
+            to = request.start.saturating_add(first);
+        }
+        (ra, to)
+    };
     let mut writer = PacketWriter::with_packet_size(
         stream,
         request.kind,
         request.bytes_per_checksum,
-        DEFAULT_PACKET_DATA,
+        packet_data,
     )?;
     writer.set_offset(request.start);
     if let Some(crcs) = request.stored_crcs {
         writer.set_stored_checksums(crcs.to_vec());
     }
-    let sent = writer.write_from(&mut limited)?;
+    let end = request.start.saturating_add(request.len);
+    let mut buf = vec![0u8; packet_data];
+    let mut sent = 0u64;
+    while sent < request.len {
+        #[cfg(target_os = "linux")]
+        if let Some(ra_file) = readahead_file.as_ref() {
+            let cur = request.start.saturating_add(sent);
+            if readahead_to < end && cur.saturating_add(READAHEAD_STEP_BYTES) >= readahead_to {
+                let next_len = (end - readahead_to).min(READAHEAD_BYTES);
+                submit_readahead(ra_file, readahead_to, next_len);
+                readahead_to = readahead_to.saturating_add(next_len);
+            }
+        }
+        let want = usize::try_from(request.len - sent)
+            .unwrap_or(packet_data)
+            .min(packet_data);
+        let mut filled = 0usize;
+        while filled < want {
+            match file.read(&mut buf[filled..want]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        writer.write_slice(&buf[..filled])?;
+        sent = sent.saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = end;
     writer.finish(false)?;
     Ok(sent)
 }
@@ -756,6 +837,11 @@ impl<R: Read> PacketReader<R> {
         self.wire = packet.wire;
     }
 
+    /// Return a raw wire buffer so the next read can reuse the allocation.
+    pub fn recycle_wire(&mut self, wire: Vec<u8>) {
+        self.wire = wire;
+    }
+
     /// Prepare this reader for the next block on a reused connection.
     pub fn reset_block(&mut self) {
         self.prev_seqno = None;
@@ -835,6 +921,7 @@ impl<R: Read> PacketReader<R> {
         while let Some(packet) = self.read_packet()? {
             dst.write_all(packet.data())?;
             total = total.saturating_add(u64::try_from(packet.data().len()).unwrap_or(u64::MAX));
+            self.recycle(packet);
         }
         Ok(total)
     }

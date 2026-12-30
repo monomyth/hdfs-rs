@@ -1,8 +1,16 @@
 use std::io::IoSlice;
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use aes_gcm::aead::{AeadInOut, KeyInit};
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use aes_gcm::Aes256Gcm;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use chacha20poly1305::ChaCha20Poly1305;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use ring::aead::{
+    Aad, LessSafeKey, Nonce as RingNonce, Tag as RingTag, UnboundKey, AES_256_GCM,
+    CHACHA20_POLY1305,
+};
 use zeroize::Zeroize;
 
 use crate::error::PqeError;
@@ -27,12 +35,71 @@ impl Drop for SessionKeys {
     }
 }
 
-/// Pre-expanded AEAD cipher state. Both variants zeroize expanded key material on drop.
+/// Pre-expanded AEAD cipher state.
+///
+/// On x86_64 and aarch64, uses `ring` (stitched AES-NI+PCLMULQDQ / VAES /
+/// ARMv8-CE assembly) for standard NIST AES-256-GCM and RFC 8439
+/// ChaCha20-Poly1305. On other architectures (such as armv7 boards), uses
+/// pure-Rust `aes-gcm` / `chacha20poly1305` with zeroize-on-drop.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct AeadState {
+    key: Box<LessSafeKey>,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl AeadState {
+    fn new(cipher: PqeCipher, key: &[u8; 32]) -> Result<Self, PqeError> {
+        let alg = match cipher {
+            PqeCipher::Aes256Gcm => &AES_256_GCM,
+            PqeCipher::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+        };
+        let unbound =
+            UnboundKey::new(alg, key).map_err(|_| PqeError::channel("PQE AEAD key is invalid"))?;
+        Ok(Self {
+            key: Box::new(LessSafeKey::new(unbound)),
+        })
+    }
+
+    fn encrypt_in_place_detached(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        buf: &mut [u8],
+    ) -> Result<[u8; TAG_LEN], PqeError> {
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(RingNonce::assume_unique_for_key(*nonce), Aad::empty(), buf)
+            .map_err(|_| PqeError::channel("PQE AEAD seal failed"))?;
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_ref());
+        Ok(out)
+    }
+
+    fn decrypt_in_place_detached(
+        &self,
+        nonce: &[u8; NONCE_LEN],
+        buf: &mut [u8],
+        tag: &[u8; TAG_LEN],
+    ) -> Result<(), PqeError> {
+        self.key
+            .open_in_place_separate_tag(
+                RingNonce::assume_unique_for_key(*nonce),
+                Aad::empty(),
+                RingTag::from(*tag),
+                buf,
+                0..,
+            )
+            .map(|_| ())
+            .map_err(|_| PqeError::channel("PQE AEAD authentication failed"))
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 enum AeadState {
     Aes256Gcm(Box<Aes256Gcm>),
     ChaCha20Poly1305(Box<ChaCha20Poly1305>),
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl AeadState {
     fn new(cipher: PqeCipher, key: &[u8; 32]) -> Result<Self, PqeError> {
         match cipher {
@@ -181,18 +248,14 @@ impl PqeChannel {
         let send = std::mem::replace(
             &mut this.send,
             PqeSender {
-                state: AeadState::ChaCha20Poly1305(Box::new(
-                    ChaCha20Poly1305::new_from_slice(&[0u8; 32]).unwrap(),
-                )),
+                state: AeadState::new(PqeCipher::ChaCha20Poly1305, &[0u8; 32]).unwrap(),
                 seq: u64::MAX,
             },
         );
         let recv = std::mem::replace(
             &mut this.recv,
             PqeReceiver {
-                state: AeadState::ChaCha20Poly1305(Box::new(
-                    ChaCha20Poly1305::new_from_slice(&[0u8; 32]).unwrap(),
-                )),
+                state: AeadState::new(PqeCipher::ChaCha20Poly1305, &[0u8; 32]).unwrap(),
                 seq: u64::MAX,
             },
         );
@@ -470,8 +533,61 @@ mod tests {
             sealed[last] ^= 0x80;
             let snapshot = sealed.clone();
             assert!(server.open_in_place(&mut sealed).is_err());
-            assert_eq!(sealed, snapshot);
+            // RustCrypto leaves ciphertext untouched; ring zeroes the plaintext slice on tag failure.
+            // Neither ever leaves unauthenticated plaintext in the buffer.
+            let body = &sealed[NONCE_LEN..sealed.len() - TAG_LEN];
+            assert!(
+                sealed == snapshot || body.iter().all(|&b| b == 0),
+                "tampered open_in_place must not leave unauthenticated plaintext in buffer"
+            );
+            assert_ne!(body, b"sensitive payload data");
             assert_eq!(server.recv.seq, 0);
+        }
+    }
+    #[test]
+    fn aead_matches_rustcrypto_wire_bytes_for_rolling_deploys() {
+        use aes_gcm::aead::{AeadInOut, KeyInit};
+        let keys = SessionKeys {
+            client_to_server: [0x3Au8; 32],
+            server_to_client: [0x5Cu8; 32],
+        };
+        let payload = b"rolling-deploy wire compatibility check 03fc4fb <-> perf/pqe-2";
+        {
+            let mut ch = PqeChannel::new(PqeCipher::Aes256Gcm, keys.clone(), true).unwrap();
+            let sealed = ch.seal(payload).unwrap();
+            let rc = aes_gcm::Aes256Gcm::new_from_slice(&keys.client_to_server).unwrap();
+            let nonce =
+                aes_gcm::Nonce::<aes_gcm::aead::consts::U12>::try_from(&sealed[..NONCE_LEN])
+                    .unwrap();
+            let mut expected = payload.to_vec();
+            let tag = rc
+                .encrypt_inout_detached(&nonce, &[], expected.as_mut_slice().into())
+                .unwrap();
+            assert_eq!(
+                &sealed[NONCE_LEN..sealed.len() - TAG_LEN],
+                expected.as_slice()
+            );
+            assert_eq!(&sealed[sealed.len() - TAG_LEN..], tag.as_slice());
+            let mut srv = PqeChannel::new(PqeCipher::Aes256Gcm, keys.clone(), false).unwrap();
+            assert_eq!(srv.open(&sealed).unwrap(), payload);
+        }
+        {
+            let mut ch = PqeChannel::new(PqeCipher::ChaCha20Poly1305, keys.clone(), true).unwrap();
+            let sealed = ch.seal(payload).unwrap();
+            let rc =
+                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&keys.client_to_server).unwrap();
+            let nonce = chacha20poly1305::Nonce::try_from(&sealed[..NONCE_LEN]).unwrap();
+            let mut expected = payload.to_vec();
+            let tag = rc
+                .encrypt_inout_detached(&nonce, &[], expected.as_mut_slice().into())
+                .unwrap();
+            assert_eq!(
+                &sealed[NONCE_LEN..sealed.len() - TAG_LEN],
+                expected.as_slice()
+            );
+            assert_eq!(&sealed[sealed.len() - TAG_LEN..], tag.as_slice());
+            let mut srv = PqeChannel::new(PqeCipher::ChaCha20Poly1305, keys, false).unwrap();
+            assert_eq!(srv.open(&sealed).unwrap(), payload);
         }
     }
 }
