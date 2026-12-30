@@ -329,6 +329,29 @@ pub fn encode_commit_block_synchronization_targets(
     .encode_to_vec()
 }
 
+pub fn encode_commit_block_synchronization_delete(
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    new_generation: u64,
+) -> Vec<u8> {
+    CommitBlockSynchronizationRequestProto {
+        block: ExtendedBlockProto {
+            pool_id: pool_id.to_string(),
+            block_id,
+            generation_stamp: generation,
+            num_bytes: Some(0),
+        },
+        new_gen_stamp: new_generation,
+        new_length: 0,
+        close_file: true,
+        delete_block: true,
+        new_taragets: Vec::new(),
+        new_target_storages: Vec::new(),
+    }
+    .encode_to_vec()
+}
+
 pub fn decode_commit_ack(bytes: &[u8]) -> Result<(), HdfsError> {
     CommitBlockSynchronizationResponseProto::decode(bytes)
         .map(|_| ())

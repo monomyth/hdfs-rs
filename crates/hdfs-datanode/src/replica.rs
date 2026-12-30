@@ -89,6 +89,8 @@ struct Queues {
     /// RBW replicas that were already on disk when this process started. Hadoop
     /// loads those as RWR (BlockPoolSlice restart path), not RBW.
     restart_rbw: BTreeSet<u64>,
+    /// Replicas currently in `ReplicaState.RUR` (`ReplicaUnderRecovery`).
+    rur: BTreeMap<u64, RurEntry>,
     /// In-flight native RBW replicas whose checksums are still staged in memory.
     /// Each block has its own lock so a packet update does not take the map mutex.
     live_rbw: BTreeMap<u64, Arc<RwLock<LiveRbw>>>,
@@ -145,6 +147,29 @@ pub struct BadBlockReport {
     pub num_bytes: u64,
 }
 
+/// In-memory `ReplicaUnderRecovery` state matching Hadoop's `ReplicaUnderRecovery.java`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RurEntry {
+    recovery_id: u64,
+    original_state: i32,
+}
+
+/// Result of `FsDatasetImpl.initReplicaRecovery`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitRecoveryInfo {
+    pub state: i32,
+    pub generation: u64,
+    pub length: u64,
+}
+
+/// Error from `ReplicaSet::init_replica_recovery` / `update_replica_under_recovery`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecoveryError {
+    NotFound,
+    RecoveryInProgress(String),
+    Io(String),
+}
+
 /// Native RBW replica published while packets are still arriving.
 #[derive(Clone, Debug)]
 pub struct LiveRbw {
@@ -180,6 +205,7 @@ impl ReplicaSet {
                 adopting: false,
                 live_rbw: BTreeMap::new(),
                 restart_rbw,
+                rur: BTreeMap::new(),
                 bad_blocks_by_actor: BTreeMap::new(),
                 error_reports_by_actor: BTreeMap::new(),
                 triggered_reports: BTreeMap::new(),
@@ -372,6 +398,136 @@ impl ReplicaSet {
         } else {
             1
         }
+    }
+
+    /// `FsDatasetImpl.initReplicaRecoveryImpl` (`FsDatasetImpl.java:3066`).
+    /// Transitions the replica into `RUR` with `recovery_id`, rejecting stale
+    /// generation stamps and lower/equal concurrent recovery ids.
+    pub fn init_replica_recovery(
+        &self,
+        block_id: u64,
+        pool_id: &str,
+        block_generation: u64,
+        recovery_id: u64,
+    ) -> Result<InitRecoveryInfo, RecoveryError> {
+        let Some(replica) = self.locate_for_recovery(block_id) else {
+            return Err(RecoveryError::NotFound);
+        };
+        if replica.block_pool_id.is_empty()
+            || (!pool_id.is_empty() && replica.block_pool_id != pool_id)
+        {
+            return Err(RecoveryError::NotFound);
+        }
+        if replica.generation < block_generation {
+            return Err(RecoveryError::Io(format!(
+                "replica.getGenerationStamp() < block.getGenerationStamp(), block={block_id}@{block_generation}, replica={}@{}",
+                replica.block_id, replica.generation
+            )));
+        }
+        if replica.generation >= recovery_id {
+            return Err(RecoveryError::Io(format!(
+                "replica {} generation {} is not older than recovery id {}",
+                replica.block_id, replica.generation, recovery_id
+            )));
+        }
+        let is_live = self.live_handle(block_id).is_some();
+        let mut queues = self.lock();
+        if let Some(entry) = queues.rur.get_mut(&block_id) {
+            if entry.recovery_id >= recovery_id {
+                return Err(RecoveryError::RecoveryInProgress(format!(
+                    "rur.getRecoveryID() >= recoveryId = {recovery_id}, block={block_id}, current={}",
+                    entry.recovery_id
+                )));
+            }
+            entry.recovery_id = recovery_id;
+            return Ok(InitRecoveryInfo {
+                state: entry.original_state,
+                generation: replica.generation,
+                length: replica.length,
+            });
+        }
+        let original_state = if replica.state == ReplicaState::Finalized {
+            0
+        } else if !is_live && queues.restart_rbw.contains(&block_id) {
+            2
+        } else {
+            1
+        };
+        queues.rur.insert(
+            block_id,
+            RurEntry {
+                recovery_id,
+                original_state,
+            },
+        );
+        Ok(InitRecoveryInfo {
+            state: original_state,
+            generation: replica.generation,
+            length: replica.length,
+        })
+    }
+
+    /// `FsDatasetImpl.updateReplicaUnderRecovery` (`FsDatasetImpl.java:3142`).
+    /// Verifies the replica is in `RUR` with matching `recovery_id` and on-disk
+    /// length, applies recovery or truncate, and clears `RUR` on success.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_replica_under_recovery(
+        &self,
+        block_id: u64,
+        pool_id: &str,
+        old_length: Option<u64>,
+        recovery_id: u64,
+        new_block_id: Option<u64>,
+        new_length: u64,
+        allow_truncate_finalized: bool,
+    ) -> Result<StoredReplica, RecoveryError> {
+        let Some(replica) = self.locate_for_recovery(block_id) else {
+            return Err(RecoveryError::NotFound);
+        };
+        if replica.block_pool_id.is_empty()
+            || (!pool_id.is_empty() && replica.block_pool_id != pool_id)
+        {
+            return Err(RecoveryError::NotFound);
+        }
+        {
+            let queues = self.lock();
+            let Some(entry) = queues.rur.get(&block_id) else {
+                return Err(RecoveryError::Io(format!(
+                    "replica {block_id} is not in RUR state"
+                )));
+            };
+            if entry.recovery_id != recovery_id {
+                return Err(RecoveryError::Io(format!(
+                    "rur.getRecoveryID() ({}) != recoveryId ({recovery_id}) for block {block_id}",
+                    entry.recovery_id
+                )));
+            }
+        }
+        if let Some(expected_len) = old_length {
+            if replica.length != expected_len {
+                return Err(RecoveryError::Io(format!(
+                    "replica.getBytesOnDisk() ({}) != block.getNumBytes() ({expected_len}) for block {block_id}",
+                    replica.length
+                )));
+            }
+        }
+        let updated = self
+            .storage
+            .recover_or_truncate(
+                block_id,
+                recovery_id,
+                new_length,
+                new_block_id,
+                allow_truncate_finalized,
+            )
+            .map_err(|err| RecoveryError::Io(err.to_string()))?;
+        {
+            let mut queues = self.lock();
+            queues.rur.remove(&block_id);
+            queues.live_rbw.remove(&block_id);
+            queues.restart_rbw.remove(&block_id);
+        }
+        Ok(updated)
     }
 
     /// Locate a replica for recovery, preferring RBW over a stale finalized
@@ -2289,7 +2445,10 @@ pub fn recover_or_truncate_native(
             "refusing to rewrite finalized block {block_id}"
         )));
     }
-    if new_length < record.length {
+    let on_disk_len = fs::metadata(&record.data)
+        .map(|meta| meta.len())
+        .unwrap_or(record.length);
+    if new_length < record.length || new_length < on_disk_len {
         shrink_replica(&record, new_length, new_generation)?;
     } else if new_generation != record.generation {
         restamp_replica(&record, new_generation)?;
@@ -2362,10 +2521,12 @@ fn copy_on_truncate_native(
         out.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp_data.display())))?;
     }
+    native_crash_point("native_cot_after_tmp_write")?;
     fs::rename(&tmp_data, &dst_data).map_err(|err| {
         let _ = fs::remove_file(&tmp_data);
         HdfsError::Protocol(format!("{}: {err}", dst_data.display()))
     })?;
+    native_crash_point("native_cot_after_data_rename")?;
     let reread = open_read_nofollow(&dst_data)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_data.display())))?;
     let crcs = checksum::checksum_reader(reread, side.kind, side.bpc)
@@ -2382,6 +2543,7 @@ fn copy_on_truncate_native(
         },
     )
     .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_meta.display())))?;
+    native_crash_point("native_cot_after_sidecar")?;
     load_native(root, new_block_id).ok_or_else(|| {
         HdfsError::Protocol(format!(
             "copy-on-truncate replica {new_block_id} is missing"
@@ -3226,6 +3388,7 @@ fn shrink_replica(
         },
     )
     .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.meta.display())))?;
+    native_crash_point("native_inplace_after_sidecar")?;
     if native_hard_link_count(&record.data) > 1 {
         let tmp = record.data.with_extension("trunc.tmp");
         {
@@ -3246,10 +3409,12 @@ fn shrink_replica(
             out.sync_all()
                 .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
         }
+        native_crash_point("native_inplace_hardlink_after_tmp_write")?;
         fs::rename(&tmp, &record.data).map_err(|err| {
             let _ = fs::remove_file(&tmp);
             HdfsError::Protocol(format!("{}: {err}", record.data.display()))
         })?;
+        native_crash_point("native_inplace_hardlink_after_rename")?;
     } else {
         let file = open_write_nofollow(&record.data, false, false)
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
@@ -3257,7 +3422,35 @@ fn shrink_replica(
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
         file.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+        native_crash_point("native_inplace_after_set_len")?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_CRASH_POINT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn native_crash_point(name: &'static str) -> Result<(), HdfsError> {
+    let hit = NATIVE_CRASH_POINT.with(|slot| {
+        if *slot.borrow() == Some(name) {
+            *slot.borrow_mut() = None;
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        return Err(HdfsError::Protocol(format!("injected crash at {name}")));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn native_crash_point(_name: &'static str) -> Result<(), HdfsError> {
     Ok(())
 }
 
@@ -5055,6 +5248,248 @@ mod tests {
         let side = read_sidecar(&recovered.meta).unwrap();
         assert_eq!(side.len, 600);
         assert_eq!(side.crcs, crcs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_truncate_crash_matrix_all_durable_steps() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            InPlace,
+            InPlaceHardLinked,
+            CopyOnTruncate,
+        }
+        struct Case {
+            mode: Mode,
+            fail_point: &'static str,
+        }
+        let cases = [
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "native_inplace_after_sidecar",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "native_inplace_after_set_len",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "native_inplace_after_sidecar",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "native_inplace_hardlink_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "native_inplace_hardlink_after_rename",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "native_cot_after_tmp_write",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "native_cot_after_data_rename",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "native_cot_after_sidecar",
+            },
+        ];
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 29 + 13) % 251) as u8).collect();
+        let target_len: u64 = 1337;
+
+        for (idx, case) in cases.iter().enumerate() {
+            let dir = scratch(&format!("native-crash-matrix-{idx}"));
+            let blocks = dir.join("blocks");
+            std::fs::create_dir_all(&blocks).unwrap();
+            let block_id = 9500 + (idx as u64) * 10;
+            let new_block_id = match case.mode {
+                Mode::CopyOnTruncate => Some(block_id + 1),
+                _ => None,
+            };
+            let data_path = blocks.join(block_id.to_string());
+            let meta_path = blocks.join(format!("{block_id}.chk"));
+            std::fs::write(&data_path, &payload).unwrap();
+            let orig_crcs =
+                crate::checksum::checksum_reader(payload.as_slice(), ChecksumKind::Crc32c, 512)
+                    .unwrap();
+            write_sidecar(
+                &meta_path,
+                &Sidecar {
+                    generation: 1001,
+                    kind: ChecksumKind::Crc32c,
+                    bpc: 512,
+                    len: payload.len() as u64,
+                    crcs: orig_crcs.clone(),
+                    block_pool_id: "BP-cm".into(),
+                },
+            )
+            .unwrap();
+            let hardlink_copy = dir.join("snap_hardlink");
+            if matches!(case.mode, Mode::InPlaceHardLinked) {
+                std::fs::hard_link(&data_path, &hardlink_copy).unwrap();
+            }
+
+            super::NATIVE_CRASH_POINT.with(|slot| *slot.borrow_mut() = Some(case.fail_point));
+            let first = super::recover_or_truncate_native(
+                &dir,
+                block_id,
+                1002,
+                target_len,
+                new_block_id,
+                true,
+            );
+            super::NATIVE_CRASH_POINT.with(|slot| *slot.borrow_mut() = None);
+            assert!(
+                first.is_err(),
+                "case {idx} ({:?} / {}) should have hit injected crash",
+                case.mode,
+                case.fail_point
+            );
+
+            // Simulate DataNode restart (fresh disk load) and retry with higher genstamp.
+            let recovered = super::recover_or_truncate_native(
+                &dir,
+                block_id,
+                1003,
+                target_len,
+                new_block_id,
+                true,
+            )
+            .unwrap_or_else(|e| {
+                panic!(
+                    "case {idx} ({:?} / {}) retry after restart failed: {e}",
+                    case.mode, case.fail_point
+                )
+            });
+            let expected_id = new_block_id.unwrap_or(block_id);
+            assert_eq!(recovered.block_id, expected_id);
+            assert_eq!(recovered.length, target_len);
+            assert_eq!(recovered.generation, 1003);
+            let got_bytes = std::fs::read(&recovered.data).unwrap();
+            assert_eq!(got_bytes.as_slice(), &payload[..target_len as usize]);
+            let side = read_sidecar(&recovered.meta).unwrap();
+            assert_eq!(side.len, target_len);
+            assert_eq!(side.generation, 1003);
+            let expected_crcs = crate::checksum::checksum_reader(
+                &payload[..target_len as usize],
+                ChecksumKind::Crc32c,
+                512,
+            )
+            .unwrap();
+            assert_eq!(side.crcs, expected_crcs);
+
+            match case.mode {
+                Mode::InPlaceHardLinked => {
+                    assert_eq!(std::fs::read(&hardlink_copy).unwrap(), payload);
+                }
+                Mode::CopyOnTruncate => {
+                    let src_after = super::load_native(&dir, block_id).unwrap();
+                    assert_eq!(src_after.length, payload.len() as u64);
+                    assert_eq!(src_after.generation, 1001);
+                    assert_eq!(std::fs::read(&src_after.data).unwrap(), payload);
+                }
+                Mode::InPlace => {}
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn rur_state_preemption_and_validation_match_hadoop() {
+        let dir = scratch("rur-preemption");
+        let blocks = dir.join("blocks");
+        std::fs::create_dir_all(&blocks).unwrap();
+        let payload = vec![0xABu8; 1024];
+        std::fs::write(blocks.join("7801"), &payload).unwrap();
+        let crcs = crate::checksum::checksum_reader(payload.as_slice(), ChecksumKind::Crc32c, 512)
+            .unwrap();
+        write_sidecar(
+            &blocks.join("7801.chk"),
+            &Sidecar {
+                generation: 1005,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 1024,
+                crcs,
+                block_pool_id: "BP-rur".into(),
+            },
+        )
+        .unwrap();
+        use super::RecoveryError;
+        let set = ReplicaSet::new(BlockStorage::open(dir.to_string_lossy().as_ref(), "CRC32C"));
+
+        // Missing block or wrong pool -> NotFound.
+        assert_eq!(
+            set.init_replica_recovery(9999, "BP-rur", 1000, 1010),
+            Err(RecoveryError::NotFound)
+        );
+        assert_eq!(
+            set.init_replica_recovery(7801, "BP-other", 1000, 1010),
+            Err(RecoveryError::NotFound)
+        );
+        // replica.gen (1005) < block.gen (1006) -> Io error.
+        assert!(matches!(
+            set.init_replica_recovery(7801, "BP-rur", 1006, 1010),
+            Err(RecoveryError::Io(_))
+        ));
+        // replica.gen (1005) >= recovery_id (1005) -> Io error.
+        assert!(matches!(
+            set.init_replica_recovery(7801, "BP-rur", 1005, 1005),
+            Err(RecoveryError::Io(_))
+        ));
+        // update before init (not in RUR) -> Io error.
+        assert!(matches!(
+            set.update_replica_under_recovery(7801, "BP-rur", Some(1024), 1010, None, 600, true),
+            Err(RecoveryError::Io(_))
+        ));
+
+        // First init enters RUR with recovery_id=1010.
+        let info = set
+            .init_replica_recovery(7801, "BP-rur", 1005, 1010)
+            .unwrap();
+        assert_eq!((info.state, info.generation, info.length), (0, 1005, 1024));
+
+        // Equal or lower recovery_id -> RecoveryInProgress.
+        assert!(matches!(
+            set.init_replica_recovery(7801, "BP-rur", 1005, 1010),
+            Err(RecoveryError::RecoveryInProgress(_))
+        ));
+        assert!(matches!(
+            set.init_replica_recovery(7801, "BP-rur", 1005, 1008),
+            Err(RecoveryError::RecoveryInProgress(_))
+        ));
+
+        // Higher recovery_id (1012) preempts RUR.
+        let info2 = set
+            .init_replica_recovery(7801, "BP-rur", 1005, 1012)
+            .unwrap();
+        assert_eq!(info2.state, 0);
+
+        // Preempted recovery_id (1010) is rejected by update.
+        assert!(matches!(
+            set.update_replica_under_recovery(7801, "BP-rur", Some(1024), 1010, None, 600, true),
+            Err(RecoveryError::Io(_))
+        ));
+        // Wrong old_length is rejected by update.
+        assert!(matches!(
+            set.update_replica_under_recovery(7801, "BP-rur", Some(999), 1012, None, 600, true),
+            Err(RecoveryError::Io(_))
+        ));
+
+        // Winning recovery_id (1012) succeeds and clears RUR.
+        let updated = set
+            .update_replica_under_recovery(7801, "BP-rur", Some(1024), 1012, None, 600, true)
+            .unwrap();
+        assert_eq!((updated.length, updated.generation), (600, 1012));
+        // After commit, replica is no longer RUR.
+        assert!(matches!(
+            set.update_replica_under_recovery(7801, "BP-rur", Some(600), 1012, None, 500, true),
+            Err(RecoveryError::Io(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

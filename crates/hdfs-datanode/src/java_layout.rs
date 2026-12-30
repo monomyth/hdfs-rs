@@ -555,6 +555,7 @@ impl JavaVolume {
                     file.sync_all().map_err(|err| {
                         HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
                     })?;
+                    java_crash_point("java_inplace_after_set_len")?;
                 }
             }
             self.note_generation(block_id, new_generation);
@@ -572,6 +573,7 @@ impl JavaVolume {
             }
             if replica.meta != meta_dst {
                 remove_stale_meta(&replica.meta, &meta_dst);
+                java_crash_point("java_inplace_after_remove_stale_meta")?;
             }
             if let Some(dir) = meta_dst.parent() {
                 delete_other_metas(dir, block_id, &meta_dst);
@@ -1060,10 +1062,13 @@ fn copy_prefix_atomic(src: &Path, dst: &Path, len: u64) -> Result<(), HdfsError>
         out.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
     }
+    java_crash_point("java_copy_prefix_after_tmp_write")?;
     fs::rename(&tmp, dst).map_err(|err| {
         let _ = fs::remove_file(&tmp);
         HdfsError::Protocol(format!("{}: {err}", dst.display()))
-    })
+    })?;
+    java_crash_point("java_copy_prefix_after_rename")?;
+    Ok(())
 }
 
 fn rewrite_meta_checksums(meta: &Path, data: &Path) -> Result<(), HdfsError> {
@@ -1099,8 +1104,38 @@ fn rewrite_meta_checksums_to(
         out.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
     }
+    java_crash_point("java_meta_after_tmp_write")?;
     fs::rename(&tmp, dst_meta)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_meta.display())))
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_meta.display())))?;
+    java_crash_point("java_meta_after_rename")?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static JAVA_CRASH_POINT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn java_crash_point(name: &'static str) -> Result<(), HdfsError> {
+    let hit = JAVA_CRASH_POINT.with(|slot| {
+        if *slot.borrow() == Some(name) {
+            *slot.borrow_mut() = None;
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        return Err(HdfsError::Protocol(format!("injected crash at {name}")));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn java_crash_point(_name: &'static str) -> Result<(), HdfsError> {
+    Ok(())
 }
 
 fn remove_stale_meta(path: &Path, keep: &Path) {
@@ -2493,5 +2528,151 @@ mod tests {
             .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_truncate_crash_matrix_all_durable_steps() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            InPlace,
+            InPlaceHardLinked,
+            CopyOnTruncate,
+        }
+        struct Case {
+            mode: Mode,
+            fail_point: &'static str,
+        }
+        let cases = [
+            // In-place (unlinked): set_len, meta tmp write, meta rename, remove stale meta
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_inplace_after_set_len",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_meta_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_meta_after_rename",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_inplace_after_remove_stale_meta",
+            },
+            // In-place (hard-linked): copy prefix tmp write, copy prefix rename, meta tmp/rename, remove stale meta
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_copy_prefix_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_copy_prefix_after_rename",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_meta_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_meta_after_rename",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_inplace_after_remove_stale_meta",
+            },
+            // Copy-on-truncate: data tmp write, data rename, meta tmp write, meta rename
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_copy_prefix_after_tmp_write",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_copy_prefix_after_rename",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_meta_after_tmp_write",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_meta_after_rename",
+            },
+        ];
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let target_len: u64 = 1337; // past two 512-byte checksum chunks + partial tail
+
+        for (idx, case) in cases.iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "hdfs-rs-java-crash-matrix-{}-{idx}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let _sample = write_sample_volume(&dir);
+            let vol = JavaVolume::open(&dir).unwrap();
+            let block_id = 9100 + (idx as u64) * 10;
+            let new_block_id = match case.mode {
+                Mode::CopyOnTruncate => Some(block_id + 1),
+                _ => None,
+            };
+            vol.write_new_block(block_id, 1001, &payload, ChecksumKind::Crc32c)
+                .unwrap();
+            let orig = vol.locate(block_id).unwrap();
+            let hardlink_copy = dir.join("snap_hardlink");
+            if matches!(case.mode, Mode::InPlaceHardLinked) {
+                fs::hard_link(&orig.data, &hardlink_copy).unwrap();
+            }
+
+            // Arm fail-point and run first attempt (must fail with injected crash).
+            JAVA_CRASH_POINT.with(|slot| *slot.borrow_mut() = Some(case.fail_point));
+            let first = vol.recover_or_truncate(block_id, 1002, target_len, new_block_id, true);
+            JAVA_CRASH_POINT.with(|slot| *slot.borrow_mut() = None);
+            assert!(
+                first.is_err(),
+                "case {idx} ({:?} / {}) should have hit injected crash",
+                case.mode,
+                case.fail_point
+            );
+
+            // Simulate DataNode restart by reopening the volume from disk, then retry with higher genstamp.
+            let vol_restarted = JavaVolume::open(&dir).unwrap();
+            let recovered = vol_restarted
+                .recover_or_truncate(block_id, 1003, target_len, new_block_id, true)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "case {idx} ({:?} / {}) retry after restart failed: {e}",
+                        case.mode, case.fail_point
+                    )
+                });
+            let expected_id = new_block_id.unwrap_or(block_id);
+            assert_eq!(recovered.block_id, expected_id);
+            assert_eq!(recovered.length, target_len);
+            assert_eq!(recovered.generation, 1003);
+            verify_block(&recovered.data, &recovered.meta).unwrap_or_else(|e| {
+                panic!(
+                    "case {idx} ({:?} / {}) checksum verification failed: {e}",
+                    case.mode, case.fail_point
+                )
+            });
+            let got_bytes = fs::read(&recovered.data).unwrap();
+            assert_eq!(got_bytes.as_slice(), &payload[..target_len as usize]);
+
+            // Verify snapshot preservation for hard-linked in-place and copy-on-truncate.
+            match case.mode {
+                Mode::InPlaceHardLinked => {
+                    assert_eq!(fs::read(&hardlink_copy).unwrap(), payload);
+                }
+                Mode::CopyOnTruncate => {
+                    let src_after = vol_restarted.locate(block_id).unwrap();
+                    assert_eq!(src_after.length, payload.len() as u64);
+                    assert_eq!(src_after.generation, 1001);
+                    verify_block(&src_after.data, &src_after.meta).unwrap();
+                    assert_eq!(fs::read(&src_after.data).unwrap(), payload);
+                }
+                Mode::InPlace => {}
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

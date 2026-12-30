@@ -1800,8 +1800,10 @@ impl NameNodeProcess {
     ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
         self.require_active("truncate")?;
         self.touch_clock();
-        let Some(outcome) = self.ns.truncate(path, new_length, client, machine)? else {
-            return Ok((true, Vec::new()));
+        let outcome = match self.ns.truncate(path, new_length, client, machine)? {
+            crate::client::TruncateAction::AlreadyAtLength => return Ok((true, Vec::new())),
+            crate::client::TruncateAction::AlreadyInProgress => return Ok((false, Vec::new())),
+            crate::client::TruncateAction::Apply(outcome) => outcome,
         };
         let mut body = Vec::new();
         put_utf8(&mut body, path);

@@ -513,7 +513,7 @@ impl SyncParticipants {
 fn sync_recovery(
     candidates: &[(i32, u64)],
     truncate_len: Option<u64>,
-) -> Option<(u64, SyncParticipants)> {
+) -> Result<Option<(u64, SyncParticipants)>, String> {
     const FINALIZED: i32 = 0;
     const RWR: i32 = 2;
     let sync_list: Vec<(i32, u64)> = candidates
@@ -521,23 +521,35 @@ fn sync_recovery(
         .copied()
         .filter(|(state, len)| *len > 0 && (FINALIZED..=RWR).contains(state))
         .collect();
-    let best = sync_list.iter().map(|(state, _)| *state).min()?;
+    let Some(best) = sync_list.iter().map(|(state, _)| *state).min() else {
+        return Ok(None);
+    };
     let (len, participating) = if best == FINALIZED {
-        let finalized = sync_list
-            .iter()
-            .filter(|(state, _)| *state == FINALIZED)
-            .map(|(_, len)| *len)
-            .min()?;
+        let mut finalized_len: Option<u64> = None;
+        for &(state, len) in &sync_list {
+            if state == FINALIZED {
+                if let Some(prev) = finalized_len {
+                    if prev != len {
+                        return Err(format!(
+                            "Inconsistent size of finalized replicas: {len} != {prev}"
+                        ));
+                    }
+                }
+                finalized_len = Some(len);
+            }
+        }
+        let finalized = finalized_len.expect("best == FINALIZED implies finalized replica");
         (finalized, SyncParticipants::Finalized { finalized })
     } else {
         let min_len = sync_list
             .iter()
             .filter(|(state, _)| *state == best)
             .map(|(_, len)| *len)
-            .min()?;
+            .min()
+            .expect("sync_list non-empty");
         (min_len, SyncParticipants::Best(best))
     };
-    Some((truncate_len.unwrap_or(len), participating))
+    Ok(Some((truncate_len.unwrap_or(len), participating)))
 }
 
 fn apply_recovery<C: NamenodeRpc>(
@@ -557,13 +569,11 @@ fn apply_recovery<C: NamenodeRpc>(
             let new_block_id = block.truncate_block.as_ref().map(|tb| tb.block_id);
             let mut pool = block.pool_id.clone();
 
-            // Phase 1: initReplicaRecovery on local + all peer replicas to agree on sync length.
-            let local_replica = replicas
-                .locate_for_recovery(block.block_id)
-                .filter(|r| block.new_generation >= r.generation);
-            if let Some(ref local) = local_replica {
-                if pool.is_empty() {
-                    pool = local.block_pool_id.clone();
+            // Phase 1: initReplicaRecovery on local + all peer replicas to agree on sync length
+            // (Hadoop BlockRecoveryWorker.RecoveryTaskContiguous.recover).
+            if pool.is_empty() {
+                if let Some(local) = replicas.locate_for_recovery(block.block_id) {
+                    pool = local.block_pool_id;
                 }
             }
             let effective_pool = if pool.is_empty() {
@@ -571,11 +581,53 @@ fn apply_recovery<C: NamenodeRpc>(
             } else {
                 pool.clone()
             };
+            let mut error_count: usize = 0;
+            let mut total_locs: usize = 1;
+            let mut candidate_replica_cnt: usize = 0;
+            let mut aborted_in_progress = false;
+
+            let mut local_info: Option<crate::replica::InitRecoveryInfo> = None;
+            match replicas.init_replica_recovery(
+                block.block_id,
+                &effective_pool,
+                block.generation,
+                block.new_generation,
+            ) {
+                Ok(info) => {
+                    if info.generation >= block.generation && info.length > 0 {
+                        candidate_replica_cnt += 1;
+                        local_info = Some(info);
+                    }
+                }
+                Err(crate::replica::RecoveryError::NotFound) => {}
+                Err(crate::replica::RecoveryError::RecoveryInProgress(msg)) => {
+                    warn!(
+                        block_id = block.block_id,
+                        recovery_id = block.new_generation,
+                        %msg,
+                        "local recovery already in progress; aborting"
+                    );
+                    aborted_in_progress = true;
+                }
+                Err(crate::replica::RecoveryError::Io(msg)) => {
+                    error_count += 1;
+                    warn!(
+                        block_id = block.block_id,
+                        %msg,
+                        "local initReplicaRecovery failed"
+                    );
+                }
+            }
+            if aborted_in_progress {
+                continue;
+            }
+
             let mut peer_sessions = Vec::new();
             for peer in &block.locations {
                 if peer.uuid == reg.uuid || peer.ipc_port == 0 {
                     continue;
                 }
+                total_locs += 1;
                 match crate::ipc::init_peer_replica_recovery(
                     peer,
                     &effective_pool,
@@ -585,8 +637,26 @@ fn apply_recovery<C: NamenodeRpc>(
                     block.new_generation,
                     block.truncate_block.as_ref(),
                 ) {
-                    Ok(session) => peer_sessions.push(session),
-                    Err(err) => {
+                    Ok(Some(session)) => {
+                        if session.generation >= block.generation && session.length > 0 {
+                            candidate_replica_cnt += 1;
+                            peer_sessions.push(session);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(crate::ipc::PeerInitError::RecoveryInProgress(msg)) => {
+                        warn!(
+                            block_id = block.block_id,
+                            peer = %peer.uuid,
+                            recovery_id = block.new_generation,
+                            %msg,
+                            "peer recovery already in progress; aborting"
+                        );
+                        aborted_in_progress = true;
+                        break;
+                    }
+                    Err(crate::ipc::PeerInitError::Io(err)) => {
+                        error_count += 1;
                         warn!(
                             block_id = block.block_id,
                             peer = %peer.uuid,
@@ -596,48 +666,77 @@ fn apply_recovery<C: NamenodeRpc>(
                     }
                 }
             }
+            if aborted_in_progress {
+                continue;
+            }
+            if error_count == total_locs {
+                warn!(
+                    block_id = block.block_id,
+                    "all datanodes failed initReplicaRecovery"
+                );
+                continue;
+            }
 
-            let local_state = local_replica
-                .as_ref()
-                .map(|local| replicas.recovery_original_state(local));
             let mut candidates: Vec<(i32, u64)> = Vec::new();
-            if let (Some(local), Some(state)) = (local_replica.as_ref(), local_state) {
-                candidates.push((state, local.length));
+            if let Some(info) = local_info {
+                candidates.push((info.state, info.length));
             }
             for session in &peer_sessions {
                 candidates.push((session.state, session.length));
             }
-            let sync = sync_recovery(
+            let sync = match sync_recovery(
                 &candidates,
                 block.truncate_block.as_ref().map(|tb| tb.num_bytes),
-            );
+            ) {
+                Ok(sync) => sync,
+                Err(msg) => {
+                    warn!(block_id = block.block_id, %msg, "block recovery aborted");
+                    continue;
+                }
+            };
             let Some((target_len, participating)) = sync else {
-                warn!(
-                    block_id = block.block_id,
-                    "block recovery: no participating replica found"
-                );
+                if candidate_replica_cnt > 0 {
+                    warn!(
+                        block_id = block.block_id,
+                        candidate_replica_cnt,
+                        "block recovery: candidate replicas exist but none is RWR or better"
+                    );
+                    continue;
+                }
+                // All datanodes lack the block or have 0-length replicas: delete block.
+                if let Err(err) = actor.commit_block_synchronization_delete(
+                    &effective_pool,
+                    block.block_id,
+                    block.generation,
+                    block.new_generation,
+                ) {
+                    warn!(
+                        block_id = block.block_id,
+                        %err,
+                        "commitBlockSynchronization(deleteBlock=true) failed"
+                    );
+                }
                 continue;
             };
-            let local_participates = match (local_state, local_replica.as_ref()) {
-                (Some(state), Some(local)) => participating.contains(state, local.length),
-                _ => false,
-            };
+            let local_participates =
+                local_info.is_some_and(|info| participating.contains(info.state, info.length));
 
             // Phase 2: updateReplicaUnderRecovery on local + participating peers.
             let mut targets: Vec<DatanodeIdProto> = Vec::new();
             let mut storages: Vec<String> = Vec::new();
 
-            if let Some(local) = local_replica {
-                if local_participates && local.length >= target_len {
-                    match replicas.storage().recover_or_truncate(
+            if let Some(info) = local_info {
+                if local_participates && info.length >= target_len {
+                    match replicas.update_replica_under_recovery(
                         block.block_id,
+                        &effective_pool,
+                        Some(info.length),
                         block.new_generation,
-                        target_len,
                         new_block_id,
+                        target_len,
                         is_truncate,
                     ) {
                         Ok(updated) => {
-                            replicas.clear_live_rbw(block.block_id);
                             if pool.is_empty() {
                                 pool = updated.block_pool_id.clone();
                             }
@@ -662,7 +761,7 @@ fn apply_recovery<C: NamenodeRpc>(
                         Err(err) => {
                             warn!(
                                 block_id = block.block_id,
-                                %err,
+                                ?err,
                                 "block recovery left local replica unchanged"
                             );
                         }
@@ -687,8 +786,6 @@ fn apply_recovery<C: NamenodeRpc>(
                 match session.update(
                     &effective_pool,
                     block.block_id,
-                    block.generation,
-                    block.num_bytes,
                     block.new_generation,
                     target_len,
                     block.truncate_block.as_ref(),
@@ -1214,28 +1311,38 @@ mod tests {
     fn lease_recovery_sync_length_follows_hadoop_sync_block() {
         // RBW (1) beats RWR (2): a shorter restarted replica must not shrink
         // the RBW length, and only RBW replicas participate.
-        let (len, part) = sync_recovery(&[(1, 100), (2, 60)], None).unwrap();
+        let (len, part) = sync_recovery(&[(1, 100), (2, 60)], None).unwrap().unwrap();
         assert_eq!(len, 100);
         assert!(part.contains(1, 100));
         assert!(!part.contains(2, 60));
         // Only RWR replicas: minimum RWR length.
-        let (len, part) = sync_recovery(&[(2, 90), (2, 70)], None).unwrap();
+        let (len, part) = sync_recovery(&[(2, 90), (2, 70)], None).unwrap().unwrap();
         assert_eq!(len, 70);
         assert!(part.contains(2, 90));
         // RBW replicas: minimum RBW length.
-        let (len, _) = sync_recovery(&[(1, 100), (1, 80), (1, 90)], None).unwrap();
+        let (len, _) = sync_recovery(&[(1, 100), (1, 80), (1, 90)], None)
+            .unwrap()
+            .unwrap();
         assert_eq!(len, 80);
         // FINALIZED wins: RBW participates only at the finalized length.
-        let (len, part) = sync_recovery(&[(0, 100), (1, 120), (1, 100), (2, 100)], None).unwrap();
+        let (len, part) = sync_recovery(&[(0, 100), (1, 120), (1, 100), (2, 100)], None)
+            .unwrap()
+            .unwrap();
         assert_eq!(len, 100);
         assert!(part.contains(0, 100));
         assert!(!part.contains(1, 120));
         assert!(part.contains(1, 100));
         assert!(!part.contains(2, 100));
+        // Inconsistent FINALIZED replica sizes must abort recovery (BlockRecoveryWorker.java:226).
+        assert!(sync_recovery(&[(0, 100), (0, 80)], None).is_err());
         // Zero-length and RUR/TEMPORARY replicas are ignored.
-        assert!(sync_recovery(&[(1, 0), (3, 50), (4, 50)], None).is_none());
+        assert!(sync_recovery(&[(1, 0), (3, 50), (4, 50)], None)
+            .unwrap()
+            .is_none());
         // Truncate recovery uses the truncate length with the same participants.
-        let (len, part) = sync_recovery(&[(1, 1000), (2, 300)], Some(400)).unwrap();
+        let (len, part) = sync_recovery(&[(1, 1000), (2, 300)], Some(400))
+            .unwrap()
+            .unwrap();
         assert_eq!(len, 400);
         assert!(part.contains(1, 1000));
         assert!(!part.contains(2, 300));

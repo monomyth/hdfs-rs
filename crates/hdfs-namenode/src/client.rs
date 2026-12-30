@@ -44,6 +44,16 @@ pub(crate) struct TruncateOutcome {
     pub truncate_block: Option<BlockMeta>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TruncateAction {
+    /// File is already at `new_length` (return `true`, no edit).
+    AlreadyAtLength,
+    /// File is already being truncated to the exact same `new_length` (return `false`, no edit).
+    AlreadyInProgress,
+    /// Truncate applied (log `OP_TRUNCATE` and return `outcome.ready`).
+    Apply(TruncateOutcome),
+}
+
 #[derive(Clone, Debug)]
 struct TruncateTarget {
     path: String,
@@ -524,12 +534,11 @@ impl ClientNamesystem {
                 new_length: entry.truncate_block.num_bytes,
                 old_block: entry.old_block.clone(),
             };
-            let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
             match self.recovery.get_mut(&old_id) {
                 Some(attempt) => {
                     if attempt.id < entry.truncate_block.gen_stamp {
                         attempt.id = entry.truncate_block.gen_stamp;
-                        attempt.timeout_at = timeout_at;
+                        attempt.timeout_at = 0;
                     }
                     attempt.truncate_target = Some(target);
                 }
@@ -538,7 +547,7 @@ impl ClientNamesystem {
                         old_id,
                         RecoveryAttempt {
                             id: entry.truncate_block.gen_stamp,
-                            timeout_at,
+                            timeout_at: 0,
                             tried: BTreeSet::new(),
                             truncate_target: Some(target),
                         },
@@ -2013,6 +2022,10 @@ impl ClientNamesystem {
         if close_file {
             edits.push(self.close_edit(&path)?);
             self.close_uc(&path)?;
+            if live_block_id != block_id {
+                let unreferenced = self.namespace.filter_unreferenced_blocks(&[block_id]);
+                self.blocks.forget_blocks(&unreferenced);
+            }
         }
         Ok(edits)
     }
@@ -2237,6 +2250,28 @@ impl ClientNamesystem {
             if let Some(attempt) = self.recovery.get_mut(&recovery_key) {
                 attempt.id = new_stamp;
                 attempt.timeout_at = timeout_at;
+            }
+            if truncate_key.is_some() {
+                self.namespace.update_pending_truncate_stamp(id, new_stamp);
+                if last.id != recovery_block.id {
+                    let replication = self.namespace.node(id)?.replication;
+                    if let Some(block) = self
+                        .namespace
+                        .node_mut_of(id)?
+                        .blocks
+                        .iter_mut()
+                        .find(|b| b.id == last.id)
+                    {
+                        block.gen_stamp = new_stamp;
+                    }
+                    self.blocks.remember_block(
+                        last.id,
+                        replication,
+                        last.num_bytes,
+                        new_stamp,
+                        false,
+                    );
+                }
             }
         }
         if let Some(holder) = recovery_holder {
@@ -2661,10 +2696,53 @@ impl ClientNamesystem {
         new_length: u64,
         client: &str,
         machine: &str,
-    ) -> Result<Option<TruncateOutcome>, HdfsError> {
+    ) -> Result<TruncateAction, HdfsError> {
+        if (new_length as i64) < 0 {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                message: format!(
+                    "Cannot truncate to a negative file size: {}.",
+                    new_length as i64
+                ),
+            });
+        }
         self.write_allowed(path)?;
-        let id = self.namespace.file_id_of(path)?;
+        let id = match self.namespace.lookup(path)? {
+            Some(id) => id,
+            None => {
+                return Err(HdfsError::Remote {
+                    class: "java.io.FileNotFoundException".into(),
+                    message: format!("File does not exist: {path}"),
+                });
+            }
+        };
         let node = self.namespace.node(id)?;
+        if node.kind != crate::namespace::Kind::File {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("Path is not a file: {path}"),
+            });
+        }
+        let block_size = node.block_size;
+        let replication = node.replication;
+        let blocks = node.blocks.clone();
+        if let Some(pending) = self.namespace.pending_truncates.get(&id) {
+            let prefix_len: u64 = blocks
+                .iter()
+                .take(blocks.len().saturating_sub(1))
+                .map(|b| b.num_bytes)
+                .sum();
+            let truncate_len = prefix_len.saturating_add(pending.truncate_block.num_bytes);
+            if new_length == truncate_len {
+                return Ok(TruncateAction::AlreadyInProgress);
+            }
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.hdfs.protocol.AlreadyBeingCreatedException".into(),
+                message: format!(
+                    "Failed to TRUNCATE_FILE {path} for {client} on {machine} because {path} is being truncated."
+                ),
+            });
+        }
         if node
             .client_name
             .as_deref()
@@ -2677,11 +2755,9 @@ impl ClientNamesystem {
                 ),
             });
         }
-        let replication = node.replication;
-        let blocks = node.blocks.clone();
         let old_length: u64 = blocks.iter().map(|b| b.num_bytes).sum();
         if new_length == old_length {
-            return Ok(None);
+            return Ok(TruncateAction::AlreadyAtLength);
         }
         if new_length > old_length {
             return Err(HdfsError::Remote {
@@ -2711,6 +2787,21 @@ impl ClientNamesystem {
         if let Some(old_block) = partial {
             let target_len = new_length - seen;
             let copy_on_truncate = self.namespace.is_block_in_snapshot(old_block.id);
+            if copy_on_truncate {
+                let parent = self
+                    .namespace
+                    .parent_id(id)?
+                    .ok_or_else(|| HdfsError::Protocol(format!("{path} has no parent")))?;
+                let delta = block_size.saturating_mul(u64::from(replication));
+                self.namespace.verify_quota(
+                    parent,
+                    QuotaCounts {
+                        ns: 0,
+                        ss: i64::try_from(delta).unwrap_or(i64::MAX),
+                    },
+                    None,
+                )?;
+            }
             let new_stamp = self.namespace.next_stamp();
             let new_block_id = if copy_on_truncate {
                 self.namespace.next_block_id()
@@ -2752,7 +2843,11 @@ impl ClientNamesystem {
             }
             let command_locations = self.recovery_locations(&locations);
             let primary = self.rotate_primary(old_block.id, &locations);
-            let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
+            let timeout_at = if primary.is_some() {
+                self.now.saturating_add(self.recovery_timeout_ms)
+            } else {
+                0
+            };
             if let Some(attempt) = self.recovery.get_mut(&old_block.id) {
                 attempt.id = new_stamp;
                 attempt.timeout_at = timeout_at;
@@ -2786,7 +2881,7 @@ impl ClientNamesystem {
                     "DNA_RECOVERBLOCK queued for truncate"
                 );
             }
-            return Ok(Some(TruncateOutcome {
+            return Ok(TruncateAction::Apply(TruncateOutcome {
                 ready: false,
                 mtime,
                 truncate_block: Some(truncate_block),
@@ -2797,7 +2892,7 @@ impl ClientNamesystem {
             .truncate(path, new_length, mtime, client, machine, None)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
         self.blocks.forget_blocks(&unreferenced);
-        Ok(Some(TruncateOutcome {
+        Ok(TruncateAction::Apply(TruncateOutcome {
             ready: true,
             mtime,
             truncate_block: None,
@@ -4315,7 +4410,9 @@ mod tests {
         }
         active.complete("/f", "c1", Some(1000)).unwrap();
 
-        let out = active.truncate("/f", 400, "c2", "m2").unwrap().unwrap();
+        let TruncateAction::Apply(out) = active.truncate("/f", 400, "c2", "m2").unwrap() else {
+            panic!("expected Apply");
+        };
         assert!(!out.ready);
         let tb = out.truncate_block.clone().unwrap();
         assert_eq!(tb.id, blk.id);
@@ -4438,10 +4535,11 @@ mod tests {
             )
             .unwrap();
 
-        let cot_out = snap_active
-            .truncate("/sd/f", 300, "c2", "m2")
-            .unwrap()
-            .unwrap();
+        let TruncateAction::Apply(cot_out) =
+            snap_active.truncate("/sd/f", 300, "c2", "m2").unwrap()
+        else {
+            panic!("expected Apply");
+        };
         let cot_tb = cot_out.truncate_block.unwrap();
         assert_ne!(cot_tb.id, sblk.id);
 
@@ -4536,7 +4634,9 @@ mod tests {
             )
             .unwrap();
         active.complete("/f", "c1", Some(1000)).unwrap();
-        let out = active.truncate("/f", 400, "c2", "m2").unwrap().unwrap();
+        let TruncateAction::Apply(out) = active.truncate("/f", 400, "c2", "m2").unwrap() else {
+            panic!("expected Apply");
+        };
         assert!(!out.ready);
         assert_eq!(active.namespace.pending_truncates.len(), 1);
         let img =
@@ -4556,5 +4656,99 @@ mod tests {
         let node = loaded.node(id).unwrap();
         assert_eq!(node.blocks[0].num_bytes, 1000);
         assert_eq!(node.client_name.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn truncate_parity_negative_idempotent_quota_and_retry_stamp() {
+        let mut active = ClientNamesystem::new(1);
+        active.register_datanode("dn1", 100_000, 0, 100_000);
+        active.mkdirs("/q", 0o755).unwrap();
+        active.allow_snapshot("/q").unwrap();
+        active.create("/q/f", "c1", "m1", 1, 0o644).unwrap();
+        let (b, _) = active.add_block("/q/f", "c1", None, &[]).unwrap();
+        active
+            .blocks
+            .block_received_and_deleted(
+                "dn1",
+                "DS-1",
+                b.id,
+                1000,
+                b.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        active.complete("/q/f", "c1", Some(1000)).unwrap();
+        let fid = active.namespace.file_id_of("/q/f").unwrap();
+        let block_size = active.namespace.node(fid).unwrap().block_size;
+
+        // 1. Negative newLength -> HadoopIllegalArgumentException before file check.
+        let neg = active.truncate("/q/f", (-1i64) as u64, "c2", "m2");
+        assert!(matches!(
+            neg,
+            Err(HdfsError::Remote { ref class, ref message })
+                if class.contains("HadoopIllegalArgumentException")
+                    && message.contains("Cannot truncate to a negative file size: -1.")
+        ));
+
+        // 2. Copy-on-truncate enforces space quota.
+        active.create_snapshot("/q", "s1", 100).unwrap();
+        active
+            .set_quota("/q", -1, (1000 + block_size / 2) as i64, None)
+            .unwrap();
+        let qerr = active.truncate("/q/f", 400, "c2", "m2");
+        assert!(matches!(
+            qerr,
+            Err(HdfsError::Remote { ref class, .. }) if class.contains("DSQuotaExceededException")
+        ));
+        active
+            .set_quota("/q", -1, (block_size * 4) as i64, None)
+            .unwrap();
+        let TruncateAction::Apply(out) = active.truncate("/q/f", 400, "c2", "m2").unwrap() else {
+            panic!("expected Apply");
+        };
+        assert!(!out.ready);
+        let tb = out.truncate_block.unwrap();
+        assert_ne!(tb.id, b.id);
+
+        // 3. Idempotent retry with same newLength returns AlreadyInProgress;
+        //    different newLength throws AlreadyBeingCreatedException.
+        assert_eq!(
+            active.truncate("/q/f", 400, "c3", "m3").unwrap(),
+            TruncateAction::AlreadyInProgress
+        );
+        let diff = active.truncate("/q/f", 300, "c3", "m3");
+        assert!(matches!(
+            diff,
+            Err(HdfsError::Remote { ref class, .. }) if class.contains("AlreadyBeingCreatedException")
+        ));
+
+        // 4. internalReleaseLease retry bumps pending_truncates and copy-on-truncate lastBlock stamp.
+        active.advance_ms(active.recovery_timeout_ms + 1);
+        let (closed, _) = active.recover_lease("/q/f", "c3").unwrap();
+        assert!(!closed);
+        let new_stamp = active.namespace.pending_truncates[&fid]
+            .truncate_block
+            .gen_stamp;
+        assert!(new_stamp > tb.gen_stamp);
+        assert_eq!(
+            active.namespace.node(fid).unwrap().blocks[0].gen_stamp,
+            new_stamp
+        );
+
+        // 5. Delete snapshot mid-recovery, then commit -> old_block is forgotten from BlockMap.
+        active.delete_snapshot("/q", "s1").unwrap();
+        active
+            .commit_block_synchronization(
+                b.id,
+                new_stamp,
+                400,
+                true,
+                false,
+                &["dn1".to_string()],
+                &["DS-1".to_string()],
+            )
+            .unwrap();
+        assert!(active.blocks.holders(b.id).is_empty());
+        assert_eq!(active.blocks.holders(tb.id), vec!["dn1".to_string()]);
     }
 }

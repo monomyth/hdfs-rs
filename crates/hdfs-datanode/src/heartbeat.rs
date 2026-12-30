@@ -424,6 +424,24 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
     }
 
+    /// Tell the NameNode that all DataNodes lacked a non-empty replica so
+    /// the recovering block can be deleted (`BlockRecoveryWorker.java:207`).
+    pub fn commit_block_synchronization_delete(
+        &mut self,
+        pool_id: &str,
+        block_id: u64,
+        generation: u64,
+        new_generation: u64,
+    ) -> Result<(), HdfsError> {
+        let request = crate::messages::encode_commit_block_synchronization_delete(
+            pool_id,
+            block_id,
+            generation,
+            new_generation,
+        );
+        decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
+    }
+
     pub fn report_bad_blocks(
         &mut self,
         bad_blocks: &[crate::replica::BadBlockReport],

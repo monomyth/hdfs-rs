@@ -740,6 +740,8 @@ fn visible_length(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFail
     .encode_to_vec())
 }
 
+const RECOVERY_IN_PROGRESS: &str = "org.apache.hadoop.hdfs.protocol.RecoveryInProgressException";
+
 fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailure> {
     let request = InitReplicaRecoveryRequest::decode(body)
         .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
@@ -751,43 +753,36 @@ fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailu
         }
         .encode_to_vec());
     };
-    let Some(replica) = replicas.locate_for_recovery(recovering.block.b.block_id) else {
-        return Ok(InitReplicaRecoveryResponse {
+    let b = &recovering.block.b;
+    match replicas.init_replica_recovery(
+        b.block_id,
+        &b.pool_id,
+        b.generation_stamp,
+        recovering.new_gen_stamp,
+    ) {
+        Ok(info) => Ok(InitReplicaRecoveryResponse {
+            replica_found: Some(true),
+            state: Some(info.state),
+            block: Some(BlockProto {
+                block_id: b.block_id,
+                gen_stamp: info.generation,
+                num_bytes: Some(info.length),
+            }),
+        }
+        .encode_to_vec()),
+        Err(crate::replica::RecoveryError::NotFound) => Ok(InitReplicaRecoveryResponse {
             replica_found: Some(false),
             state: None,
             block: None,
         }
-        .encode_to_vec());
-    };
-    if replica.block_pool_id.is_empty() || replica.block_pool_id != recovering.block.b.pool_id {
-        return Ok(InitReplicaRecoveryResponse {
-            replica_found: Some(false),
-            state: None,
-            block: None,
+        .encode_to_vec()),
+        Err(crate::replica::RecoveryError::RecoveryInProgress(msg)) => {
+            Err(IpcFailure::application(RECOVERY_IN_PROGRESS, msg))
         }
-        .encode_to_vec());
+        Err(crate::replica::RecoveryError::Io(msg)) => {
+            Err(IpcFailure::application("java.io.IOException", msg))
+        }
     }
-    // Hadoop FsDatasetImpl.initReplicaRecoveryImpl rejects
-    // replica.getGenerationStamp() >= recoveryId.
-    if recovering.new_gen_stamp <= replica.generation {
-        return Err(IpcFailure::application(
-            "java.io.IOException",
-            format!(
-                "replica {} generation {} is not older than recovery id {}",
-                replica.block_id, replica.generation, recovering.new_gen_stamp
-            ),
-        ));
-    }
-    Ok(InitReplicaRecoveryResponse {
-        replica_found: Some(true),
-        state: Some(replicas.recovery_original_state(&replica)),
-        block: Some(BlockProto {
-            block_id: replica.block_id,
-            gen_stamp: replica.generation,
-            num_bytes: Some(replica.length),
-        }),
-    }
-    .encode_to_vec())
 }
 
 fn update_recovery(
@@ -803,25 +798,28 @@ fn update_recovery(
     let new_block_id = request.new_block_id.filter(|&id| id != 0);
     let recovery_id = request.recovery_id.unwrap_or(0);
     let new_length = request.new_length.unwrap_or(0);
-    if let Some(replica) = replicas.locate_for_recovery(block.block_id) {
-        if replica.block_pool_id.is_empty() || replica.block_pool_id != block.pool_id {
-            return Err(IpcFailure::application(
+    let updated = replicas
+        .update_replica_under_recovery(
+            block.block_id,
+            &block.pool_id,
+            block.num_bytes,
+            recovery_id,
+            new_block_id,
+            new_length,
+            true,
+        )
+        .map_err(|err| match err {
+            crate::replica::RecoveryError::NotFound => IpcFailure::application(
                 REPLICA_NOT_FOUND,
                 format!("replica {} is not on this datanode", block.block_id),
-            ));
-        }
-    }
-    let updated = replicas
-        .storage()
-        .recover_or_truncate(block.block_id, recovery_id, new_length, new_block_id, true)
-        .map_err(|err| {
-            if err.to_string().contains("not on this datanode") {
-                IpcFailure::application(REPLICA_NOT_FOUND, err.to_string())
-            } else {
-                IpcFailure::application("java.io.IOException", err.to_string())
+            ),
+            crate::replica::RecoveryError::RecoveryInProgress(msg) => {
+                IpcFailure::application(RECOVERY_IN_PROGRESS, msg)
+            }
+            crate::replica::RecoveryError::Io(msg) => {
+                IpcFailure::application("java.io.IOException", msg)
             }
         })?;
-    replicas.clear_live_rbw(block.block_id);
     replicas.publish(crate::BlockEvent {
         block_id: updated.block_id,
         generation: updated.generation,
@@ -990,24 +988,32 @@ struct UpdateReplicaUnderRecoveryResponse {
     storage_uuid: Option<String>,
 }
 
+/// Error from phase 1 (`initReplicaRecovery`) on a peer DataNode.
+pub(crate) enum PeerInitError {
+    RecoveryInProgress(String),
+    Io(HdfsError),
+}
+
 /// Live `InterDatanodeProtocol` session after `initReplicaRecovery`.
 pub(crate) struct PeerRecoverySession {
     rpc: crate::rpc::RpcClient<std::net::TcpStream>,
     pub target: crate::commands::RecoveryTarget,
     /// Original replica state reported by the peer: 0 FINALIZED, 1 RBW, 2 RWR.
     pub state: i32,
+    /// Generation stamp reported by `initReplicaRecovery` (`rInfo`).
+    pub generation: u64,
+    /// Bytes on disk reported by `initReplicaRecovery` (`rInfo`).
     pub length: u64,
 }
 
 impl PeerRecoverySession {
     /// Complete phase 2 (`updateReplicaUnderRecovery`) at the agreed `new_length`.
+    /// Sends `new ExtendedBlock(bpid, rInfo)` matching `BlockRecoveryWorker.java:86`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         mut self,
         pool_id: &str,
         block_id: u64,
-        old_generation: u64,
-        old_bytes: u64,
         new_generation: u64,
         new_length: u64,
         truncate_block: Option<&crate::commands::TruncateBlockTarget>,
@@ -1016,8 +1022,8 @@ impl PeerRecoverySession {
             block: Some(ExtendedBlockProto {
                 pool_id: pool_id.to_string(),
                 block_id,
-                generation_stamp: old_generation,
-                num_bytes: Some(old_bytes),
+                generation_stamp: self.generation,
+                num_bytes: Some(self.length),
             }),
             recovery_id: Some(new_generation),
             new_length: Some(new_length),
@@ -1048,7 +1054,7 @@ pub(crate) fn init_peer_replica_recovery(
     old_bytes: u64,
     new_generation: u64,
     truncate_block: Option<&crate::commands::TruncateBlockTarget>,
-) -> Result<PeerRecoverySession, HdfsError> {
+) -> Result<Option<PeerRecoverySession>, PeerInitError> {
     use hdfs_proto::vendor::hadoop::common::TokenProto;
     use hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto;
     use std::net::{TcpStream, ToSocketAddrs};
@@ -1057,11 +1063,20 @@ pub(crate) fn init_peer_replica_recovery(
     let addr = format!("{}:{}", target.ip_addr, target.ipc_port);
     let socket = addr
         .to_socket_addrs()
-        .map_err(|err| HdfsError::Protocol(format!("inter-dn resolve {addr}: {err}")))?
+        .map_err(|err| {
+            PeerInitError::Io(HdfsError::Protocol(format!(
+                "inter-dn resolve {addr}: {err}"
+            )))
+        })?
         .next()
-        .ok_or_else(|| HdfsError::Protocol(format!("inter-dn bad address {addr}")))?;
-    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10))
-        .map_err(|err| HdfsError::Protocol(format!("inter-dn connect {addr}: {err}")))?;
+        .ok_or_else(|| {
+            PeerInitError::Io(HdfsError::Protocol(format!("inter-dn bad address {addr}")))
+        })?;
+    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10)).map_err(|err| {
+        PeerInitError::Io(HdfsError::Protocol(format!(
+            "inter-dn connect {addr}: {err}"
+        )))
+    })?;
     // Hadoop's inter-DataNode proxy uses dfs.client.socket-timeout (60 s).
     // updateReplicaUnderRecovery rewrites checksums of up to a full block,
     // which can take well over 15 s on a slow CHIP board.
@@ -1074,7 +1089,8 @@ pub(crate) fn init_peer_replica_recovery(
         client_id,
         "org.apache.hadoop.hdfs.server.protocol.InterDatanodeProtocol",
         1,
-    )?;
+    )
+    .map_err(PeerInitError::Io)?;
     let init_req = InitReplicaRecoveryRequest {
         block: Some(RecoveringBlockProto {
             new_gen_stamp: new_generation,
@@ -1109,25 +1125,40 @@ pub(crate) fn init_peer_replica_recovery(
             block_indices: None,
         }),
     };
-    let init_bytes = rpc.call("initReplicaRecovery", &init_req.encode_to_vec())?;
-    let init_resp = InitReplicaRecoveryResponse::decode(init_bytes.as_slice())
-        .map_err(|err| HdfsError::Protocol(format!("initReplicaRecovery decode: {err}")))?;
+    let init_bytes = rpc
+        .call("initReplicaRecovery", &init_req.encode_to_vec())
+        .map_err(|err| match &err {
+            HdfsError::Remote { class, message }
+                if class.contains("RecoveryInProgressException") =>
+            {
+                PeerInitError::RecoveryInProgress(message.clone())
+            }
+            _ => PeerInitError::Io(err),
+        })?;
+    let init_resp = InitReplicaRecoveryResponse::decode(init_bytes.as_slice()).map_err(|err| {
+        PeerInitError::Io(HdfsError::Protocol(format!(
+            "initReplicaRecovery decode: {err}"
+        )))
+    })?;
     if !init_resp.replica_found.unwrap_or(false) {
-        return Err(HdfsError::Protocol(format!(
-            "peer {} does not hold replica {block_id}",
-            target.uuid
-        )));
+        return Ok(None);
     }
     // Keep RWR distinct from RBW: BlockRecoveryWorker.syncBlock picks the
     // best state and only replicas in that state set the synced length.
     let state = init_resp.state.unwrap_or(ReplicaStateProto::Rbw as i32);
+    let generation = init_resp
+        .block
+        .as_ref()
+        .map(|b| b.gen_stamp)
+        .unwrap_or(old_generation);
     let length = init_resp.block.and_then(|b| b.num_bytes).unwrap_or(0);
-    Ok(PeerRecoverySession {
+    Ok(Some(PeerRecoverySession {
         rpc,
         target: target.clone(),
         state,
+        generation,
         length,
-    })
+    }))
 }
 
 /// Coordinate `initReplicaRecovery` + `updateReplicaUnderRecovery` on a peer
@@ -1152,12 +1183,23 @@ pub(crate) fn recover_peer_replica(
         old_bytes,
         new_generation,
         truncate_block,
-    )?;
+    )
+    .map_err(|err| match err {
+        PeerInitError::RecoveryInProgress(msg) => HdfsError::Remote {
+            class: RECOVERY_IN_PROGRESS.into(),
+            message: msg,
+        },
+        PeerInitError::Io(e) => e,
+    })?
+    .ok_or_else(|| {
+        HdfsError::Protocol(format!(
+            "peer {} does not hold replica {block_id}",
+            target.uuid
+        ))
+    })?;
     session.update(
         pool_id,
         block_id,
-        old_generation,
-        old_bytes,
         new_generation,
         new_length,
         truncate_block,

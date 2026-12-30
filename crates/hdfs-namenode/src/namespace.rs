@@ -1144,6 +1144,12 @@ impl Namespace {
         self.pending_truncates.remove(&id);
     }
 
+    pub(crate) fn update_pending_truncate_stamp(&mut self, id: u64, new_stamp: u64) {
+        if let Some(entry) = self.pending_truncates.get_mut(&id) {
+            entry.truncate_block.gen_stamp = new_stamp;
+        }
+    }
+
     pub(crate) fn next_block_id(&mut self) -> u64 {
         self.last_block_id += 1;
         self.last_block_id
