@@ -1582,12 +1582,13 @@ pub fn dispatch(
             let mut request = RegisterDatanodeRequestProto::decode(body).map_err(proto)?;
             rewrite_unspecified_registration(&mut request.registration.datanode_id, peer_ip);
             let id = &request.registration.datanode_id;
-            process.register_addr_info(
+            process.register_addr_ports(
                 &id.datanode_uuid,
                 &id.ip_addr,
                 &id.host_name,
                 id.xfer_port,
                 id.info_port,
+                id.ipc_port,
             )?;
             let mut registration = request.registration;
             registration.keys = crate::block_tokens::exported_keys();
@@ -1603,12 +1604,13 @@ pub fn dispatch(
             let id = request.registration.datanode_id.clone();
             let uuid = id.datanode_uuid.clone();
             if process.node(&uuid).is_none() {
-                process.register_addr_info(
+                process.register_addr_ports(
                     &uuid,
                     &id.ip_addr,
                     &id.host_name,
                     id.xfer_port,
                     id.info_port,
+                    id.ipc_port,
                 )?;
             }
             let mut capacity = 0u64;
@@ -1693,7 +1695,13 @@ pub fn dispatch(
                                     block_indices: None,
                                     block_tokens: Vec::new(),
                                 },
-                                truncate_block: None,
+                                truncate_block: recovery.truncate_block.as_ref().map(|tb| {
+                                    BlockProto {
+                                        block_id: tb.id,
+                                        gen_stamp: tb.gen_stamp,
+                                        num_bytes: Some(tb.num_bytes),
+                                    }
+                                }),
                                 ec_policy: None,
                                 block_indices: None,
                             })
@@ -2427,6 +2435,14 @@ fn encode_remaining_entries(remaining: usize, out: &mut Vec<u8>) {
     encode_varint(remaining as u64, out);
 }
 
+#[cfg(test)]
+pub(crate) fn encode_get_listing_response_for_test(
+    process: &NameNodeProcess,
+    src: &str,
+) -> Vec<u8> {
+    encode_get_listing_response(process, None, src, &[], false).unwrap()
+}
+
 fn encode_get_listing_response(
     process: &NameNodeProcess,
     peer_ip: Option<&str>,
@@ -2442,9 +2458,12 @@ fn encode_get_listing_response(
     if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, src)? {
         let temp_items: Vec<(String, crate::namespace::Node)> = match resolved {
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
-                root_node,
+                mut root_node,
                 snapshots,
             } => {
+                // The root carries every snapshot. Clear them once on this
+                // temporary copy instead of copying all snapshots per entry.
+                root_node.snapshots.clear();
                 // Hadoop 3.5.0 lists .snapshot from snapshotsByNames, sorted by
                 // name, and continues with startAfter by name order.
                 let mut snapshots = snapshots;
@@ -2754,16 +2773,20 @@ fn storage_ids(process: &crate::process::NameNodeProcess, holders: &[String]) ->
 }
 
 fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfoProto {
-    let (ip, host, xfer, rack) = match addr {
+    let (ip, host, xfer, info, ipc, rack) = match addr {
         Some(addr) => (
             addr.ip.clone(),
             addr.host.clone(),
             addr.xfer,
+            addr.info,
+            addr.ipc,
             addr.rack.clone(),
         ),
         None => (
             "0.0.0.0".into(),
             uuid.to_string(),
+            0,
+            0,
             0,
             crate::topology::DEFAULT_RACK.to_string(),
         ),
@@ -2774,8 +2797,8 @@ fn datanode(uuid: &str, addr: Option<&crate::process::NodeAddr>) -> DatanodeInfo
             host_name: host,
             datanode_uuid: uuid.to_string(),
             xfer_port: xfer,
-            info_port: 0,
-            ipc_port: 0,
+            info_port: info,
+            ipc_port: ipc,
             info_secure_port: Some(0),
         },
         capacity: Some(0),
@@ -4221,8 +4244,8 @@ mod tests {
             1024 + 512 + 256
         );
 
-        // mid-block truncate is refused honestly with UnsupportedOperationException
-        let err = rpc(
+        // mid-block truncate opens UC recovery, returns result=false, and completes on commitBlockSynchronization
+        let (resp, edits) = rpc(
             "truncate",
             &TruncateRequestProto {
                 src: "/work/t".into(),
@@ -4232,11 +4255,49 @@ mod tests {
             .encode_to_vec(),
             &mut nn,
         )
+        .unwrap();
+        assert!(
+            !TruncateResponseProto::decode(resp.as_slice())
+                .unwrap()
+                .result
+        );
+        all_edits.extend(edits);
+        // While recovery is pending, a second truncate is rejected with AlreadyBeingCreatedException
+        let err = rpc(
+            "truncate",
+            &TruncateRequestProto {
+                src: "/work/t".into(),
+                new_length: 1024,
+                client_name: "c2".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
         .unwrap_err();
         assert!(
-            matches!(err, HdfsError::Remote { ref class, .. } if class.ends_with("UnsupportedOperationException")),
+            matches!(err, HdfsError::Remote { ref class, .. } if class.ends_with("AlreadyBeingCreatedException")),
             "{err:?}"
         );
+        let recoveries = nn.take_block_recoveries("dn-a");
+        assert_eq!(recoveries.len(), 1);
+        let rec = &recoveries[0];
+        let tb = rec.truncate_block.as_ref().expect("truncate_block set");
+        assert_eq!(tb.id, rec.block_id);
+        assert_eq!(tb.num_bytes, 1200 - 1024);
+        assert_eq!(tb.gen_stamp, rec.new_stamp);
+        let sync_edits = nn
+            .commit_block_synchronization(
+                rec.block_id,
+                rec.new_stamp,
+                tb.num_bytes,
+                true,
+                false,
+                &["dn-a".to_string()],
+                &["DS-a".to_string()],
+            )
+            .unwrap();
+        all_edits.extend(sync_edits);
+        assert_eq!(nn.get_file_info("/work/t").unwrap().unwrap().len, 1200);
 
         // block-boundary truncate drops the last two blocks cleanly
         let (resp, edits) = rpc(
@@ -6507,5 +6568,202 @@ mod tests {
             HdfsError::Remote { class, .. } => assert_eq!(class, "java.io.FileNotFoundException"),
             other => panic!("expected Remote FileNotFoundException, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn midblock_truncate_copy_on_truncate_with_snapshot_and_standby_replay() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for (uuid, ip, host) in [
+            ("dn-1", "10.0.0.1", "dn1"),
+            ("dn-2", "10.0.0.2", "dn2"),
+            ("dn-3", "10.0.0.3", "dn3"),
+        ] {
+            rpc(
+                "registerDatanode",
+                &registration_request(uuid, ip, host),
+                &mut nn,
+            )
+            .unwrap();
+            nn.heartbeat(uuid, 10_000, 0, 10_000);
+        }
+        let mut all_edits = Vec::new();
+        let (_, e) = rpc(
+            "mkdirs",
+            &MkdirsRequestProto {
+                src: "/snapdir".into(),
+                masked: FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(e);
+        let (_, e) = rpc(
+            "allowSnapshot",
+            &AllowSnapshotRequestProto {
+                snapshot_root: "/snapdir".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(e);
+        // Create /snapdir/f with 1 block of 1000 bytes on all 3 datanodes
+        let (_, e) = rpc(
+            "create",
+            &CreateRequestProto {
+                src: "/snapdir/f".into(),
+                masked: FsPermissionProto { perm: 0o644 },
+                client_name: "c1".into(),
+                create_flag: 1,
+                create_parent: true,
+                replication: 3,
+                block_size: 1024 * 1024,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(e);
+        let (add_resp, e) = rpc(
+            "addBlock",
+            &AddBlockRequestProto {
+                src: "/snapdir/f".into(),
+                client_name: "c1".into(),
+                previous: None,
+                exclude_nodes: Vec::new(),
+                file_id: None,
+                favored_nodes: Vec::new(),
+                flags: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(e);
+        let blk = AddBlockResponseProto::decode(add_resp.as_slice())
+            .unwrap()
+            .block
+            .b;
+        for (uuid, storage) in [("dn-1", "DS-1"), ("dn-2", "DS-2"), ("dn-3", "DS-3")] {
+            nn.received(uuid, storage, blk.block_id, 1000, blk.generation_stamp)
+                .unwrap();
+        }
+        let (_, e) = rpc(
+            "complete",
+            &CompleteRequestProto {
+                src: "/snapdir/f".into(),
+                client_name: "c1".into(),
+                last: Some(ExtendedBlockProto {
+                    pool_id: blk.pool_id.clone(),
+                    block_id: blk.block_id,
+                    generation_stamp: blk.generation_stamp,
+                    num_bytes: Some(1000),
+                }),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(e);
+        // Take snapshot s1
+        let (_, e) = rpc(
+            "createSnapshot",
+            &CreateSnapshotRequestProto {
+                snapshot_root: "/snapdir".into(),
+                snapshot_name: Some("s1".into()),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        all_edits.extend(e);
+
+        // Mid-block truncate /snapdir/f to 400 bytes -> must trigger copy-on-truncate!
+        let (tr_resp, e) = rpc(
+            "truncate",
+            &TruncateRequestProto {
+                src: "/snapdir/f".into(),
+                new_length: 400,
+                client_name: "c2".into(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        assert!(
+            !TruncateResponseProto::decode(tr_resp.as_slice())
+                .unwrap()
+                .result
+        );
+        all_edits.extend(e);
+
+        // Find queued DNA_RECOVERBLOCK across the 3 datanodes
+        let mut recoveries = Vec::new();
+        for uuid in ["dn-1", "dn-2", "dn-3"] {
+            recoveries.extend(nn.take_block_recoveries(uuid));
+        }
+        assert_eq!(recoveries.len(), 1);
+        let rec = &recoveries[0];
+        assert_eq!(rec.block_id, blk.block_id);
+        assert_eq!(rec.locations.len(), 3);
+        let tb = rec.truncate_block.as_ref().expect("truncate_block");
+        assert_ne!(
+            tb.id, blk.block_id,
+            "copy-on-truncate must allocate a new block id"
+        );
+        assert_eq!(tb.num_bytes, 400);
+        assert_eq!(tb.gen_stamp, rec.new_stamp);
+
+        // Commit block synchronization across all 3 datanodes
+        let sync_edits = nn
+            .commit_block_synchronization(
+                blk.block_id,
+                rec.new_stamp,
+                400,
+                true,
+                false,
+                &["dn-1".into(), "dn-2".into(), "dn-3".into()],
+                &["DS-1".into(), "DS-2".into(), "DS-3".into()],
+            )
+            .unwrap();
+        all_edits.extend(sync_edits);
+
+        // Live file is closed at 400 B with new block id; snapshot still has 1000 B with old block id
+        assert_eq!(nn.get_file_info("/snapdir/f").unwrap().unwrap().len, 400);
+        assert!(
+            !nn.get_file_info("/snapdir/f")
+                .unwrap()
+                .unwrap()
+                .under_construction
+        );
+        assert_eq!(
+            nn.get_file_info("/snapdir/.snapshot/s1/f")
+                .unwrap()
+                .unwrap()
+                .len,
+            1000
+        );
+
+        // Replay all edits on a fresh standby Namespace and verify parity
+        let mut standby = crate::namespace::Namespace::new();
+        for edit in &all_edits {
+            crate::edits::apply(&mut standby, edit.code, &edit.body).unwrap();
+        }
+        let live_id = standby.file_id_of("/snapdir/f").unwrap();
+        let live = standby.node(live_id).unwrap();
+        assert!(live.client_name.is_none());
+        assert_eq!(live.blocks.len(), 1);
+        assert_eq!(live.blocks[0].id, tb.id);
+        assert_eq!(live.blocks[0].num_bytes, 400);
+        assert_eq!(live.blocks[0].gen_stamp, rec.new_stamp);
     }
 }

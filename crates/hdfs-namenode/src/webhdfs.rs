@@ -2081,9 +2081,11 @@ fn web_ui_listing(nn: &NameNodeProcess, path: &str) -> Result<Vec<UiStatus>, Hdf
         let mut out = Vec::new();
         match resolved {
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
-                root_node,
+                mut root_node,
                 snapshots,
             } => {
+                // Avoid copying every snapshot into each listing entry.
+                root_node.snapshots.clear();
                 for snap in snapshots {
                     let mut node = root_node.clone();
                     node.name = snap.name.clone();

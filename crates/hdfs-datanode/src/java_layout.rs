@@ -142,6 +142,17 @@ impl BlockSlot {
         self.finalized.as_ref().or(self.rbw.as_ref())
     }
 
+    /// Prefer an RBW replica during recovery when both exist (e.g. after a
+    /// crash during a copy-on-write append of a snapshot hard-linked block).
+    fn for_recovery(&self) -> Option<&StoredReplica> {
+        match (&self.rbw, &self.finalized) {
+            (Some(rbw), Some(fin)) if rbw.generation >= fin.generation => Some(rbw),
+            (Some(rbw), None) => Some(rbw),
+            (_, Some(fin)) => Some(fin),
+            (None, None) => None,
+        }
+    }
+
     fn by_state(&self, state: ReplicaState) -> Option<&StoredReplica> {
         match state {
             ReplicaState::Finalized => self.finalized.as_ref(),
@@ -473,21 +484,40 @@ impl JavaVolume {
     ///
     /// The data bytes stay as they are when `new_length` is the file length.
     /// A shorter recovery truncates this RBW file and rewrites its checksums.
-    /// A finalized replica found at startup is not modified.
+    /// A finalized replica found at startup is not modified unless
+    /// `allow_truncate_finalized` is set (mid-block truncate recovery).
+    #[allow(dead_code)]
     pub fn recover_rbw(
         &self,
         block_id: u64,
         new_generation: u64,
         new_length: u64,
     ) -> Result<StoredReplica, HdfsError> {
-        let replica = self.locate(block_id).ok_or_else(|| {
+        self.recover_or_truncate(block_id, new_generation, new_length, None, false)
+    }
+
+    /// Recover or truncate a replica. When `new_block_id` differs from
+    /// `block_id`, performs copy-on-truncate (leaving `block_id` untouched
+    /// for snapshots and creating a finalized replica under `new_block_id`).
+    pub fn recover_or_truncate(
+        &self,
+        block_id: u64,
+        new_generation: u64,
+        new_length: u64,
+        new_block_id: Option<u64>,
+        allow_truncate_finalized: bool,
+    ) -> Result<StoredReplica, HdfsError> {
+        let replica = self.locate_for_recovery(block_id).ok_or_else(|| {
             HdfsError::Protocol(format!("replica {block_id} is not on this datanode"))
         })?;
+        if let Some(target_id) = new_block_id.filter(|&id| id != 0 && id != block_id) {
+            return self.copy_on_truncate(&replica, target_id, new_generation, new_length);
+        }
         if replica.state == ReplicaState::Finalized {
             if replica.length == new_length && replica.generation == new_generation {
                 return Ok(replica);
             }
-            if self.is_protected(block_id) {
+            if !allow_truncate_finalized && self.is_protected(block_id) {
                 return Err(HdfsError::Protocol(format!(
                     "refusing to rewrite finalized block {block_id}"
                 )));
@@ -507,23 +537,32 @@ impl JavaVolume {
                 )));
             }
             if new_length < on_disk_len {
-                let file = OpenOptions::new()
-                    .write(true)
-                    .open(&replica.data)
-                    .map_err(|err| {
+                // Match Hadoop's ReplicaInfo.breakHardLinksIfNeeded(): never
+                // truncate a hard-linked file in place.
+                if hard_link_count(&replica.data) > 1 {
+                    copy_prefix_atomic(&replica.data, &replica.data, new_length)?;
+                } else {
+                    let file =
+                        OpenOptions::new()
+                            .write(true)
+                            .open(&replica.data)
+                            .map_err(|err| {
+                                HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
+                            })?;
+                    file.set_len(new_length).map_err(|err| {
                         HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
                     })?;
-                file.set_len(new_length).map_err(|err| {
-                    HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
-                })?;
-                file.sync_all().map_err(|err| {
-                    HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
-                })?;
-                rewrite_meta_checksums(&replica.meta, &replica.data)?;
+                    file.sync_all().map_err(|err| {
+                        HdfsError::Protocol(format!("{}: {err}", replica.data.display()))
+                    })?;
+                    java_crash_point("java_inplace_after_set_len")?;
+                }
             }
             self.note_generation(block_id, new_generation);
             let meta_dst = self.finalized_meta(block_id)?;
-            if replica.meta != meta_dst {
+            if new_length < on_disk_len || verify_block(&replica.data, &replica.meta).is_err() {
+                rewrite_meta_checksums_to(&replica.meta, &replica.data, &meta_dst)?;
+            } else if replica.meta != meta_dst {
                 fs::rename(&replica.meta, &meta_dst).map_err(|err| {
                     HdfsError::Protocol(format!(
                         "cannot move {} to {}: {err}",
@@ -532,8 +571,16 @@ impl JavaVolume {
                     ))
                 })?;
             }
+            if replica.meta != meta_dst {
+                remove_stale_meta(&replica.meta, &meta_dst);
+                java_crash_point("java_inplace_after_remove_stale_meta")?;
+            }
             if let Some(dir) = meta_dst.parent() {
                 delete_other_metas(dir, block_id, &meta_dst);
+            }
+            {
+                let mut inner = self.lock();
+                inner.protected_ids.remove(&block_id);
             }
             self.note_finalized(block_id)?;
             return self.locate(block_id).ok_or_else(|| {
@@ -570,7 +617,17 @@ impl JavaVolume {
         self.note_generation(block_id, new_generation);
         let data_dst = self.finalized_data(block_id)?;
         let meta_dst = self.finalized_meta(block_id)?;
-        if data_dst.exists() || (meta_dst.exists() && meta_dst != replica.meta) {
+        // A crash during a copy-on-write append leaves the older hard-linked
+        // finalized copy alongside the newer RBW copy. Replacing it atomically
+        // via rename preserves the snapshot hard link while promoting the
+        // recovered RBW replica.
+        let cow_replace = self
+            .lock()
+            .replicas
+            .get(&block_id)
+            .and_then(|slot| slot.finalized.as_ref())
+            .is_some_and(|fin| replica.generation >= fin.generation);
+        if !cow_replace && (data_dst.exists() || (meta_dst.exists() && meta_dst != replica.meta)) {
             return Err(HdfsError::Protocol(format!(
                 "refusing to rewrite {}",
                 data_dst.display()
@@ -592,7 +649,9 @@ impl JavaVolume {
         }
         if replica.meta != meta_dst {
             if let Err(err) = fs::rename(&replica.meta, &meta_dst) {
-                let _ = fs::rename(&data_dst, &replica.data);
+                if !cow_replace {
+                    let _ = fs::rename(&data_dst, &replica.data);
+                }
                 return Err(HdfsError::Protocol(format!(
                     "cannot move {} to {}: {err}",
                     replica.meta.display(),
@@ -617,11 +676,93 @@ impl JavaVolume {
             .ok_or_else(|| HdfsError::Protocol(format!("recovered replica {block_id} is missing")))
     }
 
+    fn copy_on_truncate(
+        &self,
+        source: &StoredReplica,
+        new_block_id: u64,
+        new_generation: u64,
+        new_length: u64,
+    ) -> Result<StoredReplica, HdfsError> {
+        if new_generation < source.generation {
+            return Err(HdfsError::Protocol(format!(
+                "copy-on-truncate stamp {new_generation} is older than source {}",
+                source.generation
+            )));
+        }
+        if let Some(existing) = self.locate(new_block_id) {
+            if existing.generation > new_generation {
+                return Err(HdfsError::Protocol(format!(
+                    "copy-on-truncate stamp {new_generation} is older than existing {}",
+                    existing.generation
+                )));
+            }
+            if existing.state == ReplicaState::Finalized
+                && existing.generation == new_generation
+                && existing.length == new_length
+            {
+                return Ok(existing);
+            }
+        }
+        let on_disk_len = fs::metadata(&source.data)
+            .map(|meta| meta.len())
+            .unwrap_or(source.length);
+        if new_length > on_disk_len {
+            return Err(HdfsError::Protocol(format!(
+                "copy-on-truncate length {new_length} is past the {on_disk_len} bytes on disk"
+            )));
+        }
+        let pool = self.pool_for(source.block_id)?;
+        let (outer, inner_sub) = subdir_indexes(new_block_id, pool.layout_version)?;
+        let dir = pool
+            .current
+            .join("finalized")
+            .join(format!("subdir{outer}"))
+            .join(format!("subdir{inner_sub}"));
+        fs::create_dir_all(&dir).map_err(|err| {
+            HdfsError::Protocol(format!("cannot create {}: {err}", dir.display()))
+        })?;
+        let data_dst = dir.join(format!("blk_{}", new_block_id as i64));
+        let meta_dst = dir.join(format!("blk_{}_{new_generation}.meta", new_block_id as i64));
+        copy_prefix_atomic(&source.data, &data_dst, new_length)?;
+        if let Err(err) = rewrite_meta_checksums_to(&source.meta, &data_dst, &meta_dst) {
+            let _ = fs::remove_file(&data_dst);
+            return Err(err);
+        }
+        delete_other_metas(&dir, new_block_id, &meta_dst);
+        let replica = StoredReplica {
+            block_id: new_block_id,
+            generation: new_generation,
+            length: new_length,
+            state: ReplicaState::Finalized,
+            block_pool_id: pool.block_pool_id,
+            data: data_dst,
+            meta: meta_dst,
+        };
+        {
+            let mut inner = self.lock();
+            inner.protected_ids.remove(&new_block_id);
+            inner
+                .replicas
+                .entry(new_block_id)
+                .or_default()
+                .set(replica.clone());
+        }
+        Ok(replica)
+    }
+
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
         self.lock()
             .replicas
             .get(&block_id)
             .and_then(BlockSlot::preferred)
+            .cloned()
+    }
+
+    pub fn locate_for_recovery(&self, block_id: u64) -> Option<StoredReplica> {
+        self.lock()
+            .replicas
+            .get(&block_id)
+            .and_then(BlockSlot::for_recovery)
             .cloned()
     }
 
@@ -884,8 +1025,62 @@ fn delete_other_metas(dir: &Path, block_id: u64, keep: &Path) {
     }
 }
 
+fn hard_link_count(path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|m| m.nlink()).unwrap_or(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        1
+    }
+}
+
+fn copy_prefix_atomic(src: &Path, dst: &Path, len: u64) -> Result<(), HdfsError> {
+    let mut reader = File::open(src)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", src.display())))?
+        .take(len);
+    let tmp = dst.with_extension("cot.tmp");
+    {
+        let mut out = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+        let copied = std::io::copy(&mut reader, &mut out)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+        if copied != len {
+            let _ = fs::remove_file(&tmp);
+            return Err(HdfsError::Protocol(format!(
+                "short copy from {}: expected {len} bytes, got {copied}",
+                src.display()
+            )));
+        }
+        out.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+    }
+    java_crash_point("java_copy_prefix_after_tmp_write")?;
+    fs::rename(&tmp, dst).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        HdfsError::Protocol(format!("{}: {err}", dst.display()))
+    })?;
+    java_crash_point("java_copy_prefix_after_rename")?;
+    Ok(())
+}
+
 fn rewrite_meta_checksums(meta: &Path, data: &Path) -> Result<(), HdfsError> {
-    let header = read_meta(meta)?;
+    rewrite_meta_checksums_to(meta, data, meta)
+}
+
+fn rewrite_meta_checksums_to(
+    src_meta: &Path,
+    data: &Path,
+    dst_meta: &Path,
+) -> Result<(), HdfsError> {
+    let header = read_meta(src_meta)?;
     let file = File::open(data)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", data.display())))?;
     let crcs = checksum_reader(file, header.kind, header.bytes_per_checksum)
@@ -896,7 +1091,7 @@ fn rewrite_meta_checksums(meta: &Path, data: &Path) -> Result<(), HdfsError> {
         bytes_per_checksum: header.bytes_per_checksum,
         crcs,
     })?;
-    let tmp = meta.with_extension("tmp");
+    let tmp = dst_meta.with_extension("tmp");
     {
         let mut out = OpenOptions::new()
             .write(true)
@@ -909,7 +1104,38 @@ fn rewrite_meta_checksums(meta: &Path, data: &Path) -> Result<(), HdfsError> {
         out.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
     }
-    fs::rename(&tmp, meta).map_err(|err| HdfsError::Protocol(format!("{}: {err}", meta.display())))
+    java_crash_point("java_meta_after_tmp_write")?;
+    fs::rename(&tmp, dst_meta)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_meta.display())))?;
+    java_crash_point("java_meta_after_rename")?;
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static JAVA_CRASH_POINT: std::cell::RefCell<Option<&'static str>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn java_crash_point(name: &'static str) -> Result<(), HdfsError> {
+    let hit = JAVA_CRASH_POINT.with(|slot| {
+        if *slot.borrow() == Some(name) {
+            *slot.borrow_mut() = None;
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        return Err(HdfsError::Protocol(format!("injected crash at {name}")));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline]
+fn java_crash_point(_name: &'static str) -> Result<(), HdfsError> {
+    Ok(())
 }
 
 fn remove_stale_meta(path: &Path, keep: &Path) {
@@ -2101,5 +2327,352 @@ mod tests {
         assert!(!r3.meta.exists(), "stale finalized meta should be removed");
         assert!(!rbw_meta.exists(), "rbw meta should be moved to finalized/");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cow_append_crash_recovery_prefers_rbw_over_stale_finalized_longer_and_equal() {
+        let dir = scratch("cow-append-crash-rec");
+        let sample = write_sample_volume(&dir);
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        // Case 1: recovery length is longer than old finalized copy
+        volume
+            .write_new_block(3001, 1001, b"old-ten-by", ChecksumKind::Crc32c)
+            .unwrap();
+        let fin1 = volume.locate(3001).unwrap();
+        let snap1 = dir.join("snap-3001");
+        fs::hard_link(&fin1.data, &snap1).unwrap();
+        let rbw_dir = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("rbw");
+        fs::create_dir_all(&rbw_dir).unwrap();
+        let rbw1_data = rbw_dir.join("blk_3001");
+        let rbw1_meta = rbw_dir.join("blk_3001_1002.meta");
+        fs::write(&rbw1_data, b"old-ten-by+appended!").unwrap();
+        let crcs1 = checksum_bytes(
+            ChecksumKind::Crc32c,
+            DEFAULT_BYTES_PER_CHECKSUM,
+            b"old-ten-by+appended!",
+        );
+        fs::write(
+            &rbw1_meta,
+            encode_meta(&MetaHeader {
+                version: META_VERSION,
+                kind: ChecksumKind::Crc32c,
+                bytes_per_checksum: DEFAULT_BYTES_PER_CHECKSUM,
+                crcs: crcs1,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Case 2: recovery length equals old finalized copy, but RBW has newer gen + updated bytes
+        volume
+            .write_new_block(3002, 1001, b"stale-copy", ChecksumKind::Crc32c)
+            .unwrap();
+        let fin2 = volume.locate(3002).unwrap();
+        let snap2 = dir.join("snap-3002");
+        fs::hard_link(&fin2.data, &snap2).unwrap();
+        let rbw2_data = rbw_dir.join("blk_3002");
+        let rbw2_meta = rbw_dir.join("blk_3002_1002.meta");
+        fs::write(&rbw2_data, b"fresh-copy").unwrap();
+        let crcs2 = checksum_bytes(
+            ChecksumKind::Crc32c,
+            DEFAULT_BYTES_PER_CHECKSUM,
+            b"fresh-copy",
+        );
+        fs::write(
+            &rbw2_meta,
+            encode_meta(&MetaHeader {
+                version: META_VERSION,
+                kind: ChecksumKind::Crc32c,
+                bytes_per_checksum: DEFAULT_BYTES_PER_CHECKSUM,
+                crcs: crcs2,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        drop(volume);
+
+        // Simulate restart -> scan_pool sees both finalized and rbw
+        let reopened = JavaVolume::open(&sample.root).unwrap();
+        assert_eq!(
+            reopened.locate_for_recovery(3001).unwrap().state,
+            ReplicaState::Rbw
+        );
+        assert_eq!(
+            reopened.locate_for_recovery(3002).unwrap().state,
+            ReplicaState::Rbw
+        );
+
+        let rec1 = reopened.recover_rbw(3001, 1003, 20).unwrap();
+        assert_eq!(rec1.state, ReplicaState::Finalized);
+        assert_eq!(rec1.generation, 1003);
+        assert_eq!(rec1.length, 20);
+        assert_eq!(fs::read(&rec1.data).unwrap(), b"old-ten-by+appended!");
+        verify_block(&rec1.data, &rec1.meta).unwrap();
+        // Snapshot hard link must remain completely untouched
+        assert_eq!(fs::read(&snap1).unwrap(), b"old-ten-by");
+
+        let rec2 = reopened.recover_rbw(3002, 1003, 10).unwrap();
+        assert_eq!(rec2.state, ReplicaState::Finalized);
+        assert_eq!(rec2.generation, 1003);
+        assert_eq!(fs::read(&rec2.data).unwrap(), b"fresh-copy");
+        verify_block(&rec2.data, &rec2.meta).unwrap();
+        assert_eq!(fs::read(&snap2).unwrap(), b"stale-copy");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midblock_truncate_inplace_hardlink_break_and_copy_on_truncate() {
+        let dir = scratch("midblock-truncate");
+        let sample = write_sample_volume(&dir);
+        let volume = JavaVolume::open(&sample.root).unwrap();
+
+        // 1. In-place mid-block truncate across chunk boundary (2000 B -> 777 B -> 512 B -> 100 B)
+        let payload: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        volume
+            .write_new_block(4001, 1001, &payload, ChecksumKind::Crc32c)
+            .unwrap();
+        for (gen, len) in [(1002u64, 777u64), (1003, 512), (1004, 100)] {
+            let updated = volume
+                .recover_or_truncate(4001, gen, len, None, true)
+                .unwrap();
+            assert_eq!(updated.state, ReplicaState::Finalized);
+            assert_eq!(updated.generation, gen);
+            assert_eq!(updated.length, len);
+            assert_eq!(fs::read(&updated.data).unwrap(), &payload[..len as usize]);
+            verify_block(&updated.data, &updated.meta).unwrap();
+        }
+
+        // 2. Hard-linked finalized block breaks hard links on in-place truncate
+        volume
+            .write_new_block(4002, 1001, &payload, ChecksumKind::Crc32c)
+            .unwrap();
+        let orig2 = volume.locate(4002).unwrap();
+        let link2 = dir.join("link-4002");
+        fs::hard_link(&orig2.data, &link2).unwrap();
+        let trunc2 = volume
+            .recover_or_truncate(4002, 1002, 333, None, true)
+            .unwrap();
+        assert_eq!(fs::read(&trunc2.data).unwrap(), &payload[..333]);
+        verify_block(&trunc2.data, &trunc2.meta).unwrap();
+        assert_eq!(fs::read(&link2).unwrap(), payload);
+
+        // 3. Copy-on-truncate leaves old block untouched and creates valid new block
+        volume
+            .write_new_block(4003, 1001, &payload, ChecksumKind::Crc32c)
+            .unwrap();
+        let cot = volume
+            .recover_or_truncate(4003, 1005, 600, Some(4004), true)
+            .unwrap();
+        assert_eq!(cot.block_id, 4004);
+        assert_eq!(cot.generation, 1005);
+        assert_eq!(cot.length, 600);
+        assert_eq!(fs::read(&cot.data).unwrap(), &payload[..600]);
+        verify_block(&cot.data, &cot.meta).unwrap();
+        // Idempotent retry succeeds
+        let cot_retry = volume
+            .recover_or_truncate(4003, 1005, 600, Some(4004), true)
+            .unwrap();
+        assert_eq!(cot_retry.block_id, 4004);
+        // Old block is completely untouched
+        let old3 = volume.locate(4003).unwrap();
+        assert_eq!(old3.generation, 1001);
+        assert_eq!(old3.length, 2000);
+        assert_eq!(fs::read(&old3.data).unwrap(), payload);
+        verify_block(&old3.data, &old3.meta).unwrap();
+        drop(volume);
+
+        // Restart verification
+        let reopened = JavaVolume::open(&sample.root).unwrap();
+        assert_eq!(reopened.locate(4001).unwrap().length, 100);
+        assert_eq!(reopened.locate(4002).unwrap().length, 333);
+        assert_eq!(reopened.locate(4003).unwrap().length, 2000);
+        assert_eq!(reopened.locate(4004).unwrap().length, 600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn inplace_truncate_crash_after_set_len_rewrites_stale_meta_on_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-jl-trunc-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _sample = write_sample_volume(&dir);
+        let vol = JavaVolume::open(&dir).unwrap();
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 211) as u8).collect();
+        vol.write_new_block(8801, 1001, &payload, ChecksumKind::Crc32c)
+            .unwrap();
+        let orig = vol.locate(8801).unwrap();
+        // Simulate crash right after set_len(400) and before rewrite_meta_checksums_to:
+        // data is 400 bytes, while .meta still holds 1500-byte CRCs at gen 1001.
+        let f = OpenOptions::new().write(true).open(&orig.data).unwrap();
+        f.set_len(400).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        // Reopen volume (simulating DataNode restart) and retry truncate recovery at gen 1003.
+        let vol2 = JavaVolume::open(&dir).unwrap();
+        let recovered = vol2
+            .recover_or_truncate(8801, 1003, 400, None, true)
+            .unwrap();
+        assert_eq!(recovered.length, 400);
+        assert_eq!(recovered.generation, 1003);
+        verify_block(&recovered.data, &recovered.meta).expect("rewritten meta must verify");
+
+        // Stale copy-on-truncate genstamp (< source.generation) must be rejected.
+        assert!(vol2
+            .recover_or_truncate(8801, 1002, 200, Some(8802), true)
+            .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn java_truncate_crash_matrix_all_durable_steps() {
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            InPlace,
+            InPlaceHardLinked,
+            CopyOnTruncate,
+        }
+        struct Case {
+            mode: Mode,
+            fail_point: &'static str,
+        }
+        let cases = [
+            // In-place (unlinked): set_len, meta tmp write, meta rename, remove stale meta
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_inplace_after_set_len",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_meta_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_meta_after_rename",
+            },
+            Case {
+                mode: Mode::InPlace,
+                fail_point: "java_inplace_after_remove_stale_meta",
+            },
+            // In-place (hard-linked): copy prefix tmp write, copy prefix rename, meta tmp/rename, remove stale meta
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_copy_prefix_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_copy_prefix_after_rename",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_meta_after_tmp_write",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_meta_after_rename",
+            },
+            Case {
+                mode: Mode::InPlaceHardLinked,
+                fail_point: "java_inplace_after_remove_stale_meta",
+            },
+            // Copy-on-truncate: data tmp write, data rename, meta tmp write, meta rename
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_copy_prefix_after_tmp_write",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_copy_prefix_after_rename",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_meta_after_tmp_write",
+            },
+            Case {
+                mode: Mode::CopyOnTruncate,
+                fail_point: "java_meta_after_rename",
+            },
+        ];
+
+        let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let target_len: u64 = 1337; // past two 512-byte checksum chunks + partial tail
+
+        for (idx, case) in cases.iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!(
+                "hdfs-rs-java-crash-matrix-{}-{idx}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let _sample = write_sample_volume(&dir);
+            let vol = JavaVolume::open(&dir).unwrap();
+            let block_id = 9100 + (idx as u64) * 10;
+            let new_block_id = match case.mode {
+                Mode::CopyOnTruncate => Some(block_id + 1),
+                _ => None,
+            };
+            vol.write_new_block(block_id, 1001, &payload, ChecksumKind::Crc32c)
+                .unwrap();
+            let orig = vol.locate(block_id).unwrap();
+            let hardlink_copy = dir.join("snap_hardlink");
+            if matches!(case.mode, Mode::InPlaceHardLinked) {
+                fs::hard_link(&orig.data, &hardlink_copy).unwrap();
+            }
+
+            // Arm fail-point and run first attempt (must fail with injected crash).
+            JAVA_CRASH_POINT.with(|slot| *slot.borrow_mut() = Some(case.fail_point));
+            let first = vol.recover_or_truncate(block_id, 1002, target_len, new_block_id, true);
+            JAVA_CRASH_POINT.with(|slot| *slot.borrow_mut() = None);
+            assert!(
+                first.is_err(),
+                "case {idx} ({:?} / {}) should have hit injected crash",
+                case.mode,
+                case.fail_point
+            );
+
+            // Simulate DataNode restart by reopening the volume from disk, then retry with higher genstamp.
+            let vol_restarted = JavaVolume::open(&dir).unwrap();
+            let recovered = vol_restarted
+                .recover_or_truncate(block_id, 1003, target_len, new_block_id, true)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "case {idx} ({:?} / {}) retry after restart failed: {e}",
+                        case.mode, case.fail_point
+                    )
+                });
+            let expected_id = new_block_id.unwrap_or(block_id);
+            assert_eq!(recovered.block_id, expected_id);
+            assert_eq!(recovered.length, target_len);
+            assert_eq!(recovered.generation, 1003);
+            verify_block(&recovered.data, &recovered.meta).unwrap_or_else(|e| {
+                panic!(
+                    "case {idx} ({:?} / {}) checksum verification failed: {e}",
+                    case.mode, case.fail_point
+                )
+            });
+            let got_bytes = fs::read(&recovered.data).unwrap();
+            assert_eq!(got_bytes.as_slice(), &payload[..target_len as usize]);
+
+            // Verify snapshot preservation for hard-linked in-place and copy-on-truncate.
+            match case.mode {
+                Mode::InPlaceHardLinked => {
+                    assert_eq!(fs::read(&hardlink_copy).unwrap(), payload);
+                }
+                Mode::CopyOnTruncate => {
+                    let src_after = vol_restarted.locate(block_id).unwrap();
+                    assert_eq!(src_after.length, payload.len() as u64);
+                    assert_eq!(src_after.generation, 1001);
+                    verify_block(&src_after.data, &src_after.meta).unwrap();
+                    assert_eq!(fs::read(&src_after.data).unwrap(), payload);
+                }
+                Mode::InPlace => {}
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

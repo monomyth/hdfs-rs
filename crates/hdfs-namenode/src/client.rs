@@ -29,12 +29,44 @@ pub struct BlockRecovery {
     pub new_stamp: u64,
     /// Live expected replicas. The primary is one of these.
     pub locations: Vec<String>,
+    /// Present for mid-block truncate recovery (in-place or copy-on-truncate).
+    pub(crate) truncate_block: Option<BlockMeta>,
+}
+
+/// Result of `ClientState::truncate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TruncateOutcome {
+    /// `true` when truncate completed immediately (block boundary / 0);
+    /// `false` when DataNode block recovery was scheduled.
+    pub ready: bool,
+    pub mtime: u64,
+    /// Recovery block written to `OP_TRUNCATE` for mid-block truncate.
+    pub truncate_block: Option<BlockMeta>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TruncateAction {
+    /// File is already at `new_length` (return `true`, no edit).
+    AlreadyAtLength,
+    /// File is already being truncated to the exact same `new_length` (return `false`, no edit).
+    AlreadyInProgress,
+    /// Truncate applied (log `OP_TRUNCATE` and return `outcome.ready`).
+    Apply(TruncateOutcome),
+}
+
+#[derive(Clone, Debug)]
+struct TruncateTarget {
+    path: String,
+    new_block_id: u64,
+    new_length: u64,
+    old_block: BlockMeta,
 }
 
 struct RecoveryAttempt {
     id: u64,
     timeout_at: u64,
     tried: BTreeSet<String>,
+    truncate_target: Option<TruncateTarget>,
 }
 
 /// Edits `internalReleaseLease` and `commitBlockSynchronization` sync.
@@ -477,6 +509,55 @@ impl ClientNamesystem {
             }
         }
         self.blocks.retain_blocks(&keep);
+        self.sync_pending_truncates();
+    }
+
+    /// Keep in-memory `recovery` truncate targets aligned with
+    /// `Namespace::pending_truncates` across standby replay and failover.
+    fn sync_pending_truncates(&mut self) {
+        let mut live_old_ids = BTreeSet::new();
+        let pending: Vec<(u64, crate::namespace::PendingTruncate)> = self
+            .namespace
+            .pending_truncates
+            .iter()
+            .map(|(&id, entry)| (id, entry.clone()))
+            .collect();
+        for (inode_id, entry) in pending {
+            let Ok(path) = self.namespace.full_path(inode_id) else {
+                continue;
+            };
+            let old_id = entry.old_block.id;
+            live_old_ids.insert(old_id);
+            let target = TruncateTarget {
+                path,
+                new_block_id: entry.truncate_block.id,
+                new_length: entry.truncate_block.num_bytes,
+                old_block: entry.old_block.clone(),
+            };
+            match self.recovery.get_mut(&old_id) {
+                Some(attempt) => {
+                    if attempt.id < entry.truncate_block.gen_stamp {
+                        attempt.id = entry.truncate_block.gen_stamp;
+                        attempt.timeout_at = 0;
+                    }
+                    attempt.truncate_target = Some(target);
+                }
+                None => {
+                    self.recovery.insert(
+                        old_id,
+                        RecoveryAttempt {
+                            id: entry.truncate_block.gen_stamp,
+                            timeout_at: 0,
+                            tried: BTreeSet::new(),
+                            truncate_target: Some(target),
+                        },
+                    );
+                }
+            }
+        }
+        self.recovery.retain(|block_id, attempt| {
+            attempt.truncate_target.is_none() || live_old_ids.contains(block_id)
+        });
     }
 
     /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
@@ -1831,11 +1912,22 @@ impl ClientNamesystem {
         new_storages: &[String],
     ) -> Result<Vec<LeaseEdit>, HdfsError> {
         self.write_allowed(&format!("block {block_id}"))?;
-        let Some(path) = self.path_of_block(block_id)? else {
-            if delete_block {
-                return Ok(Vec::new());
+        let truncate_target = self
+            .recovery
+            .get(&block_id)
+            .and_then(|attempt| attempt.truncate_target.clone());
+        let path = if let Some(target) = &truncate_target {
+            target.path.clone()
+        } else {
+            match self.path_of_block(block_id)? {
+                Some(found) => found,
+                None => {
+                    if delete_block {
+                        return Ok(Vec::new());
+                    }
+                    return Err(HdfsError::Protocol(format!("block {block_id} not found")));
+                }
             }
-            return Err(HdfsError::Protocol(format!("block {block_id} not found")));
         };
         let id = self.namespace.file_id_of(&path)?;
         let under = self.namespace.node(id)?.client_name.is_some();
@@ -1852,12 +1944,28 @@ impl ClientNamesystem {
                 "recovery id {new_stamp} does not match current recovery id {expected} for block {block_id}"
             )));
         }
+        if let Some(target) = &truncate_target {
+            if !delete_block && new_length != target.new_length {
+                return Err(HdfsError::Protocol(format!(
+                    "truncate recovery length {new_length} does not match target {} for block {block_id}",
+                    target.new_length
+                )));
+            }
+        }
+        let live_block_id = truncate_target
+            .as_ref()
+            .map(|target| target.new_block_id)
+            .unwrap_or(block_id);
         if delete_block {
-            self.remove_block(&path, block_id)?;
+            self.remove_block(&path, live_block_id)?;
         } else {
             let found = {
                 let node = self.namespace.node_mut_of(id)?;
-                if let Some(block) = node.blocks.iter_mut().find(|block| block.id == block_id) {
+                if let Some(block) = node
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.id == live_block_id)
+                {
                     block.gen_stamp = new_stamp;
                     block.num_bytes = new_length;
                     true
@@ -1867,22 +1975,33 @@ impl ClientNamesystem {
             };
             if !found {
                 return Err(HdfsError::Protocol(format!(
-                    "{path} has no block {block_id} to synchronize"
+                    "{path} has no block {live_block_id} to synchronize"
                 )));
             }
             let replication = self.namespace.node(id)?.replication;
             self.blocks
-                .remember_block(block_id, replication, new_length, new_stamp, false);
+                .remember_block(live_block_id, replication, new_length, new_stamp, false);
         }
         for (index, uuid) in new_targets.iter().enumerate() {
-            if let Some(storage) = new_storages.get(index) {
-                self.blocks
-                    .remember_storages(uuid, std::slice::from_ref(storage));
+            let storage = new_storages.get(index).map(String::as_str).unwrap_or("");
+            if !storage.is_empty() {
+                self.blocks.remember_storages(uuid, &[storage.to_string()]);
+            }
+            if !delete_block && self.blocks.node_alive(uuid) == Some(true) {
+                let _ = self.blocks.block_received_and_deleted(
+                    uuid,
+                    storage,
+                    live_block_id,
+                    new_length,
+                    new_stamp,
+                    crate::blockmap::BlockChange::Received,
+                );
             }
         }
         if !new_targets.is_empty() && !delete_block {
-            self.pipeline.insert(block_id, new_targets.to_vec());
+            self.pipeline.insert(live_block_id, new_targets.to_vec());
         }
+        self.namespace.clear_pending_truncate(id);
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
         tracing::info!(
@@ -1903,6 +2022,10 @@ impl ClientNamesystem {
         if close_file {
             edits.push(self.close_edit(&path)?);
             self.close_uc(&path)?;
+            if live_block_id != block_id {
+                let unreferenced = self.namespace.filter_unreferenced_blocks(&[block_id]);
+                self.blocks.forget_blocks(&unreferenced);
+            }
         }
         Ok(edits)
     }
@@ -2065,34 +2188,90 @@ impl ClientNamesystem {
             });
         }
         let mut edits = Vec::new();
-        if self.recovery_attempt_allowed(last.id) {
+        // Check if this UC file has a pending mid-block truncate recovery
+        // (for copy-on-truncate, the recovery key is old_block.id while
+        // `last.id` on the live inode is `target.new_block_id`).
+        let truncate_key = self
+            .recovery
+            .iter()
+            .find(|(_, attempt)| {
+                attempt
+                    .truncate_target
+                    .as_ref()
+                    .is_some_and(|t| t.new_block_id == last.id || t.old_block.id == last.id)
+            })
+            .map(|(k, _)| *k);
+        let recovery_key = truncate_key.unwrap_or(last.id);
+        let recovery_block = truncate_key
+            .and_then(|k| self.recovery.get(&k))
+            .and_then(|a| a.truncate_target.as_ref())
+            .map(|t| t.old_block.clone())
+            .unwrap_or_else(|| last.clone());
+        let locations = if locations.is_empty() {
+            self.blocks.holders(recovery_block.id)
+        } else {
+            locations
+        };
+        if self.recovery_attempt_allowed(recovery_key) {
             let new_stamp = self.namespace.next_stamp();
             edits.push(LeaseEdit::GenStamp(new_stamp));
+            let truncate_block = self
+                .recovery
+                .get(&recovery_key)
+                .and_then(|a| a.truncate_target.as_ref())
+                .map(|t| BlockMeta {
+                    id: t.new_block_id,
+                    num_bytes: t.new_length,
+                    gen_stamp: new_stamp,
+                });
             let command_locations = self.recovery_locations(&locations);
-            let primary = self.rotate_primary(last.id, &locations);
+            let primary = self.rotate_primary(recovery_key, &locations);
             if let Some(primary) = &primary {
-                self.dequeue_block(last.id);
+                self.dequeue_block(recovery_key);
                 self.recover_queue
                     .entry(primary.clone())
                     .or_default()
                     .push(BlockRecovery {
-                        block_id: last.id,
-                        bytes: last.num_bytes,
-                        old_stamp: last.gen_stamp,
+                        block_id: recovery_block.id,
+                        bytes: recovery_block.num_bytes,
+                        old_stamp: recovery_block.gen_stamp,
                         new_stamp,
                         locations: command_locations.clone(),
+                        truncate_block,
                     });
                 tracing::info!(
-                    block_id = last.id,
+                    block_id = recovery_block.id,
                     %primary,
                     locations = command_locations.len(),
                     "DNA_RECOVERBLOCK queued"
                 );
             }
             let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
-            if let Some(attempt) = self.recovery.get_mut(&last.id) {
+            if let Some(attempt) = self.recovery.get_mut(&recovery_key) {
                 attempt.id = new_stamp;
                 attempt.timeout_at = timeout_at;
+            }
+            if truncate_key.is_some() {
+                self.namespace.update_pending_truncate_stamp(id, new_stamp);
+                if last.id != recovery_block.id {
+                    let replication = self.namespace.node(id)?.replication;
+                    if let Some(block) = self
+                        .namespace
+                        .node_mut_of(id)?
+                        .blocks
+                        .iter_mut()
+                        .find(|b| b.id == last.id)
+                    {
+                        block.gen_stamp = new_stamp;
+                    }
+                    self.blocks.remember_block(
+                        last.id,
+                        replication,
+                        last.num_bytes,
+                        new_stamp,
+                        false,
+                    );
+                }
             }
         }
         if let Some(holder) = recovery_holder {
@@ -2179,6 +2358,7 @@ impl ClientNamesystem {
                     id: 0,
                     timeout_at: 0,
                     tried,
+                    truncate_target: None,
                 },
             );
         }
@@ -2241,6 +2421,7 @@ impl ClientNamesystem {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
         }
+        self.namespace.clear_pending_truncate(id);
         let node = self.namespace.node_mut_of(id)?;
         node.client_name = None;
         node.client_machine = None;
@@ -2505,19 +2686,63 @@ impl ClientNamesystem {
     }
 
     /// `FSDirTruncateOp.truncate`. Supports truncating to current length
-    /// (no-op returning `Ok(None)`) and truncating on a block boundary
-    /// (including 0, returning `Ok(Some(mtime))`). Mid-block truncate requires
-    /// DataNode block recovery and returns `UnsupportedOperationException`.
-    pub fn truncate(
+    /// (no-op returning `Ok(None)`), truncating on a block boundary
+    /// (returning `Ok(Some(TruncateOutcome { ready: true, .. }))`), and
+    /// mid-block truncate (in-place or copy-on-truncate when referenced by a
+    /// snapshot, returning `ready: false` and queuing `DNA_RECOVERBLOCK`).
+    pub(crate) fn truncate(
         &mut self,
         path: &str,
         new_length: u64,
         client: &str,
         machine: &str,
-    ) -> Result<Option<u64>, HdfsError> {
+    ) -> Result<TruncateAction, HdfsError> {
+        if (new_length as i64) < 0 {
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                message: format!(
+                    "Cannot truncate to a negative file size: {}.",
+                    new_length as i64
+                ),
+            });
+        }
         self.write_allowed(path)?;
-        let id = self.namespace.file_id_of(path)?;
+        let id = match self.namespace.lookup(path)? {
+            Some(id) => id,
+            None => {
+                return Err(HdfsError::Remote {
+                    class: "java.io.FileNotFoundException".into(),
+                    message: format!("File does not exist: {path}"),
+                });
+            }
+        };
         let node = self.namespace.node(id)?;
+        if node.kind != crate::namespace::Kind::File {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("Path is not a file: {path}"),
+            });
+        }
+        let block_size = node.block_size;
+        let replication = node.replication;
+        let blocks = node.blocks.clone();
+        if let Some(pending) = self.namespace.pending_truncates.get(&id) {
+            let prefix_len: u64 = blocks
+                .iter()
+                .take(blocks.len().saturating_sub(1))
+                .map(|b| b.num_bytes)
+                .sum();
+            let truncate_len = prefix_len.saturating_add(pending.truncate_block.num_bytes);
+            if new_length == truncate_len {
+                return Ok(TruncateAction::AlreadyInProgress);
+            }
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.hdfs.protocol.AlreadyBeingCreatedException".into(),
+                message: format!(
+                    "Failed to TRUNCATE_FILE {path} for {client} on {machine} because {path} is being truncated."
+                ),
+            });
+        }
         if node
             .client_name
             .as_deref()
@@ -2530,18 +2755,21 @@ impl ClientNamesystem {
                 ),
             });
         }
-        let blocks = node.blocks.clone();
         let old_length: u64 = blocks.iter().map(|b| b.num_bytes).sum();
         if new_length == old_length {
-            return Ok(None);
+            return Ok(TruncateAction::AlreadyAtLength);
         }
         if new_length > old_length {
-            return Err(HdfsError::InvalidArgument(format!(
-                "Cannot truncate to a larger file size. Current size: {old_length}, truncate size: {new_length}."
-            )));
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                message: format!(
+                    "Cannot truncate to a larger file size. Current size: {old_length}, truncate size: {new_length}."
+                ),
+            });
         }
         let mut seen = 0u64;
         let mut kept = 0usize;
+        let mut partial: Option<BlockMeta> = None;
         for block in &blocks {
             if seen == new_length {
                 break;
@@ -2551,21 +2779,124 @@ impl ClientNamesystem {
                 seen = next;
                 kept += 1;
             } else {
-                return Err(HdfsError::Remote {
-                    class: "java.lang.UnsupportedOperationException".into(),
-                    message: format!(
-                        "Mid-block truncate of {path} to {new_length} requires DataNode block recovery, which is not yet supported"
-                    ),
-                });
+                partial = Some(block.clone());
+                break;
             }
         }
-        let dropped: Vec<u64> = blocks[kept..].iter().map(|b| b.id).collect();
         let mtime = self.now;
+        if let Some(old_block) = partial {
+            let target_len = new_length - seen;
+            let copy_on_truncate = self.namespace.is_block_in_snapshot(old_block.id);
+            if copy_on_truncate {
+                let parent = self
+                    .namespace
+                    .parent_id(id)?
+                    .ok_or_else(|| HdfsError::Protocol(format!("{path} has no parent")))?;
+                let delta = block_size.saturating_mul(u64::from(replication));
+                self.namespace.verify_quota(
+                    parent,
+                    QuotaCounts {
+                        ns: 0,
+                        ss: i64::try_from(delta).unwrap_or(i64::MAX),
+                    },
+                    None,
+                )?;
+            }
+            let new_stamp = self.namespace.next_stamp();
+            let new_block_id = if copy_on_truncate {
+                self.namespace.next_block_id()
+            } else {
+                old_block.id
+            };
+            let truncate_block = BlockMeta {
+                id: new_block_id,
+                num_bytes: target_len,
+                gen_stamp: new_stamp,
+            };
+            let locations = self.blocks.holders(old_block.id);
+            let dropped: Vec<u64> = blocks[kept + 1..].iter().map(|b| b.id).collect();
+            self.namespace.truncate(
+                path,
+                new_length,
+                mtime,
+                client,
+                machine,
+                Some(truncate_block.clone()),
+            )?;
+            self.leases.grant(client, path, self.now)?;
+            let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
+            self.blocks.forget_blocks(&unreferenced);
+            if copy_on_truncate {
+                self.blocks
+                    .expect_under_construction(new_block_id, replication);
+                self.blocks
+                    .remember_block(new_block_id, replication, target_len, new_stamp, false);
+            } else {
+                self.blocks
+                    .mark_under_construction(old_block.id, replication);
+            }
+            if !locations.is_empty() {
+                self.pipeline.insert(old_block.id, locations.clone());
+                if copy_on_truncate {
+                    self.pipeline.insert(new_block_id, locations.clone());
+                }
+            }
+            let command_locations = self.recovery_locations(&locations);
+            let primary = self.rotate_primary(old_block.id, &locations);
+            let timeout_at = if primary.is_some() {
+                self.now.saturating_add(self.recovery_timeout_ms)
+            } else {
+                0
+            };
+            if let Some(attempt) = self.recovery.get_mut(&old_block.id) {
+                attempt.id = new_stamp;
+                attempt.timeout_at = timeout_at;
+                attempt.truncate_target = Some(TruncateTarget {
+                    path: path.to_string(),
+                    new_block_id,
+                    new_length: target_len,
+                    old_block: old_block.clone(),
+                });
+            }
+            if let Some(primary) = &primary {
+                self.dequeue_block(old_block.id);
+                self.recover_queue
+                    .entry(primary.clone())
+                    .or_default()
+                    .push(BlockRecovery {
+                        block_id: old_block.id,
+                        bytes: old_block.num_bytes,
+                        old_stamp: old_block.gen_stamp,
+                        new_stamp,
+                        locations: command_locations.clone(),
+                        truncate_block: Some(truncate_block.clone()),
+                    });
+                tracing::info!(
+                    block_id = old_block.id,
+                    new_block_id,
+                    target_len,
+                    copy_on_truncate,
+                    %primary,
+                    locations = command_locations.len(),
+                    "DNA_RECOVERBLOCK queued for truncate"
+                );
+            }
+            return Ok(TruncateAction::Apply(TruncateOutcome {
+                ready: false,
+                mtime,
+                truncate_block: Some(truncate_block),
+            }));
+        }
+        let dropped: Vec<u64> = blocks[kept..].iter().map(|b| b.id).collect();
         self.namespace
             .truncate(path, new_length, mtime, client, machine, None)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
         self.blocks.forget_blocks(&unreferenced);
-        Ok(Some(mtime))
+        Ok(TruncateAction::Apply(TruncateOutcome {
+            ready: true,
+            mtime,
+            truncate_block: None,
+        }))
     }
 
     /// `FSDirConcatOp.concat`. Appends all blocks of `sources` onto `target`
@@ -3086,7 +3417,9 @@ impl ClientNamesystem {
             }
         }
         let gone: Vec<u64> = before.into_iter().filter(|id| !keep.contains(id)).collect();
-        self.blocks.forget_blocks(&gone);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
+        self.blocks.forget_blocks(&unreferenced);
+        self.sync_pending_truncates();
         Ok(())
     }
 
@@ -4053,5 +4386,369 @@ mod tests {
             Some(false),
             "standby replaying OP_APPEND must mark the reopened last block under construction"
         );
+    }
+    #[test]
+    fn truncate_marks_blocks_under_construction_and_standby_preserves_snapshot_and_failover() {
+        // 1. In-place mid-block truncate + failover mid-recovery (both direct commit and lease retry)
+        let mut active = ClientNamesystem::new(2);
+        active.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        active.register_datanode("dn-2", 1_000_000_000, 0, 1_000_000_000);
+        active.create("/f", "c1", "m1", 2, 0o644).unwrap();
+        let (blk, _) = active.add_block("/f", "c1", None, &[]).unwrap();
+        for dn in ["dn-1", "dn-2"] {
+            active
+                .blocks
+                .block_received_and_deleted(
+                    dn,
+                    "DS",
+                    blk.id,
+                    1000,
+                    blk.gen_stamp,
+                    crate::blockmap::BlockChange::Received,
+                )
+                .unwrap();
+        }
+        active.complete("/f", "c1", Some(1000)).unwrap();
+
+        let TruncateAction::Apply(out) = active.truncate("/f", 400, "c2", "m2").unwrap() else {
+            panic!("expected Apply");
+        };
+        assert!(!out.ready);
+        let tb = out.truncate_block.clone().unwrap();
+        assert_eq!(tb.id, blk.id);
+        assert_eq!(tb.num_bytes, 400);
+        // Block must be marked under construction so peer IBRs before commit aren't flagged corrupt.
+        active
+            .blocks
+            .block_received_and_deleted(
+                "dn-2",
+                "DS",
+                blk.id,
+                400,
+                tb.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        assert!(active.blocks.holders(blk.id).contains(&"dn-2".to_string()));
+
+        // Simulate failover mid-recovery: clone namespace into a fresh standby, seed blocks.
+        let mut promoted = ClientNamesystem::new(2);
+        promoted.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        promoted.register_datanode("dn-2", 1_000_000_000, 0, 1_000_000_000);
+        promoted.install_namespace(active.namespace.clone());
+        for dn in ["dn-1", "dn-2"] {
+            promoted
+                .blocks
+                .block_received_and_deleted(
+                    dn,
+                    "DS",
+                    blk.id,
+                    1000,
+                    blk.gen_stamp,
+                    crate::blockmap::BlockChange::Received,
+                )
+                .unwrap();
+        }
+        // Primary DN died -> advance past recovery timeout and trigger internal_release_lease.
+        promoted.advance_ms(promoted.recovery_timeout_ms + 1);
+        promoted.internal_release_lease("/f", Some("c2")).unwrap();
+        let mut recs = Vec::new();
+        for dn in ["dn-1", "dn-2"] {
+            recs.extend(promoted.take_block_recoveries(dn));
+        }
+        assert_eq!(recs.len(), 1);
+        let retried = &recs[0];
+        let retried_tb = retried
+            .truncate_block
+            .as_ref()
+            .expect("truncate_block preserved across failover");
+        assert_eq!(retried_tb.id, blk.id);
+        assert_eq!(retried_tb.num_bytes, 400);
+        assert_eq!(retried_tb.gen_stamp, retried.new_stamp);
+        // Reject mismatched length commit
+        assert!(promoted
+            .commit_block_synchronization(
+                blk.id,
+                retried.new_stamp,
+                1000,
+                true,
+                false,
+                &["dn-1".into(), "dn-2".into()],
+                &["DS".into(), "DS".into()],
+            )
+            .is_err());
+        // Commit with exact target length succeeds
+        promoted
+            .commit_block_synchronization(
+                blk.id,
+                retried.new_stamp,
+                400,
+                true,
+                false,
+                &["dn-1".into(), "dn-2".into()],
+                &["DS".into(), "DS".into()],
+            )
+            .unwrap();
+        assert_eq!(promoted.get_file_info("/f").unwrap().unwrap().len, 400);
+        assert!(
+            !promoted
+                .get_file_info("/f")
+                .unwrap()
+                .unwrap()
+                .under_construction
+        );
+
+        // 2. Copy-on-truncate with snapshot: standby replay must keep snapshot's old_block
+        //    and failover must allow direct commitBlockSynchronization on old_block.id.
+        let mut snap_active = ClientNamesystem::new(1);
+        snap_active.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        snap_active.mkdirs("/sd", 0o755).unwrap();
+        snap_active.allow_snapshot("/sd").unwrap();
+        snap_active.create("/sd/f", "c1", "m1", 1, 0o644).unwrap();
+        let (sblk, _) = snap_active.add_block("/sd/f", "c1", None, &[]).unwrap();
+        snap_active
+            .blocks
+            .block_received_and_deleted(
+                "dn-1",
+                "DS",
+                sblk.id,
+                1000,
+                sblk.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        snap_active.complete("/sd/f", "c1", Some(1000)).unwrap();
+        snap_active.create_snapshot("/sd", "s1", 1).unwrap();
+
+        let mut standby = ClientNamesystem::new(1);
+        standby.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        standby.install_namespace(snap_active.namespace.clone());
+        standby
+            .blocks
+            .block_received_and_deleted(
+                "dn-1",
+                "DS",
+                sblk.id,
+                1000,
+                sblk.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+
+        let TruncateAction::Apply(cot_out) =
+            snap_active.truncate("/sd/f", 300, "c2", "m2").unwrap()
+        else {
+            panic!("expected Apply");
+        };
+        let cot_tb = cot_out.truncate_block.unwrap();
+        assert_ne!(cot_tb.id, sblk.id);
+
+        // Encode OP_TRUNCATE (code 46) and replay on standby via apply_replayed_edit.
+        let mut body = Vec::new();
+        let put_utf8 = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let put_vint = |buf: &mut Vec<u8>, v: i64| {
+            if (-112..=127).contains(&v) {
+                buf.push(v as i8 as u8);
+            } else {
+                let mut len = -112i8;
+                let mut val = v;
+                if val < 0 {
+                    val ^= -1;
+                    len = -120;
+                }
+                let mut tmp = val;
+                while tmp != 0 {
+                    tmp >>= 8;
+                    len -= 1;
+                }
+                buf.push(len as u8);
+                let bytes = if len < -120 {
+                    -(len + 120)
+                } else {
+                    -(len + 112)
+                } as usize;
+                for idx in (0..bytes).rev() {
+                    buf.push(((val >> (idx * 8)) & 0xff) as u8);
+                }
+            }
+        };
+        put_utf8(&mut body, "/sd/f");
+        put_utf8(&mut body, "c2");
+        put_utf8(&mut body, "m2");
+        body.extend_from_slice(&300u64.to_be_bytes());
+        body.extend_from_slice(&cot_out.mtime.to_be_bytes());
+        put_vint(&mut body, 1);
+        body.extend_from_slice(&cot_tb.id.to_be_bytes());
+        put_vint(&mut body, cot_tb.num_bytes as i64);
+        put_vint(&mut body, cot_tb.gen_stamp as i64);
+
+        standby.apply_replayed_edit(46, &body).unwrap();
+        // Standby MUST still track snapshot's old block sblk.id in BlockManager!
+        assert!(
+            standby
+                .blocks
+                .holders(sblk.id)
+                .contains(&"dn-1".to_string()),
+            "standby forgot snapshot-referenced old block after copy-on-truncate replay"
+        );
+        // After failover, primary DN calling commitBlockSynchronization(old_block.id, ...) succeeds!
+        standby
+            .commit_block_synchronization(
+                sblk.id,
+                cot_tb.gen_stamp,
+                300,
+                true,
+                false,
+                &["dn-1".into()],
+                &["DS".into()],
+            )
+            .unwrap();
+        assert_eq!(standby.get_file_info("/sd/f").unwrap().unwrap().len, 300);
+        assert!(
+            !standby
+                .get_file_info("/sd/f")
+                .unwrap()
+                .unwrap()
+                .under_construction
+        );
+    }
+
+    #[test]
+    fn pending_truncate_is_not_in_fsimage_like_java_truncate_block() {
+        let mut active = ClientNamesystem::new(2);
+        active.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        active.create("/f", "c1", "m1", 2, 0o644).unwrap();
+        let (blk, _) = active.add_block("/f", "c1", None, &[]).unwrap();
+        active
+            .blocks
+            .block_received_and_deleted(
+                "dn-1",
+                "DS",
+                blk.id,
+                1000,
+                blk.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        active.complete("/f", "c1", Some(1000)).unwrap();
+        let TruncateAction::Apply(out) = active.truncate("/f", 400, "c2", "m2").unwrap() else {
+            panic!("expected Apply");
+        };
+        assert!(!out.ready);
+        assert_eq!(active.namespace.pending_truncates.len(), 1);
+        let img =
+            std::env::temp_dir().join(format!("hdfs-rs-pending-trunc-{}.img", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(&active.namespace, &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+        // Hadoop 3.5.0 stores only clientName/clientMachine in
+        // FileUnderConstructionFeature; the truncate block lives on the
+        // block's UnderConstructionFeature, which the fsimage does not save.
+        // So a checkpoint taken mid-truncate loses the target in Java too.
+        assert!(loaded.pending_truncates.is_empty());
+        let id = loaded.lookup("/f").unwrap().unwrap();
+        let node = loaded.node(id).unwrap();
+        assert_eq!(node.blocks[0].num_bytes, 1000);
+        assert_eq!(node.client_name.as_deref(), Some("c2"));
+    }
+
+    #[test]
+    fn truncate_parity_negative_idempotent_quota_and_retry_stamp() {
+        let mut active = ClientNamesystem::new(1);
+        active.register_datanode("dn1", 100_000, 0, 100_000);
+        active.mkdirs("/q", 0o755).unwrap();
+        active.allow_snapshot("/q").unwrap();
+        active.create("/q/f", "c1", "m1", 1, 0o644).unwrap();
+        let (b, _) = active.add_block("/q/f", "c1", None, &[]).unwrap();
+        active
+            .blocks
+            .block_received_and_deleted(
+                "dn1",
+                "DS-1",
+                b.id,
+                1000,
+                b.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        active.complete("/q/f", "c1", Some(1000)).unwrap();
+        let fid = active.namespace.file_id_of("/q/f").unwrap();
+        let block_size = active.namespace.node(fid).unwrap().block_size;
+
+        // 1. Negative newLength -> HadoopIllegalArgumentException before file check.
+        let neg = active.truncate("/q/f", (-1i64) as u64, "c2", "m2");
+        assert!(matches!(
+            neg,
+            Err(HdfsError::Remote { ref class, ref message })
+                if class.contains("HadoopIllegalArgumentException")
+                    && message.contains("Cannot truncate to a negative file size: -1.")
+        ));
+
+        // 2. Copy-on-truncate enforces space quota.
+        active.create_snapshot("/q", "s1", 100).unwrap();
+        active
+            .set_quota("/q", -1, (1000 + block_size / 2) as i64, None)
+            .unwrap();
+        let qerr = active.truncate("/q/f", 400, "c2", "m2");
+        assert!(matches!(
+            qerr,
+            Err(HdfsError::Remote { ref class, .. }) if class.contains("DSQuotaExceededException")
+        ));
+        active
+            .set_quota("/q", -1, (block_size * 4) as i64, None)
+            .unwrap();
+        let TruncateAction::Apply(out) = active.truncate("/q/f", 400, "c2", "m2").unwrap() else {
+            panic!("expected Apply");
+        };
+        assert!(!out.ready);
+        let tb = out.truncate_block.unwrap();
+        assert_ne!(tb.id, b.id);
+
+        // 3. Idempotent retry with same newLength returns AlreadyInProgress;
+        //    different newLength throws AlreadyBeingCreatedException.
+        assert_eq!(
+            active.truncate("/q/f", 400, "c3", "m3").unwrap(),
+            TruncateAction::AlreadyInProgress
+        );
+        let diff = active.truncate("/q/f", 300, "c3", "m3");
+        assert!(matches!(
+            diff,
+            Err(HdfsError::Remote { ref class, .. }) if class.contains("AlreadyBeingCreatedException")
+        ));
+
+        // 4. internalReleaseLease retry bumps pending_truncates and copy-on-truncate lastBlock stamp.
+        active.advance_ms(active.recovery_timeout_ms + 1);
+        let (closed, _) = active.recover_lease("/q/f", "c3").unwrap();
+        assert!(!closed);
+        let new_stamp = active.namespace.pending_truncates[&fid]
+            .truncate_block
+            .gen_stamp;
+        assert!(new_stamp > tb.gen_stamp);
+        assert_eq!(
+            active.namespace.node(fid).unwrap().blocks[0].gen_stamp,
+            new_stamp
+        );
+
+        // 5. Delete snapshot mid-recovery, then commit -> old_block is forgotten from BlockMap.
+        active.delete_snapshot("/q", "s1").unwrap();
+        active
+            .commit_block_synchronization(
+                b.id,
+                new_stamp,
+                400,
+                true,
+                false,
+                &["dn1".to_string()],
+                &["DS-1".to_string()],
+            )
+            .unwrap();
+        assert!(active.blocks.holders(b.id).is_empty());
+        assert_eq!(active.blocks.holders(tb.id), vec!["dn1".to_string()]);
     }
 }

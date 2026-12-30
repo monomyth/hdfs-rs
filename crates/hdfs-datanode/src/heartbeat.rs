@@ -375,6 +375,11 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
         Ok(beat)
     }
 
+    #[must_use]
+    pub fn registration(&self) -> &Registration {
+        &self.registration
+    }
+
     /// Tell the NameNode that lease recovery finished at `new_length`.
     pub fn commit_block_synchronization(
         &mut self,
@@ -391,6 +396,48 @@ impl<C: NamenodeRpc> BpServiceActor<C> {
             generation,
             new_generation,
             new_length,
+        );
+        decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
+    }
+
+    /// Tell the NameNode that multi-replica recovery or truncate finished.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_block_synchronization_targets(
+        &mut self,
+        pool_id: &str,
+        block_id: u64,
+        generation: u64,
+        new_generation: u64,
+        new_length: u64,
+        targets: &[hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto],
+        storages: &[String],
+    ) -> Result<(), HdfsError> {
+        let request = crate::messages::encode_commit_block_synchronization_targets(
+            pool_id,
+            block_id,
+            generation,
+            new_generation,
+            new_length,
+            targets,
+            storages,
+        );
+        decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
+    }
+
+    /// Tell the NameNode that all DataNodes lacked a non-empty replica so
+    /// the recovering block can be deleted (`BlockRecoveryWorker.java:207`).
+    pub fn commit_block_synchronization_delete(
+        &mut self,
+        pool_id: &str,
+        block_id: u64,
+        generation: u64,
+        new_generation: u64,
+    ) -> Result<(), HdfsError> {
+        let request = crate::messages::encode_commit_block_synchronization_delete(
+            pool_id,
+            block_id,
+            generation,
+            new_generation,
         );
         decode_commit_ack(&self.rpc.call("commitBlockSynchronization", &request)?)
     }

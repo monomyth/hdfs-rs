@@ -88,11 +88,39 @@ impl CommandHandler {
                 if extended.block_id == 0 {
                     return None;
                 }
+                let locations = block
+                    .block
+                    .locs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, loc)| RecoveryTarget {
+                        ip_addr: loc.id.ip_addr.clone(),
+                        hostname: loc.id.host_name.clone(),
+                        uuid: loc.id.datanode_uuid.clone(),
+                        xfer_port: loc.id.xfer_port,
+                        info_port: loc.id.info_port,
+                        ipc_port: loc.id.ipc_port,
+                        storage_id: block
+                            .block
+                            .storage_i_ds
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                let truncate_block = block.truncate_block.as_ref().map(|tb| TruncateBlockTarget {
+                    block_id: tb.block_id,
+                    generation: tb.gen_stamp,
+                    num_bytes: tb.num_bytes.unwrap_or(0),
+                });
                 Some(RecoveryRequest {
                     block_id: extended.block_id,
                     pool_id: extended.pool_id.clone(),
                     generation: extended.generation_stamp,
+                    num_bytes: extended.num_bytes.unwrap_or(0),
                     new_generation: block.new_gen_stamp,
+                    locations,
+                    truncate_block,
                 })
             })
             .collect::<Vec<_>>();
@@ -226,13 +254,36 @@ pub struct TransferJob {
     pub targets: Vec<crate::data_xceiver::TransferNode>,
 }
 
+/// Target DataNode participating in block recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryTarget {
+    pub ip_addr: String,
+    pub hostname: String,
+    pub uuid: String,
+    pub xfer_port: u32,
+    pub info_port: u32,
+    pub ipc_port: u32,
+    pub storage_id: String,
+}
+
+/// Optional truncate target carried by `RecoveringBlockProto.truncate_block`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TruncateBlockTarget {
+    pub block_id: u64,
+    pub generation: u64,
+    pub num_bytes: u64,
+}
+
 /// One block from a NameNode `BlockRecoveryCommand`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryRequest {
     pub block_id: u64,
     pub pool_id: String,
     pub generation: u64,
+    pub num_bytes: u64,
     pub new_generation: u64,
+    pub locations: Vec<RecoveryTarget>,
+    pub truncate_block: Option<TruncateBlockTarget>,
 }
 
 #[cfg(test)]
