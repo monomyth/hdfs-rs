@@ -2029,7 +2029,12 @@ pub fn read_sidecar_for_read(path: &Path, offset: u64, len: u64) -> Option<Sidec
         send_len.div_ceil(chunk)
     };
     let need = usize::try_from(chunks.saturating_mul(width as u64)).unwrap_or(usize::MAX);
-    let (kind, bpc, crcs) = java_layout::read_meta_crc_range(path, crc_base, need).ok()?;
+    // The packet writers use the end of this checksum slice to recognize the
+    // replica's final partial chunk. Include one following checksum, if any,
+    // so a read ending inside an earlier chunk still recomputes that tail's CRC.
+    let lookahead = if need > 0 { width } else { 0 };
+    let (kind, bpc, crcs) =
+        java_layout::read_meta_crc_range(path, crc_base, need.saturating_add(lookahead)).ok()?;
     Some(Sidecar {
         generation,
         kind,

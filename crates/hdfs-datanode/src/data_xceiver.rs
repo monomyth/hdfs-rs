@@ -6818,6 +6818,246 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn review_server(
+        dir: &std::path::Path,
+        transfer_to: bool,
+    ) -> (u16, Arc<ReplicaSet>, DnMetrics) {
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = Arc::new(ReplicaSet::new(storage));
+        let metrics = DnMetrics::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (r, m) = (replicas.clone(), metrics.clone());
+        thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(sock) = sock else { continue };
+                let (r, m) = (r.clone(), m.clone());
+                thread::spawn(move || {
+                    handle_connection_with_config(
+                        sock,
+                        &r,
+                        &m,
+                        &identity(),
+                        128 * 1024 * 1024,
+                        XceiverConfig {
+                            sync_on_close: false,
+                            transfer_to_allowed: transfer_to,
+                        },
+                    );
+                });
+            }
+        });
+        (port, replicas, metrics)
+    }
+
+    fn review_connect(port: u16) -> TcpStream {
+        let client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client
+    }
+
+    fn review_status(client: &mut TcpStream) {
+        write_delimited(
+            client,
+            &ClientReadStatusProto {
+                status: Status::ChecksumOk as i32,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+    }
+
+    fn review_closed(client: &mut TcpStream) {
+        let mut byte = [0u8; 1];
+        match client.read(&mut byte) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!("DataNode did not close the connection: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ranged_reads_send_valid_checksums_in_both_layouts() {
+        let payload: Vec<u8> = (0..70_137)
+            .map(|i| ((i * 7 + i / 512) % 251) as u8)
+            .collect();
+        for java in [false, true] {
+            for transfer_to in [false, true] {
+                let dir = std::env::temp_dir().join(format!(
+                    "hdfs-rs-review-range-{}-{java}-{transfer_to}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                if java {
+                    crate::java_layout::write_sample_volume(&dir);
+                } else {
+                    fs::create_dir_all(dir.join("blocks")).unwrap();
+                }
+                let (port, replicas, _) = review_server(&dir, transfer_to);
+                assert_eq!(replicas.storage().is_java(), java);
+                let mut writer = review_connect(port);
+                send_write(&mut writer, 71, &payload);
+                drop(writer);
+
+                let n = payload.len() as u64;
+                let mut reader = review_connect(port);
+                for (offset, len) in [
+                    (0, 1),
+                    (1, 1),
+                    (511, 2),
+                    (3, 509),
+                    (512, 512),
+                    (700, 1500),
+                    (511, 66_000),
+                    (0, n),
+                    (n - 137, 137),
+                    (n - 10, 10),
+                    (n - 200, 200),
+                    (n - 1, 1),
+                ] {
+                    let (_, got) = read_raw_packets(&mut reader, 71, offset, len, true);
+                    assert_eq!(
+                        &got[got.len() - len as usize..],
+                        &payload[(offset as usize)..(offset + len) as usize],
+                        "java={java} transfer_to={transfer_to} offset={offset} len={len}"
+                    );
+                    review_status(&mut reader);
+                }
+                let (_, got) = read_raw_packets(&mut reader, 71, 13, 700, false);
+                assert!(got.ends_with(&payload[13..713]));
+                review_status(&mut reader);
+                drop(reader);
+
+                // Read a replica while its writer is still open.
+                let mut open = review_connect(port);
+                let mut acks = open.try_clone().unwrap();
+                begin_create(&mut open, 72, 1200);
+                {
+                    let mut packets =
+                        PacketWriter::new(&mut open, ChecksumKind::Crc32c, 512).unwrap();
+                    packets.write_synced(&payload[..1200]).unwrap();
+                    expect_success(&mut acks);
+                    let mut client = review_connect(port);
+                    for (offset, len) in [
+                        (0u64, 1200usize),
+                        (1, 20),
+                        (510, 690),
+                        (1024, 176),
+                        (1199, 1),
+                    ] {
+                        let (_, got) = read_raw_packets(&mut client, 72, offset, len as u64, true);
+                        assert_eq!(
+                            &got[got.len() - len..],
+                            &payload[offset as usize..offset as usize + len]
+                        );
+                        review_status(&mut client);
+                    }
+                }
+                drop(acks);
+                drop(open);
+
+                // Corrupt one stored checksum: a full-chunk read must still forward
+                // the stored checksum so the client detects corruption.
+                let located = replicas.locate(71).unwrap();
+                if java {
+                    let mut meta = fs::read(&located.meta).unwrap();
+                    meta[7 + 4] ^= 1;
+                    fs::write(&located.meta, meta).unwrap();
+                    let mut client = review_connect(port);
+                    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        read_raw_packets(&mut client, 71, 512, 1024, true);
+                    }));
+                    assert!(failed.is_err(), "corrupt stored checksum was hidden");
+                }
+                drop(replicas);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn read_status_closes_for_absent_and_truncated_clients() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-review-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        let (port, _, metrics) = review_server(&dir, true);
+        let payload = vec![7u8; 1024];
+        let mut writer = review_connect(port);
+        send_write(&mut writer, 73, &payload);
+        drop(writer);
+
+        let good = {
+            let body = ClientReadStatusProto {
+                status: Status::ChecksumOk as i32,
+            }
+            .encode_to_vec();
+            let mut v = vec![body.len() as u8];
+            v.extend(body);
+            v
+        };
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            good.clone(),
+            vec![0x80],
+            vec![3],
+            vec![3, 8],
+            vec![0x80; 11],
+            vec![65],
+            vec![2, 0xff, 0xff],
+        ];
+        for case in cases {
+            let mut client = review_connect(port);
+            assert_eq!(send_read(&mut client, 73, payload.len() as u64), payload);
+            client.write_all(&case).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            review_closed(&mut client);
+        }
+
+        // Fragmented status, followed by another read on the same socket.
+        let mut client = review_connect(port);
+        client.set_nodelay(true).unwrap();
+        for _ in 0..2 {
+            assert_eq!(send_read(&mut client, 73, payload.len() as u64), payload);
+            for byte in &good {
+                client.write_all(&[*byte]).unwrap();
+            }
+        }
+        client.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(client);
+        for _ in 0..200 {
+            if metrics.xceiver_count() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(metrics.xceiver_count(), 0);
+
+        for (bytes, ok) in [
+            (vec![], Some(false)),
+            (good, Some(true)),
+            (vec![0x80], None),
+            (vec![3, 8], None),
+        ] {
+            let result = consume_client_read_status(&mut std::io::Cursor::new(bytes));
+            match ok {
+                Some(value) => assert_eq!(result.unwrap(), value),
+                None => assert!(result.is_err()),
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn two_reads_reuse_one_connection_after_client_read_status() {
         let dir = std::env::temp_dir().join(format!("hdfs-rs-read-status-{}", std::process::id()));
