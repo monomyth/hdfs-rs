@@ -3281,6 +3281,33 @@ mod tests {
         );
     }
 
+    #[test]
+    fn snapshot_of_open_file_keeps_its_length_and_pipeline_locations() {
+        let mut nn = active_with_dn();
+        nn.mkdirs("/data", 0o755).unwrap();
+        nn.allow_snapshot("/data").unwrap();
+        nn.create("/data/open", "client", 1, 0o644, true, 1024)
+            .unwrap();
+        add_block_rpc(&mut nn, "/data/open", None);
+        nn.fsync("/data/open", "client", 700, 0).unwrap();
+        nn.create_snapshot("/data", Some("s1")).unwrap();
+        nn.fsync("/data/open", "client", 900, 0).unwrap();
+
+        let saved = locations(&mut nn, "/data/.snapshot/s1/open");
+        assert_eq!(saved.file_length, 700);
+        assert!(!saved.under_construction);
+        assert!(saved.is_last_block_complete);
+        assert_eq!(saved.blocks.len(), 1);
+        assert_eq!(saved.blocks[0].b.num_bytes, Some(700));
+        assert_eq!(saved.blocks[0].locs.len(), 1);
+        assert_eq!(saved.blocks[0].locs[0].id.datanode_uuid, "dn-a");
+
+        let live = locations(&mut nn, "/data/open");
+        assert!(live.under_construction);
+        assert_eq!(live.file_length, 0);
+        assert_eq!(live.last_block.unwrap().b.num_bytes, Some(900));
+    }
+
     fn journal(edits: &[PendingEdit], bytes: &mut Vec<u8>, txid: &mut u64) {
         for edit in edits {
             bytes.extend(hdfs_journalnode::encode_edit(edit.code, *txid, &edit.body).unwrap());

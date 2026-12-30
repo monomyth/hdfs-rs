@@ -3322,7 +3322,7 @@ impl ClientNamesystem {
                         blocks: snap
                             .blocks
                             .iter()
-                            .map(|block| (block.clone(), self.blocks.readable_holders(block.id)))
+                            .map(|block| (block.clone(), self.reader_holders(block.id)))
                             .collect(),
                         under_construction: false,
                         in_snapshot: true,
