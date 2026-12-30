@@ -1507,6 +1507,36 @@ pub fn publish_live_rbw(live: &RwLock<LiveRbw>, generation: u64, len: u64, sums:
     sync_sidecar_checksums(&mut guard, sums);
 }
 
+/// Publish checksums accumulated since the preceding pipeline acknowledgment.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_live_rbw_delta(
+    live: &RwLock<LiveRbw>,
+    generation: u64,
+    len: u64,
+    start: usize,
+    delta: &[u8],
+    partial: Option<[u8; 4]>,
+    reset: bool,
+    epoch: u64,
+) {
+    let mut guard = write_live(live);
+    guard.replica.generation = generation;
+    guard.replica.length = len;
+    guard.sidecar.generation = generation;
+    guard.sidecar.len = len;
+    if reset {
+        guard.sidecar.crcs.clear();
+    } else {
+        guard.sidecar.crcs.truncate(start);
+    }
+    guard.sidecar.crcs.extend_from_slice(delta);
+    if let Some(partial) = partial {
+        guard.sidecar.crcs.extend_from_slice(&partial);
+    }
+    guard.synced_completed_len = start + delta.len();
+    guard.reset_epoch = epoch;
+}
+
 fn sync_sidecar_checksums(live: &mut LiveRbw, sums: &ChunkChecksum) {
     let completed = sums.completed();
     let partial = sums.partial_checksum();

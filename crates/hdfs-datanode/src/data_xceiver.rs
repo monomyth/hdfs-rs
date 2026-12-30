@@ -625,19 +625,18 @@ fn write_block(
         reserve_live_rbw(live, crc_cap);
     }
 
-    let mut ack_pipe = if transfer {
-        None
-    } else if let Some(next) = downstream.as_ref() {
-        Some(AckPipeline::start(upstream, next)?)
-    } else {
-        None
-    };
-
     // Hadoop `BlockReceiver.shouldVerifyChecksum()`: skip CRC only when this
     // DN is not last in the pipeline and the writer is a client. Checksum
     // translation would also force verification; this receiver stores the
     // requested polynomial, so translation is not required.
     let should_verify = downstream.is_none() || op.header.client_name.is_empty();
+
+    // The encrypted forwarder takes ownership of downstream, so keep a handle
+    // for the acknowledgment thread first.
+    let ack_downstream = match downstream.as_ref().filter(|_| !transfer) {
+        Some(next) if next.is_encrypted() => Some(next.try_clone()?),
+        _ => None,
+    };
 
     // On encrypted forwarding hops, overlap upstream decrypt + local disk writes
     // with downstream encrypt + TCP writes on a dedicated thread.
@@ -652,8 +651,40 @@ fn write_block(
     // `sums` and `RbwMeta` track every chunk CRC across create, append, and
     // recovery (via verified packet CRCs or incremental `sums.push`), so
     // finalize can reuse the open `.meta` without re-reading the whole block.
-    let mut write_buf =
+    let initial_buf =
         SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
+    let (mut write_buf, mut ack_pipe) = match ack_downstream
+        .as_ref()
+        .or(downstream.as_ref().filter(|_| !transfer))
+    {
+        Some(next) => {
+            let completed = sums.completed().len();
+            let progress = Arc::new(PipelineProgress {
+                state: std::sync::Mutex::new(PipelineProgressState {
+                    buffer: initial_buf,
+                    len: on_disk,
+                    dirty: false,
+                    delta_start: completed,
+                    delta: Vec::new(),
+                    partial: sums.partial_checksum(),
+                    reset: false,
+                    tracked_completed: completed,
+                    tracked_epoch: sums.reset_epoch(),
+                    staged_packets: 0,
+                    active: true,
+                    aborted: false,
+                }),
+                changed: std::sync::Condvar::new(),
+                file: file.try_clone()?,
+                live: Arc::clone(live_rbw.as_ref().expect("live replica")),
+                generation,
+            });
+            let pipe =
+                AckPipeline::start_with_progress(upstream, next, Some(Arc::clone(&progress)))?;
+            (ReceiveWriteBuf::Shared(progress), Some(pipe))
+        }
+        None => (ReceiveWriteBuf::Local(initial_buf), None),
+    };
     let mut tail_ack_buf = Vec::with_capacity(128);
     let mut tail_ack = PipelineAckProto::default();
     let mut pending_tail_acks: Vec<i64> = Vec::with_capacity(8);
@@ -735,7 +766,7 @@ fn write_block(
                     if !pending_tail_acks.is_empty() {
                         if on_disk != published_len {
                             if let Some(live) = live_rbw.as_ref() {
-                                publish_live_rbw(live, generation, on_disk, &sums);
+                                write_buf.publish(live, generation, on_disk, &sums);
                             }
                             published_len = on_disk;
                         }
@@ -758,7 +789,7 @@ fn write_block(
                             if !pending_tail_acks.is_empty() {
                                 if on_disk != published_len {
                                     if let Some(live) = live_rbw.as_ref() {
-                                        publish_live_rbw(live, generation, on_disk, &sums);
+                                        write_buf.publish(live, generation, on_disk, &sums);
                                     }
                                     published_len = on_disk;
                                 }
@@ -807,7 +838,7 @@ fn write_block(
                 if flush_data || packet.sync_block || packet.last_in_block || short_packet {
                     if on_disk != published_len {
                         if let Some(live) = live_rbw.as_ref() {
-                            publish_live_rbw(live, generation, on_disk, &sums);
+                            write_buf.publish(live, generation, on_disk, &sums);
                         }
                         published_len = on_disk;
                     }
@@ -840,6 +871,7 @@ fn write_block(
                     pipe.expect_last(packet.seqno)?;
                     pipe.wait_last_downstream()?;
                 }
+                write_buf.stop(false);
                 if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
                     if let Some(mut open_meta) = meta.take() {
                         open_meta.flush()?;
@@ -904,7 +936,7 @@ fn write_block(
                     write_buf.flush_to(&file)?;
                     if on_disk != published_len {
                         if let Some(live) = live_rbw.as_ref() {
-                            publish_live_rbw(live, generation, on_disk, &sums);
+                            write_buf.publish(live, generation, on_disk, &sums);
                         }
                         published_len = on_disk;
                     }
@@ -921,6 +953,13 @@ fn write_block(
                     }
                 }
             }
+            write_buf.stage(
+                on_disk,
+                &sums,
+                ack_pipe
+                    .as_ref()
+                    .map_or(0, |pipe| pipe.queued.load(Ordering::Relaxed)),
+            );
             match backing {
                 PacketBacking::Owned(w) => reader.recycle_wire(w),
                 PacketBacking::Shared(arc) => {
@@ -933,11 +972,12 @@ fn write_block(
         write_buf.flush_to(&file)?;
         if on_disk != published_len {
             if let Some(live) = live_rbw.as_ref() {
-                publish_live_rbw(live, generation, on_disk, &sums);
+                write_buf.publish(live, generation, on_disk, &sums);
             }
         }
         Ok(())
     })();
+    write_buf.stop(loop_result.is_err());
     if loop_result.is_err() {
         let _ = write_buf.flush_to(&file);
         let _ = write_buf.release_excess_preallocation(&file, on_disk);
@@ -1515,12 +1555,186 @@ fn open_rbw_meta(setup: RbwSetup<'_>) -> io::Result<RbwMeta> {
     Ok(meta)
 }
 
+/// Buffered pipeline writes shared by the receiver and its acknowledgment
+/// thread. Hadoop PacketResponder exposes bytes when a successful ACK arrives.
+struct PipelineProgress {
+    state: std::sync::Mutex<PipelineProgressState>,
+    changed: std::sync::Condvar,
+    file: File,
+    live: Arc<std::sync::RwLock<crate::replica::LiveRbw>>,
+    generation: u64,
+}
+
+struct PipelineProgressState {
+    buffer: SeqWriteBuf,
+    len: u64,
+    dirty: bool,
+    delta_start: usize,
+    delta: Vec<u8>,
+    partial: Option<[u8; 4]>,
+    reset: bool,
+    tracked_completed: usize,
+    tracked_epoch: u64,
+    staged_packets: u64,
+    active: bool,
+    aborted: bool,
+}
+
+impl PipelineProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PipelineProgressState> {
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn acknowledge(&self, packet: u64, success: bool) -> io::Result<()> {
+        let mut state = self.lock();
+        while state.active && !state.aborted && state.staged_packets < packet {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+        if state.aborted {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pipeline writer stopped",
+            ));
+        }
+        if !state.active || !success || !state.dirty {
+            return Ok(());
+        }
+        state.buffer.flush_to(&self.file)?;
+        let visible = self
+            .live
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .replica
+            .length;
+        if state.len > visible {
+            crate::replica::publish_live_rbw_delta(
+                &self.live,
+                self.generation,
+                state.len,
+                state.delta_start,
+                &state.delta,
+                state.partial,
+                state.reset,
+                state.tracked_epoch,
+            );
+        }
+        state.consume_delta();
+        Ok(())
+    }
+}
+
+impl PipelineProgressState {
+    fn consume_delta(&mut self) {
+        self.delta.clear();
+        self.delta_start = self.tracked_completed;
+        self.reset = false;
+        self.dirty = false;
+    }
+}
+
+enum ReceiveWriteBuf {
+    Local(SeqWriteBuf),
+    Shared(Arc<PipelineProgress>),
+}
+
+impl ReceiveWriteBuf {
+    fn with<T>(&mut self, f: impl FnOnce(&mut SeqWriteBuf) -> T) -> T {
+        match self {
+            Self::Local(buf) => f(buf),
+            Self::Shared(progress) => f(&mut progress.lock().buffer),
+        }
+    }
+
+    fn is_empty(&mut self) -> bool {
+        self.with(|b| b.is_empty())
+    }
+    fn len(&mut self) -> usize {
+        self.with(|b| b.len())
+    }
+    fn end(&mut self) -> u64 {
+        self.with(|b| b.end())
+    }
+    fn append(&mut self, data: &[u8], at: u64) -> io::Result<()> {
+        self.with(|b| b.append(data, at))
+    }
+    fn write_direct(&mut self, file: &File, data: &[u8], at: u64) -> io::Result<()> {
+        self.with(|b| b.write_direct(file, data, at))
+    }
+    fn flush_to(&mut self, file: &File) -> io::Result<()> {
+        self.with(|b| b.flush_to(file))
+    }
+    fn release_excess_preallocation(&mut self, file: &File, len: u64) -> io::Result<()> {
+        self.with(|b| b.release_excess_preallocation(file, len))
+    }
+
+    fn stage(&mut self, len: u64, sums: &ChunkChecksum, packets: u64) {
+        if let Self::Shared(progress) = self {
+            let mut state = progress.lock();
+            let completed = sums.completed();
+            let epoch_changed = sums.reset_epoch() != state.tracked_epoch;
+            if len != state.len || epoch_changed || completed.len() != state.tracked_completed {
+                if epoch_changed || completed.len() < state.tracked_completed {
+                    state.reset = true;
+                    state.delta_start = 0;
+                    state.delta.clear();
+                    state.delta.extend_from_slice(completed);
+                } else {
+                    let from = state.tracked_completed;
+                    state.delta.extend_from_slice(&completed[from..]);
+                }
+                state.tracked_completed = completed.len();
+                state.tracked_epoch = sums.reset_epoch();
+                state.partial = sums.partial_checksum();
+                state.len = len;
+                state.dirty = true;
+            }
+            state.staged_packets = packets;
+            progress.changed.notify_all();
+        }
+    }
+
+    fn publish(
+        &mut self,
+        live: &std::sync::RwLock<crate::replica::LiveRbw>,
+        generation: u64,
+        len: u64,
+        sums: &ChunkChecksum,
+    ) {
+        match self {
+            Self::Local(_) => publish_live_rbw(live, generation, len, sums),
+            Self::Shared(progress) => {
+                let mut state = progress.lock();
+                publish_live_rbw(live, generation, len, sums);
+                state.len = len;
+                state.tracked_completed = sums.completed().len();
+                state.tracked_epoch = sums.reset_epoch();
+                state.partial = sums.partial_checksum();
+                state.consume_delta();
+            }
+        }
+    }
+
+    fn stop(&self, failed: bool) {
+        if let Self::Shared(progress) = self {
+            let mut state = progress.lock();
+            state.active = false;
+            state.aborted |= failed;
+            progress.changed.notify_all();
+        }
+    }
+}
+
 /// Forwards downstream ACKs upstream without stalling packet receive.
 ///
 /// Hadoop `PacketResponder` reads the mirror ACK on its own thread. This
 /// process does the same so a pipeline is not stop-and-wait on every packet.
 struct AckPipeline {
     expect: Sender<AckCmd>,
+    progress: Option<Arc<PipelineProgress>>,
+    queued: std::sync::atomic::AtomicU64,
     last_ready: Receiver<io::Result<()>>,
     release: Sender<()>,
     done: Receiver<io::Result<()>>,
@@ -1529,15 +1743,24 @@ struct AckPipeline {
 }
 
 enum AckCmd {
-    Packet(i64),
+    Packet(i64, u64),
     Last(i64),
     Stop,
 }
 
 impl AckPipeline {
+    #[cfg(test)]
     fn start(
         upstream: &hdfs_pqe::TransferStream,
         downstream: &hdfs_pqe::TransferStream,
+    ) -> io::Result<Self> {
+        Self::start_with_progress(upstream, downstream, None)
+    }
+
+    fn start_with_progress(
+        upstream: &hdfs_pqe::TransferStream,
+        downstream: &hdfs_pqe::TransferStream,
+        progress: Option<Arc<PipelineProgress>>,
     ) -> io::Result<Self> {
         let mut up = upstream.try_clone()?;
         let down = downstream.try_clone()?;
@@ -1547,6 +1770,7 @@ impl AckPipeline {
         let (done_tx, done_rx) = mpsc::channel();
         let pending = std::sync::Arc::new(AtomicUsize::new(0));
         let pending_bg = pending.clone();
+        let progress_bg = progress.clone();
         let worker = thread::Builder::new()
             .name("dn-ack".into())
             .spawn(move || {
@@ -1557,11 +1781,14 @@ impl AckPipeline {
                     &ready_tx,
                     &release_rx,
                     &pending_bg,
+                    progress_bg.as_deref(),
                 );
                 let _ = done_tx.send(result);
             })?;
         Ok(Self {
             expect: expect_tx,
+            progress,
+            queued: std::sync::atomic::AtomicU64::new(0),
             last_ready: ready_rx,
             release: release_tx,
             done: done_rx,
@@ -1572,8 +1799,9 @@ impl AckPipeline {
 
     fn expect_ack(&self, seqno: i64) -> io::Result<()> {
         self.pending.fetch_add(1, Ordering::Relaxed);
+        let count = self.queued.fetch_add(1, Ordering::Relaxed) + 1;
         self.expect
-            .send(AckCmd::Packet(seqno))
+            .send(AckCmd::Packet(seqno, count))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "ack pipeline stopped"))
     }
 
@@ -1621,6 +1849,10 @@ impl AckPipeline {
 
 impl Drop for AckPipeline {
     fn drop(&mut self) {
+        if let Some(progress) = self.progress.as_ref() {
+            progress.lock().active = false;
+            progress.changed.notify_all();
+        }
         let _ = self.release.send(());
         let _ = self.expect.send(AckCmd::Stop);
         if let Some(worker) = self.worker.take() {
@@ -1636,6 +1868,7 @@ fn ack_loop(
     last_ready: &Sender<io::Result<()>>,
     release: &Receiver<()>,
     pending: &AtomicUsize,
+    progress: Option<&PipelineProgress>,
 ) -> io::Result<()> {
     let mut down = BufReader::new(down);
     let mut read_buf = Vec::new();
@@ -1645,8 +1878,15 @@ fn ack_loop(
     let mut outgoing = PipelineAckProto::default();
     loop {
         match expect.recv() {
-            Ok(AckCmd::Packet(seqno)) => {
+            Ok(AckCmd::Packet(seqno, count)) => {
                 read_ack_into(&mut down, &mut read_buf, &mut incoming)?;
+                if let Some(progress) = progress {
+                    let success = incoming
+                        .reply
+                        .iter()
+                        .all(|status| *status == Status::Success as i32);
+                    progress.acknowledge(count, success)?;
+                }
                 replies.clear();
                 replies.push(Status::Success as i32);
                 replies.extend_from_slice(&incoming.reply);
@@ -4510,6 +4750,153 @@ mod tests {
         assert_eq!(got, payload);
         hdfs_pqe::set_client_transfer_security(None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn check_open_pipeline_visibility(native: bool, encrypted: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-open-pipeline-{}-{}-{}-{}",
+            std::process::id(),
+            native,
+            encrypted,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let security = encrypted.then(|| pqe_security(hdfs_pqe::PqeCipher::Aes256Gcm));
+        let mut nodes = Vec::new();
+        let mut sets = Vec::new();
+        for i in 0..3 {
+            let root = dir.join(format!("dn{i}"));
+            fs::create_dir_all(&root).unwrap();
+            let base = BlockStorage::open(root.to_string_lossy().to_string(), "CRC32C");
+            let storage = if native {
+                base.prepare_native().unwrap()
+            } else {
+                let storage = base.prepare().unwrap();
+                storage
+                    .format_java("dn", "DS-test", "CID-test", 1, "BP", 0)
+                    .unwrap();
+                storage
+            };
+            let replicas = ReplicaSet::new(storage);
+            if let Some(security) = security.as_ref() {
+                replicas.set_transfer_security(security.clone());
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let serving = replicas.clone();
+            let thread_security = security.clone();
+            thread::spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                hdfs_pqe::set_client_transfer_security(thread_security);
+                handle_connection(
+                    sock,
+                    &serving,
+                    &DnMetrics::new(),
+                    &identity(),
+                    128 * 1024 * 1024,
+                );
+            });
+            nodes.push(TransferNode {
+                ip: "127.0.0.1".into(),
+                host: "127.0.0.1".into(),
+                uuid: format!("dn{i}"),
+                xfer_port: u32::from(port),
+                info_port: 0,
+                ipc_port: 0,
+            });
+            sets.push(replicas);
+        }
+
+        let sock = TcpStream::connect(("127.0.0.1", nodes[0].xfer_port as u16)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut client = match security.as_ref() {
+            Some(security) => hdfs_pqe::maybe_encrypt_client_stream_with(sock, security).unwrap(),
+            None => hdfs_pqe::TransferStream::plain(sock),
+        };
+        client
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        client.write_all(&[OP_WRITE_BLOCK]).unwrap();
+        let op = write_request("test", "BP", 501, 1001, 0, 512, &nodes);
+        write_delimited(&mut client, &op.encode_to_vec()).unwrap();
+        client.flush().unwrap();
+        assert_eq!(
+            read_response_status(&mut client).unwrap(),
+            Status::Success as i32
+        );
+
+        let mut expected = Vec::new();
+        let mut ack_stream = client.try_clone().unwrap();
+        let mut writer =
+            PacketWriter::with_packet_size(&mut client, ChecksumKind::Crc32c, 512, 64512).unwrap();
+        for (n, size) in [64512usize, 64512, 100, 64512, 700, 1024]
+            .into_iter()
+            .enumerate()
+        {
+            let chunk: Vec<u8> = (0..size).map(|i| ((i + n) % 251) as u8).collect();
+            if n == 5 {
+                writer.write_synced(&chunk).unwrap();
+            } else {
+                writer.write_slice(&chunk).unwrap();
+            }
+            writer.flush().unwrap();
+            expected.extend_from_slice(&chunk);
+            let ack = read_ack(&mut ack_stream).unwrap();
+            assert_eq!(ack.reply.len(), 3, "ack {ack:?}");
+            assert!(
+                ack.reply.iter().all(|r| *r == Status::Success as i32),
+                "ack {ack:?}"
+            );
+            for (i, set) in sets.iter().enumerate() {
+                let replica = set.locate(501).unwrap();
+                assert_eq!(
+                    replica.length,
+                    expected.len() as u64,
+                    "node {i}, packet {n}, native={native}, encrypted={encrypted}"
+                );
+                let data = fs::read(&replica.data).unwrap();
+                assert_eq!(&data[..expected.len()], expected.as_slice());
+                let (_, live) = set.live_sidecar(501).unwrap();
+                assert_eq!(
+                    live.crcs,
+                    checksum_bytes(ChecksumKind::Crc32c, 512, &expected),
+                    "checksums on node {i}, packet {n}"
+                );
+            }
+        }
+        writer.finish(false).unwrap();
+        writer.flush().unwrap();
+        let ack = read_ack(&mut ack_stream).unwrap();
+        assert!(
+            ack.reply.iter().all(|r| *r == Status::Success as i32),
+            "ack {ack:?}"
+        );
+        drop(writer);
+        drop(ack_stream);
+        drop(client);
+        for set in &sets {
+            let replica = set.locate(501).unwrap();
+            assert_eq!(fs::read(replica.data).unwrap(), expected);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_pipeline_writes_are_visible_on_every_replica() {
+        check_open_pipeline_visibility(false, false);
+        check_open_pipeline_visibility(true, false);
+    }
+
+    #[test]
+    fn encrypted_open_pipeline_writes_are_visible_on_every_replica() {
+        let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        reset_transfer_security();
+        check_open_pipeline_visibility(false, true);
+        check_open_pipeline_visibility(true, true);
+        reset_transfer_security();
     }
 
     #[test]
