@@ -255,6 +255,7 @@ pub struct BlockPacketRead<'a> {
 /// headers and checksums are written to the socket and the payload is sent
 /// with `sendfile`. Other platforms or a disabled
 /// `dfs.datanode.transferTo.allowed` use the buffered [`PacketWriter`] path.
+#[cfg(test)]
 pub fn write_block_packets(
     stream: &mut TcpStream,
     file: &mut File,
@@ -264,6 +265,28 @@ pub fn write_block_packets(
     if request.transfer_to && file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
         return write_block_packets_sendfile(stream, file, request);
     }
+    write_block_packets_buffered(stream, file, request)
+}
+
+pub fn write_block_packets_stream(
+    stream: &mut hdfs_pqe::TransferStream,
+    file: &mut File,
+    request: BlockPacketRead<'_>,
+) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    if request.transfer_to && file.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
+        if let Some(tcp) = stream.as_plain_tcp_mut() {
+            return write_block_packets_sendfile(tcp, file, request);
+        }
+    }
+    write_block_packets_buffered(stream, file, request)
+}
+
+fn write_block_packets_buffered<W: Write>(
+    stream: &mut W,
+    file: &mut File,
+    request: BlockPacketRead<'_>,
+) -> io::Result<u64> {
     file.seek(SeekFrom::Start(request.start))?;
     let mut limited = (&mut *file).take(request.len);
     let mut writer = PacketWriter::with_packet_size(

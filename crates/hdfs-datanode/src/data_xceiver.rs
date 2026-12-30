@@ -37,7 +37,7 @@ use crate::replica::{
     self, publish_live_rbw, reserve_live_rbw, RbwMeta, RbwMetaOpen, ReplicaSet, Sidecar,
 };
 use crate::transfer::{
-    write_block_packets, BlockPacketRead, PacketReader, PacketWriter, DEFAULT_PACKET_DATA,
+    write_block_packets_stream, BlockPacketRead, PacketReader, PacketWriter, DEFAULT_PACKET_DATA,
 };
 
 /// Hadoop 3.5.0 DataNode transfer settings used by one xceiver.
@@ -171,7 +171,7 @@ pub fn handle_connection_with_config(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let mut stream =
-        match hdfs_pqe::maybe_encrypt_server_with(stream, &replicas.transfer_security()) {
+        match hdfs_pqe::maybe_encrypt_server_stream_with(stream, &replicas.transfer_security()) {
             Ok(stream) => stream,
             Err(err) => {
                 tracing::debug!(%err, "data transfer encryption handshake failed");
@@ -210,7 +210,10 @@ const CHECKSUM_FLUSH_BYTES: usize = 256 * 1024;
 /// Sequential replica writes are coalesced up to this many bytes.
 const WRITE_BUFFER_BYTES: usize = 256 * 1024;
 
-fn respond_busy(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<()> {
+fn respond_busy(
+    stream: &mut hdfs_pqe::TransferStream,
+    reader: &mut BufReader<hdfs_pqe::TransferStream>,
+) -> io::Result<()> {
     let mut version = [0u8; 2];
     reader.read_exact(&mut version)?;
     let mut op = [0u8; 1];
@@ -220,8 +223,8 @@ fn respond_busy(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io
 }
 
 fn dispatch(
-    stream: &mut TcpStream,
-    reader: &mut BufReader<TcpStream>,
+    stream: &mut hdfs_pqe::TransferStream,
+    reader: &mut BufReader<hdfs_pqe::TransferStream>,
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
     identity: &Registration,
@@ -285,8 +288,8 @@ fn dispatch(
 
 #[allow(clippy::too_many_arguments)]
 fn write_block(
-    upstream: &mut TcpStream,
-    read_half: &mut BufReader<TcpStream>,
+    upstream: &mut hdfs_pqe::TransferStream,
+    read_half: &mut BufReader<hdfs_pqe::TransferStream>,
     body: &[u8],
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
@@ -874,8 +877,8 @@ fn preallocate_range(file: &File, offset: u64, len: u64) {
 
 /// Returns true when the reader already has buffered bytes or the underlying
 /// TCP socket is immediately readable without blocking.
-fn has_more_packet_bytes(reader: &BufReader<TcpStream>) -> bool {
-    if !reader.buffer().is_empty() {
+fn has_more_packet_bytes(reader: &BufReader<hdfs_pqe::TransferStream>) -> bool {
+    if !reader.buffer().is_empty() || reader.get_ref().has_buffered_read() {
         return true;
     }
     #[cfg(unix)]
@@ -1327,7 +1330,10 @@ enum AckCmd {
 }
 
 impl AckPipeline {
-    fn start(upstream: &TcpStream, downstream: &TcpStream) -> io::Result<Self> {
+    fn start(
+        upstream: &hdfs_pqe::TransferStream,
+        downstream: &hdfs_pqe::TransferStream,
+    ) -> io::Result<Self> {
         let mut up = upstream.try_clone()?;
         let down = downstream.try_clone()?;
         let (expect_tx, expect_rx) = mpsc::channel();
@@ -1419,8 +1425,8 @@ impl Drop for AckPipeline {
 }
 
 fn ack_loop(
-    up: &mut TcpStream,
-    down: TcpStream,
+    up: &mut hdfs_pqe::TransferStream,
+    down: hdfs_pqe::TransferStream,
     expect: &Receiver<AckCmd>,
     last_ready: &Sender<io::Result<()>>,
     release: &Receiver<()>,
@@ -1517,7 +1523,7 @@ fn io_path(result: Result<PathBuf, HdfsError>) -> io::Result<PathBuf> {
 /// The client asks this DataNode to stream its RBW or finalized replica to
 /// the replacement node with `TRANSFER_RBW` or `TRANSFER_FINALIZED`.
 fn transfer_block(
-    client: &mut TcpStream,
+    client: &mut hdfs_pqe::TransferStream,
     body: &[u8],
     replicas: &ReplicaSet,
     identity: &Registration,
@@ -1572,8 +1578,8 @@ fn transfer_block(
     dest.set_nodelay(true).ok();
     let _ = dest.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = dest.set_write_timeout(Some(Duration::from_secs(60)));
-    let mut dest =
-        hdfs_pqe::maybe_encrypt_client(dest).map_err(|err| io::Error::other(err.to_string()))?;
+    let mut dest = hdfs_pqe::maybe_encrypt_client_stream(dest)
+        .map_err(|err| io::Error::other(err.to_string()))?;
     let mut write = write_request(
         &op.header.client_name,
         &block.pool_id,
@@ -1635,7 +1641,7 @@ fn transfer_block(
 
 /// `DataXceiver.copyBlock`. Streams the replica with the balancer throttler.
 fn copy_block(
-    stream: &mut TcpStream,
+    stream: &mut hdfs_pqe::TransferStream,
     body: &[u8],
     replicas: &ReplicaSet,
     config: XceiverConfig,
@@ -1697,8 +1703,8 @@ fn copy_block(
 /// `DataXceiver.replaceBlock`. The target pulls the replica from `source`
 /// with `COPY_BLOCK`, stores it, and reports the receive to the NameNode.
 fn replace_block(
-    client: &mut TcpStream,
-    _reader: &mut BufReader<TcpStream>,
+    client: &mut hdfs_pqe::TransferStream,
+    _reader: &mut BufReader<hdfs_pqe::TransferStream>,
     body: &[u8],
     replicas: &ReplicaSet,
     identity: &Registration,
@@ -1818,7 +1824,7 @@ fn replace_block(
 }
 
 fn read_block(
-    stream: &mut TcpStream,
+    stream: &mut hdfs_pqe::TransferStream,
     body: &[u8],
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
@@ -1904,7 +1910,7 @@ fn read_block(
     } else {
         None
     };
-    let sent = write_block_packets(
+    let sent = write_block_packets_stream(
         stream,
         &mut file,
         BlockPacketRead {
@@ -1967,7 +1973,7 @@ fn connect_downstream(
     op: &OpWriteBlockProto,
     identity: &Registration,
     replicas: &ReplicaSet,
-) -> Result<Option<TcpStream>, String> {
+) -> Result<Option<hdfs_pqe::TransferStream>, String> {
     let Some(target) = op.targets.first() else {
         return Ok(None);
     };
@@ -1982,7 +1988,7 @@ fn connect_downstream(
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let stream = hdfs_pqe::maybe_encrypt_client(stream).map_err(|err| err.to_string())?;
+    let stream = hdfs_pqe::maybe_encrypt_client_stream(stream).map_err(|err| err.to_string())?;
     let mut forwarded = op.clone();
     forwarded.targets = op.targets.iter().skip(1).cloned().collect();
     if let Some(kind) = op.target_storage_types.first().copied() {
@@ -2049,7 +2055,11 @@ fn our_info(identity: &Registration) -> DatanodeInfoProto {
 /// `OP_BLOCK_CHECKSUM` (85). `hdfs dfs -checksum` asks for `MD5CRC`: the MD5
 /// of the stored chunk CRCs. `COMPOSITE_CRC` is one CRC per stripe of the
 /// block bytes. The reply status is `SUCCESS`, with `checksumResponse` set.
-fn block_checksum(stream: &mut TcpStream, body: &[u8], replicas: &ReplicaSet) -> io::Result<()> {
+fn block_checksum(
+    stream: &mut hdfs_pqe::TransferStream,
+    body: &[u8],
+    replicas: &ReplicaSet,
+) -> io::Result<()> {
     let op = match OpBlockChecksumProto::decode(body) {
         Ok(op) => op,
         Err(err) => {
@@ -2417,19 +2427,95 @@ pub fn client_write_block(
         )));
     }
     let mut acks = stream.try_clone().map_err(transfer_io)?;
-    let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
-        .map_err(transfer_io)?;
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
-        writer
-            .write_from(&mut io::Cursor::new(&data[offset..end]))
+    let expected_replies = nodes.len();
+    let data_packets = data.len().div_ceil(DEFAULT_PACKET_DATA);
+    let total_packets = data_packets + 1;
+    if total_packets <= 2 {
+        let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
             .map_err(transfer_io)?;
-        expect_success(&mut acks, block_id)?;
-        offset = end;
+        let mut expected_seqno = 0i64;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
+            writer
+                .write_from(&mut io::Cursor::new(&data[offset..end]))
+                .map_err(transfer_io)?;
+            expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies)?;
+            expected_seqno += 1;
+            offset = end;
+        }
+        writer.finish(false).map_err(transfer_io)?;
+        return expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies);
     }
-    writer.finish(false).map_err(transfer_io)?;
-    expect_success(&mut acks, block_id)
+    const MAX_IN_FLIGHT: usize = 16;
+    thread::scope(|scope| {
+        let (ack_tx, ack_rx) = mpsc::channel::<Result<(), HdfsError>>();
+        scope.spawn(move || {
+            for seqno in 0..total_packets {
+                let res = expect_packet_ack(&mut acks, block_id, seqno as i64, expected_replies);
+                let failed = res.is_err();
+                if ack_tx.send(res).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let res = (|| -> Result<(), HdfsError> {
+            let mut writer =
+                PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
+                    .map_err(transfer_io)?;
+            let mut in_flight = 0usize;
+            let mut offset = 0usize;
+            while offset < data.len() {
+                while in_flight >= MAX_IN_FLIGHT {
+                    match ack_rx.recv() {
+                        Ok(Ok(())) => in_flight -= 1,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Err(HdfsError::Protocol(format!(
+                                "write block {block_id} ack reader closed"
+                            )));
+                        }
+                    }
+                }
+                while let Ok(res) = ack_rx.try_recv() {
+                    res?;
+                    in_flight -= 1;
+                }
+                let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
+                if let Err(err) = writer.write_from(&mut io::Cursor::new(&data[offset..end])) {
+                    while let Ok(res) = ack_rx.try_recv() {
+                        res?;
+                    }
+                    return Err(transfer_io(err));
+                }
+                in_flight += 1;
+                offset = end;
+            }
+            if let Err(err) = writer.finish(false) {
+                while let Ok(res) = ack_rx.try_recv() {
+                    res?;
+                }
+                return Err(transfer_io(err));
+            }
+            in_flight += 1;
+            while in_flight > 0 {
+                match ack_rx.recv() {
+                    Ok(Ok(())) => in_flight -= 1,
+                    Ok(Err(err)) => return Err(err),
+                    Err(_) => {
+                        return Err(HdfsError::Protocol(format!(
+                            "write block {block_id} ack reader closed"
+                        )));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        res
+    })
 }
 
 /// Append `data` to a replica that already holds `existing` bytes.
@@ -3038,6 +3124,46 @@ pub fn client_transfer_block(
     Ok(())
 }
 
+const HEARTBEAT_SEQNO: i64 = -1;
+
+fn expect_packet_ack(
+    stream: &mut impl Read,
+    block_id: u64,
+    expected_seqno: i64,
+    expected_replies: usize,
+) -> Result<(), HdfsError> {
+    loop {
+        let ack = read_ack(stream).map_err(transfer_io)?;
+        if ack.reply.is_empty()
+            || ack
+                .reply
+                .iter()
+                .any(|status| *status != Status::Success as i32)
+        {
+            return Err(HdfsError::Protocol(format!(
+                "write block {block_id} ack {:?}",
+                ack.reply
+            )));
+        }
+        if ack.seqno == HEARTBEAT_SEQNO {
+            continue;
+        }
+        if ack.seqno != expected_seqno {
+            return Err(HdfsError::Protocol(format!(
+                "write block {block_id} expected ack seqno {expected_seqno}, got {}",
+                ack.seqno
+            )));
+        }
+        if ack.reply.len() < expected_replies {
+            return Err(HdfsError::Protocol(format!(
+                "write block {block_id} short ack reply: expected {expected_replies}, got {}",
+                ack.reply.len()
+            )));
+        }
+        return Ok(());
+    }
+}
+
 fn expect_success(stream: &mut impl Read, block_id: u64) -> Result<(), HdfsError> {
     let ack = read_ack(stream).map_err(transfer_io)?;
     if ack.reply.is_empty()
@@ -3410,7 +3536,7 @@ fn transfer_info(node: &TransferNode) -> DatanodeInfoProto {
     }
 }
 
-fn connect_transfer(node: &TransferNode) -> Result<TcpStream, HdfsError> {
+fn connect_transfer(node: &TransferNode) -> Result<hdfs_pqe::TransferStream, HdfsError> {
     let addr = format!("{}:{}", node.ip, node.xfer_port);
     let socket = addr
         .to_socket_addrs()
@@ -3422,7 +3548,8 @@ fn connect_transfer(node: &TransferNode) -> Result<TcpStream, HdfsError> {
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    hdfs_pqe::maybe_encrypt_client(stream).map_err(|err| HdfsError::Protocol(err.to_string()))
+    hdfs_pqe::maybe_encrypt_client_stream(stream)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
 fn verify_op_token(op: u8, body: &[u8], replicas: &ReplicaSet) -> Result<(), String> {
@@ -6517,7 +6644,9 @@ mod tests {
         });
         let (upstream, _) = up_listener.accept().unwrap();
         let downstream = TcpStream::connect(down_addr).unwrap();
-        let pipe = AckPipeline::start(&upstream, &downstream).unwrap();
+        let up_stream = hdfs_pqe::TransferStream::plain(upstream.try_clone().unwrap());
+        let down_stream = hdfs_pqe::TransferStream::plain(downstream.try_clone().unwrap());
+        let pipe = AckPipeline::start(&up_stream, &down_stream).unwrap();
         pipe.expect_ack(4).unwrap();
         pipe.finish().unwrap();
         client.join().unwrap();
@@ -6864,5 +6993,140 @@ mod tests {
             "mismatched .meta CRC length on non-truncated reopen must force full recomputation"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_write_block_pipelined_mid_pipeline_downstream_failure_fails_fast() {
+        // Head DataNode forwards to a mock downstream DN that aborts after 2 packets.
+        let dir = std::env::temp_dir().join(format!("hdfs-dn-pipe-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let head_port = serve_n(&dir, 1);
+
+        let tail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tail_port = tail_listener.local_addr().unwrap().port();
+        let tail = thread::spawn(move || {
+            let (mut stream, _) = tail_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut version = [0u8; 2];
+            reader.read_exact(&mut version).unwrap();
+            let mut op = [0u8; 1];
+            reader.read_exact(&mut op).unwrap();
+            let _ = read_delimited(&mut reader).unwrap();
+            write_response(&mut stream, Status::Success, None, None, None).unwrap();
+            let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512).unwrap();
+            for seqno in 0..2i64 {
+                let _ = packets.read_packet().unwrap();
+                write_ack(&mut stream, seqno, &[Status::Success as i32]).unwrap();
+            }
+            // Simulate mid-block downstream failure on packet 2.
+            let _ = packets.read_packet();
+            let _ = write_ack(&mut stream, 2, &[Status::Error as i32]);
+        });
+
+        let nodes = vec![
+            TransferNode {
+                ip: "127.0.0.1".into(),
+                host: "127.0.0.1".into(),
+                uuid: "dn-head".into(),
+                xfer_port: u32::from(head_port),
+                info_port: 0,
+                ipc_port: 0,
+            },
+            TransferNode {
+                ip: "127.0.0.1".into(),
+                host: "127.0.0.1".into(),
+                uuid: "dn-tail".into(),
+                xfer_port: u32::from(tail_port),
+                info_port: 0,
+                ipc_port: 0,
+            },
+        ];
+        // > 2 * 64 KiB so client_write_block enters the pipelined path.
+        let payload = vec![0x5Au8; 512 * 1024];
+        let started = std::time::Instant::now();
+        let res = client_write_block("hdfs-rs", "BP", 910_101, 3001, 512, &nodes, &payload);
+        assert!(res.is_err(), "expected mid-pipeline failure");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "pipelined write stalled for {:?} on downstream failure",
+            started.elapsed()
+        );
+        tail.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_write_block_pipelined_skips_heartbeat_and_rejects_out_of_order_ack() {
+        // 1. Server injects a heartbeat ACK (seqno = -1) before real ACKs -> succeeds.
+        let hb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hb_port = hb_listener.local_addr().unwrap().port();
+        let hb_server = thread::spawn(move || {
+            let (mut stream, _) = hb_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut version = [0u8; 2];
+            reader.read_exact(&mut version).unwrap();
+            let mut op = [0u8; 1];
+            reader.read_exact(&mut op).unwrap();
+            let _ = read_delimited(&mut reader).unwrap();
+            write_response(&mut stream, Status::Success, None, None, None).unwrap();
+            let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512).unwrap();
+            write_ack(&mut stream, HEARTBEAT_SEQNO, &[Status::Success as i32]).unwrap();
+            loop {
+                let pkt = packets.read_packet().unwrap().unwrap();
+                write_ack(&mut stream, pkt.seqno, &[Status::Success as i32]).unwrap();
+                if pkt.last_in_block {
+                    break;
+                }
+            }
+        });
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-hb".into(),
+            xfer_port: u32::from(hb_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = vec![0x33u8; 256 * 1024];
+        client_write_block("hdfs-rs", "BP", 910_102, 3002, 512, &[node], &payload).unwrap();
+        hb_server.join().unwrap();
+
+        // 2. Server returns out-of-order seqno -> rejected fast.
+        let ooo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ooo_port = ooo_listener.local_addr().unwrap().port();
+        let ooo_server = thread::spawn(move || {
+            let (mut stream, _) = ooo_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut version = [0u8; 2];
+            reader.read_exact(&mut version).unwrap();
+            let mut op = [0u8; 1];
+            reader.read_exact(&mut op).unwrap();
+            let _ = read_delimited(&mut reader).unwrap();
+            write_response(&mut stream, Status::Success, None, None, None).unwrap();
+            let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512).unwrap();
+            let _ = packets.read_packet().unwrap();
+            let _ = write_ack(&mut stream, 99, &[Status::Success as i32]);
+            // Keep the socket open until the client closes so Linux does not
+            // send an immediate RST while unread pipelined packets are queued.
+            let mut drain = [0u8; 4096];
+            while reader.read(&mut drain).unwrap_or(0) > 0 {}
+        });
+        let ooo_node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-ooo".into(),
+            xfer_port: u32::from(ooo_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let started = std::time::Instant::now();
+        let err = client_write_block("hdfs-rs", "BP", 910_103, 3003, 512, &[ooo_node], &payload)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expected ack seqno 0, got 99"),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        ooo_server.join().unwrap();
     }
 }

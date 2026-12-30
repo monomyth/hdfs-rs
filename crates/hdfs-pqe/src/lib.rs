@@ -58,8 +58,10 @@ pub use security::{
 pub use stream::{PqeRead, PqeStream, PqeWrite, RpcIo};
 pub use transfer::{
     client_transfer_handshake, current_transfer_security, install_transfer_security,
-    maybe_encrypt_client, maybe_encrypt_client_with, maybe_encrypt_server,
-    maybe_encrypt_server_with, parse_cipher_suites, reject_transfer_cipher,
-    server_transfer_handshake, set_client_transfer_security, wrap_encrypted_tcp, TransferSecurity,
+    maybe_encrypt_client, maybe_encrypt_client_stream, maybe_encrypt_client_stream_with,
+    maybe_encrypt_client_with, maybe_encrypt_server, maybe_encrypt_server_stream,
+    maybe_encrypt_server_stream_with, maybe_encrypt_server_with, parse_cipher_suites,
+    reject_transfer_cipher, server_transfer_handshake, set_client_transfer_security,
+    wrap_encrypted_tcp, PqeTransferStream, TransferSecurity, TransferStream,
 };
 pub use trust::{PeerBinding, PeerRole, PqeTrustStore, TrustDomain};

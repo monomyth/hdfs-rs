@@ -98,7 +98,7 @@ fn tcp_read_one(
     Ok(raw.drain(skip..end).collect())
 }
 
-fn connect_dn(node: &DataNode) -> Result<TcpStream, HdfsError> {
+fn connect_dn(node: &DataNode) -> Result<hdfs_pqe::TransferStream, HdfsError> {
     let addr = format!("{}:{}", node.ip, node.xfer_port);
     let socket = addr
         .to_socket_addrs()
@@ -110,11 +110,12 @@ fn connect_dn(node: &DataNode) -> Result<TcpStream, HdfsError> {
     stream.set_nodelay(true).ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-    hdfs_pqe::maybe_encrypt_client(stream).map_err(|err| HdfsError::Protocol(err.to_string()))
+    hdfs_pqe::maybe_encrypt_client_stream(stream)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))
 }
 
 fn read_packets(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     info: &ReadOpChecksumInfoProto,
 ) -> Result<Vec<u8>, HdfsError> {
     let kind = match ChecksumTypeProto::try_from(info.checksum.r#type) {
@@ -143,7 +144,7 @@ struct Packet {
 }
 
 fn read_one_packet(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     kind: ChecksumKind,
     bpc: u32,
 ) -> Result<Packet, HdfsError> {
