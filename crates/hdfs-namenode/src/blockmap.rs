@@ -1701,8 +1701,17 @@ impl BlockManager {
             }
             return;
         };
-        let corrupt =
-            block.complete && block.bytes != 0 && (block.bytes != bytes || block.stamp != stamp);
+        // Preserve corruption marked by reportBadBlocks across subsequent full
+        // block reports listing the same (bytes, stamp), matching Hadoop
+        // BlockManager (corruptReplicas is not cleared by a block report).
+        let already_corrupt = block
+            .replicas
+            .get(uuid)
+            .is_some_and(|prev| prev.corrupt && prev.bytes == bytes && prev.stamp == stamp);
+        let corrupt = already_corrupt
+            || (block.complete
+                && block.bytes != 0
+                && (block.bytes != bytes || block.stamp != stamp));
         block.replicas.insert(
             uuid.to_string(),
             Replica {
