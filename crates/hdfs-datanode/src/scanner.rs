@@ -461,6 +461,7 @@ mod tests {
                 bpc: 512,
                 len: 11,
                 crcs: vec![0, 0, 0, 0],
+                crc_base: 0,
                 block_pool_id: String::new(),
             },
         )
@@ -480,6 +481,7 @@ mod tests {
                 bpc: 512,
                 len: 11,
                 crcs: vec![0, 0, 0, 0],
+                crc_base: 0,
                 block_pool_id: String::new(),
             },
         )

@@ -1180,6 +1180,7 @@ mod tests {
                     512,
                     bytes,
                 ),
+                crc_base: 0,
                 block_pool_id: pool.into(),
             },
         )

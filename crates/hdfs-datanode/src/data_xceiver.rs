@@ -2087,7 +2087,8 @@ fn read_block(
             send_len.div_ceil(chunk)
         };
         let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
-        if meta.crcs.len() < first.saturating_add(need) {
+        let relative = first.saturating_sub(meta.crc_base);
+        if meta.crc_base > first || meta.crcs.len() < relative.saturating_add(need) {
             replicas.note_bad_block(
                 &op.header.base_header.block.pool_id,
                 block_id,
@@ -2108,7 +2109,8 @@ fn read_block(
     write_response(stream, Status::Success, Some(info), None, None)?;
     let stored = if send_checksums && meta.kind != ChecksumKind::Null {
         let first = usize::try_from((chunk_offset / chunk).saturating_mul(4)).unwrap_or(0);
-        Some(meta.crcs.get(first..).unwrap_or(&[]))
+        let relative = first.saturating_sub(meta.crc_base);
+        Some(meta.crcs.get(relative..).unwrap_or(&[]))
     } else {
         None
     };
@@ -2193,7 +2195,7 @@ fn locate_readable(
     }
     let indexed = replicas.locate(block_id);
     if let Some(located) = indexed.as_ref() {
-        if let Some(sidecar) = replica::read_sidecar(&located.meta) {
+        if let Some(sidecar) = replica::read_sidecar_for_read(&located.meta, op.offset, op.len) {
             if sidecar.generation == want {
                 return Some((located.clone(), sidecar));
             }
@@ -2207,7 +2209,7 @@ fn locate_readable(
         }
     }
     let located = indexed?;
-    let sidecar = replica::read_sidecar(&located.meta)?;
+    let sidecar = replica::read_sidecar_for_read(&located.meta, op.offset, op.len)?;
     Some((located, sidecar))
 }
 
@@ -5833,6 +5835,7 @@ mod tests {
                 bpc: 512,
                 len: bytes.len() as u64,
                 crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                crc_base: 0,
                 block_pool_id: "BP-a".into(),
             },
         )
@@ -7280,6 +7283,7 @@ mod tests {
                 kind: ChecksumKind::Crc32c,
                 bpc: 512,
                 len: 1024,
+                crc_base: 0,
                 block_pool_id: "BP".into(),
                 crcs: bogus_crcs,
             },
