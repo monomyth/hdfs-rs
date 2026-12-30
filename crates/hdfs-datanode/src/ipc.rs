@@ -355,7 +355,8 @@ fn handle_frame(
         if matches!(
             request.method_name.as_str(),
             "initReplicaRecovery" | "updateReplicaUnderRecovery"
-        ) && !binding.has_role(hdfs_pqe::PeerRole::NameNode)
+        ) && !(binding.has_role(hdfs_pqe::PeerRole::DataNode)
+            || binding.has_role(hdfs_pqe::PeerRole::NameNode))
         {
             return write_failure(
                 stream,
@@ -363,7 +364,7 @@ fn handle_frame(
                 IpcFailure::application(
                     "org.apache.hadoop.security.AccessControlException",
                     format!(
-                        "PQE peer {} lacks NameNode role required for {}",
+                        "PQE peer {} lacks DataNode or NameNode role required for {}",
                         binding.principal, request.method_name
                     ),
                 ),
@@ -767,6 +768,15 @@ fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailu
         }
         .encode_to_vec());
     }
+    if recovering.new_gen_stamp < replica.generation {
+        return Err(IpcFailure::application(
+            "java.io.IOException",
+            format!(
+                "replica {} generation {} is newer than recovery id {}",
+                replica.block_id, replica.generation, recovering.new_gen_stamp
+            ),
+        ));
+    }
     Ok(InitReplicaRecoveryResponse {
         replica_found: Some(true),
         state: Some(match replica.state {
@@ -982,29 +992,79 @@ struct UpdateReplicaUnderRecoveryResponse {
     storage_uuid: Option<String>,
 }
 
-/// Coordinate `initReplicaRecovery` + `updateReplicaUnderRecovery` on a peer
-/// DataNode over `InterDatanodeProtocol`.
+/// Live `InterDatanodeProtocol` session after `initReplicaRecovery`.
+pub(crate) struct PeerRecoverySession {
+    rpc: crate::rpc::RpcClient<std::net::TcpStream>,
+    pub target: crate::commands::RecoveryTarget,
+    pub state: ReplicaState,
+    pub length: u64,
+}
+
+impl PeerRecoverySession {
+    /// Complete phase 2 (`updateReplicaUnderRecovery`) at the agreed `new_length`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update(
+        mut self,
+        pool_id: &str,
+        block_id: u64,
+        old_generation: u64,
+        old_bytes: u64,
+        new_generation: u64,
+        new_length: u64,
+        truncate_block: Option<&crate::commands::TruncateBlockTarget>,
+    ) -> Result<String, HdfsError> {
+        let update_req = UpdateReplicaUnderRecoveryRequest {
+            block: Some(ExtendedBlockProto {
+                pool_id: pool_id.to_string(),
+                block_id,
+                generation_stamp: old_generation,
+                num_bytes: Some(old_bytes),
+            }),
+            recovery_id: Some(new_generation),
+            new_length: Some(new_length),
+            new_block_id: truncate_block.map(|tb| tb.block_id),
+        };
+        let update_bytes = self
+            .rpc
+            .call("updateReplicaUnderRecovery", &update_req.encode_to_vec())?;
+        let update_resp = UpdateReplicaUnderRecoveryResponse::decode(update_bytes.as_slice())
+            .map_err(|err| {
+                HdfsError::Protocol(format!("updateReplicaUnderRecovery decode: {err}"))
+            })?;
+        Ok(update_resp
+            .storage_uuid
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.target.storage_id.clone()))
+    }
+}
+
+/// Phase 1 of peer block recovery: connect with bounded timeout and run
+/// `initReplicaRecovery` over `InterDatanodeProtocol`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn recover_peer_replica(
+pub(crate) fn init_peer_replica_recovery(
     target: &crate::commands::RecoveryTarget,
     pool_id: &str,
     block_id: u64,
     old_generation: u64,
     old_bytes: u64,
     new_generation: u64,
-    new_length: u64,
     truncate_block: Option<&crate::commands::TruncateBlockTarget>,
-) -> Result<String, HdfsError> {
+) -> Result<PeerRecoverySession, HdfsError> {
     use hdfs_proto::vendor::hadoop::common::TokenProto;
     use hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto;
-    use std::net::TcpStream;
+    use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
 
     let addr = format!("{}:{}", target.ip_addr, target.ipc_port);
-    let stream = TcpStream::connect(&addr)
+    let socket = addr
+        .to_socket_addrs()
+        .map_err(|err| HdfsError::Protocol(format!("inter-dn resolve {addr}: {err}")))?
+        .next()
+        .ok_or_else(|| HdfsError::Protocol(format!("inter-dn bad address {addr}")))?;
+    let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10))
         .map_err(|err| HdfsError::Protocol(format!("inter-dn connect {addr}: {err}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     let client_id = [0x44u8; 16];
     let mut rpc = crate::rpc::RpcClient::handshake(
         stream,
@@ -1056,24 +1116,51 @@ pub(crate) fn recover_peer_replica(
             target.uuid
         )));
     }
-    let update_req = UpdateReplicaUnderRecoveryRequest {
-        block: Some(ExtendedBlockProto {
-            pool_id: pool_id.to_string(),
-            block_id,
-            generation_stamp: old_generation,
-            num_bytes: Some(old_bytes),
-        }),
-        recovery_id: Some(new_generation),
-        new_length: Some(new_length),
-        new_block_id: truncate_block.map(|tb| tb.block_id),
+    let state = match init_resp.state {
+        Some(v) if v == ReplicaStateProto::Finalized as i32 => ReplicaState::Finalized,
+        _ => ReplicaState::Rbw,
     };
-    let update_bytes = rpc.call("updateReplicaUnderRecovery", &update_req.encode_to_vec())?;
-    let update_resp = UpdateReplicaUnderRecoveryResponse::decode(update_bytes.as_slice())
-        .map_err(|err| HdfsError::Protocol(format!("updateReplicaUnderRecovery decode: {err}")))?;
-    Ok(update_resp
-        .storage_uuid
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| target.storage_id.clone()))
+    let length = init_resp.block.and_then(|b| b.num_bytes).unwrap_or(0);
+    Ok(PeerRecoverySession {
+        rpc,
+        target: target.clone(),
+        state,
+        length,
+    })
+}
+
+/// Coordinate `initReplicaRecovery` + `updateReplicaUnderRecovery` on a peer
+/// DataNode over `InterDatanodeProtocol`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_peer_replica(
+    target: &crate::commands::RecoveryTarget,
+    pool_id: &str,
+    block_id: u64,
+    old_generation: u64,
+    old_bytes: u64,
+    new_generation: u64,
+    new_length: u64,
+    truncate_block: Option<&crate::commands::TruncateBlockTarget>,
+) -> Result<String, HdfsError> {
+    let session = init_peer_replica_recovery(
+        target,
+        pool_id,
+        block_id,
+        old_generation,
+        old_bytes,
+        new_generation,
+        truncate_block,
+    )?;
+    session.update(
+        pool_id,
+        block_id,
+        old_generation,
+        old_bytes,
+        new_generation,
+        new_length,
+        truncate_block,
+    )
 }
 
 #[cfg(test)]
@@ -2005,6 +2092,163 @@ mod tests {
         );
 
         server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn pqe_inter_datanode_recovery_allows_datanode_and_rejects_client() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-pqe-idn-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        storage.write_new_block(9101, 1005, &[7u8; 512]).unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let config = ShortCircuitConfig::default();
+
+        let make_frame = |call_id: i32, method: &str, body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let rh = RpcRequestHeaderProto {
+                rpc_kind: Some(2),
+                rpc_op: Some(0),
+                call_id,
+                client_id: vec![1u8; 16],
+                retry_count: Some(-1),
+                trace_info: None,
+                caller_context: None,
+                state_id: None,
+                router_federated_state: None,
+                authorization_header: None,
+            };
+            let req = RequestHeaderProto {
+                method_name: method.into(),
+                declaring_class_protocol_name:
+                    "org.apache.hadoop.hdfs.server.protocol.InterDatanodeProtocol".into(),
+                client_protocol_version: 1,
+            };
+            write_delimited_bytes(&mut out, &rh.encode_to_vec());
+            write_delimited_bytes(&mut out, &req.encode_to_vec());
+            write_delimited_bytes(&mut out, body);
+            out
+        };
+
+        let init_req = InitReplicaRecoveryRequest {
+            block: Some(RecoveringBlockProto {
+                new_gen_stamp: 1006,
+                block: hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto {
+                    b: ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: 9101,
+                        generation_stamp: 1005,
+                        num_bytes: Some(512),
+                    },
+                    offset: 0,
+                    locs: Vec::new(),
+                    corrupt: false,
+                    block_token: hdfs_proto::vendor::hadoop::common::TokenProto {
+                        identifier: Vec::new(),
+                        password: Vec::new(),
+                        kind: String::new(),
+                        service: String::new(),
+                    },
+                    is_cached: Vec::new(),
+                    storage_types: Vec::new(),
+                    storage_i_ds: Vec::new(),
+                    block_indices: None,
+                    block_tokens: Vec::new(),
+                },
+                truncate_block: None,
+                ec_policy: None,
+                block_indices: None,
+            }),
+        };
+        let frame = make_frame(1, "initReplicaRecovery", &init_req.encode_to_vec());
+
+        // Client PQE peer must be rejected with AccessControlException.
+        let client_binding = hdfs_pqe::PeerBinding::new(
+            "alice",
+            hdfs_pqe::TrustDomain::Client,
+            [hdfs_pqe::PeerRole::Client],
+        )
+        .unwrap();
+        let mut resp_buf = Vec::new();
+        let mut user = "alice".to_string();
+        handle_frame(
+            &mut resp_buf,
+            &frame,
+            &replicas,
+            &ident,
+            &config,
+            &mut user,
+            Some(&client_binding),
+        )
+        .unwrap();
+        let mut cursor = std::io::Cursor::new(resp_buf);
+        let raw = read_frame(&mut cursor).unwrap();
+        let (hdr_bytes, _) = split_delimited(&raw).unwrap();
+        let hdr = RpcResponseHeaderProto::decode(hdr_bytes.as_slice()).unwrap();
+        assert_eq!(
+            hdr.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32
+        );
+        assert_eq!(
+            hdr.exception_class_name.as_deref(),
+            Some("org.apache.hadoop.security.AccessControlException")
+        );
+
+        // DataNode PQE peer must succeed.
+        let dn_binding = hdfs_pqe::PeerBinding::new(
+            "dn-peer",
+            hdfs_pqe::TrustDomain::Daemon,
+            [hdfs_pqe::PeerRole::DataNode],
+        )
+        .unwrap();
+        let mut resp_buf = Vec::new();
+        let mut user = "dn-peer".to_string();
+        handle_frame(
+            &mut resp_buf,
+            &frame,
+            &replicas,
+            &ident,
+            &config,
+            &mut user,
+            Some(&dn_binding),
+        )
+        .unwrap();
+        let mut cursor = std::io::Cursor::new(resp_buf);
+        let raw = read_frame(&mut cursor).unwrap();
+        let (hdr_bytes, _) = split_delimited(&raw).unwrap();
+        let hdr = RpcResponseHeaderProto::decode(hdr_bytes.as_slice()).unwrap();
+        assert_eq!(
+            hdr.status,
+            rpc_response_header_proto::RpcStatusProto::Success as i32
+        );
+
+        // Stale recovery id (< replica.generation) must be rejected by initReplicaRecovery.
+        let mut stale_req = init_req;
+        stale_req.block.as_mut().unwrap().new_gen_stamp = 1004;
+        let stale_frame = make_frame(2, "initReplicaRecovery", &stale_req.encode_to_vec());
+        let mut resp_buf = Vec::new();
+        handle_frame(
+            &mut resp_buf,
+            &stale_frame,
+            &replicas,
+            &ident,
+            &config,
+            &mut user,
+            Some(&dn_binding),
+        )
+        .unwrap();
+        let mut cursor = std::io::Cursor::new(resp_buf);
+        let raw = read_frame(&mut cursor).unwrap();
+        let (hdr_bytes, _) = split_delimited(&raw).unwrap();
+        let hdr = RpcResponseHeaderProto::decode(hdr_bytes.as_slice()).unwrap();
+        assert_eq!(
+            hdr.status,
+            rpc_response_header_proto::RpcStatusProto::Error as i32
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

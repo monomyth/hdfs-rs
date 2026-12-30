@@ -499,6 +499,56 @@ impl ClientNamesystem {
             }
         }
         self.blocks.retain_blocks(&keep);
+        self.sync_pending_truncates();
+    }
+
+    /// Keep in-memory `recovery` truncate targets aligned with
+    /// `Namespace::pending_truncates` across standby replay and failover.
+    fn sync_pending_truncates(&mut self) {
+        let mut live_old_ids = BTreeSet::new();
+        let pending: Vec<(u64, crate::namespace::PendingTruncate)> = self
+            .namespace
+            .pending_truncates
+            .iter()
+            .map(|(&id, entry)| (id, entry.clone()))
+            .collect();
+        for (inode_id, entry) in pending {
+            let Ok(path) = self.namespace.full_path(inode_id) else {
+                continue;
+            };
+            let old_id = entry.old_block.id;
+            live_old_ids.insert(old_id);
+            let target = TruncateTarget {
+                path,
+                new_block_id: entry.truncate_block.id,
+                new_length: entry.truncate_block.num_bytes,
+                old_block: entry.old_block.clone(),
+            };
+            let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
+            match self.recovery.get_mut(&old_id) {
+                Some(attempt) => {
+                    if attempt.id < entry.truncate_block.gen_stamp {
+                        attempt.id = entry.truncate_block.gen_stamp;
+                        attempt.timeout_at = timeout_at;
+                    }
+                    attempt.truncate_target = Some(target);
+                }
+                None => {
+                    self.recovery.insert(
+                        old_id,
+                        RecoveryAttempt {
+                            id: entry.truncate_block.gen_stamp,
+                            timeout_at,
+                            tried: BTreeSet::new(),
+                            truncate_target: Some(target),
+                        },
+                    );
+                }
+            }
+        }
+        self.recovery.retain(|block_id, attempt| {
+            attempt.truncate_target.is_none() || live_old_ids.contains(block_id)
+        });
     }
 
     /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
@@ -1885,6 +1935,14 @@ impl ClientNamesystem {
                 "recovery id {new_stamp} does not match current recovery id {expected} for block {block_id}"
             )));
         }
+        if let Some(target) = &truncate_target {
+            if !delete_block && new_length != target.new_length {
+                return Err(HdfsError::Protocol(format!(
+                    "truncate recovery length {new_length} does not match target {} for block {block_id}",
+                    target.new_length
+                )));
+            }
+        }
         let live_block_id = truncate_target
             .as_ref()
             .map(|target| target.new_block_id)
@@ -1934,6 +1992,7 @@ impl ClientNamesystem {
         if !new_targets.is_empty() && !delete_block {
             self.pipeline.insert(live_block_id, new_targets.to_vec());
         }
+        self.namespace.clear_pending_truncate(id);
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
         tracing::info!(
@@ -2327,6 +2386,7 @@ impl ClientNamesystem {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
         }
+        self.namespace.clear_pending_truncate(id);
         let node = self.namespace.node_mut_of(id)?;
         node.client_name = None;
         node.client_machine = None;
@@ -2679,7 +2739,10 @@ impl ClientNamesystem {
                 self.blocks
                     .expect_under_construction(new_block_id, replication);
                 self.blocks
-                    .remember_block(new_block_id, replication, target_len, new_stamp, true);
+                    .remember_block(new_block_id, replication, target_len, new_stamp, false);
+            } else {
+                self.blocks
+                    .mark_under_construction(old_block.id, replication);
             }
             if !locations.is_empty() {
                 self.pipeline.insert(old_block.id, locations.clone());
@@ -3259,7 +3322,9 @@ impl ClientNamesystem {
             }
         }
         let gone: Vec<u64> = before.into_iter().filter(|id| !keep.contains(id)).collect();
-        self.blocks.forget_blocks(&gone);
+        let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
+        self.blocks.forget_blocks(&unreferenced);
+        self.sync_pending_truncates();
         Ok(())
     }
 
@@ -4225,6 +4290,231 @@ mod tests {
             standby.blocks.block_complete(blk.id),
             Some(false),
             "standby replaying OP_APPEND must mark the reopened last block under construction"
+        );
+    }
+    #[test]
+    fn truncate_marks_blocks_under_construction_and_standby_preserves_snapshot_and_failover() {
+        // 1. In-place mid-block truncate + failover mid-recovery (both direct commit and lease retry)
+        let mut active = ClientNamesystem::new(2);
+        active.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        active.register_datanode("dn-2", 1_000_000_000, 0, 1_000_000_000);
+        active.create("/f", "c1", "m1", 2, 0o644).unwrap();
+        let (blk, _) = active.add_block("/f", "c1", None, &[]).unwrap();
+        for dn in ["dn-1", "dn-2"] {
+            active
+                .blocks
+                .block_received_and_deleted(
+                    dn,
+                    "DS",
+                    blk.id,
+                    1000,
+                    blk.gen_stamp,
+                    crate::blockmap::BlockChange::Received,
+                )
+                .unwrap();
+        }
+        active.complete("/f", "c1", Some(1000)).unwrap();
+
+        let out = active.truncate("/f", 400, "c2", "m2").unwrap().unwrap();
+        assert!(!out.ready);
+        let tb = out.truncate_block.clone().unwrap();
+        assert_eq!(tb.id, blk.id);
+        assert_eq!(tb.num_bytes, 400);
+        // Block must be marked under construction so peer IBRs before commit aren't flagged corrupt.
+        active
+            .blocks
+            .block_received_and_deleted(
+                "dn-2",
+                "DS",
+                blk.id,
+                400,
+                tb.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        assert!(active.blocks.holders(blk.id).contains(&"dn-2".to_string()));
+
+        // Simulate failover mid-recovery: clone namespace into a fresh standby, seed blocks.
+        let mut promoted = ClientNamesystem::new(2);
+        promoted.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        promoted.register_datanode("dn-2", 1_000_000_000, 0, 1_000_000_000);
+        promoted.install_namespace(active.namespace.clone());
+        for dn in ["dn-1", "dn-2"] {
+            promoted
+                .blocks
+                .block_received_and_deleted(
+                    dn,
+                    "DS",
+                    blk.id,
+                    1000,
+                    blk.gen_stamp,
+                    crate::blockmap::BlockChange::Received,
+                )
+                .unwrap();
+        }
+        // Primary DN died -> advance past recovery timeout and trigger internal_release_lease.
+        promoted.advance_ms(promoted.recovery_timeout_ms + 1);
+        promoted.internal_release_lease("/f", Some("c2")).unwrap();
+        let mut recs = Vec::new();
+        for dn in ["dn-1", "dn-2"] {
+            recs.extend(promoted.take_block_recoveries(dn));
+        }
+        assert_eq!(recs.len(), 1);
+        let retried = &recs[0];
+        let retried_tb = retried
+            .truncate_block
+            .as_ref()
+            .expect("truncate_block preserved across failover");
+        assert_eq!(retried_tb.id, blk.id);
+        assert_eq!(retried_tb.num_bytes, 400);
+        assert_eq!(retried_tb.gen_stamp, retried.new_stamp);
+        // Reject mismatched length commit
+        assert!(promoted
+            .commit_block_synchronization(
+                blk.id,
+                retried.new_stamp,
+                1000,
+                true,
+                false,
+                &["dn-1".into(), "dn-2".into()],
+                &["DS".into(), "DS".into()],
+            )
+            .is_err());
+        // Commit with exact target length succeeds
+        promoted
+            .commit_block_synchronization(
+                blk.id,
+                retried.new_stamp,
+                400,
+                true,
+                false,
+                &["dn-1".into(), "dn-2".into()],
+                &["DS".into(), "DS".into()],
+            )
+            .unwrap();
+        assert_eq!(promoted.get_file_info("/f").unwrap().unwrap().len, 400);
+        assert!(
+            !promoted
+                .get_file_info("/f")
+                .unwrap()
+                .unwrap()
+                .under_construction
+        );
+
+        // 2. Copy-on-truncate with snapshot: standby replay must keep snapshot's old_block
+        //    and failover must allow direct commitBlockSynchronization on old_block.id.
+        let mut snap_active = ClientNamesystem::new(1);
+        snap_active.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        snap_active.mkdirs("/sd", 0o755).unwrap();
+        snap_active.allow_snapshot("/sd").unwrap();
+        snap_active.create("/sd/f", "c1", "m1", 1, 0o644).unwrap();
+        let (sblk, _) = snap_active.add_block("/sd/f", "c1", None, &[]).unwrap();
+        snap_active
+            .blocks
+            .block_received_and_deleted(
+                "dn-1",
+                "DS",
+                sblk.id,
+                1000,
+                sblk.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        snap_active.complete("/sd/f", "c1", Some(1000)).unwrap();
+        snap_active.create_snapshot("/sd", "s1", 1).unwrap();
+
+        let mut standby = ClientNamesystem::new(1);
+        standby.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        standby.install_namespace(snap_active.namespace.clone());
+        standby
+            .blocks
+            .block_received_and_deleted(
+                "dn-1",
+                "DS",
+                sblk.id,
+                1000,
+                sblk.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+
+        let cot_out = snap_active
+            .truncate("/sd/f", 300, "c2", "m2")
+            .unwrap()
+            .unwrap();
+        let cot_tb = cot_out.truncate_block.unwrap();
+        assert_ne!(cot_tb.id, sblk.id);
+
+        // Encode OP_TRUNCATE (code 46) and replay on standby via apply_replayed_edit.
+        let mut body = Vec::new();
+        let put_utf8 = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let put_vint = |buf: &mut Vec<u8>, v: i64| {
+            if (-112..=127).contains(&v) {
+                buf.push(v as i8 as u8);
+            } else {
+                let mut len = -112i8;
+                let mut val = v;
+                if val < 0 {
+                    val ^= -1;
+                    len = -120;
+                }
+                let mut tmp = val;
+                while tmp != 0 {
+                    tmp >>= 8;
+                    len -= 1;
+                }
+                buf.push(len as u8);
+                let bytes = if len < -120 {
+                    -(len + 120)
+                } else {
+                    -(len + 112)
+                } as usize;
+                for idx in (0..bytes).rev() {
+                    buf.push(((val >> (idx * 8)) & 0xff) as u8);
+                }
+            }
+        };
+        put_utf8(&mut body, "/sd/f");
+        put_utf8(&mut body, "c2");
+        put_utf8(&mut body, "m2");
+        body.extend_from_slice(&300u64.to_be_bytes());
+        body.extend_from_slice(&cot_out.mtime.to_be_bytes());
+        put_vint(&mut body, 1);
+        body.extend_from_slice(&cot_tb.id.to_be_bytes());
+        put_vint(&mut body, cot_tb.num_bytes as i64);
+        put_vint(&mut body, cot_tb.gen_stamp as i64);
+
+        standby.apply_replayed_edit(46, &body).unwrap();
+        // Standby MUST still track snapshot's old block sblk.id in BlockManager!
+        assert!(
+            standby
+                .blocks
+                .holders(sblk.id)
+                .contains(&"dn-1".to_string()),
+            "standby forgot snapshot-referenced old block after copy-on-truncate replay"
+        );
+        // After failover, primary DN calling commitBlockSynchronization(old_block.id, ...) succeeds!
+        standby
+            .commit_block_synchronization(
+                sblk.id,
+                cot_tb.gen_stamp,
+                300,
+                true,
+                false,
+                &["dn-1".into()],
+                &["DS".into()],
+            )
+            .unwrap();
+        assert_eq!(standby.get_file_info("/sd/f").unwrap().unwrap().len, 300);
+        assert!(
+            !standby
+                .get_file_info("/sd/f")
+                .unwrap()
+                .unwrap()
+                .under_construction
         );
     }
 }

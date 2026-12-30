@@ -559,7 +559,7 @@ impl JavaVolume {
             }
             self.note_generation(block_id, new_generation);
             let meta_dst = self.finalized_meta(block_id)?;
-            if new_length < on_disk_len {
+            if new_length < on_disk_len || verify_block(&replica.data, &replica.meta).is_err() {
                 rewrite_meta_checksums_to(&replica.meta, &replica.data, &meta_dst)?;
             } else if replica.meta != meta_dst {
                 fs::rename(&replica.meta, &meta_dst).map_err(|err| {
@@ -681,7 +681,19 @@ impl JavaVolume {
         new_generation: u64,
         new_length: u64,
     ) -> Result<StoredReplica, HdfsError> {
+        if new_generation < source.generation {
+            return Err(HdfsError::Protocol(format!(
+                "copy-on-truncate stamp {new_generation} is older than source {}",
+                source.generation
+            )));
+        }
         if let Some(existing) = self.locate(new_block_id) {
+            if existing.generation > new_generation {
+                return Err(HdfsError::Protocol(format!(
+                    "copy-on-truncate stamp {new_generation} is older than existing {}",
+                    existing.generation
+                )));
+            }
             if existing.state == ReplicaState::Finalized
                 && existing.generation == new_generation
                 && existing.length == new_length
@@ -2446,6 +2458,40 @@ mod tests {
         assert_eq!(reopened.locate(4002).unwrap().length, 333);
         assert_eq!(reopened.locate(4003).unwrap().length, 2000);
         assert_eq!(reopened.locate(4004).unwrap().length, 600);
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn inplace_truncate_crash_after_set_len_rewrites_stale_meta_on_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-jl-trunc-crash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _sample = write_sample_volume(&dir);
+        let vol = JavaVolume::open(&dir).unwrap();
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 211) as u8).collect();
+        vol.write_new_block(8801, 1001, &payload, ChecksumKind::Crc32c)
+            .unwrap();
+        let orig = vol.locate(8801).unwrap();
+        // Simulate crash right after set_len(400) and before rewrite_meta_checksums_to:
+        // data is 400 bytes, while .meta still holds 1500-byte CRCs at gen 1001.
+        let f = OpenOptions::new().write(true).open(&orig.data).unwrap();
+        f.set_len(400).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        // Reopen volume (simulating DataNode restart) and retry truncate recovery at gen 1003.
+        let vol2 = JavaVolume::open(&dir).unwrap();
+        let recovered = vol2
+            .recover_or_truncate(8801, 1003, 400, None, true)
+            .unwrap();
+        assert_eq!(recovered.length, 400);
+        assert_eq!(recovered.generation, 1003);
+        verify_block(&recovered.data, &recovered.meta).expect("rewritten meta must verify");
+
+        // Stale copy-on-truncate genstamp (< source.generation) must be rejected.
+        assert!(vol2
+            .recover_or_truncate(8801, 1002, 200, Some(8802), true)
+            .is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

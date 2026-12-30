@@ -496,103 +496,138 @@ fn apply_recovery<C: NamenodeRpc>(
         let reg = actor.registration().clone();
         for block in blocks {
             let is_truncate = block.truncate_block.is_some();
-            let target_len = match &block.truncate_block {
-                Some(tb) => tb.num_bytes,
-                None => match replicas.locate_for_recovery(block.block_id) {
-                    Some(current) => current.length,
-                    None => {
-                        warn!(
-                            block_id = block.block_id,
-                            "lease recovery: replica is not on this datanode"
-                        );
-                        continue;
-                    }
-                },
-            };
             let new_block_id = block.truncate_block.as_ref().map(|tb| tb.block_id);
             let mut pool = block.pool_id.clone();
-            let mut targets: Vec<DatanodeIdProto> = Vec::new();
-            let mut storages: Vec<String> = Vec::new();
 
-            let recover_local = |pool: &mut String,
-                                 targets: &mut Vec<DatanodeIdProto>,
-                                 storages: &mut Vec<String>| {
-                let Some(current) = replicas.locate_for_recovery(block.block_id) else {
-                    warn!(
-                        block_id = block.block_id,
-                        "block recovery: replica is not on this datanode"
-                    );
-                    return;
-                };
-                if block.new_generation < current.generation {
-                    warn!(
-                        block_id = block.block_id,
-                        have = current.generation,
-                        want = block.new_generation,
-                        "block recovery stamp is older than the replica"
-                    );
-                    return;
+            // Phase 1: initReplicaRecovery on local + all peer replicas to agree on sync length.
+            let local_replica = replicas
+                .locate_for_recovery(block.block_id)
+                .filter(|r| block.new_generation >= r.generation);
+            if let Some(ref local) = local_replica {
+                if pool.is_empty() {
+                    pool = local.block_pool_id.clone();
                 }
-                match replicas.storage().recover_or_truncate(
+            }
+            let effective_pool = if pool.is_empty() {
+                reg.block_pool_id.clone()
+            } else {
+                pool.clone()
+            };
+            let mut peer_sessions = Vec::new();
+            for peer in &block.locations {
+                if peer.uuid == reg.uuid || peer.ipc_port == 0 {
+                    continue;
+                }
+                match crate::ipc::init_peer_replica_recovery(
+                    peer,
+                    &effective_pool,
                     block.block_id,
+                    block.generation,
+                    block.num_bytes,
                     block.new_generation,
-                    target_len,
-                    new_block_id,
-                    is_truncate,
+                    block.truncate_block.as_ref(),
                 ) {
-                    Ok(updated) => {
-                        replicas.clear_live_rbw(block.block_id);
-                        if pool.is_empty() {
-                            *pool = updated.block_pool_id.clone();
-                        }
-                        replicas.publish(BlockEvent {
-                            block_id: updated.block_id,
-                            generation: updated.generation,
-                            num_bytes: updated.length,
-                            change: BlockChange::Received,
-                            block_pool_id: updated.block_pool_id.clone(),
-                        });
-                        targets.push(DatanodeIdProto {
-                            ip_addr: reg.ip_addr.clone(),
-                            host_name: reg.hostname.clone(),
-                            datanode_uuid: reg.uuid.clone(),
-                            xfer_port: reg.xfer_port,
-                            info_port: reg.info_port,
-                            ipc_port: reg.ipc_port,
-                            info_secure_port: None,
-                        });
-                        storages.push(reg.storage_uuid.clone());
-                    }
+                    Ok(session) => peer_sessions.push(session),
                     Err(err) => {
                         warn!(
                             block_id = block.block_id,
+                            peer = %peer.uuid,
                             %err,
-                            "block recovery left local replica unchanged"
+                            "peer initReplicaRecovery failed"
                         );
                     }
                 }
+            }
+
+            let target_len = if let Some(tb) = &block.truncate_block {
+                tb.num_bytes
+            } else {
+                let mut finalized_len: Option<u64> = None;
+                let mut min_rbw_len: Option<u64> = None;
+                let mut note = |state: crate::java_layout::ReplicaState, len: u64| {
+                    if state == crate::java_layout::ReplicaState::Finalized {
+                        finalized_len = Some(finalized_len.map_or(len, |cur| cur.min(len)));
+                    } else {
+                        min_rbw_len = Some(min_rbw_len.map_or(len, |cur| cur.min(len)));
+                    }
+                };
+                if let Some(ref local) = local_replica {
+                    note(local.state, local.length);
+                }
+                for session in &peer_sessions {
+                    note(session.state, session.length);
+                }
+                let Some(sync_len) = finalized_len.or(min_rbw_len) else {
+                    warn!(
+                        block_id = block.block_id,
+                        "lease recovery: no participating replica found"
+                    );
+                    continue;
+                };
+                sync_len
             };
 
-            let self_in_locs = block.locations.iter().any(|loc| loc.uuid == reg.uuid);
-            if block.locations.is_empty() || !self_in_locs {
-                recover_local(&mut pool, &mut targets, &mut storages);
+            // Phase 2: updateReplicaUnderRecovery on local + participating peers.
+            let mut targets: Vec<DatanodeIdProto> = Vec::new();
+            let mut storages: Vec<String> = Vec::new();
+
+            if let Some(local) = local_replica {
+                if local.length >= target_len {
+                    match replicas.storage().recover_or_truncate(
+                        block.block_id,
+                        block.new_generation,
+                        target_len,
+                        new_block_id,
+                        is_truncate,
+                    ) {
+                        Ok(updated) => {
+                            replicas.clear_live_rbw(block.block_id);
+                            if pool.is_empty() {
+                                pool = updated.block_pool_id.clone();
+                            }
+                            replicas.publish(BlockEvent {
+                                block_id: updated.block_id,
+                                generation: updated.generation,
+                                num_bytes: updated.length,
+                                change: BlockChange::Received,
+                                block_pool_id: updated.block_pool_id.clone(),
+                            });
+                            targets.push(DatanodeIdProto {
+                                ip_addr: reg.ip_addr.clone(),
+                                host_name: reg.hostname.clone(),
+                                datanode_uuid: reg.uuid.clone(),
+                                xfer_port: reg.xfer_port,
+                                info_port: reg.info_port,
+                                ipc_port: reg.ipc_port,
+                                info_secure_port: None,
+                            });
+                            storages.push(reg.storage_uuid.clone());
+                        }
+                        Err(err) => {
+                            warn!(
+                                block_id = block.block_id,
+                                %err,
+                                "block recovery left local replica unchanged"
+                            );
+                        }
+                    }
+                }
             }
-            for peer in &block.locations {
-                if peer.uuid == reg.uuid {
-                    recover_local(&mut pool, &mut targets, &mut storages);
+
+            for session in peer_sessions {
+                if session.length < target_len {
+                    warn!(
+                        block_id = block.block_id,
+                        peer = %session.target.uuid,
+                        have = session.length,
+                        want = target_len,
+                        "skipping peer replica shorter than sync length"
+                    );
                     continue;
                 }
-                if peer.ipc_port == 0 {
-                    continue;
-                }
-                let effective_pool = if pool.is_empty() {
-                    reg.block_pool_id.as_str()
-                } else {
-                    pool.as_str()
-                };
-                match crate::ipc::recover_peer_replica(
-                    peer,
-                    effective_pool,
+                let peer = session.target.clone();
+                match session.update(
+                    &effective_pool,
                     block.block_id,
                     block.generation,
                     block.num_bytes,
@@ -602,9 +637,9 @@ fn apply_recovery<C: NamenodeRpc>(
                 ) {
                     Ok(storage_uuid) => {
                         targets.push(DatanodeIdProto {
-                            ip_addr: peer.ip_addr.clone(),
-                            host_name: peer.hostname.clone(),
-                            datanode_uuid: peer.uuid.clone(),
+                            ip_addr: peer.ip_addr,
+                            host_name: peer.hostname,
+                            datanode_uuid: peer.uuid,
                             xfer_port: peer.xfer_port,
                             info_port: peer.info_port,
                             ipc_port: peer.ipc_port,
@@ -617,7 +652,7 @@ fn apply_recovery<C: NamenodeRpc>(
                             block_id = block.block_id,
                             peer = %peer.uuid,
                             %err,
-                            "peer replica recovery failed"
+                            "peer updateReplicaUnderRecovery failed"
                         );
                     }
                 }

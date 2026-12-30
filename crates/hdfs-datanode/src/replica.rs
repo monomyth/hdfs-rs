@@ -2212,7 +2212,28 @@ pub fn recover_or_truncate_native(
     new_block_id: Option<u64>,
     allow_truncate_finalized: bool,
 ) -> Result<StoredReplica, HdfsError> {
-    let Some(record) = load_native(root, block_id) else {
+    let Some(record) = load_native(root, block_id).or_else(|| {
+        let data = root.join("blocks").join(block_id.to_string());
+        let meta = root.join("blocks").join(format!("{block_id}.chk"));
+        if !is_regular(&data) || !is_regular(&meta) {
+            return None;
+        }
+        let side = read_sidecar(&meta)?;
+        let on_disk = fs::metadata(&data).ok()?.len();
+        if on_disk < side.len {
+            Some(StoredReplica {
+                block_id,
+                generation: side.generation,
+                length: on_disk,
+                state: ReplicaState::Finalized,
+                block_pool_id: side.block_pool_id,
+                data,
+                meta,
+            })
+        } else {
+            None
+        }
+    }) else {
         return Err(HdfsError::Protocol(format!(
             "replica {block_id} is not on this datanode"
         )));
@@ -2264,7 +2285,19 @@ fn copy_on_truncate_native(
     new_generation: u64,
     new_length: u64,
 ) -> Result<StoredReplica, HdfsError> {
+    if new_generation < record.generation {
+        return Err(HdfsError::Protocol(format!(
+            "copy-on-truncate stamp {new_generation} is older than source {}",
+            record.generation
+        )));
+    }
     if let Some(existing) = load_native(root, new_block_id) {
+        if existing.generation > new_generation {
+            return Err(HdfsError::Protocol(format!(
+                "copy-on-truncate stamp {new_generation} is older than existing {}",
+                existing.generation
+            )));
+        }
         if existing.state == ReplicaState::Finalized
             && existing.generation == new_generation
             && existing.length == new_length
@@ -3105,6 +3138,23 @@ fn shrink_replica(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
+    let prefix = open_read_nofollow(&record.data)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?
+        .take(new_length);
+    let crcs = checksum::checksum_reader(prefix, side.kind, side.bpc)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    write_sidecar(
+        &record.meta,
+        &Sidecar {
+            generation: new_generation,
+            kind: side.kind,
+            bpc: side.bpc,
+            len: new_length,
+            crcs,
+            block_pool_id: side.block_pool_id,
+        },
+    )
+    .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.meta.display())))?;
     if native_hard_link_count(&record.data) > 1 {
         let tmp = record.data.with_extension("trunc.tmp");
         {
@@ -3137,22 +3187,6 @@ fn shrink_replica(
         file.sync_all()
             .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
     }
-    let reread = open_read_nofollow(&record.data)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
-    let crcs = checksum::checksum_reader(reread, side.kind, side.bpc)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
-    write_sidecar(
-        &record.meta,
-        &Sidecar {
-            generation: new_generation,
-            kind: side.kind,
-            bpc: side.bpc,
-            len: new_length,
-            crcs,
-            block_pool_id: side.block_pool_id,
-        },
-    )
-    .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.meta.display())))?;
     Ok(())
 }
 
@@ -3160,15 +3194,20 @@ fn restamp_replica(record: &StoredReplica, new_generation: u64) -> Result<(), Hd
     let mut side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
-    side.generation = new_generation;
-    side.len = record.length;
     let octets = checksum_octets(side.kind, side.bpc, record.length).ok_or_else(|| {
         HdfsError::Protocol(format!(
             "replica {} checksums do not match its length",
             record.block_id
         ))
     })?;
-    side.crcs.truncate(octets);
+    if side.len != record.length || side.crcs.len() != octets {
+        let reread = open_read_nofollow(&record.data)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+        side.crcs = checksum::checksum_reader(reread, side.kind, side.bpc)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    }
+    side.generation = new_generation;
+    side.len = record.length;
     write_sidecar(&record.meta, &side)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.meta.display())))?;
     Ok(())
@@ -4804,6 +4843,61 @@ mod tests {
         assert_eq!(std::fs::read(&cot.data).unwrap(), &payload[..300]);
         assert_eq!(super::load_native(&dir, 501).unwrap().length, 700);
         assert_eq!(super::load_native(&dir, 502).unwrap().length, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn native_inplace_truncate_crash_after_set_len_recomputes_partial_chunk_crc() {
+        let dir = scratch("native-trunc-crash");
+        let blocks = dir.join("blocks");
+        std::fs::create_dir_all(&blocks).unwrap();
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 199) as u8).collect();
+        let data_path = blocks.join("7701");
+        let meta_path = blocks.join("7701.chk");
+        std::fs::write(&data_path, &payload).unwrap();
+        let orig_crcs =
+            crate::checksum::checksum_reader(payload.as_slice(), ChecksumKind::Crc32c, 512)
+                .unwrap();
+        write_sidecar(
+            &meta_path,
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 1500,
+                crcs: orig_crcs,
+                block_pool_id: "BP-native".into(),
+            },
+        )
+        .unwrap();
+
+        // Simulate crash after set_len(400) before write_sidecar: data is 400 B, .chk still has 1500 B CRCs.
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&data_path)
+            .unwrap();
+        f.set_len(400).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        // Retry truncate recovery at gen 1003.
+        let recovered =
+            super::recover_or_truncate_native(&dir, 7701, 1003, 400, None, true).unwrap();
+        assert_eq!(recovered.length, 400);
+        assert_eq!(recovered.generation, 1003);
+        let new_side = read_sidecar(&recovered.meta).unwrap();
+        let expected_crcs =
+            crate::checksum::checksum_reader(&payload[..400], new_side.kind, new_side.bpc).unwrap();
+        assert_eq!(new_side.len, 400);
+        assert_eq!(
+            new_side.crcs, expected_crcs,
+            "partial-chunk CRC must match truncated 400B data"
+        );
+
+        // Stale copy-on-truncate genstamp must be rejected.
+        assert!(
+            super::recover_or_truncate_native(&dir, 7701, 1002, 200, Some(7702), true).is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

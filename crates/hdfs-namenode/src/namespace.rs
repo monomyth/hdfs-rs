@@ -91,6 +91,12 @@ pub(crate) struct Node {
     pub type_quotas: Vec<(u32, i64)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingTruncate {
+    pub old_block: BlockMeta,
+    pub truncate_block: BlockMeta,
+}
+
 #[derive(Clone, Debug)]
 pub struct Namespace {
     pub(crate) namespace_id: i32,
@@ -108,6 +114,9 @@ pub struct Namespace {
     pub(crate) cache_pools: BTreeMap<String, CachePool>,
     /// `CacheManager.nextDirectiveId`. Starts at 1.
     pub(crate) next_directive_id: u64,
+    /// Mid-block truncates awaiting `commitBlockSynchronization` / `OP_CLOSE`,
+    /// keyed by inode id so standby replay and failover preserve recovery state.
+    pub(crate) pending_truncates: BTreeMap<u64, PendingTruncate>,
     /// The loaded image already had a `CACHE_MANAGER` section, even an empty one.
     pub(crate) cache_image_present: bool,
     /// Erasure-coding policies, including ones added or removed by edits.
@@ -297,6 +306,7 @@ impl Namespace {
             cache_directives: BTreeMap::new(),
             cache_pools: BTreeMap::new(),
             next_directive_id: 1,
+            pending_truncates: BTreeMap::new(),
             cache_image_present: false,
             erasure_policies: Vec::new(),
             nodes,
@@ -457,6 +467,7 @@ impl Namespace {
         node.mode = file.mode;
         node.client_name = None;
         node.client_machine = None;
+        self.pending_truncates.remove(&id);
         // CloseOp does not carry a storage policy. FSEditLogLoader leaves the
         // policy from create or setStoragePolicy.
         Ok(())
@@ -1129,6 +1140,10 @@ impl Namespace {
         }
     }
 
+    pub(crate) fn clear_pending_truncate(&mut self, id: u64) {
+        self.pending_truncates.remove(&id);
+    }
+
     pub(crate) fn next_block_id(&mut self) -> u64 {
         self.last_block_id += 1;
         self.last_block_id
@@ -1538,6 +1553,7 @@ impl Namespace {
             node.blocks = kept;
             node.client_name = None;
             node.client_machine = None;
+            self.pending_truncates.remove(&id);
             return Ok(());
         }
         let Some(recovery) = recovery else {
@@ -1551,12 +1567,19 @@ impl Namespace {
             // Copy-on-truncate (snapshot preserves `old`): live inode moves
             // to the newly allocated recovery block id.
             self.last_block_id = self.last_block_id.max(recovery.id);
-            kept.push(recovery);
+            kept.push(recovery.clone());
         } else {
             // `recovery.num_bytes` is the length Java stores on the recovery
             // block, not on this inode block.
-            kept.push(old);
+            kept.push(old.clone());
         }
+        self.pending_truncates.insert(
+            id,
+            PendingTruncate {
+                old_block: old,
+                truncate_block: recovery,
+            },
+        );
         let node = self.node_mut(id)?;
         node.blocks = kept;
         node.client_name = Some(client.to_string());
@@ -1878,6 +1901,7 @@ impl Namespace {
                 continue;
             };
             self.children.remove(&current);
+            self.pending_truncates.remove(&current);
             stack.extend(node.child_ids);
         }
         Ok(())
