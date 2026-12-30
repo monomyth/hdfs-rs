@@ -8,6 +8,9 @@ pub(crate) const ROLL_MS: u64 = 600_000;
 #[derive(Debug, Default)]
 struct NodeSpace {
     remaining: Option<Vec<u64>>,
+    /// Per-storage remaining bytes keyed by storage UUID, matching Hadoop
+    /// `DatanodeStorageInfo.getRemaining()`.
+    by_storage: BTreeMap<String, u64>,
     current: u64,
     previous: u64,
     last_roll: Option<u64>,
@@ -58,8 +61,47 @@ impl Placement {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn set_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
         self.nodes.entry(uuid.to_string()).or_default().remaining = Some(remaining);
+    }
+
+    pub(crate) fn set_storage_reports(
+        &mut self,
+        uuid: &str,
+        writable: Vec<u64>,
+        by_storage: BTreeMap<String, u64>,
+    ) {
+        let node = self.nodes.entry(uuid.to_string()).or_default();
+        node.remaining = Some(writable);
+        node.by_storage = by_storage;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_storage_remaining(&mut self, uuid: &str, storage: &str, remaining: u64) {
+        self.nodes
+            .entry(uuid.to_string())
+            .or_default()
+            .by_storage
+            .insert(storage.to_string(), remaining);
+    }
+
+    pub(crate) fn remaining_bytes(&self, uuid: &str) -> u64 {
+        self.nodes
+            .get(uuid)
+            .and_then(|node| node.remaining.as_ref())
+            .map(|storages| storages.iter().copied().fold(0u64, u64::saturating_add))
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Remaining bytes on the replica's own storage, matching Hadoop
+    /// `BlockPlacementPolicyDefault.chooseReplicaToDelete` (`storage.getRemaining()`).
+    /// Falls back to node-level remaining bytes when per-storage reports are absent.
+    pub(crate) fn storage_remaining_bytes(&self, uuid: &str, storage: &str) -> u64 {
+        self.nodes
+            .get(uuid)
+            .and_then(|node| node.by_storage.get(storage).copied())
+            .unwrap_or_else(|| self.remaining_bytes(uuid))
     }
 
     pub(crate) fn fits(&self, uuid: &str, block_size: u64) -> bool {

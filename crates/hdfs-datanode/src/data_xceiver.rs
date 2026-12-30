@@ -938,6 +938,7 @@ fn write_block(
                     pipe.expect_last_queued(QueuedPacket::new(&packet, on_disk))?;
                     pipe.wait_last_downstream()?;
                 }
+                let mut received_seq = None;
                 if !heartbeat && op.stage != STAGE_TRANSFER_RBW {
                     if let Some(mut open_meta) = meta.take() {
                         open_meta.flush()?;
@@ -945,13 +946,13 @@ fn write_block(
                     finalize_replica(replicas, block_id, !create, on_disk, kind, bpc, sums)?;
                     reservation.release();
                     replicas.clear_live_rbw(block_id);
-                    replicas.publish(BlockEvent {
+                    received_seq = Some(replicas.publish(BlockEvent {
                         block_id,
                         generation,
                         num_bytes: on_disk,
                         change: BlockChange::Received,
                         block_pool_id: op.header.base_header.block.pool_id.clone(),
-                    });
+                    }));
                 } else if !heartbeat {
                     if let Some(open_meta) = meta.take() {
                         let meta_path = open_meta.path().to_path_buf();
@@ -968,6 +969,9 @@ fn write_block(
                 if let Some(pipe) = ack_pipe.as_ref() {
                     pipe.release_last()?;
                 } else if !transfer {
+                    if let Some(seq) = received_seq {
+                        replicas.wait_active_ibr_flushed(seq, Duration::from_millis(50));
+                    }
                     pending_tail_acks.push(packet.seqno);
                     flush_tail_acks(
                         upstream,

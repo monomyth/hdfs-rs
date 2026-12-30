@@ -330,13 +330,15 @@ impl ClientNamesystem {
 
     /// Record a DataNode's address and resolved rack path.
     pub fn note_place(&mut self, uuid: &str, ip: &str, host: &str, rack: &str) {
+        let rack = crate::topology::normalize_rack(rack);
+        self.blocks.set_node_rack(uuid, &rack);
         self.places.insert(
             uuid.to_string(),
             crate::topology::NodePlace {
                 uuid: uuid.to_string(),
                 ip: ip.to_string(),
                 host: host.to_string(),
-                rack: crate::topology::normalize_rack(rack),
+                rack,
             },
         );
     }
@@ -596,9 +598,16 @@ impl ClientNamesystem {
             .update(block, &previous, targets, &received);
     }
 
-    pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
+    pub(crate) fn set_placement_storages(
+        &mut self,
+        uuid: &str,
+        remaining: Vec<u64>,
+        by_storage: BTreeMap<String, u64>,
+    ) {
         let fit_before = self.blocks.placement.fits(uuid, self.default_block_size);
-        self.blocks.placement.set_storages(uuid, remaining);
+        self.blocks
+            .placement
+            .set_storage_reports(uuid, remaining, by_storage);
         if !fit_before && self.blocks.placement.fits(uuid, self.default_block_size) {
             self.blocks.recheck_placement();
         }
@@ -2466,9 +2475,15 @@ impl ClientNamesystem {
         self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
         let blocks = self.namespace.node(id)?.blocks.clone();
+        let last_id = blocks.last().map(|block| block.id);
         for block in blocks {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
+        }
+        if let Some(last_id) = last_id {
+            if let Some(expected) = self.pipeline.get(&last_id) {
+                self.blocks.add_expected_pending(last_id, expected);
+            }
         }
         self.namespace.clear_pending_truncate(id);
         let node = self.namespace.node_mut_of(id)?;
@@ -2716,7 +2731,15 @@ impl ClientNamesystem {
             } else if last.num_bytes < block_size && !last_in_snapshot {
                 let replication = self.file_replication(path)?;
                 self.blocks.mark_under_construction(last.id, replication);
-                let holders = self.blocks.holders(last.id);
+                let mut holders: Vec<String> = self
+                    .blocks
+                    .holders(last.id)
+                    .into_iter()
+                    .filter(|uuid| !self.blocks.replica_excess(last.id, uuid))
+                    .collect();
+                if holders.is_empty() {
+                    holders = self.blocks.holders(last.id);
+                }
                 if !holders.is_empty() {
                     self.pipeline.insert(last.id, holders.clone());
                 }
@@ -3300,6 +3323,10 @@ impl ClientNamesystem {
 
     pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
         self.blocks.set_heartbeat(recheck_ms, heartbeat_sec);
+    }
+
+    pub fn set_invalidate_limit(&mut self, limit: usize) {
+        self.blocks.set_invalidate_limit(limit);
     }
 
     pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
@@ -4899,7 +4926,7 @@ mod placement_tests {
     fn add_block_excludes_datanodes_without_room_for_the_file_block() {
         let mut ns = system();
         ns.note_storage("dn-a", 100 * B, 99 * B, B - 1);
-        ns.set_placement_storages("dn-b", vec![B - 1, B - 1]);
+        ns.set_placement_storages("dn-b", vec![B - 1, B - 1], BTreeMap::new());
         file(&mut ns, "/f", 3);
         let (_, targets) = ns.add_block("/f", "client", None, &[]).unwrap();
         assert_eq!(targets, vec!["dn-c"]);
@@ -4994,5 +5021,40 @@ mod placement_tests {
         assert_eq!(ns.blocks.transfer_target(block.id), Some(others[1].clone()));
         ns.note_storage(&others[1], 100 * B, 100 * B, 0);
         assert_eq!(ns.blocks.transfer_target(block.id), None);
+    }
+}
+
+#[cfg(test)]
+mod close_uc_pending_tests {
+    use super::*;
+
+    #[test]
+    fn close_uc_adds_expected_pending_only_for_the_last_block() {
+        let mut ns = ClientNamesystem::new(3);
+        for uuid in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            ns.register_datanode(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        ns.mkdirs("/cu", 0o755).unwrap();
+        ns.create("/cu/f", "client", "127.0.0.1", 3, 0o644).unwrap();
+        let (first, first_targets) = ns.add_block("/cu/f", "client", None, &[]).unwrap();
+        assert_eq!(first_targets.len(), 3);
+        let (second, second_targets) = ns.add_block("/cu/f", "client", Some(&first), &[]).unwrap();
+        assert_eq!(second_targets.len(), 3);
+        assert_ne!(first.id, second.id);
+        // No replica has reported either block, so any expected target added
+        // at close shows up as pending.
+        assert_eq!(ns.blocks.pending_count(first.id), 0);
+        assert_eq!(ns.blocks.pending_count(second.id), 0);
+        ns.close_uc("/cu/f").unwrap();
+        assert_eq!(
+            ns.blocks.pending_count(first.id),
+            0,
+            "earlier blocks must not get expected pending targets"
+        );
+        assert_eq!(
+            ns.blocks.pending_count(second.id),
+            3,
+            "the last block gets its pipeline targets as expected pending"
+        );
     }
 }

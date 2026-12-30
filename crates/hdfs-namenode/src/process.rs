@@ -323,6 +323,17 @@ pub fn set_served_replication_timing(recheck_ms: u64, heartbeat_sec: u64, pendin
     }
 }
 
+/// `dfs.block.invalidate.limit`, floored at `20 * heartbeat_sec` as in Hadoop.
+pub fn set_served_invalidate_limit(limit: usize) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_invalidate_limit(limit);
+}
+
 /// `dfs.namenode.lease-hard-limit-sec`, in milliseconds, on the served process.
 pub fn set_served_hard_limit_ms(hard_ms: u64) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
@@ -2204,8 +2215,13 @@ impl NameNodeProcess {
         Ok(path)
     }
 
-    pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
-        self.ns.set_placement_storages(uuid, remaining);
+    pub(crate) fn set_placement_storages(
+        &mut self,
+        uuid: &str,
+        remaining: Vec<u64>,
+        by_storage: BTreeMap<String, u64>,
+    ) {
+        self.ns.set_placement_storages(uuid, remaining, by_storage);
     }
 
     pub(crate) fn default_webhdfs_block_size(&self) -> u64 {
@@ -2467,6 +2483,10 @@ impl NameNodeProcess {
         self.ns.set_heartbeat_timing(recheck_ms, heartbeat_sec);
     }
 
+    pub fn set_invalidate_limit(&mut self, limit: usize) {
+        self.ns.set_invalidate_limit(limit);
+    }
+
     pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
         self.ns.set_pending_timeout_ms(pending_ms);
     }
@@ -2479,6 +2499,12 @@ impl NameNodeProcess {
         bytes: u64,
         stamp: u64,
     ) -> Result<(), HdfsError> {
+        self.pending.retain(|report| {
+            !(report.uuid == uuid
+                && report.block == block
+                && (storage.is_empty() || report.storage == storage)
+                && (stamp == 0 || report.stamp <= stamp))
+        });
         self.ns.block_deleted(uuid, storage, block, bytes, stamp)
     }
 
@@ -2514,7 +2540,7 @@ impl NameNodeProcess {
                 apply.push((block, bytes, stamp));
             }
         }
-        if !apply.is_empty() {
+        if !apply.is_empty() || blocks.is_empty() {
             self.ns.block_report(uuid, storage, &apply)?;
         }
         Ok(())
@@ -4526,7 +4552,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
-    fn journal_segment(edits: &[PendingEdit]) -> (Vec<u8>, u64) {
+    pub(super) fn journal_segment(edits: &[PendingEdit]) -> (Vec<u8>, u64) {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&(-67i32).to_be_bytes());
         bytes.extend_from_slice(&0i32.to_be_bytes());
@@ -5600,5 +5626,153 @@ mod placement_webhdfs_tests {
         nn.heartbeat("dn-2", 1024, 0, 1024);
         assert!(nn.choose_webhdfs_datanode_for_write(&[]).is_some());
         assert!(nn.choose_webhdfs_datanode("/missing", None, &[]).is_some());
+    }
+
+    #[test]
+    fn standby_deleted_cancels_queued_received_and_empty_first_report_reconciles() {
+        let mut active = NameNodeProcess::new();
+        active.become_active_logged().unwrap();
+        let mut standby = NameNodeProcess::new();
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            active.register(uuid);
+            active.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+            standby.register(uuid);
+            standby.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+            // Initial empty full block report on standby must still mark storage reported.
+            standby
+                .full_report(uuid, &format!("stor-{uuid}"), &[])
+                .unwrap();
+        }
+        let mkdir_edits = active.mkdirs("/d", 0o755).unwrap();
+        let create_edits = active.create("/d/f", "cli", 3, 0o644, true, 1024).unwrap();
+        let (block, _, add_edits) = active.add_block("/d/f", "cli", None, &[]).unwrap();
+
+        // Standby has not tailed the edits yet; dn3 reports Received then Deleted.
+        standby
+            .received("dn3", "stor-dn3", block.id, 100, block.gen_stamp)
+            .unwrap();
+        assert_eq!(standby.pending_count(), 1);
+        standby
+            .deleted("dn3", "stor-dn3", block.id, 100, block.gen_stamp)
+            .unwrap();
+        assert_eq!(standby.pending_count(), 0);
+
+        // dn1, dn2, dn4 report Received while standby still lags.
+        for uuid in ["dn1", "dn2", "dn4"] {
+            standby
+                .received(
+                    uuid,
+                    &format!("stor-{uuid}"),
+                    block.id,
+                    100,
+                    block.gen_stamp,
+                )
+                .unwrap();
+        }
+        // Tail edits and promote standby to active.
+        let mut edits = Vec::new();
+        edits.extend(mkdir_edits);
+        edits.extend(create_edits);
+        edits.extend(add_edits);
+        let (bytes, end_txid) = super::tests::journal_segment(&edits);
+        let tail = crate::qtail::Tail {
+            segments: vec![crate::qtail::SegmentBytes {
+                start: 1,
+                end: end_txid,
+                bytes,
+            }],
+            limit: end_txid,
+        };
+        standby.apply_remote_tail(&tail).unwrap();
+        standby.become_active_logged().unwrap();
+        let holders = standby.holders(block.id);
+        assert!(
+            !holders.iter().any(|h| h == "dn3"),
+            "deleted replica on dn3 must not be resurrected by drain_pending: {holders:?}"
+        );
+
+        // Also verify failover full block report prunes a stale replica even if it was
+        // present before promotion.
+        standby
+            .received("dn3", "stor-dn3", block.id, 100, block.gen_stamp)
+            .unwrap();
+        assert!(standby.holders(block.id).iter().any(|h| h == "dn3"));
+        standby.full_report("dn3", "stor-dn3", &[]).unwrap();
+        assert!(
+            !standby.holders(block.id).iter().any(|h| h == "dn3"),
+            "full block report omitting block must prune stale replica on dn3"
+        );
+    }
+
+    #[test]
+    fn standby_first_report_with_queued_future_block_does_not_drop_replica() {
+        let mut active = NameNodeProcess::new();
+        active.become_active_logged().unwrap();
+        let mut standby = NameNodeProcess::new();
+        for uuid in ["dn1", "dn2", "dn3"] {
+            active.register(uuid);
+            active.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+            standby.register(uuid);
+            standby.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+        }
+        let mut edits = Vec::new();
+        edits.extend(active.mkdirs("/r", 0o755).unwrap());
+        edits.extend(active.create("/r/f1", "cli", 3, 0o644, true, 1024).unwrap());
+        let (b1, _, add1) = active.add_block("/r/f1", "cli", None, &[]).unwrap();
+        edits.extend(add1);
+        active
+            .received("dn3", "stor-dn3", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        let (closed1, comp1) = active.complete("/r/f1", "cli", Some(100)).unwrap();
+        assert!(closed1);
+        edits.extend(comp1);
+
+        edits.extend(active.create("/r/f2", "cli", 3, 0o644, true, 1024).unwrap());
+        let (b2, _, add2) = active.add_block("/r/f2", "cli", None, &[]).unwrap();
+        edits.extend(add2);
+        active
+            .received("dn3", "stor-dn3", b2.id, 100, b2.gen_stamp)
+            .unwrap();
+        let (closed2, comp2) = active.complete("/r/f2", "cli", Some(100)).unwrap();
+        assert!(closed2);
+        edits.extend(comp2);
+
+        // Standby catches up and already knows dn3 holds completed b1 via IBR.
+        let (bytes, end_txid) = super::tests::journal_segment(&edits);
+        let tail = crate::qtail::Tail {
+            segments: vec![crate::qtail::SegmentBytes {
+                start: 1,
+                end: end_txid,
+                bytes,
+            }],
+            limit: end_txid,
+        };
+        standby.apply_remote_tail(&tail).unwrap();
+        standby
+            .received("dn3", "stor-dn3", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        assert_eq!(standby.holders(b1.id), vec!["dn3".to_string()]);
+
+        // dn3's first full report lists b1 with a future stamp (+50) and b2 with current stamp.
+        let future_stamp = b1.gen_stamp + 50;
+        standby
+            .full_report(
+                "dn3",
+                "stor-dn3",
+                &[(b1.id, 100, future_stamp), (b2.id, 100, b2.gen_stamp)],
+            )
+            .unwrap();
+        assert_eq!(standby.pending_count(), 1);
+        assert!(
+            standby.holders(b1.id).contains(&"dn3".to_string()),
+            "first full report on standby must not drop replica queued as future"
+        );
+
+        // After promotion (which drops unmatched future pending reports), dn3 still holds b1.
+        standby.become_active_logged().unwrap();
+        assert!(
+            standby.holders(b1.id).contains(&"dn3".to_string()),
+            "dn3 holder of b1 must survive promotion"
+        );
     }
 }

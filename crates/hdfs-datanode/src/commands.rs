@@ -196,20 +196,20 @@ impl CommandHandler {
                 }
             }
             block_command_proto::Action::Invalidate => {
-                let block_ids = block
+                let blocks = block
                     .blocks
                     .iter()
-                    .map(|block| block.block_id)
-                    .filter(|id| *id != 0)
+                    .filter(|block| block.block_id != 0)
+                    .map(|block| (block.block_id, block.gen_stamp))
                     .collect::<Vec<_>>();
-                if block_ids.is_empty() {
+                if blocks.is_empty() {
                     CommandEffect::NoopEmptyDisk {
                         action: action.as_str_name(),
                     }
                 } else {
                     CommandEffect::Invalidate {
                         pool_id: block.block_pool_id.clone(),
-                        block_ids,
+                        blocks,
                     }
                 }
             }
@@ -230,7 +230,10 @@ pub enum CommandEffect {
     },
     Invalidate {
         pool_id: String,
-        block_ids: Vec<u64>,
+        /// `(block_id, generation)` pairs. The generation lets the delete
+        /// skip a replica that recovery or an append restamped meanwhile,
+        /// as Hadoop `FsDatasetImpl.invalidate` does.
+        blocks: Vec<(u64, u64)>,
     },
     Reregister,
     Shutdown,

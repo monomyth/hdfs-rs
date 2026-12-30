@@ -999,7 +999,11 @@ fn a_later_full_report_invalidates_an_unknown_block() {
     assert!(
         second.iter().any(|command| matches!(
             command,
-            crate::blockmap::DatanodeCommand::Invalidate { block: 99 }
+            crate::blockmap::DatanodeCommand::Invalidate {
+                block: 99,
+                bytes: 4,
+                stamp: 1001
+            }
         )),
         "a later report must invalidate the unknown block: {second:?}"
     );
