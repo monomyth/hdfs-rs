@@ -1415,7 +1415,7 @@ impl NameNodeProcess {
         let Some(user) = caller.filter(|u| !u.is_empty()) else {
             return Ok(());
         };
-        let groups = crate::ha::unix_groups(user);
+        let groups = crate::security::cached_unix_groups(user);
         crate::acl::check_inode_access(
             node,
             path,
@@ -5475,5 +5475,19 @@ mod tests {
         assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn check_access_uses_cached_groups_and_enforces_mode() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        let _ = nn.mkdirs("/acc", 0o750).unwrap();
+        let _ = nn.set_owner("/acc", Some("alice"), Some("staff")).unwrap();
+
+        // Owner allowed read/write/exec; non-owner non-group denied.
+        assert!(nn.check_access("/acc", 0o7, Some("alice")).is_ok());
+        assert!(nn.check_access("/acc", 0o4, Some("bob")).is_err());
+        // Superuser always allowed.
+        assert!(nn.check_access("/acc", 0o7, Some("hdfs")).is_ok());
     }
 }

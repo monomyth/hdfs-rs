@@ -83,7 +83,7 @@ fn replication_and_decommission_end_to_end() {
             journal.to_str().unwrap(),
         ])
         .env("HADOOP_USER_NAME", "hdfs")
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", "info,hdfs_namenode::blockmap=debug")
         .stdout(fs::File::create(root.join("nn.log")).unwrap())
         .stderr(std::process::Stdio::null())
         .spawn()
