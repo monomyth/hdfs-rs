@@ -355,6 +355,215 @@ fn reserved_space_and_percentage_calculators_limit_writes() {
     wait_reserved(&server.replicas, 0);
 }
 
+enum AckFault {
+    None,
+    /// Index of the packet whose acknowledgment gets a wrong sequence number.
+    At(usize, i64),
+}
+
+fn run_pipeline(block: u64, encrypted: bool, fault: AckFault) {
+    let dir = Temp::new(&format!("ack-{block}"));
+    let security = encrypted.then(|| pqe_security(hdfs_pqe::PqeCipher::Aes256Gcm));
+    if let Some(security) = &security {
+        hdfs_pqe::install_transfer_security(security.clone());
+    }
+    let server = Server::start(&dir.0, false, security.clone());
+    server.replicas.storage().disk_space().set_fake(8 * MIB, 0);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tail_port = listener.local_addr().unwrap().port();
+    let tail_security = security.clone();
+    let fails = matches!(fault, AckFault::At(..));
+    let fault_index = match fault {
+        AckFault::At(index, _) => Some(index),
+        AckFault::None => None,
+    };
+
+    let tail = thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut stream = match &tail_security {
+            Some(security) => hdfs_pqe::maybe_encrypt_server_stream_with(sock, security).unwrap(),
+            None => hdfs_pqe::TransferStream::plain(sock),
+        };
+        let mut prefix = [0u8; 3];
+        stream.read_exact(&mut prefix).unwrap();
+        let _ = read_delimited(&mut stream).unwrap();
+        write_response(&mut stream, Status::Success, None, None, None).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512)
+            .unwrap()
+            .for_block_writes();
+        let mut seen = Vec::new();
+        while let Ok(Some(pkt)) = packets.read_packet() {
+            let index = seen.len();
+            seen.push(pkt.seqno);
+            let mut ack = pkt.seqno;
+            if let AckFault::At(at, wrong) = fault {
+                if at == index {
+                    ack = wrong;
+                }
+            }
+            if index == 0 {
+                write_ack(&mut stream, -2, &[Status::OobRestart as i32]).unwrap();
+            }
+            if write_ack(&mut stream, ack, &[Status::Success as i32]).is_err()
+                || pkt.last_in_block
+                || fault_index == Some(index)
+            {
+                break;
+            }
+        }
+        seen
+    });
+
+    let connect = || {
+        let sock = server.connect();
+        match &security {
+            Some(security) => hdfs_pqe::maybe_encrypt_client_stream_with(sock, security).unwrap(),
+            None => hdfs_pqe::TransferStream::plain(sock),
+        }
+    };
+    let nodes = [
+        transfer_node(server.port, "head"),
+        transfer_node(tail_port, "tail"),
+    ];
+    let mut op = write_op(block, STAGE_CREATE, 64 * 1024);
+    op.targets = write_request("test", "BP-reserve", block, 1001, 64 * 1024, 512, &nodes).targets;
+    op.pipeline_size = 2;
+    let mut client = connect();
+    request(&mut client, &op);
+    assert_eq!(
+        read_response_status(&mut client).unwrap(),
+        Status::Success as i32
+    );
+
+    // Sequence number 2 is absent, as after an empty hsync that skips one.
+    let script: [(i64, u64, usize, bool); 5] = [
+        (0, 0, 512, false),
+        (-1, 512, 0, false),
+        (1, 512, 512, false),
+        (3, 1024, 0, false),
+        (4, 1024, 0, true),
+    ];
+    for (index, (seqno, offset, len, last)) in script.iter().copied().enumerate() {
+        packet(&mut client, 512, seqno, offset, &vec![5; len], last);
+        let mut ack = read_ack(&mut client).unwrap();
+        if index == 0 {
+            assert_eq!(ack.seqno, -2);
+            assert_eq!(ack.reply, vec![Status::OobRestart as i32]);
+            ack = read_ack(&mut client).unwrap();
+        }
+        assert_eq!(ack.seqno, seqno);
+        if fault_index == Some(index) {
+            assert_eq!(
+                ack.reply,
+                vec![Status::Success as i32, Status::Error as i32]
+            );
+            break;
+        }
+        assert_eq!(ack.reply, vec![Status::Success as i32; 2], "{ack:?}");
+    }
+    drop(client);
+    let seen = tail.join().unwrap();
+    assert_eq!(
+        seen.len(),
+        fault_index.map_or(script.len(), |index| index + 1)
+    );
+    wait_reserved(&server.replicas, 0);
+
+    let finalized = server.replicas.storage().block_file(block).unwrap();
+    assert_eq!(finalized.exists(), !fails);
+    if fails {
+        // On the error ACK the client rebuilds the pipeline without the bad
+        // downstream DataNode and sends the remaining bytes.
+        let path = server.replicas.storage().rbw_file(block).unwrap();
+        let data = fs::read(path).unwrap();
+        let mut op = write_op(block, STAGE_STREAMING_RECOVERY, 64 * 1024);
+        op.latest_generation_stamp = 1002;
+        op.min_bytes_rcvd = data.len() as u64;
+        let mut recovery = connect();
+        request(&mut recovery, &op);
+        assert_eq!(
+            read_response_status(&mut recovery).unwrap(),
+            Status::Success as i32
+        );
+        if data.len() < 1024 {
+            packet(
+                &mut recovery,
+                512,
+                0,
+                data.len() as u64,
+                &vec![5; 1024 - data.len()],
+                false,
+            );
+            assert_eq!(
+                read_ack(&mut recovery).unwrap().reply,
+                vec![Status::Success as i32]
+            );
+        }
+        packet(&mut recovery, 512, 1, 1024, &[], true);
+        assert_eq!(
+            read_ack(&mut recovery).unwrap().reply,
+            vec![Status::Success as i32]
+        );
+        drop(recovery);
+        wait_reserved(&server.replicas, 0);
+    }
+    assert_eq!(fs::read(finalized).unwrap(), vec![5; 1024]);
+    drop(server);
+}
+
+#[test]
+fn downstream_acks_accept_skipped_hsync_and_heartbeat_sequences() {
+    let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    reset_transfer_security();
+    run_pipeline(31, false, AckFault::None);
+    reset_transfer_security();
+}
+
+#[test]
+fn downstream_ack_mismatch_fails_and_the_pipeline_recovers() {
+    let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    reset_transfer_security();
+    run_pipeline(32, false, AckFault::At(0, 1));
+    run_pipeline(33, false, AckFault::At(1, 0));
+    run_pipeline(34, false, AckFault::At(3, 2));
+    run_pipeline(35, false, AckFault::At(4, 3));
+    reset_transfer_security();
+}
+
+#[test]
+fn encrypted_downstream_ack_mismatch_fails_and_the_pipeline_recovers() {
+    // Downstream connections use process-wide transfer security. Run this
+    // test in its own process so parallel tests keep plaintext connections.
+    const CHILD: &str = "HDFS_RS_ENCRYPTED_ACK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "data_xceiver::tests::reserve_ack_tests::encrypted_downstream_ack_mismatch_fails_and_the_pipeline_recovers",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "encrypted ACK test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let _guard = SECURITY_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    reset_transfer_security();
+    run_pipeline(36, true, AckFault::None);
+    reset_transfer_security();
+    run_pipeline(37, true, AckFault::At(2, 9));
+    reset_transfer_security();
+}
+
 #[test]
 fn oversized_writes_stream_checksums_and_remain_readable() {
     for native in [false, true] {

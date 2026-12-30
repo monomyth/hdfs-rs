@@ -1316,6 +1316,52 @@ fn has_more_packet_bytes(reader: &BufReader<hdfs_pqe::TransferStream>) -> bool {
     }
 }
 
+/// Read the next downstream ACK, relaying out-of-band ACKs like Hadoop
+/// PacketResponder. Plain and encrypted forwarding share this path.
+fn read_downstream_ack(
+    up: &mut hdfs_pqe::TransferStream,
+    down: &mut BufReader<hdfs_pqe::TransferStream>,
+    read_buf: &mut Vec<u8>,
+    incoming: &mut PipelineAckProto,
+) -> io::Result<()> {
+    loop {
+        read_ack_into(down, read_buf, incoming)?;
+        let oob = incoming.seqno == -2
+            && incoming.reply.iter().any(|reply| {
+                (Status::OobRestart as i32..=Status::OobReserved3 as i32).contains(reply)
+            });
+        if !oob {
+            return Ok(());
+        }
+        write_ack(up, -2, &incoming.reply)?;
+    }
+}
+
+/// Hadoop compares the downstream ACK with the packet that was actually
+/// received, not with the previous sequence number plus one. Empty hsync
+/// packets can leave gaps, and heartbeats use -1.
+fn fail_ack_mismatch(
+    up: &mut hdfs_pqe::TransferStream,
+    down: &hdfs_pqe::TransferStream,
+    expected: i64,
+    received: i64,
+) -> io::Error {
+    let message = format!("downstream ack seqno: expected={expected}, received={received}");
+    tracing::warn!("{message}");
+    // Hadoop marks the downstream node bad so the client starts pipeline recovery.
+    let _ = write_ack(
+        up,
+        expected,
+        &[Status::Success as i32, Status::Error as i32],
+    );
+    let _ = down.shutdown(std::net::Shutdown::Both);
+    let _ = up.shutdown(std::net::Shutdown::Write);
+    // Wake the receiver if it is blocked reading more packets, releasing the
+    // disk reservation.
+    let _ = up.shutdown(std::net::Shutdown::Read);
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 fn flush_tail_acks(
     stream: &mut impl Write,
     pending: &mut Vec<i64>,
@@ -1951,6 +1997,17 @@ impl AckQueue {
         incoming: &PipelineAckProto,
         view: Option<&PipelineView>,
     ) -> io::Result<QueuedPacket> {
+        let expected = self.front()?.seqno;
+        if incoming.seqno != expected {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "downstream ack seqno: expected={expected}, received={}",
+                    incoming.seqno
+                ),
+            ));
+        }
         let packet = self.pop()?;
         if let Some(view) = view {
             let success = incoming.reply.len() == view.downstream
@@ -2104,6 +2161,20 @@ impl Drop for AckPipeline {
     }
 }
 
+fn check_ack_seqno(
+    queue: &mut AckQueue,
+    received: i64,
+    up: &mut hdfs_pqe::TransferStream,
+    down: &hdfs_pqe::TransferStream,
+) -> io::Result<()> {
+    let expected = queue.front()?.seqno;
+    if received != expected {
+        queue.failed = true;
+        return Err(fail_ack_mismatch(up, down, expected, received));
+    }
+    Ok(())
+}
+
 fn ack_loop(
     up: &mut hdfs_pqe::TransferStream,
     down: hdfs_pqe::TransferStream,
@@ -2125,9 +2196,8 @@ fn ack_loop(
             Ok(AckCmd::Packet(packet)) => {
                 queue.push(packet);
                 let seqno = queue.front()?.seqno;
-                read_ack_into(&mut down, &mut read_buf, &mut incoming)?;
-                // Downstream sequence validation belongs here, before this
-                // packet changes the visible length or its ACK goes upstream.
+                read_downstream_ack(up, &mut down, &mut read_buf, &mut incoming)?;
+                check_ack_seqno(&mut queue, incoming.seqno, up, down.get_ref())?;
                 let packet = queue.acknowledge(&incoming, view)?;
                 debug_assert_eq!(packet.seqno, seqno);
                 replies.clear();
@@ -2139,7 +2209,9 @@ fn ack_loop(
             Ok(AckCmd::Last(packet)) => {
                 queue.push(packet);
                 let seqno = queue.front()?.seqno;
-                if let Err(err) = read_ack_into(&mut down, &mut read_buf, &mut incoming) {
+                if let Err(err) = read_downstream_ack(up, &mut down, &mut read_buf, &mut incoming)
+                    .and_then(|()| check_ack_seqno(&mut queue, incoming.seqno, up, down.get_ref()))
+                {
                     let _ = last_ready.send(Err(io::Error::new(err.kind(), err.to_string())));
                     return Err(err);
                 }
