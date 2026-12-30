@@ -6,7 +6,7 @@
 //! `float`, startup does not re-enter after it has left, and a positive
 //! extension holds safe mode after the block count is met.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -221,6 +221,7 @@ struct Node {
     open_reports: BTreeSet<String>,
     transfers: VecDeque<DatanodeCommand>,
     invalidates: VecDeque<u64>,
+    invalidates_set: HashSet<u64>,
     /// Storage ids this DataNode has reported.
     known: BTreeSet<String>,
     /// `DatanodeStorageInfo.blockContentsStale` after failover.
@@ -580,14 +581,17 @@ impl BlockManager {
 
     /// Drop the named blocks and queue replica invalidations.
     pub fn forget_blocks(&mut self, ids: &[u64]) {
-        for id in ids {
-            let holders = self.holders(*id);
-            for uuid in holders {
-                self.queue_invalidate(&uuid, *id);
+        let in_safemode = self.in_safemode();
+        for &id in ids {
+            if let Some(tracked) = self.blocks.remove(&id) {
+                if !in_safemode {
+                    for uuid in tracked.replicas.keys() {
+                        self.queue_invalidate(uuid, id);
+                    }
+                }
             }
-            self.blocks.remove(id);
-            self.dirty_blocks.remove(id);
-            self.pending_blocks.remove(id);
+            self.dirty_blocks.remove(&id);
+            self.pending_blocks.remove(&id);
         }
     }
 
@@ -661,6 +665,7 @@ impl BlockManager {
                 open_reports: BTreeSet::new(),
                 transfers: VecDeque::new(),
                 invalidates: VecDeque::new(),
+                invalidates_set: HashSet::new(),
                 known: BTreeSet::new(),
                 contents_stale: BTreeSet::new(),
                 heartbeated: BTreeSet::new(),
@@ -738,6 +743,7 @@ impl BlockManager {
         for node in self.nodes.values_mut() {
             node.transfers.clear();
             node.invalidates.clear();
+            node.invalidates_set.clear();
         }
         for block in self.blocks.values_mut() {
             block.pending.clear();
@@ -784,6 +790,7 @@ impl BlockManager {
         }
         for _ in 0..INVALIDATE_LIMIT {
             if let Some(block) = node.invalidates.pop_front() {
+                node.invalidates_set.remove(&block);
                 commands.push(DatanodeCommand::Invalidate { block });
             }
         }
@@ -1706,6 +1713,7 @@ impl BlockManager {
             node.alive = false;
             node.transfers.clear();
             node.invalidates.clear();
+            node.invalidates_set.clear();
         }
         self.all_dirty = true;
     }
@@ -1968,10 +1976,10 @@ impl BlockManager {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
-        if node.invalidates.contains(&block) {
+        if !node.invalidates_set.insert(block) {
             return;
         }
-        tracing::info!(block_id = block, datanode = %uuid, "DNA_INVALIDATE queued");
+        tracing::debug!(block_id = block, datanode = %uuid, "DNA_INVALIDATE queued");
         node.invalidates.push_back(block);
     }
 
@@ -3256,5 +3264,64 @@ mod tests {
             &cmds[0],
             DatanodeCommand::Transfer { block: 10, target } if target == "dn2" || target == "dn3"
         ));
+    }
+
+    #[test]
+    fn forget_blocks_dedups_and_drains_invalidate_queues_in_order() {
+        let mut blocks = BlockManager::new(3).with_safemode(0.0, 0);
+        for dn in ["dn1", "dn2", "dn3"] {
+            blocks.register_datanode(dn);
+        }
+        blocks.initialize_repl_queues();
+
+        let count = 2_000u64;
+        let reported: Vec<ReportedBlock> = (1..=count).map(|id| (id, 1024, 1000 + id)).collect();
+        for id in 1..=count {
+            blocks.expect_meta(id, 3, 1024, 1000 + id);
+        }
+        for dn in ["dn1", "dn2", "dn3"] {
+            blocks.block_report(dn, "s1", &reported).unwrap();
+        }
+
+        // Duplicate block IDs in the input and a second queue_invalidate must not enqueue duplicates.
+        let mut ids: Vec<u64> = (1..=count).collect();
+        ids.push(1);
+        ids.push(count);
+        blocks.forget_blocks(&ids);
+        blocks.queue_invalidate("dn1", 1);
+
+        assert_eq!(blocks.pending_deletion_blocks(), count * 3);
+
+        // Drain dn1 via heartbeats: FIFO order, exact count, and re-queueing works after drain.
+        let mut drained = Vec::new();
+        loop {
+            let cmds = blocks.send_heartbeat("dn1").unwrap();
+            if cmds.is_empty() {
+                break;
+            }
+            for cmd in cmds {
+                if let DatanodeCommand::Invalidate { block } = cmd {
+                    drained.push(block);
+                }
+            }
+        }
+        let expected: Vec<u64> = (1..=count).collect();
+        assert_eq!(drained, expected);
+        assert!(blocks.nodes["dn1"].invalidates_set.is_empty());
+
+        // After draining, block 1 can be queued again.
+        blocks.queue_invalidate("dn1", 1);
+        assert_eq!(blocks.nodes["dn1"].invalidates.len(), 1);
+        assert!(blocks.nodes["dn1"].invalidates_set.contains(&1));
+
+        // clear_command_queues and mark_dead clear both deque and dedup set.
+        blocks.clear_command_queues();
+        assert!(blocks.nodes["dn1"].invalidates_set.is_empty());
+        assert!(blocks.nodes["dn2"].invalidates_set.is_empty());
+
+        blocks.queue_invalidate("dn3", 42);
+        assert!(blocks.nodes["dn3"].invalidates_set.contains(&42));
+        blocks.mark_dead("dn3");
+        assert!(blocks.nodes["dn3"].invalidates_set.is_empty());
     }
 }
