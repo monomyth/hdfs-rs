@@ -2429,6 +2429,14 @@ fn encode_remaining_entries(remaining: usize, out: &mut Vec<u8>) {
     encode_varint(remaining as u64, out);
 }
 
+#[cfg(test)]
+pub(crate) fn encode_get_listing_response_for_test(
+    process: &NameNodeProcess,
+    src: &str,
+) -> Vec<u8> {
+    encode_get_listing_response(process, None, src, &[], false).unwrap()
+}
+
 fn encode_get_listing_response(
     process: &NameNodeProcess,
     peer_ip: Option<&str>,
@@ -2444,9 +2452,12 @@ fn encode_get_listing_response(
     if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, src)? {
         let temp_items: Vec<(String, crate::namespace::Node)> = match resolved {
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
-                root_node,
+                mut root_node,
                 snapshots,
             } => {
+                // The root carries every snapshot. Clear them once on this
+                // temporary copy instead of copying all snapshots per entry.
+                root_node.snapshots.clear();
                 // Hadoop 3.5.0 lists .snapshot from snapshotsByNames, sorted by
                 // name, and continues with startAfter by name order.
                 let mut snapshots = snapshots;

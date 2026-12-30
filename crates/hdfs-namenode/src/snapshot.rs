@@ -313,8 +313,10 @@ pub(crate) fn snapshot_listing(
         format!("{snapshot_root}/.snapshot").into_bytes()
     };
     let mut list = Vec::with_capacity(node.snapshots.len());
+    let mut template = node.clone();
+    template.snapshots.clear();
     for snap in &node.snapshots {
-        let mut snap_node = node.clone();
+        let mut snap_node = template.clone();
         snap_node.mode = snap.mode;
         snap_node.mtime = snap.mtime;
         snap_node.user = snap.user.clone();
@@ -643,6 +645,32 @@ mod tests {
                 rel: "sub/file.txt".into(),
             })
         );
+    }
+
+    #[test]
+    fn listing_many_snapshots_returns_sorted_entries() {
+        use crate::process::NameNodeProcess;
+
+        let mut proc = NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.mkdirs("/data", 0o755).unwrap();
+        proc.allow_snapshot("/data").unwrap();
+        for i in (0..300).rev() {
+            proc.create_snapshot("/data", Some(&format!("s{i:04}")))
+                .unwrap();
+        }
+        let bytes = crate::nnrpc::encode_get_listing_response_for_test(&proc, "/data/.snapshot");
+        // The first entries must be in sorted name order.
+        assert!(!bytes.is_empty());
+        let first = bytes.windows(5).position(|w| w == b"s0000").unwrap();
+        let second = bytes.windows(5).position(|w| w == b"s0001").unwrap();
+        assert!(first < second);
+
+        let listing = super::snapshot_listing(proc.namespace(), "/data").unwrap();
+        assert_eq!(listing.snapshot_listing.len(), 300);
+        let ns = proc.namespace();
+        let id = ns.lookup("/data").unwrap().unwrap();
+        assert_eq!(ns.node(id).unwrap().snapshots.len(), 300);
     }
 
     #[test]
