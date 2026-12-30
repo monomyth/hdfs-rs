@@ -332,6 +332,12 @@ pub fn publish_namespace(namespace: Namespace, txid: u64) {
     PUBLISHED_PENDING.store(true, Ordering::Release);
 }
 
+/// Test hook: route read-only RPCs through the published-standby path.
+#[cfg(test)]
+pub(crate) fn set_published_pending_for_test(pending: bool) {
+    PUBLISHED_PENDING.store(pending, Ordering::Release);
+}
+
 /// True when a standby tailer has published a namespace the served process
 /// has not absorbed yet. Read-only RPCs take the namesystem write lock only
 /// in that case.
@@ -3125,7 +3131,7 @@ impl NameNodeProcess {
         &mut self,
         target: &str,
         link: &str,
-        mode: u16,
+        _mode: u16,
         create_parent: bool,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("createSymlink")?;
@@ -3150,14 +3156,50 @@ impl NameNodeProcess {
         }
         // Hadoop createParent creates every missing ancestor directory; the
         // namespace helper only creates the immediate parent.
-        for dir in &missing_parents {
-            self.ns.mkdirs(dir, mode)?;
+        // Hadoop FSDirMkdirOp.createAncestorDirectories inherits permissions:
+        // each created ancestor gets the existing ancestor's permission bits
+        // with u+wx added, not dirPerm.
+        let mut created_acls: Vec<(String, Vec<crate::namespace::AclRecord>)> = Vec::new();
+        if let Some(first) = missing_parents.first() {
+            let existing = first
+                .rsplit_once('/')
+                .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                .unwrap_or("/");
+            let base = self.ns.node_by_path(existing)?;
+            let ancestor_mode = base.mode | 0o300;
+            for dir in &missing_parents {
+                let parent_path = dir
+                    .rsplit_once('/')
+                    .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                    .unwrap_or("/");
+                let (eff_mode, inherited) = if self.acls_enabled {
+                    let parent_acls = self.ns.node_by_path(parent_path)?.acls.clone();
+                    crate::acl::inherit_default_acl(
+                        &parent_acls,
+                        ancestor_mode,
+                        true,
+                        self.posix_acl_inheritance,
+                    )
+                } else {
+                    (ancestor_mode, Vec::new())
+                };
+                self.ns.mkdirs(dir, eff_mode)?;
+                if !inherited.is_empty() {
+                    self.ns.set_node_acls(dir, inherited.clone())?;
+                }
+                created_acls.push((dir.clone(), inherited));
+            }
         }
         let (inode_id, now) = self.ns.create_symlink(target, link, 0o777, create_parent)?;
         let mut edits = Vec::new();
         for dir in &missing_parents {
             let id = self.ns.inode_id(dir)?;
             let created = self.ns.node_by_path(dir)?;
+            let acls = created_acls
+                .iter()
+                .find(|(d, _)| d == dir)
+                .map(|(_, a)| a.as_slice())
+                .unwrap_or(&[]);
             edits.push(PendingEdit {
                 code: OP_MKDIR,
                 body: mkdir_body_with_acls(
@@ -3166,7 +3208,7 @@ impl NameNodeProcess {
                     &created.user,
                     &created.group,
                     created.mode,
-                    &[],
+                    acls,
                 ),
             });
         }

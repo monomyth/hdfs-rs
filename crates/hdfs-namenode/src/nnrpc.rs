@@ -2415,18 +2415,24 @@ fn encode_get_listing_response(
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir {
                 root_node,
                 snapshots,
-            } => snapshots
-                .into_iter()
-                .map(|s| {
-                    let mut n = root_node.clone();
-                    n.name = s.name.clone();
-                    n.mode = s.mode;
-                    n.mtime = s.mtime;
-                    n.user = s.user;
-                    n.group = s.group;
-                    (s.name, n)
-                })
-                .collect(),
+            } => {
+                // Hadoop 3.5.0 lists .snapshot from snapshotsByNames, sorted by
+                // name, and continues with startAfter by name order.
+                let mut snapshots = snapshots;
+                snapshots.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
+                snapshots
+                    .into_iter()
+                    .map(|s| {
+                        let mut n = root_node.clone();
+                        n.name = s.name.clone();
+                        n.mode = s.mode;
+                        n.mtime = s.mtime;
+                        n.user = s.user;
+                        n.group = s.group;
+                        (s.name, n)
+                    })
+                    .collect()
+            }
             crate::snapshot::ResolvedSnapshot::Node(snap) => {
                 if snap.kind != crate::namespace::Kind::Directory {
                     let temp = snap.to_temp_node();
@@ -2449,7 +2455,6 @@ fn encode_get_listing_response(
                 rows
             }
         };
-        let mut dir_list_len: usize = 2;
         let mut encoded_items = Vec::new();
         let after: Vec<&(String, crate::namespace::Node)> = temp_items
             .iter()
@@ -2461,6 +2466,9 @@ fn encode_get_listing_response(
             need_location,
         );
         let remaining = after.len() - batch;
+        // tag 2 key (1 byte) plus the remaining_entries varint, which is
+        // longer than 1 byte once remaining_entries >= 128.
+        let mut dir_list_len: usize = 1 + encoded_len_varint(remaining as u64);
         for (name, node) in after.into_iter().take(batch) {
             let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
                 .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
@@ -2512,7 +2520,6 @@ fn encode_get_listing_response(
         loc_bytes: Option<Vec<u8>>,
     }
     let mut items: Vec<ListingEntry<'_>> = Vec::with_capacity(entries.len());
-    let mut dir_list_len: usize = 2; // tag 2: remaining_entries = 0 ([0x10, 0x00])
 
     let selected: Vec<(&[u8], u64)> = if start_after.is_empty() {
         entries
@@ -2542,6 +2549,9 @@ fn encode_get_listing_response(
         need_location,
     );
     let remaining = selected_nodes.len() - batch;
+    // tag 2 key (1 byte) plus the remaining_entries varint, which is longer
+    // than 1 byte once remaining_entries >= 128.
+    let mut dir_list_len: usize = 1 + encoded_len_varint(remaining as u64);
     for (name_bytes, node) in selected_nodes.into_iter().take(batch) {
         let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
             .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
@@ -6213,5 +6223,141 @@ mod tests {
             .unwrap()
             .expect("replayed symlink");
         assert_eq!(fresh.node(id).unwrap().user, "alice");
+    }
+
+    fn collect_listing(nn: &NameNodeProcess, src: &str, need_location: bool) -> Vec<Vec<u8>> {
+        let mut names = Vec::new();
+        let mut start_after: Vec<u8> = Vec::new();
+        loop {
+            let bytes = dispatch_readonly(
+                "getListing",
+                &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: src.into(),
+                    start_after: start_after.clone(),
+                    need_location,
+                }
+                .encode_to_vec(),
+                nn,
+                None,
+            )
+            .unwrap();
+            let page =
+                hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(bytes.as_slice())
+                    .unwrap_or_else(|e| panic!("listing page for {src} did not decode: {e}"))
+                    .dir_list
+                    .unwrap();
+            if let Some(last) = page.partial_listing.last() {
+                start_after = last.path.clone();
+            }
+            names.extend(page.partial_listing.iter().map(|e| e.path.clone()));
+            if page.remaining_entries == 0 {
+                break;
+            }
+            assert!(!page.partial_listing.is_empty());
+        }
+        names
+    }
+
+    #[test]
+    fn review2_get_listing_remaining_above_127_keeps_length_prefix_valid() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/many", 0o755).unwrap();
+        for i in 0..1200 {
+            nn.mkdirs(&format!("/many/d{i:04}"), 0o755).unwrap();
+        }
+        let first = listing_of(&nn, "/many", &[], false).dir_list.unwrap();
+        assert_eq!(first.partial_listing.len(), 1000);
+        assert_eq!(first.remaining_entries, 200);
+        let names = collect_listing(&nn, "/many", false);
+        let expected: Vec<Vec<u8>> = (0..1200).map(|i| format!("d{i:04}").into_bytes()).collect();
+        assert_eq!(names, expected, "no skipped or duplicated entries");
+    }
+
+    #[test]
+    fn review2_dot_snapshot_listing_is_sorted_by_name_across_batches() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/snaps", 0o755).unwrap();
+        nn.allow_snapshot("/snaps").unwrap();
+        // Creation order differs from name order.
+        for i in (0..1100).rev() {
+            nn.create_snapshot("/snaps", Some(&format!("s{i:04}")))
+                .unwrap();
+        }
+        let names = collect_listing(&nn, "/snaps/.snapshot", false);
+        let expected: Vec<Vec<u8>> = (0..1100).map(|i| format!("s{i:04}").into_bytes()).collect();
+        assert_eq!(names.len(), 1100);
+        assert_eq!(names, expected, "snapshot listing must follow name order");
+    }
+
+    #[test]
+    fn review2_create_symlink_parents_inherit_existing_ancestor_mode() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/perm", 0o755).unwrap();
+        nn.set_permission("/perm", 0o770).unwrap();
+        let (_, edits) = rpc(
+            "createSymlink",
+            &CreateSymlinkRequestProto {
+                target: "/x".into(),
+                link: "/perm/a/b/link".into(),
+                dir_perm: FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let codes: Vec<u8> = edits.iter().map(|e| e.code).collect();
+        assert_eq!(codes, vec![3, 3, 17], "OP_MKDIR, OP_MKDIR, OP_SYMLINK");
+        for dir in ["/perm/a", "/perm/a/b"] {
+            let node = nn
+                .namespace()
+                .node(nn.namespace().lookup(dir).unwrap().unwrap())
+                .unwrap();
+            assert_eq!(
+                node.mode & 0o7777,
+                0o770,
+                "{dir}: Hadoop inherits the existing ancestor mode plus u+wx"
+            );
+        }
+    }
+
+    /// Writes a layout -67 edit segment holding the OP_MKDIR and OP_SYMLINK
+    /// edits of createSymlink with missing parents, for decoding by Hadoop's
+    /// FSEditLogOp reader (see the review notes).
+    #[test]
+    fn review2_write_symlink_edit_segment_for_java_reader() {
+        let Ok(out) = std::env::var("SE118_EDIT_OUT") else {
+            return;
+        };
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/np", 0o755).unwrap();
+        let guard = crate::client::CreateOwnerGuard::for_caller(Some("alice"));
+        let (_, edits) = rpc(
+            "createSymlink",
+            &CreateSymlinkRequestProto {
+                target: "/x".into(),
+                link: "/np/deep/deeper/link".into(),
+                dir_perm: FsPermissionProto { perm: 0o750 },
+                create_parent: true,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        drop(guard);
+        let mut segment = Vec::new();
+        segment.extend_from_slice(&(-67i32).to_be_bytes());
+        segment.extend_from_slice(&0i32.to_be_bytes());
+        for (i, edit) in edits.iter().enumerate() {
+            segment.extend_from_slice(
+                &hdfs_journalnode::encode_edit(edit.code, i as u64 + 1, &edit.body).unwrap(),
+            );
+        }
+        segment.push(0xff);
+        std::fs::write(out, segment).unwrap();
     }
 }

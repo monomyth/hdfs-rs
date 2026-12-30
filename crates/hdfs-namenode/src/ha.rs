@@ -7688,4 +7688,80 @@ mod tests {
             "PUT /webhdfs/v1/x?op=CREATE HTTP/1.1\r\nTransfer-Encoding: chunked"
         ));
     }
+
+    /// Serializes tests that flip the process-wide published-standby flag.
+    static PUBLISHED_PATH_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn review2_pqe_admin_sees_all_snapshottable_dirs_on_published_standby_path() {
+        let _serial = PUBLISHED_PATH_TEST
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-nn-review2-standby-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = test_active_service(&dir);
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            nn.mkdirs("/snap_a", 0o755).unwrap();
+            nn.set_owner("/snap_a", Some("alice"), Some("staff"))
+                .unwrap();
+            nn.allow_snapshot("/snap_a").unwrap();
+            nn.mkdirs("/snap_b", 0o755).unwrap();
+            nn.set_owner("/snap_b", Some("bob"), Some("staff")).unwrap();
+            nn.allow_snapshot("/snap_b").unwrap();
+        }
+        let body = hdfs_proto::vendor::hadoop::hdfs::GetSnapshottableDirListingRequestProto {}
+            .encode_to_vec();
+        let admin = hdfs_pqe::PeerBinding::new(
+            "carol",
+            hdfs_pqe::TrustDomain::Client,
+            [hdfs_pqe::PeerRole::Admin],
+        )
+        .unwrap();
+        let user = hdfs_pqe::PeerBinding::new(
+            "alice",
+            hdfs_pqe::TrustDomain::Client,
+            [hdfs_pqe::PeerRole::Client],
+        )
+        .unwrap();
+        let count = |binding: &hdfs_pqe::PeerBinding| {
+            let bytes = dispatch(
+                "getSnapshottableDirListing",
+                &body,
+                &service,
+                None,
+                &promoting_flag(&service),
+                None,
+                Some(binding),
+            )
+            .unwrap();
+            hdfs_proto::vendor::hadoop::hdfs::GetSnapshottableDirListingResponseProto::decode(
+                bytes.as_slice(),
+            )
+            .unwrap()
+            .snapshottable_dir_list
+            .unwrap()
+            .snapshottable_dir_listing
+            .len()
+        };
+        let was_pending = crate::process::published_pending();
+        crate::process::set_published_pending_for_test(true);
+        let admin_seen = count(&admin);
+        let user_seen = count(&user);
+        crate::process::set_published_pending_for_test(was_pending);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            admin_seen, 2,
+            "PQE Admin must see every snapshottable directory"
+        );
+        assert_eq!(
+            user_seen, 1,
+            "a non-admin PQE user sees only directories it owns"
+        );
+    }
 }
