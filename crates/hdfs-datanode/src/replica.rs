@@ -47,6 +47,9 @@ pub struct ReplicaSet {
     storage: BlockStorage,
     inner: Arc<Mutex<Queues>>,
     ibr_wait: Arc<(Mutex<IbrSync>, Condvar)>,
+    /// Test gate: while true, the invalidate worker waits before applying a batch.
+    #[cfg(test)]
+    invalidate_gate: Arc<(Mutex<bool>, Condvar)>,
     short_circuit: crate::short_circuit::ShortCircuitRegistry,
     bandwidth: BalancerBandwidth,
     security: Arc<RwLock<crate::block_tokens::DataSecurity>>,
@@ -123,7 +126,9 @@ struct Queues {
     fresh_adopted: BTreeMap<u64, u32>,
     reports_sent: u32,
     /// Invalidates deferred while the replica was still in the fresh window.
-    deferred_invalidates: BTreeSet<u64>,
+    /// Block id to the generation stamp of the invalidate that deferred it
+    /// (`None` when the caller gave no stamp).
+    deferred_invalidates: BTreeMap<u64, Option<u64>>,
     /// One adoption worker for this volume, shared across actor reconnects.
     adopting: bool,
     /// RBW replicas that were already on disk when this process started. Hadoop
@@ -250,7 +255,7 @@ impl ReplicaSet {
                 adoption_pending: pending,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
-                deferred_invalidates: BTreeSet::new(),
+                deferred_invalidates: BTreeMap::new(),
                 adopting: false,
                 live_rbw: BTreeMap::new(),
                 restart_rbw,
@@ -266,6 +271,8 @@ impl ReplicaSet {
                 started_at: std::time::Instant::now(),
             })),
             ibr_wait: Arc::new((Mutex::new(IbrSync::default()), Condvar::new())),
+            #[cfg(test)]
+            invalidate_gate: Arc::new((Mutex::new(false), Condvar::new())),
             bandwidth: BalancerBandwidth::default(),
             security: Arc::new(RwLock::new(crate::block_tokens::DataSecurity::default())),
             #[cfg(test)]
@@ -1331,14 +1338,30 @@ impl ReplicaSet {
 
     /// Delete replicas whose deferred invalidate is no longer inside the
     /// fresh-adoption window.
+    #[cfg(test)]
+    pub(crate) fn set_invalidate_gate(&self, closed: bool) {
+        let (lock, cvar) = &*self.invalidate_gate;
+        *lock.lock().unwrap_or_else(|err| err.into_inner()) = closed;
+        cvar.notify_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_invalidate_gate(&self) {
+        let (lock, cvar) = &*self.invalidate_gate;
+        let mut closed = lock.lock().unwrap_or_else(|err| err.into_inner());
+        while *closed {
+            closed = cvar.wait(closed).unwrap_or_else(|err| err.into_inner());
+        }
+    }
+
     pub fn flush_deferred_invalidates(&self) {
-        let ready: Vec<u64> = {
+        let ready: Vec<(u64, Option<u64>)> = {
             let queues = self.lock();
             queues
                 .deferred_invalidates
                 .iter()
-                .copied()
-                .filter(|id| {
+                .map(|(id, generation)| (*id, *generation))
+                .filter(|(id, _)| {
                     !queues
                         .fresh_adopted
                         .get(id)
@@ -1346,8 +1369,12 @@ impl ReplicaSet {
                 })
                 .collect()
         };
-        for id in ready {
-            self.invalidate(id);
+        for (id, generation) in ready {
+            if self.generation_mismatch(id, generation) {
+                self.lock().deferred_invalidates.remove(&id);
+                continue;
+            }
+            self.invalidate_with_generation(id, generation);
         }
     }
 
@@ -1460,7 +1487,47 @@ impl ReplicaSet {
     }
 
     /// Invalidate a block only when it belongs to `pool_id` (if non-empty).
-    pub fn invalidate_in_pool(&self, pool_id: &str, block_id: u64) -> bool {
+    /// Stored generation of the replica with this id, if it has a sidecar.
+    fn stored_generation(&self, block_id: u64) -> Option<u64> {
+        let side = self.storage.sidecar_file(block_id).unwrap_or_default();
+        let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
+        read_sidecar(&side)
+            .or_else(|| read_sidecar(&rbw_side))
+            .map(|meta| meta.generation)
+    }
+
+    /// True when the NameNode named a generation and the stored replica has a
+    /// different one. Hadoop `FsDatasetImpl.invalidate` looks the replica up
+    /// by block id and generation stamp and leaves a replica whose stamp
+    /// differs in place.
+    fn generation_mismatch(&self, block_id: u64, generation: Option<u64>) -> bool {
+        // Generation 0 means the NameNode no longer knows the block (for
+        // example a stray replica), so it names no generation to match.
+        let Some(wanted) = generation.filter(|stamp| *stamp != 0) else {
+            return false;
+        };
+        match self.stored_generation(block_id) {
+            Some(stored) if stored != wanted => {
+                tracing::warn!(
+                    block_id,
+                    requested_generation = wanted,
+                    stored_generation = stored,
+                    "skipping invalidate: generation stamp does not match"
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Invalidate a block in `pool_id`, but only the replica generation the
+    /// NameNode named. `None` deletes whatever generation is stored.
+    pub fn invalidate_in_pool(
+        &self,
+        pool_id: &str,
+        block_id: u64,
+        generation: Option<u64>,
+    ) -> bool {
         if !pool_id.is_empty() {
             let side = self.storage.sidecar_file(block_id).unwrap_or_default();
             let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
@@ -1476,7 +1543,10 @@ impl ReplicaSet {
                 }
             }
         }
-        let existed = self.invalidate(block_id);
+        if self.generation_mismatch(block_id, generation) {
+            return false;
+        }
+        let existed = self.invalidate_with_generation(block_id, generation);
         if !existed
             && !pool_id.is_empty()
             && !self.fresh_invalidate(block_id)
@@ -1494,8 +1564,14 @@ impl ReplicaSet {
     }
 
     pub fn invalidate(&self, block_id: u64) -> bool {
+        self.invalidate_with_generation(block_id, None)
+    }
+
+    fn invalidate_with_generation(&self, block_id: u64, generation: Option<u64>) -> bool {
         if self.fresh_invalidate(block_id) {
-            self.lock().deferred_invalidates.insert(block_id);
+            self.lock()
+                .deferred_invalidates
+                .insert(block_id, generation);
             return false;
         }
         self.lock().deferred_invalidates.remove(&block_id);
@@ -6218,7 +6294,7 @@ mod tests {
             .unwrap();
         let set = ReplicaSet::new(storage);
         let _wake = set.register_actor("nn1:8020");
-        assert!(!set.invalidate_in_pool("BP-test-pool", 999_001));
+        assert!(!set.invalidate_in_pool("BP-test-pool", 999_001, None));
         let events = set.take("nn1:8020");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].block_id, 999_001);

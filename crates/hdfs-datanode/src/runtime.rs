@@ -240,47 +240,120 @@ struct ActorShared {
     status: DnStatus,
 }
 
+/// Batches each command queue holds before new commands are dropped.
+/// Sized for low-RAM DataNode boards: each batch is one heartbeat's
+/// commands. A dropped command is logged; the NameNode resends invalidates
+/// until the DataNode reports the block deleted, and reschedules transfers
+/// while the block stays under-replicated.
+const COMMAND_QUEUE_BATCHES: usize = 64;
+
+type InvalidateBatch = Vec<(String, Vec<(u64, u64)>)>;
+
 #[derive(Clone)]
 struct CommandWorkers {
-    invalidate_tx: std::sync::mpsc::Sender<Vec<(String, Vec<u64>)>>,
-    transfer_tx: std::sync::mpsc::Sender<Vec<crate::commands::TransferJob>>,
+    invalidate_tx: std::sync::mpsc::SyncSender<InvalidateBatch>,
+    transfer_tx: std::sync::mpsc::SyncSender<Vec<crate::commands::TransferJob>>,
+}
+
+/// Run `job`, catching a panic so the worker thread survives it.
+fn run_caught(name: &str, job: impl FnOnce()) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+        tracing::error!(worker = name, "worker panicked on a command; continuing");
+    }
+}
+
+/// Serve `rx` until every sender is gone. The receiver sits behind a mutex so
+/// a supervisor can start a new worker on the same queue if this loop panics
+/// outside a command.
+fn serve_queue<T>(
+    name: &str,
+    rx: &std::sync::Mutex<std::sync::mpsc::Receiver<T>>,
+    mut handle: impl FnMut(T),
+) -> bool {
+    loop {
+        let item = {
+            let guard = rx.lock().unwrap_or_else(|err| err.into_inner());
+            guard.recv_timeout(Duration::from_millis(500))
+        };
+        match item {
+            Ok(item) => run_caught(name, || handle(item)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+fn spawn_supervised<T: Send + 'static>(
+    name: &'static str,
+    rx: std::sync::mpsc::Receiver<T>,
+    handle: impl FnMut(T) + Send + 'static,
+) -> std::io::Result<()> {
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    thread::Builder::new().name(name.into()).spawn(move || {
+        let mut handle = handle;
+        loop {
+            let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serve_queue(name, &rx, &mut handle)
+            }));
+            match finished {
+                Ok(true) => break,
+                Ok(false) => break,
+                Err(_) => {
+                    tracing::error!(worker = name, "worker thread panicked; restarting it");
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+fn offer<T>(name: &str, tx: &std::sync::mpsc::SyncSender<T>, item: T) {
+    match tx.try_send(item) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            warn!(
+                worker = name,
+                limit = COMMAND_QUEUE_BATCHES,
+                "command queue full; dropping commands, the NameNode will resend them"
+            );
+        }
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            tracing::error!(worker = name, "worker is gone; dropping commands");
+        }
+    }
 }
 
 impl CommandWorkers {
     fn spawn(replicas: ReplicaSet, metrics: DnMetrics) -> Result<Self, HdfsError> {
-        let (invalidate_tx, invalidate_rx) = std::sync::mpsc::channel::<Vec<(String, Vec<u64>)>>();
+        let (invalidate_tx, invalidate_rx) =
+            std::sync::mpsc::sync_channel::<InvalidateBatch>(COMMAND_QUEUE_BATCHES);
         let inv_replicas = replicas.clone();
-        thread::Builder::new()
-            .name("dn-invalidate".into())
-            .spawn(move || {
-                while let Ok(batches) = invalidate_rx.recv() {
-                    for (pool_id, block_ids) in batches {
-                        for id in block_ids {
-                            inv_replicas.invalidate_in_pool(&pool_id, id);
-                        }
-                    }
-                    inv_replicas.flush_deferred_invalidates();
+        spawn_supervised("dn-invalidate", invalidate_rx, move |batches| {
+            #[cfg(test)]
+            inv_replicas.wait_invalidate_gate();
+            for (pool_id, blocks) in batches {
+                for (id, generation) in blocks {
+                    inv_replicas.invalidate_in_pool(&pool_id, id, Some(generation));
                 }
-            })
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            }
+            inv_replicas.flush_deferred_invalidates();
+        })
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
 
-        let (transfer_tx, transfer_rx) =
-            std::sync::mpsc::channel::<Vec<crate::commands::TransferJob>>();
-        thread::Builder::new()
-            .name("dn-transfer".into())
-            .spawn(move || {
-                while let Ok(jobs) = transfer_rx.recv() {
-                    for job in jobs {
-                        metrics.add_xmits_in_progress(1);
-                        let result = transfer_one(&replicas, &job);
-                        metrics.add_xmits_in_progress(-1);
-                        if let Err(err) = result {
-                            warn!(block_id = job.block_id, %err, "block transfer failed");
-                        }
-                    }
+        let (transfer_tx, transfer_rx) = std::sync::mpsc::sync_channel::<
+            Vec<crate::commands::TransferJob>,
+        >(COMMAND_QUEUE_BATCHES);
+        spawn_supervised("dn-transfer", transfer_rx, move |jobs| {
+            for job in jobs {
+                metrics.add_xmits_in_progress(1);
+                let result = transfer_one(&replicas, &job);
+                metrics.add_xmits_in_progress(-1);
+                if let Err(err) = result {
+                    warn!(block_id = job.block_id, %err, "block transfer failed");
                 }
-            })
-            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            }
+        })
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
 
         Ok(Self {
             invalidate_tx,
@@ -289,17 +362,17 @@ impl CommandWorkers {
     }
 
     fn enqueue_invalidate(&self, effects: &[CommandEffect]) {
-        let batches: Vec<(String, Vec<u64>)> = effects
+        let batches: InvalidateBatch = effects
             .iter()
             .filter_map(|effect| match effect {
-                CommandEffect::Invalidate { pool_id, block_ids } if !block_ids.is_empty() => {
-                    Some((pool_id.clone(), block_ids.clone()))
+                CommandEffect::Invalidate { pool_id, blocks } if !blocks.is_empty() => {
+                    Some((pool_id.clone(), blocks.clone()))
                 }
                 _ => None,
             })
             .collect();
         if !batches.is_empty() {
-            let _ = self.invalidate_tx.send(batches);
+            offer("dn-invalidate", &self.invalidate_tx, batches);
         }
     }
 
@@ -313,7 +386,7 @@ impl CommandWorkers {
             .flatten()
             .collect();
         if !jobs.is_empty() {
-            let _ = self.transfer_tx.send(jobs);
+            offer("dn-transfer", &self.transfer_tx, jobs);
         }
     }
 }
@@ -351,8 +424,8 @@ fn actor_loop(
                         }
                         apply_balancer_bandwidth(&replicas, &beat.effects);
                         for effect in &beat.effects {
-                            if let CommandEffect::Invalidate { block_ids, .. } = effect {
-                                for id in block_ids {
+                            if let CommandEffect::Invalidate { blocks, .. } = effect {
+                                for (id, _) in blocks {
                                     replicas.log_fresh_invalidate(*id);
                                 }
                             }
@@ -991,10 +1064,12 @@ fn apply_recovery<C: NamenodeRpc>(
                 );
             }
             let addr = actor.endpoint().rpc_address.clone();
-            let events = replicas.take(&addr);
+            let (events, seq) = replicas.take_with_seq(&addr);
             if let Err(err) = actor.send_incremental(&events) {
                 replicas.requeue(&addr, events);
                 warn!(%err, "block recovery incremental report failed");
+            } else {
+                replicas.note_ibr_flushed(&addr, seq);
             }
         }
     }
@@ -1091,9 +1166,9 @@ fn transfer_one(
 
 fn apply_invalidate(replicas: &ReplicaSet, effects: &[CommandEffect]) {
     for effect in effects {
-        if let CommandEffect::Invalidate { pool_id, block_ids } = effect {
-            for id in block_ids {
-                replicas.invalidate_in_pool(pool_id, *id);
+        if let CommandEffect::Invalidate { pool_id, blocks } = effect {
+            for (id, generation) in blocks {
+                replicas.invalidate_in_pool(pool_id, *id, Some(*generation));
             }
         }
     }
@@ -1498,5 +1573,131 @@ mod tests {
         assert_eq!(len, 400);
         assert!(part.contains(1, 1000));
         assert!(!part.contains(2, 300));
+    }
+}
+
+#[cfg(test)]
+mod command_worker_tests {
+    use super::*;
+    use crate::replica::{write_sidecar, Sidecar};
+
+    fn replicas(name: &str) -> (std::path::PathBuf, ReplicaSet) {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("blocks")).unwrap();
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        (dir, ReplicaSet::new(storage))
+    }
+
+    fn write_block(dir: &std::path::Path, id: u64, generation: u64) {
+        let payload = vec![0x5Au8; 1024];
+        std::fs::write(dir.join("blocks").join(id.to_string()), &payload).unwrap();
+        let crcs =
+            crate::checksum::checksum_reader(payload.as_slice(), crate::ChecksumKind::Crc32c, 512)
+                .unwrap();
+        write_sidecar(
+            &dir.join("blocks").join(format!("{id}.chk")),
+            &Sidecar {
+                generation,
+                kind: crate::ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 1024,
+                crcs,
+                block_pool_id: "BP-q".into(),
+                crc_base: 0,
+            },
+        )
+        .unwrap();
+    }
+
+    fn restamp(dir: &std::path::Path, id: u64, generation: u64) {
+        write_block(dir, id, generation);
+    }
+
+    fn exists(dir: &std::path::Path, id: u64) -> bool {
+        dir.join("blocks").join(id.to_string()).exists()
+    }
+
+    fn invalidate(blocks: Vec<(u64, u64)>) -> CommandEffect {
+        CommandEffect::Invalidate {
+            pool_id: "BP-q".into(),
+            blocks,
+        }
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..500 {
+            if done() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn queued_invalidate_skips_replica_restamped_by_recovery() {
+        let (dir, replicas) = replicas("queued-invalidate-restamp");
+        write_block(&dir, 9101, 1001);
+        write_block(&dir, 9102, 1001);
+        replicas.set_invalidate_gate(true);
+        let workers = CommandWorkers::spawn(replicas.clone(), DnMetrics::default()).unwrap();
+        // The NameNode invalidates both blocks at generation 1001.
+        workers.enqueue_invalidate(&[invalidate(vec![(9101, 1001), (9102, 1001)])]);
+        // While the invalidate is queued, recovery restamps 9101 to 1005.
+        restamp(&dir, 9101, 1005);
+        replicas.set_invalidate_gate(false);
+        assert!(
+            wait_until(|| !exists(&dir, 9102)),
+            "matching generation is deleted"
+        );
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            exists(&dir, 9101),
+            "restamped replica must survive the old invalidate"
+        );
+        // A later invalidate that names the new generation deletes it.
+        workers.enqueue_invalidate(&[invalidate(vec![(9101, 1005)])]);
+        assert!(wait_until(|| !exists(&dir, 9101)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_queue_is_bounded_and_drops_when_full() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(COMMAND_QUEUE_BATCHES);
+        for i in 0..COMMAND_QUEUE_BATCHES as u32 {
+            offer("test", &tx, i);
+        }
+        // Full: dropped without blocking.
+        offer("test", &tx, 999);
+        let mut got = Vec::new();
+        while let Ok(v) = rx.try_recv() {
+            got.push(v);
+        }
+        assert_eq!(got.len(), COMMAND_QUEUE_BATCHES);
+        assert!(!got.contains(&999));
+        drop(rx);
+        offer("test", &tx, 1);
+    }
+
+    #[test]
+    fn worker_survives_panic_and_runs_later_commands() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(4);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let out = seen.clone();
+        spawn_supervised("test-panic", rx, move |v| {
+            if v == 1 {
+                panic!("boom");
+            }
+            out.lock().unwrap().push(v);
+        })
+        .unwrap();
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        tx.send(3).unwrap();
+        assert!(wait_until(|| seen.lock().unwrap().len() == 2));
+        assert_eq!(*seen.lock().unwrap(), vec![2, 3]);
     }
 }
