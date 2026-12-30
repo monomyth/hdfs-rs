@@ -648,7 +648,7 @@ fn write_block(
         None
     };
 
-    let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?;
+    let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?.for_block_writes();
     // `sums` and `RbwMeta` track every chunk CRC across create, append, and
     // recovery (via verified packet CRCs or incremental `sums.push`), so
     // finalize can reuse the open `.meta` without re-reading the whole block.
