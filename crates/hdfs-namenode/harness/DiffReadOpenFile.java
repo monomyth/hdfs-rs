@@ -120,8 +120,13 @@ public class DiffReadOpenFile {
     }
   }
 
+  static short replication() {
+    String value = System.getenv("REPL");
+    return value == null ? (short) 1 : Short.parseShort(value);
+  }
+
   static FSDataOutputStream create(DistributedFileSystem fs, String name) throws Exception {
-    return fs.create(new Path(name), (short) 1);
+    return fs.create(new Path(name), false, 65536, replication(), BLOCK);
   }
 
   static void snapshot(String path, String label) {
@@ -241,6 +246,26 @@ public class DiffReadOpenFile {
     System.err.println("timed out waiting for visible data in " + path + ": " + expected);
   }
 
+  static void awaitAllVisible(String path, long expected) throws Exception {
+    long deadline = System.currentTimeMillis() + 5000;
+    while (System.currentTimeMillis() < deadline) {
+      LocatedBlocks l = reader.getNamenode().getBlockLocations(path, 0, Long.MAX_VALUE);
+      LocatedBlock b = l.getLastLocatedBlock();
+      boolean all = b != null && b.getLocations().length == replication();
+      if (all) {
+        for (DatanodeInfo d : b.getLocations()) {
+          ClientDatanodeProtocol p = DFSUtilClient.createClientDatanodeProtocolProxy(d, conf, 5000, false, b);
+          try { all &= p.getReplicaVisibleLength(b.getBlock()) >= expected; }
+          catch (IOException e) { all = false; }
+          finally { RPC.stopProxy(p); }
+        }
+      }
+      if (all) return;
+      Thread.sleep(100);
+    }
+    System.err.println("timed out waiting for all replicas of " + path + ": " + expected);
+  }
+
   static void run(String output) throws Exception {
     try (DistributedFileSystem writer = (DistributedFileSystem) FileSystem.newInstance(conf)) {
       reader = new DFSClient(URI.create(conf.get("fs.defaultFS")), conf);
@@ -350,6 +375,38 @@ public class DiffReadOpenFile {
         snapshot(path, "hflush");
         o.close();
         snapshot(path, "closed");
+      }
+      // Full packets are sent without a client flush. hflush at the same
+      // boundary does not send another packet, so every replica must already
+      // expose the acknowledged bytes. Additional files rotate the first
+      // DataNode returned by the NameNode.
+      for (int c = 0; c < replication(); c++) {
+        String path = c == 0 ? "/full_packets" : "/full_packets_rotation" + c;
+        FSDataOutputStream o = writer.create(new Path(path), false, 65536, replication(), 1048576L);
+        write(o, 0, 129024);
+        awaitAllVisible(path, 129024);
+        if (c == 0) {
+          snapshot(path, "before_flush");
+          o.hflush();
+          snapshot(path, "hflush");
+          byte[] more = data(260000);
+          o.write(more, 129024, 260000 - 129024);
+          awaitAllVisible(path, 258048);
+          snapshot(path, "more");
+          o.hsync();
+          snapshot(path, "hsync");
+          o.close();
+          snapshot(path, "closed");
+        } else {
+          record("full_packets.rotation" + c + ".before_flush", () -> {
+            try (DFSInputStream in = reader.open(path)) { return summary(in.readAllBytes()); }
+          });
+          o.hflush();
+          record("full_packets.rotation" + c + ".hflush", () -> {
+            try (DFSInputStream in = reader.open(path)) { return summary(in.readAllBytes()); }
+          });
+          o.close();
+        }
       }
       reader.close();
     }
