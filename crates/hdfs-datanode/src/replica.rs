@@ -177,6 +177,7 @@ pub struct LiveRbw {
     pub sidecar: Sidecar,
     reset_epoch: u64,
     synced_completed_len: usize,
+    pipeline: Option<Arc<crate::data_xceiver::PipelineView>>,
 }
 
 impl ReplicaSet {
@@ -379,7 +380,20 @@ impl ReplicaSet {
     #[must_use]
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
         if let Some(live) = self.live_handle(block_id) {
-            return Some(read_live(&live).replica.clone());
+            let (mut replica, pipeline) = {
+                let guard = read_live(&live);
+                (guard.replica.clone(), guard.pipeline.clone())
+            };
+            if let Some(pipeline) = pipeline {
+                match pipeline.prepare_read() {
+                    Ok(len) => replica.length = len,
+                    Err(err) => {
+                        tracing::warn!("failed to flush live replica {block_id}: {err}");
+                        return None;
+                    }
+                }
+            }
+            return Some(replica);
         }
         self.storage.locate(block_id)
     }
@@ -511,16 +525,23 @@ impl ReplicaSet {
                 )));
             }
         }
-        let updated = self
-            .storage
-            .recover_or_truncate(
-                block_id,
-                recovery_id,
-                new_length,
-                new_block_id,
-                allow_truncate_finalized,
-            )
-            .map_err(|err| RecoveryError::Io(err.to_string()))?;
+        let pipeline = self
+            .live_handle(block_id)
+            .and_then(|live| read_live(&live).pipeline.clone());
+        let was_active = pipeline.as_ref().is_some_and(|view| view.disable());
+        let recovered = self.storage.recover_or_truncate(
+            block_id,
+            recovery_id,
+            new_length,
+            new_block_id,
+            allow_truncate_finalized,
+        );
+        if recovered.is_err() {
+            if let Some(view) = pipeline.as_ref() {
+                view.restore(was_active);
+            }
+        }
+        let updated = recovered.map_err(|err| RecoveryError::Io(err.to_string()))?;
         {
             let mut queues = self.lock();
             queues.rur.remove(&block_id);
@@ -535,7 +556,20 @@ impl ReplicaSet {
     #[must_use]
     pub fn locate_for_recovery(&self, block_id: u64) -> Option<StoredReplica> {
         if let Some(live) = self.live_handle(block_id) {
-            return Some(read_live(&live).replica.clone());
+            let (mut replica, pipeline) = {
+                let guard = read_live(&live);
+                (guard.replica.clone(), guard.pipeline.clone())
+            };
+            if let Some(pipeline) = pipeline {
+                match pipeline.prepare_read() {
+                    Ok(len) => replica.length = len,
+                    Err(err) => {
+                        tracing::warn!("failed to flush live replica {block_id}: {err}");
+                        return None;
+                    }
+                }
+            }
+            return Some(replica);
         }
         self.storage.locate_for_recovery(block_id)
     }
@@ -544,8 +578,24 @@ impl ReplicaSet {
     #[must_use]
     pub fn live_sidecar(&self, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
         let live = self.live_handle(block_id)?;
-        let guard = read_live(&live);
-        Some((guard.replica.clone(), guard.sidecar.clone()))
+        let (mut replica, mut sidecar, pipeline) = {
+            let guard = read_live(&live);
+            (
+                guard.replica.clone(),
+                guard.sidecar.clone(),
+                guard.pipeline.clone(),
+            )
+        };
+        if let Some(pipeline) = pipeline {
+            match pipeline.read_snapshot(&mut sidecar) {
+                Ok(len) => replica.length = len,
+                Err(err) => {
+                    tracing::warn!("failed to read live replica {block_id}: {err}");
+                    return None;
+                }
+            }
+        }
+        Some((replica, sidecar))
     }
 
     fn live_handle(&self, block_id: u64) -> Option<Arc<RwLock<LiveRbw>>> {
@@ -587,6 +637,7 @@ impl ReplicaSet {
             },
             reset_epoch: u64::MAX,
             synced_completed_len: 0,
+            pipeline: None,
         }));
         publish_live_rbw(&live, generation, len, sums);
         let mut queues = self.lock();
@@ -1490,6 +1541,13 @@ fn write_live(live: &RwLock<LiveRbw>) -> std::sync::RwLockWriteGuard<'_, LiveRbw
     live.write().unwrap_or_else(|err| err.into_inner())
 }
 
+pub(crate) fn attach_pipeline_view(
+    live: &RwLock<LiveRbw>,
+    view: Arc<crate::data_xceiver::PipelineView>,
+) {
+    write_live(live).pipeline = Some(view);
+}
+
 /// Reserve checksum space on a live RBW sidecar so a 128 MiB write does
 /// not reallocate the published CRC vector on every packet.
 pub fn reserve_live_rbw(live: &RwLock<LiveRbw>, crc_bytes: usize) {
@@ -1505,36 +1563,6 @@ pub fn publish_live_rbw(live: &RwLock<LiveRbw>, generation: u64, len: u64, sums:
     guard.sidecar.generation = generation;
     guard.sidecar.len = len;
     sync_sidecar_checksums(&mut guard, sums);
-}
-
-/// Publish checksums accumulated since the preceding pipeline acknowledgment.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_live_rbw_delta(
-    live: &RwLock<LiveRbw>,
-    generation: u64,
-    len: u64,
-    start: usize,
-    delta: &[u8],
-    partial: Option<[u8; 4]>,
-    reset: bool,
-    epoch: u64,
-) {
-    let mut guard = write_live(live);
-    guard.replica.generation = generation;
-    guard.replica.length = len;
-    guard.sidecar.generation = generation;
-    guard.sidecar.len = len;
-    if reset {
-        guard.sidecar.crcs.clear();
-    } else {
-        guard.sidecar.crcs.truncate(start);
-    }
-    guard.sidecar.crcs.extend_from_slice(delta);
-    if let Some(partial) = partial {
-        guard.sidecar.crcs.extend_from_slice(&partial);
-    }
-    guard.synced_completed_len = start + delta.len();
-    guard.reset_epoch = epoch;
 }
 
 fn sync_sidecar_checksums(live: &mut LiveRbw, sums: &ChunkChecksum) {
