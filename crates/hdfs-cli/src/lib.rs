@@ -1477,6 +1477,8 @@ fn run_haadmin(args: &[String]) -> Result<(), CliError> {
         allow_xml: false,
     })?;
     report_warnings(&loaded.warnings);
+    let security = hdfs_config::rpc_security(&loaded.settings)?;
+    hdfs_datanode::install_rpc_security(security);
     let mut endpoints = namenode_endpoints(&loaded.settings, &loaded.extra);
     if let Some(ns) = parsed.nameservice.as_deref() {
         endpoints.retain(|endpoint| endpoint.nameservice == ns);
