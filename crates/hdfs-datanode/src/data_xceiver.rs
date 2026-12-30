@@ -733,14 +733,14 @@ fn write_block(
                         };
                         reservation.record_written(reserved_start, actual);
                         reservation.ensure(replicas.storage().root_path(), end, 0, || {
-                            replicas.allocated_bytes()
+                            replicas.exact_dfs_snapshot()
                         })?;
                     }
                     reservation.reserve_metadata(
                         replicas.storage().root_path(),
                         metadata,
                         flushed,
-                        || replicas.allocated_bytes(),
+                        || replicas.exact_dfs_snapshot(),
                     )
                 })();
                 if let Err(err) = check {
@@ -1056,6 +1056,9 @@ fn write_block(
             .retarget_rbw(block_id, meta_path, generation, on_disk);
         replicas.clear_live_rbw(block_id);
     }
+    // Account for bytes flushed when a writer disconnects or fails before
+    // releasing its reservation. Released or deleted writers are ignored here.
+    reservation.record_written(reserved_start, write_buf.occupied_len(on_disk));
     // Finalized, transferred, aborted, or disconnected: Hadoop releases any
     // remaining reservation when opWriteBlock ends.
     reservation.release();
@@ -1158,7 +1161,7 @@ fn reserve_write(
         end,
         copy_bytes,
         admission,
-        || replicas.allocated_bytes(),
+        || replicas.exact_dfs_snapshot(),
     )?;
     Ok((reservation, start))
 }
@@ -2548,7 +2551,7 @@ fn replace_block(
         block.num_bytes.unwrap_or(0),
         0,
         crate::disk_space::Admission::Create,
-        || replicas.allocated_bytes(),
+        || replicas.exact_dfs_snapshot(),
     ) {
         Ok(reservation) => reservation,
         Err(err) => {
@@ -2577,14 +2580,14 @@ fn replace_block(
             let end = on_disk.saturating_add(packet.data().len() as u64);
             if end > reservation.limit() {
                 reservation.ensure(replicas.storage().root_path(), end, 0, || {
-                    replicas.allocated_bytes()
+                    replicas.exact_dfs_snapshot()
                 })?;
             }
             reservation.reserve_metadata(
                 replicas.storage().root_path(),
                 metadata_disk_bytes(replicas.storage(), kind, bpc, on_disk, end),
                 !meta.is_dirty(),
-                || replicas.allocated_bytes(),
+                || replicas.exact_dfs_snapshot(),
             )?;
             file.write_all_at(packet.data(), on_disk)?;
             reservation.record_written(0, end);

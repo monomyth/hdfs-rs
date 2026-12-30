@@ -541,7 +541,12 @@ impl JavaVolume {
                 // Match Hadoop's ReplicaInfo.breakHardLinksIfNeeded(): never
                 // truncate a hard-linked file in place.
                 if hard_link_count(&replica.data) > 1 {
-                    copy_prefix_atomic(&replica.data, &replica.data, new_length)?;
+                    // The indexed path already contains the replacement copy.
+                    drop(copy_prefix_atomic(
+                        &replica.data,
+                        &replica.data,
+                        new_length,
+                    )?);
                 } else {
                     let file =
                         OpenOptions::new()
@@ -724,7 +729,7 @@ impl JavaVolume {
         })?;
         let data_dst = dir.join(format!("blk_{}", new_block_id as i64));
         let meta_dst = dir.join(format!("blk_{}_{new_generation}.meta", new_block_id as i64));
-        copy_prefix_atomic(&source.data, &data_dst, new_length)?;
+        let _copy = copy_prefix_atomic(&source.data, &data_dst, new_length)?;
         if let Err(err) = rewrite_meta_checksums_to(&source.meta, &data_dst, &meta_dst) {
             let _ = fs::remove_file(&data_dst);
             return Err(err);
@@ -1039,14 +1044,18 @@ fn hard_link_count(path: &Path) -> u64 {
     }
 }
 
-fn copy_prefix_atomic(src: &Path, dst: &Path, len: u64) -> Result<(), HdfsError> {
+fn copy_prefix_atomic(
+    src: &Path,
+    dst: &Path,
+    len: u64,
+) -> Result<crate::disk_space::CopyReservation, HdfsError> {
     let id = dst
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("blk_"))
         .and_then(|id| id.parse::<i64>().ok())
         .map_or(0, |id| id as u64);
-    let _reservation =
+    let mut reservation =
         crate::disk_space::reserve_copy(id, len, dst.parent().unwrap_or(Path::new(".")), false)
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let mut reader = File::open(src)
@@ -1077,8 +1086,9 @@ fn copy_prefix_atomic(src: &Path, dst: &Path, len: u64) -> Result<(), HdfsError>
         let _ = fs::remove_file(&tmp);
         HdfsError::Protocol(format!("{}: {err}", dst.display()))
     })?;
+    reservation.copied(dst, len);
     java_crash_point("java_copy_prefix_after_rename")?;
-    Ok(())
+    Ok(reservation)
 }
 
 fn rewrite_meta_checksums(meta: &Path, data: &Path) -> Result<(), HdfsError> {

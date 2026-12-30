@@ -104,7 +104,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         .map_err(HdfsError::Protocol)?;
     let reserved = storage
         .disk_space()
-        .report(storage.root_path(), || replicas.allocated_bytes())
+        .report(storage.root_path(), || replicas.exact_dfs_snapshot())
         .map(|report| report.reserved)
         .unwrap_or_else(|_| reserved_bytes(&loaded.extra));
     status.set_identity(&registration, storage.data_dir(), reserved);
@@ -977,16 +977,17 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
             (0, 0)
         }
     };
-    let dfs_used = replicas.allocated_bytes();
+    let snapshot = replicas.report_dfs_snapshot();
+    let dfs_used = snapshot.dfs.bytes();
     let (capacity, remaining) = match replicas
         .storage()
         .disk_space()
-        .report(replicas.storage().root_path(), || dfs_used)
+        .report(replicas.storage().root_path(), || snapshot.dfs)
     {
         Ok(report) => (report.capacity, report.available),
         Err(_) => (capacity, avail.saturating_sub(reserved)),
     };
-    let blocks = replicas.heartbeat_block_count();
+    let blocks = snapshot.blocks;
     metrics.set_dataset(capacity, dfs_used, remaining, blocks);
 }
 

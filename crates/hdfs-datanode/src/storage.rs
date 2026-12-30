@@ -260,13 +260,17 @@ impl BlockStorage {
         allow_truncate_finalized: bool,
     ) -> Result<StoredReplica, HdfsError> {
         crate::disk_space::with_copy_context(self, || match &self.layout {
-            Layout::Java(volume) => volume.recover_or_truncate(
-                block_id,
-                new_generation,
-                new_length,
-                new_block_id,
-                allow_truncate_finalized,
-            ),
+            Layout::Java(volume) => {
+                let updated = volume.recover_or_truncate(
+                    block_id,
+                    new_generation,
+                    new_length,
+                    new_block_id,
+                    allow_truncate_finalized,
+                );
+                self.bump_epoch();
+                updated
+            }
             Layout::Native => {
                 let _guard = self.lock_disk();
                 let updated = crate::replica::recover_or_truncate_native(
@@ -285,7 +289,7 @@ impl BlockStorage {
 
     /// Fresh allocated data bytes, used by infrequent copy-on-truncate.
     /// The scan records a new baseline for subsequent reservations.
-    pub(crate) fn scan_data_allocated_bytes(&self) -> u64 {
+    pub(crate) fn scan_data_allocated_bytes(&self) -> crate::disk_space::DfsSnapshot {
         use std::os::unix::fs::MetadataExt;
         let mark = self.disk_space.progress_mark();
         let allocated = |path: &Path| {
@@ -311,8 +315,7 @@ impl BlockStorage {
             }
             total
         };
-        self.disk_space.note_dfs_snapshot(mark);
-        bytes
+        crate::disk_space::DfsSnapshot::new(bytes, mark)
     }
 
     pub fn note_finalized(&self, block_id: u64) -> Result<(), HdfsError> {
