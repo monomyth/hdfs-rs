@@ -256,7 +256,7 @@ pub struct BlockManager {
     /// Blocks that currently have non-empty `pending` transfers.
     pending_blocks: BTreeSet<u64>,
     /// Set on global topology/mode transitions so the next `schedule` scans once.
-    all_dirty: bool,
+    pub(crate) all_dirty: bool,
     /// Minimum interval between safety-net full rescans, in milliseconds.
     rescan_interval_ms: u64,
     /// Maximum number of blocks examined in one safety-net rescan slice.

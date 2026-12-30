@@ -568,7 +568,9 @@ impl ClientNamesystem {
 
     /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
     pub fn note_storage(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
-        if self.blocks.placement.note(uuid, vec![remaining], self.now) {
+        let fit_before = self.blocks.placement.fits(uuid, self.default_block_size);
+        self.blocks.placement.note(uuid, vec![remaining], self.now);
+        if !fit_before && self.blocks.placement.fits(uuid, self.default_block_size) {
             self.blocks.recheck_placement();
         }
         self.storage
@@ -595,7 +597,11 @@ impl ClientNamesystem {
     }
 
     pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
+        let fit_before = self.blocks.placement.fits(uuid, self.default_block_size);
         self.blocks.placement.set_storages(uuid, remaining);
+        if !fit_before && self.blocks.placement.fits(uuid, self.default_block_size) {
+            self.blocks.recheck_placement();
+        }
     }
 
     pub(crate) fn set_min_blocks_for_write(&mut self, min: u64) {
@@ -1109,8 +1115,9 @@ impl ClientNamesystem {
         let writer = self.file_writer(path);
         let id = self.namespace.file_id_of(path)?;
         let block_size = self.namespace.node(id)?.block_size;
-        let targets =
-            self.choose_targets_sized(replication, writer.as_deref(), excluded, block_size)?;
+        let targets = self
+            .choose_targets_sized(replication, writer.as_deref(), excluded, block_size)
+            .map_err(|err| self.placement_error(path, excluded, err))?;
         // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
         let penultimate = self.commit_previous(path, previous)?;
@@ -3725,6 +3732,22 @@ impl ClientNamesystem {
         Ok(self.namespace.node(id)?.replication)
     }
 
+    fn placement_error(&mut self, path: &str, excluded: &[String], err: HdfsError) -> HdfsError {
+        match err {
+            HdfsError::Protocol(message) if message == "no live datanode for addBlock" => {
+                let running = self.live_datanode_count();
+                let excluded = excluded.len();
+                HdfsError::Remote {
+                    class: "java.io.IOException".into(),
+                    message: format!(
+                        "File {path} could only be written to 0 of the 1 minReplication nodes. There are {running} datanode(s) running and {excluded} node(s) are excluded in this operation."
+                    ),
+                }
+            }
+            other => other,
+        }
+    }
+
     fn choose_targets_sized(
         &mut self,
         replication: u32,
@@ -4884,7 +4907,14 @@ mod placement_tests {
         ns.note_storage("dn-c", 100 * B, 100 * B, 0);
         file(&mut ns, "/full", 1);
         let err = ns.add_block("/full", "client", None, &[]).unwrap_err();
-        assert!(err.to_string().contains("no live datanode"), "{err}");
+        assert!(
+            matches!(&err, HdfsError::Remote { class, .. } if class == "java.io.IOException"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("could only be written to 0"),
+            "{err}"
+        );
 
         // A larger individual storage requirement follows the configuration.
         ns.note_storage("dn-a", 100 * B, 0, 2 * B - 1);
@@ -4892,6 +4922,21 @@ mod placement_tests {
         assert!(!ns.has_placement_space("dn-a", B));
         ns.note_storage("dn-a", 100 * B, 0, 2 * B);
         assert!(ns.has_placement_space("dn-a", B));
+    }
+
+    #[test]
+    fn free_space_increase_rescans_only_when_a_node_can_hold_a_block_again() {
+        let mut ns = system();
+        let block = ns.default_block_size();
+        ns.note_storage("dn-a", 100 * block, 100 * block, 0);
+        ns.blocks.all_dirty = false;
+        ns.note_storage("dn-a", 100 * block, 100 * block - 1, 1);
+        assert!(!ns.blocks.all_dirty, "small increase below one block");
+        ns.note_storage("dn-a", 100 * block, 0, block);
+        assert!(ns.blocks.all_dirty, "node can hold a block again");
+        ns.blocks.all_dirty = false;
+        ns.note_storage("dn-a", 100 * block, 0, 2 * block);
+        assert!(!ns.blocks.all_dirty, "already eligible node gained space");
     }
 
     #[test]
