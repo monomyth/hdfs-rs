@@ -691,6 +691,7 @@ fn connect_timeout(addr: &str, timeout: Duration) -> Result<TcpStream, HdfsError
     for item in &addrs {
         match TcpStream::connect_timeout(item, timeout) {
             Ok(stream) => {
+                let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(timeout));
                 let _ = stream.set_write_timeout(Some(timeout));
                 return Ok(stream);

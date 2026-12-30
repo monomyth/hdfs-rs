@@ -7,7 +7,7 @@ The drop-in goal has three parts, and they are not the same phase:
 - **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
 - **NameNode, edit log, and QJM** come after that.
 
-The standby checkpoint on main tails a journal quorum and writes an fsimage in the Hadoop 3.5.0 layout. It does not fail over, and it has not been started. It fails closed on erasure-coding policy edits (ACL, xattr, snapshot, and delegation-token edits are applied). Java applies those. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Takeover is unmerged (PR 13). `hdfs-zkfc` is in the tree and is not installed; Java ZKFC stays in charge. Router-based federation is out of scope.
+The current software includes the HA NameNode, which takes over when promoted, and `hdfs-zkfc`, which elects and fences. Checkpoints fail closed on erasure-coding policy edits (ACL, xattr, snapshot, and delegation-token edits are applied). Java applies erasure-coding policy edits. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Router-based federation is out of scope.
 
 Where the pieces stand is in the [README](../README.md). This file is the original phase list, not a claim that every later phase is running.
 
@@ -25,7 +25,7 @@ Done when all of the following are true:
 - Commands in the heartbeat response are dispatched. While the disk is empty, transfer and invalidate can no-op, but they must not break the heartbeat.
 - A Java client can read a block stored here, and a pipeline write from a Java client or Java DataNode completes, with checksums.
 - Packet bodies are streamed. Offsets and lengths are `u64`.
-- Deployed as a DataNode the Java NameNode shows as live. Commit `23a675b` was deployed on the boards that answered. One board never answered.
+- Deployed as a DataNode the Java NameNode shows as live.
 - If the cluster is HA, the DataNode uses the active NameNode address from the site XML (those keys are preserved today and not interpreted yet).
 
 ## Phase 2 — DataNode on-disk layout
@@ -46,7 +46,7 @@ Done when a NameNode restart restores the namespace from an fsimage plus later e
 
 ## Phase 5 — Quorum journal
 
-Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. The serve loop for that protocol is on main. The journals that are in service were rolled back to Java, so main is not what they are running. PR 16 is open and is not deployed. `hdfs-zkfc` elects and fences; it is not installed, and a standby NameNode does not take over.
+Done when three JournalNodes accept a new epoch only if it fences `last-promised-epoch`, and a write is acknowledged only after a majority has it. One JournalNode can be down. The serve loop for that protocol is on main. `hdfs-zkfc` elects and fences, and promotes a standby HA NameNode.
 
 ## Phase 6 — Client wire, CLI, and image compatibility
 

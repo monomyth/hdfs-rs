@@ -22,7 +22,7 @@ use crate::zkfc_rpc::{cede_active, ZkfcCall, ZkfcRpc};
 use crate::ZkfcError;
 
 /// Poll interval while waiting to acquire the election lock after a peer cedes.
-const FAILOVER_POLL: Duration = Duration::from_millis(25);
+const FAILOVER_POLL: Duration = Duration::from_millis(5);
 
 pub(crate) trait NnOps {
     fn transition(&mut self, active: bool) -> Result<(), ZkfcError>;

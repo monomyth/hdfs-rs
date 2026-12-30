@@ -6,7 +6,7 @@ The license is the Apache License, Version 2.0. [NOTICE](NOTICE) credits Apache 
 
 The Hadoop tree this code is checked against is release 3.5.0, commit `dbcc7cd797100e6b32cd84f85b53a5193a5f9af0`, recorded in `crates/hdfs-journalnode/verify/hadoop-3.5.0/PIN`. The vendored protocol buffers are the same release (`crates/hdfs-proto/vendor/VERSION`).
 
-This page describes what the repository implements on `main`. It is not a claim about which processes a live cluster is running today. [LIMITS.md](LIMITS.md) is the older limits note. Where that file and this page disagree, this page follows the current source.
+This page describes what the repository implements on `main`. It is not a claim about which processes a live cluster is running today. [LIMITS.md](LIMITS.md) lists the remaining limitations.
 
 ## What is converted to Rust
 

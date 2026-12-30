@@ -5,46 +5,49 @@ Where this tree refuses them, that is open work here, not a limit Java shares.
 
 ## NameNode
 
-`hdfs-namenode` with no extra flags loads configuration and exits. It does
-not listen, and it does not serve client RPC.
+Without flags or configured shared edits, `hdfs-namenode` loads
+configuration and exits. It does not listen, and it does not serve client
+RPC.
 
-`hdfs-namenode --standby` can read a journal quorum and write one
-`fsimage_<txid>`. It does not take the journal lock, roll a segment, or
-become active. It has not been started. PR 13, which recovers unclosed
-edits and takes over, is unmerged and has not been started.
+`hdfs-namenode --standby` reads a journal quorum, or local `--journal`
+directories, and writes one `fsimage_<txid>`. `--standby --follow` keeps
+tailing the journals. Neither checkpoint mode takes the journal lock, rolls a
+segment, or becomes active.
+
+Without `--standby`, the NameNode serves high availability when
+`dfs.namenode.shared.edits.dir` is a `qjournal://` address or when
+`--journal` directories are given. It starts as standby and follows the
+journals. On `transitionToActive` it recovers unclosed journal segments,
+takes a new journal epoch, and serves client and DataNode RPC.
 
 The checkpoint fails closed. If an edit or an image carries something it
-cannot rebuild, it writes no new image. Java stores all of the following.
-They are open work in this tree:
+cannot rebuild, it writes no new image. Replay applies storage-type quotas,
+cache pools, ACLs, extended attributes, snapshots, and delegation tokens.
+It refuses erasure-coding policy edits, erasure-coded file creation, striped
+block ids, copy-on-truncate, and any other opcode it does not apply.
 
-- erasure-coding policies
-
-The same fail-closed path also refuses storage-type quotas, cache pools,
-striped block ids, and copy-on-truncate. An opcode the standby does not
-apply is an error. A partial image is not published over a Java checkpoint.
+Checkpoints read only uncompressed images. Loading an image refuses the
+`INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL`
+sections, as well as unknown sections. A partial image is not published over
+a Java checkpoint.
 
 ## DataNode
 
-The DataNode at commit `23a675b` was deployed on the boards that answered.
-One board never answered.
-
 Registering a new DataNode UUID at a transfer address the NameNode already
-knows makes the NameNode drop that node's replicas. The process refuses to
-mint a UUID unless `HDFS_RS_DATANODE_UUID` is set to the Java id, or
-`HDFS_RS_NEW_DATANODE=1` is set for an address that is not already a
-DataNode.
+knows makes the NameNode drop that node's replicas. The process reuses an
+identifier already stored in its data directory. Without one, it refuses to
+mint a UUID unless `HDFS_RS_DATANODE_UUID` is set to the existing
+`datanodeUuid`, or `HDFS_RS_NEW_DATANODE=1` is set for an address that is
+not already a DataNode.
 
 Fresh data directories format in the Hadoop 3.5.0 Java layout by default. Existing legacy native directories (`dnid` / `blocks/` without `current/VERSION`) remain on the legacy native layout without automatic live-data migration.
 
-Authentication is Hadoop `SIMPLE`. Kerberos is not implemented.
+Authentication defaults to Hadoop `SIMPLE`; PQE is optional. Kerberos is not implemented.
 
 ## JournalNode
 
-Main includes a JournalNode that serves Hadoop 3.5.0 `QJournalProtocol`,
-and `hdfs dfsadmin -rollEdits` can ask a NameNode to roll. The journals
-that are actually serving were rolled back to Java. Rust is not running
-them. PR 16 is open and is not deployed. Do not read this repository as
-"the journals are on Rust."
+`hdfs-journalnode` serves Hadoop 3.5.0 `QJournalProtocol`, and
+`hdfs dfsadmin -rollEdits` can ask a NameNode to roll.
 
 Remote `format` with `force=true` (`hdfs namenode -format -force`) behaves like
 Hadoop 3.5.0 in SIMPLE mode. Under PQE the JournalNode refuses a remote force
@@ -54,14 +57,15 @@ padding, as Java `JournalNodeSyncer` does.
 
 ## ZKFC
 
-`hdfs-zkfc` is in this tree and is not installed. Java ZKFC stays in charge
-of failover until that process is started. When it runs, it monitors health,
-joins the ZooKeeper election, serves `ZKFCProtocol` to `dfs.cluster.administrators`
-and the ZKFC login user, and fences with a
-graceful standby transition or with `sshfence` / `shell`, then promises a
-higher journal epoch, so a demoted NameNode cannot keep appending.
-`hdfs haadmin -failover` is still refused. Kerberos and ZooKeeper TLS are
-not implemented.
+`hdfs-zkfc` monitors health, joins the ZooKeeper election, serves
+`ZKFCProtocol` to `dfs.cluster.administrators` and the ZKFC login user, and
+fences with a graceful standby transition or with `sshfence` / `shell`, then
+promises a higher journal epoch, so a demoted NameNode cannot keep appending.
+`hdfs haadmin -failover` asks the target's ZKFC for a graceful failover when
+`dfs.ha.automatic-failover.enabled` is true, and performs manual standby and
+active transitions otherwise. Each peer must have a hard fencing method
+configured. It does not format ZooKeeper and needs an existing parent
+ZooKeeper path. Kerberos and ZooKeeper TLS are not implemented.
 
 ## Client
 
@@ -76,14 +80,14 @@ needed RPC or feature:
 - `-expunge`: trash is not enabled (`dfs.namenode.trash` / trash interval)
 - `-setStoragePolicy`, `-getStoragePolicy`, `-unsetStoragePolicy`: storage-policy RPCs
 - `-ls -e`, `-count -e`, erasure-coding policy listing: EC policy RPCs
-- `-count -t` storage-type quotas: type quota infos
+- `-count -t` storage-type quotas: the NameNode stores these quotas, but `getContentSummary` does not return type quota infos
 - `-find -L` / `-H` symlink follow, and other find expressions (`-print`, `-name`, `-iname`, `-print0` are implemented)
 - `-text` SequenceFile and Avro decoding
-- `-put -l` lazy persist
+- `-put -l` lazy persist: the flag is accepted and ignored, and no lazy-persist storage policy is applied
 - `-appendToFile` of a directory source
 - `-moveToLocal` is implemented as get plus remote delete; Java 3.5.0 itself still prints "Not implemented yet"
 
-`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-includeSnapshots`, `-openforwrite`, `-list-corruptfileblocks`, `-showprogress`, `-blockId`, `-delete` (closed corrupt files only), and `-move` (to `/lost+found`) are implemented. Storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
+`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-includeSnapshots`, `-openforwrite`, `-list-corruptfileblocks`, `-showprogress`, `-blockId`, `-delete` (closed corrupt files only), and `-move` (closed corrupt files to `/lost+found`) are implemented. Storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
 
 `hdfs dfsadmin` implements `-report` (with `-live`, `-dead`, `-decommissioning`, `-enteringmaintenance`, `-inmaintenance` filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`, `-setBalancerBandwidth`, `-getBalancerBandwidth`, `-refreshNamenodes`, `-deleteBlockPool`, `-shutdownDatanode`, `-evictWriters`, `-getDatanodeInfo`, `-triggerBlockReport`, `-reconfig datanode|namenode`, `-refreshServiceAcl`, `-refreshUserToGroupsMappings`, `-refreshSuperUserGroupsConfiguration`, `-refreshCallQueue`, `-refresh`, `-listOpenFiles`, `-metasave`, `-fetchImage`, `-allowSnapshot`, and `-disallowSnapshot`. `-refreshUserToGroupsMappings` clears the NameNode user-to-groups cache and `-refreshSuperUserGroupsConfiguration` reloads `dfs.permissions.superusergroup` from the configured site files (and clears the group cache); `-refreshServiceAcl` returns Hadoop's `IOException: Service Level Authorization not enabled!` because `hadoop-policy.xml` service-level authorization is not implemented, and `-refreshCallQueue` returns `UnsupportedOperationException` because a reloadable Hadoop FairCallQueue is not implemented.
 
