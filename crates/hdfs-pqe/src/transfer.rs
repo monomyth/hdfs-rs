@@ -165,8 +165,30 @@ pub fn server_transfer_handshake<S: Read + Write>(
     Ok(done.channel)
 }
 
+struct SharedTcp(Arc<TcpStream>);
+
+impl Read for SharedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        (&*self.0).write_vectored(bufs)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 struct PqeTransferReader {
-    inner: BufReader<TcpStream>,
+    inner: BufReader<SharedTcp>,
     receiver: PqeReceiver,
     buf: Vec<u8>,
     pos: usize,
@@ -179,7 +201,9 @@ impl PqeTransferReader {
             return Ok(0);
         }
         while self.pos >= self.end {
-            read_frame_into(&mut self.inner, &mut self.buf)?;
+            if !read_frame_opt_into(&mut self.inner, &mut self.buf)? {
+                return Ok(0);
+            }
             let plain_len = self
                 .receiver
                 .open_in_place(&mut self.buf)
@@ -200,7 +224,7 @@ impl PqeTransferReader {
 }
 
 struct PqeTransferWriter {
-    inner: TcpStream,
+    inner: SharedTcp,
     sender: PqeSender,
     seal_buf: Vec<u8>,
 }
@@ -219,11 +243,13 @@ impl PqeTransferWriter {
     }
 
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        let total: usize = bufs.iter().map(|b| b.len()).sum();
-        if total == 0 {
+        let total = bufs
+            .iter()
+            .try_fold(0usize, |acc, b| acc.checked_add(b.len()));
+        if total == Some(0) {
             return Ok(0);
         }
-        if total <= MAX_FRAME {
+        if total.is_some_and(|n| n <= MAX_FRAME) {
             let sealed_plain = self
                 .sender
                 .seal_vectored_len_prefixed_into(bufs, &mut self.seal_buf)
@@ -258,23 +284,22 @@ pub struct PqeTransferStream {
 
 impl PqeTransferStream {
     pub fn new(stream: TcpStream, channel: PqeChannel) -> io::Result<Self> {
-        let read_tcp = stream.try_clone()?;
-        let write_tcp = stream.try_clone()?;
+        let raw = Arc::new(stream);
         let (sender, receiver) = channel.split();
         Ok(Self {
-            raw: Arc::new(stream),
             reader: Arc::new(Mutex::new(PqeTransferReader {
-                inner: BufReader::with_capacity(READER_BUF_CAPACITY, read_tcp),
+                inner: BufReader::with_capacity(READER_BUF_CAPACITY, SharedTcp(Arc::clone(&raw))),
                 receiver,
                 buf: Vec::new(),
                 pos: 0,
                 end: 0,
             })),
             writer: Arc::new(Mutex::new(PqeTransferWriter {
-                inner: write_tcp,
+                inner: SharedTcp(Arc::clone(&raw)),
                 sender,
                 seal_buf: Vec::new(),
             })),
+            raw,
         })
     }
 
@@ -687,8 +712,28 @@ fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
 }
 
 fn read_frame_into(input: &mut impl Read, body: &mut Vec<u8>) -> io::Result<()> {
+    if !read_frame_opt_into(input, body)? {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "PQE DataTransfer stream closed",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads one length-prefixed frame into `body`. Returns `Ok(false)` on clean
+/// EOF at a frame boundary and `Err(UnexpectedEof)` on a truncated frame.
+fn read_frame_opt_into(input: &mut impl Read, body: &mut Vec<u8>) -> io::Result<bool> {
     let mut len_buf = [0u8; 4];
-    input.read_exact(&mut len_buf)?;
+    loop {
+        match input.read(&mut len_buf[..1]) {
+            Ok(0) => return Ok(false),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    input.read_exact(&mut len_buf[1..])?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_FRAME + NONCE_LEN + TAG_LEN {
         return Err(io::Error::new(
@@ -698,7 +743,7 @@ fn read_frame_into(input: &mut impl Read, body: &mut Vec<u8>) -> io::Result<()> 
     }
     body.resize(len, 0);
     input.read_exact(body)?;
-    Ok(())
+    Ok(true)
 }
 
 fn looks_like_weak_encryptor(bytes: &[u8]) -> bool {
@@ -809,5 +854,112 @@ mod tests {
             parse_cipher_suites("CHACHA20-POLY1305").unwrap(),
             PqeCipher::ChaCha20Poly1305
         );
+    }
+
+    #[test]
+    fn pqe_transfer_stream_clean_eof_and_truncated_frame() {
+        let (client_sec, server_sec) = security(PqeCipher::Aes256Gcm);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut s = maybe_encrypt_server_stream_with(stream, &server_sec).unwrap();
+            s.write_all(b"done").unwrap();
+            s.flush().unwrap();
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut client = maybe_encrypt_client_stream_with(stream, &client_sec).unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"done");
+        server.join().unwrap();
+
+        // Truncated frame must still return UnexpectedEof.
+        let keys = crate::channel::SessionKeys {
+            client_to_server: [3u8; 32],
+            server_to_client: [4u8; 32],
+        };
+        let cch = PqeChannel::new(PqeCipher::Aes256Gcm, keys, true).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut raw, _) = listener.accept().unwrap();
+            raw.write_all(&100u32.to_be_bytes()).unwrap();
+            raw.write_all(&[1u8; 10]).unwrap();
+        });
+        let raw_client = TcpStream::connect(addr).unwrap();
+        let mut direct = PqeTransferStream::new(raw_client, cch).unwrap();
+        let mut buf = [0u8; 16];
+        let err = direct.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pqe_transfer_stream_tampered_frame_never_releases_plaintext() {
+        for cipher in [PqeCipher::Aes256Gcm, PqeCipher::ChaCha20Poly1305] {
+            let keys = crate::channel::SessionKeys {
+                client_to_server: [5u8; 32],
+                server_to_client: [6u8; 32],
+            };
+            let cch = PqeChannel::new(cipher, keys.clone(), true).unwrap();
+            let mut sch = PqeChannel::new(cipher, keys, false).unwrap();
+            let mut wire = Vec::new();
+            sch.seal_len_prefixed_into(b"top secret", &mut wire)
+                .unwrap();
+            let last = wire.len() - 1;
+            wire[last] ^= 0x01;
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut raw, _) = listener.accept().unwrap();
+                raw.write_all(&wire).unwrap();
+            });
+            let raw_client = TcpStream::connect(addr).unwrap();
+            let mut direct = PqeTransferStream::new(raw_client, cch).unwrap();
+            let mut out = [0xCCu8; 16];
+            let err = direct.read(&mut out).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(out, [0xCCu8; 16]);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn pqe_transfer_stream_concurrent_cloned_writers_preserve_nonces() {
+        for cipher in [PqeCipher::Aes256Gcm, PqeCipher::ChaCha20Poly1305] {
+            let (client_sec, server_sec) = security(cipher);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let threads = 4usize;
+            let per_thread = 64usize;
+            let msg_len = 32usize;
+            let total_bytes = threads * per_thread * msg_len;
+
+            let server = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut s = maybe_encrypt_server_stream_with(stream, &server_sec).unwrap();
+                let mut got = Vec::with_capacity(total_bytes);
+                s.read_to_end(&mut got).unwrap();
+                assert_eq!(got.len(), total_bytes);
+            });
+
+            let stream = TcpStream::connect(addr).unwrap();
+            let direct = maybe_encrypt_client_stream_with(stream, &client_sec).unwrap();
+            thread::scope(|scope| {
+                for tid in 0..threads {
+                    let mut handle = direct.try_clone().unwrap();
+                    scope.spawn(move || {
+                        let payload = vec![tid as u8; msg_len];
+                        for _ in 0..per_thread {
+                            handle.write_all(&payload).unwrap();
+                        }
+                    });
+                }
+            });
+            drop(direct);
+            server.join().unwrap();
+        }
     }
 }

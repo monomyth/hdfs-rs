@@ -2269,39 +2269,78 @@ pub fn client_write_block(
         )));
     }
     let mut acks = stream.try_clone().map_err(transfer_io)?;
-    let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
-        .map_err(transfer_io)?;
+    let expected_replies = nodes.len();
     let data_packets = data.len().div_ceil(DEFAULT_PACKET_DATA);
     let total_packets = data_packets + 1;
     if total_packets <= 2 {
+        let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
+            .map_err(transfer_io)?;
+        let mut expected_seqno = 0i64;
         let mut offset = 0usize;
         while offset < data.len() {
             let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
             writer
                 .write_from(&mut io::Cursor::new(&data[offset..end]))
                 .map_err(transfer_io)?;
-            expect_success(&mut acks, block_id)?;
+            expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies)?;
+            expected_seqno += 1;
             offset = end;
         }
         writer.finish(false).map_err(transfer_io)?;
-        return expect_success(&mut acks, block_id);
+        return expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies);
     }
     const MAX_IN_FLIGHT: usize = 16;
     thread::scope(|scope| {
         let (ack_tx, ack_rx) = mpsc::channel::<Result<(), HdfsError>>();
         scope.spawn(move || {
-            for _ in 0..total_packets {
-                let res = expect_success(&mut acks, block_id);
+            for seqno in 0..total_packets {
+                let res = expect_packet_ack(&mut acks, block_id, seqno as i64, expected_replies);
                 let failed = res.is_err();
                 if ack_tx.send(res).is_err() || failed {
                     break;
                 }
             }
         });
-        let mut in_flight = 0usize;
-        let mut offset = 0usize;
-        while offset < data.len() {
-            while in_flight >= MAX_IN_FLIGHT {
+        let res = (|| -> Result<(), HdfsError> {
+            let mut writer =
+                PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
+                    .map_err(transfer_io)?;
+            let mut in_flight = 0usize;
+            let mut offset = 0usize;
+            while offset < data.len() {
+                while in_flight >= MAX_IN_FLIGHT {
+                    match ack_rx.recv() {
+                        Ok(Ok(())) => in_flight -= 1,
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => {
+                            return Err(HdfsError::Protocol(format!(
+                                "write block {block_id} ack reader closed"
+                            )));
+                        }
+                    }
+                }
+                while let Ok(res) = ack_rx.try_recv() {
+                    res?;
+                    in_flight -= 1;
+                }
+                let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
+                if let Err(err) = writer.write_from(&mut io::Cursor::new(&data[offset..end])) {
+                    while let Ok(res) = ack_rx.try_recv() {
+                        res?;
+                    }
+                    return Err(transfer_io(err));
+                }
+                in_flight += 1;
+                offset = end;
+            }
+            if let Err(err) = writer.finish(false) {
+                while let Ok(res) = ack_rx.try_recv() {
+                    res?;
+                }
+                return Err(transfer_io(err));
+            }
+            in_flight += 1;
+            while in_flight > 0 {
                 match ack_rx.recv() {
                     Ok(Ok(())) => in_flight -= 1,
                     Ok(Err(err)) => return Err(err),
@@ -2312,39 +2351,12 @@ pub fn client_write_block(
                     }
                 }
             }
-            while let Ok(res) = ack_rx.try_recv() {
-                res?;
-                in_flight -= 1;
-            }
-            let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
-            if let Err(err) = writer.write_from(&mut io::Cursor::new(&data[offset..end])) {
-                if let Ok(Err(ack_err)) = ack_rx.try_recv() {
-                    return Err(ack_err);
-                }
-                return Err(transfer_io(err));
-            }
-            in_flight += 1;
-            offset = end;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        if let Err(err) = writer.finish(false) {
-            if let Ok(Err(ack_err)) = ack_rx.try_recv() {
-                return Err(ack_err);
-            }
-            return Err(transfer_io(err));
-        }
-        in_flight += 1;
-        while in_flight > 0 {
-            match ack_rx.recv() {
-                Ok(Ok(())) => in_flight -= 1,
-                Ok(Err(err)) => return Err(err),
-                Err(_) => {
-                    return Err(HdfsError::Protocol(format!(
-                        "write block {block_id} ack reader closed"
-                    )));
-                }
-            }
-        }
-        Ok(())
+        res
     })
 }
 
@@ -2952,6 +2964,46 @@ pub fn client_transfer_block(
         )));
     }
     Ok(())
+}
+
+const HEARTBEAT_SEQNO: i64 = -1;
+
+fn expect_packet_ack(
+    stream: &mut impl Read,
+    block_id: u64,
+    expected_seqno: i64,
+    expected_replies: usize,
+) -> Result<(), HdfsError> {
+    loop {
+        let ack = read_ack(stream).map_err(transfer_io)?;
+        if ack.reply.is_empty()
+            || ack
+                .reply
+                .iter()
+                .any(|status| *status != Status::Success as i32)
+        {
+            return Err(HdfsError::Protocol(format!(
+                "write block {block_id} ack {:?}",
+                ack.reply
+            )));
+        }
+        if ack.seqno == HEARTBEAT_SEQNO {
+            continue;
+        }
+        if ack.seqno != expected_seqno {
+            return Err(HdfsError::Protocol(format!(
+                "write block {block_id} expected ack seqno {expected_seqno}, got {}",
+                ack.seqno
+            )));
+        }
+        if ack.reply.len() < expected_replies {
+            return Err(HdfsError::Protocol(format!(
+                "write block {block_id} short ack reply: expected {expected_replies}, got {}",
+                ack.reply.len()
+            )));
+        }
+        return Ok(());
+    }
 }
 
 fn expect_success(stream: &mut impl Read, block_id: u64) -> Result<(), HdfsError> {
@@ -6644,5 +6696,140 @@ mod tests {
             started.elapsed()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_write_block_pipelined_mid_pipeline_downstream_failure_fails_fast() {
+        // Head DataNode forwards to a mock downstream DN that aborts after 2 packets.
+        let dir = std::env::temp_dir().join(format!("hdfs-dn-pipe-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let head_port = serve_n(&dir, 1);
+
+        let tail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tail_port = tail_listener.local_addr().unwrap().port();
+        let tail = thread::spawn(move || {
+            let (mut stream, _) = tail_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut version = [0u8; 2];
+            reader.read_exact(&mut version).unwrap();
+            let mut op = [0u8; 1];
+            reader.read_exact(&mut op).unwrap();
+            let _ = read_delimited(&mut reader).unwrap();
+            write_response(&mut stream, Status::Success, None, None, None).unwrap();
+            let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512).unwrap();
+            for seqno in 0..2i64 {
+                let _ = packets.read_packet().unwrap();
+                write_ack(&mut stream, seqno, &[Status::Success as i32]).unwrap();
+            }
+            // Simulate mid-block downstream failure on packet 2.
+            let _ = packets.read_packet();
+            let _ = write_ack(&mut stream, 2, &[Status::Error as i32]);
+        });
+
+        let nodes = vec![
+            TransferNode {
+                ip: "127.0.0.1".into(),
+                host: "127.0.0.1".into(),
+                uuid: "dn-head".into(),
+                xfer_port: u32::from(head_port),
+                info_port: 0,
+                ipc_port: 0,
+            },
+            TransferNode {
+                ip: "127.0.0.1".into(),
+                host: "127.0.0.1".into(),
+                uuid: "dn-tail".into(),
+                xfer_port: u32::from(tail_port),
+                info_port: 0,
+                ipc_port: 0,
+            },
+        ];
+        // > 2 * 64 KiB so client_write_block enters the pipelined path.
+        let payload = vec![0x5Au8; 512 * 1024];
+        let started = std::time::Instant::now();
+        let res = client_write_block("hdfs-rs", "BP", 910_101, 3001, 512, &nodes, &payload);
+        assert!(res.is_err(), "expected mid-pipeline failure");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "pipelined write stalled for {:?} on downstream failure",
+            started.elapsed()
+        );
+        tail.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_write_block_pipelined_skips_heartbeat_and_rejects_out_of_order_ack() {
+        // 1. Server injects a heartbeat ACK (seqno = -1) before real ACKs -> succeeds.
+        let hb_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hb_port = hb_listener.local_addr().unwrap().port();
+        let hb_server = thread::spawn(move || {
+            let (mut stream, _) = hb_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut version = [0u8; 2];
+            reader.read_exact(&mut version).unwrap();
+            let mut op = [0u8; 1];
+            reader.read_exact(&mut op).unwrap();
+            let _ = read_delimited(&mut reader).unwrap();
+            write_response(&mut stream, Status::Success, None, None, None).unwrap();
+            let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512).unwrap();
+            write_ack(&mut stream, HEARTBEAT_SEQNO, &[Status::Success as i32]).unwrap();
+            loop {
+                let pkt = packets.read_packet().unwrap().unwrap();
+                write_ack(&mut stream, pkt.seqno, &[Status::Success as i32]).unwrap();
+                if pkt.last_in_block {
+                    break;
+                }
+            }
+        });
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-hb".into(),
+            xfer_port: u32::from(hb_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let payload = vec![0x33u8; 256 * 1024];
+        client_write_block("hdfs-rs", "BP", 910_102, 3002, 512, &[node], &payload).unwrap();
+        hb_server.join().unwrap();
+
+        // 2. Server returns out-of-order seqno -> rejected fast.
+        let ooo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ooo_port = ooo_listener.local_addr().unwrap().port();
+        let ooo_server = thread::spawn(move || {
+            let (mut stream, _) = ooo_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut version = [0u8; 2];
+            reader.read_exact(&mut version).unwrap();
+            let mut op = [0u8; 1];
+            reader.read_exact(&mut op).unwrap();
+            let _ = read_delimited(&mut reader).unwrap();
+            write_response(&mut stream, Status::Success, None, None, None).unwrap();
+            let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, 512).unwrap();
+            let _ = packets.read_packet().unwrap();
+            let _ = write_ack(&mut stream, 99, &[Status::Success as i32]);
+            // Keep the socket open until the client closes so Linux does not
+            // send an immediate RST while unread pipelined packets are queued.
+            let mut drain = [0u8; 4096];
+            while reader.read(&mut drain).unwrap_or(0) > 0 {}
+        });
+        let ooo_node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "127.0.0.1".into(),
+            uuid: "dn-ooo".into(),
+            xfer_port: u32::from(ooo_port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let started = std::time::Instant::now();
+        let err = client_write_block("hdfs-rs", "BP", 910_103, 3003, 512, &[ooo_node], &payload)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("expected ack seqno 0, got 99"),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        ooo_server.join().unwrap();
     }
 }

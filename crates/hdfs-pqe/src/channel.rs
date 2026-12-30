@@ -118,13 +118,15 @@ pub struct PqeChannel {
 
 impl PqeChannel {
     pub fn new(cipher: PqeCipher, keys: SessionKeys, client: bool) -> Result<Self, PqeError> {
-        let (send_key, recv_key) = if client {
+        let (mut send_key, recv_key) = if client {
             (keys.client_to_server, keys.server_to_client)
         } else {
             (keys.server_to_client, keys.client_to_server)
         };
+        let send_state = AeadState::new(cipher, &send_key);
+        send_key.zeroize();
         let send = PqeSender {
-            state: AeadState::new(cipher, &send_key)?,
+            state: send_state?,
             seq: 0,
         };
         let recv = PqeReceiver {
@@ -215,6 +217,10 @@ impl PqeSender {
         if plaintext.len() > MAX_FRAME {
             return Err(PqeError::channel("PQE frame exceeds the maximum length"));
         }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| PqeError::channel("PQE send sequence exhausted"))?;
         let nonce_bytes = nonce_from_seq(self.seq);
         let mut sealed = Vec::with_capacity(NONCE_LEN + plaintext.len() + TAG_LEN);
         sealed.extend_from_slice(&nonce_bytes);
@@ -223,10 +229,7 @@ impl PqeSender {
             .state
             .encrypt_in_place_detached(&nonce_bytes, &mut sealed[NONCE_LEN..])?;
         sealed.extend_from_slice(&tag);
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| PqeError::channel("PQE send sequence exhausted"))?;
+        self.seq = next_seq;
         Ok(sealed)
     }
 
@@ -238,6 +241,10 @@ impl PqeSender {
         if plaintext.len() > MAX_FRAME {
             return Err(PqeError::channel("PQE frame exceeds the maximum length"));
         }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| PqeError::channel("PQE send sequence exhausted"))?;
         let frame_len = NONCE_LEN + plaintext.len() + TAG_LEN;
         let frame_len_u32 = u32::try_from(frame_len)
             .map_err(|_| PqeError::channel("PQE frame exceeds the maximum length"))?;
@@ -252,10 +259,7 @@ impl PqeSender {
             .state
             .encrypt_in_place_detached(&nonce_bytes, &mut out[ct_start..])?;
         out.extend_from_slice(&tag);
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| PqeError::channel("PQE send sequence exhausted"))?;
+        self.seq = next_seq;
         Ok(())
     }
 
@@ -276,6 +280,10 @@ impl PqeSender {
         if total == 0 {
             return Ok(0);
         }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| PqeError::channel("PQE send sequence exhausted"))?;
         let frame_len = NONCE_LEN + total + TAG_LEN;
         let frame_len_u32 = u32::try_from(frame_len)
             .map_err(|_| PqeError::channel("PQE frame exceeds the maximum length"))?;
@@ -294,10 +302,7 @@ impl PqeSender {
             .state
             .encrypt_in_place_detached(&nonce_bytes, &mut out[ct_start..])?;
         out.extend_from_slice(&tag);
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| PqeError::channel("PQE send sequence exhausted"))?;
+        self.seq = next_seq;
         Ok(total)
     }
 }
@@ -313,6 +318,13 @@ impl PqeReceiver {
         if sealed.len() < NONCE_LEN + TAG_LEN {
             return Err(PqeError::channel("PQE frame is truncated"));
         }
+        if sealed.len() > MAX_FRAME + NONCE_LEN + TAG_LEN {
+            return Err(PqeError::channel("PQE frame exceeds the maximum length"));
+        }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| PqeError::channel("PQE receive sequence exhausted"))?;
         let nonce_bytes: [u8; NONCE_LEN] = sealed[..NONCE_LEN]
             .try_into()
             .map_err(|_| PqeError::channel("PQE nonce is truncated"))?;
@@ -328,10 +340,7 @@ impl PqeReceiver {
         let mut plaintext = sealed[NONCE_LEN..ct_end].to_vec();
         self.state
             .decrypt_in_place_detached(&nonce_bytes, &mut plaintext, &tag)?;
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| PqeError::channel("PQE receive sequence exhausted"))?;
+        self.seq = next_seq;
         Ok(plaintext)
     }
 
@@ -341,6 +350,13 @@ impl PqeReceiver {
         if sealed.len() < NONCE_LEN + TAG_LEN {
             return Err(PqeError::channel("PQE frame is truncated"));
         }
+        if sealed.len() > MAX_FRAME + NONCE_LEN + TAG_LEN {
+            return Err(PqeError::channel("PQE frame exceeds the maximum length"));
+        }
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| PqeError::channel("PQE receive sequence exhausted"))?;
         let nonce_bytes: [u8; NONCE_LEN] = sealed[..NONCE_LEN]
             .try_into()
             .map_err(|_| PqeError::channel("PQE nonce is truncated"))?;
@@ -355,10 +371,7 @@ impl PqeReceiver {
             .map_err(|_| PqeError::channel("PQE tag is truncated"))?;
         self.state
             .decrypt_in_place_detached(&nonce_bytes, &mut sealed[NONCE_LEN..ct_end], &tag)?;
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or_else(|| PqeError::channel("PQE receive sequence exhausted"))?;
+        self.seq = next_seq;
         Ok(ct_end - NONCE_LEN)
     }
 }
@@ -422,6 +435,43 @@ mod tests {
                 &wire[4 + NONCE_LEN..4 + NONCE_LEN + plain_len],
                 b"hello in-place"
             );
+        }
+    }
+
+    #[test]
+    fn sequence_exhaustion_rejects_before_encrypting_or_reusing_nonce() {
+        for cipher in [PqeCipher::Aes256Gcm, PqeCipher::ChaCha20Poly1305] {
+            let (mut client, mut server) = pair(cipher);
+            client.send.seq = u64::MAX;
+            let mut out = vec![0xAA; 8];
+            assert!(client.seal(b"secret").is_err());
+            assert!(client.seal_len_prefixed_into(b"secret", &mut out).is_err());
+            assert_eq!(out, vec![0xAA; 8]);
+            assert!(client
+                .send
+                .seal_vectored_len_prefixed_into(&[IoSlice::new(b"secret")], &mut out)
+                .is_err());
+            assert_eq!(out, vec![0xAA; 8]);
+
+            server.recv.seq = u64::MAX;
+            let mut fake = vec![0u8; NONCE_LEN + 4 + TAG_LEN];
+            fake[..NONCE_LEN].copy_from_slice(&nonce_from_seq(u64::MAX));
+            assert!(server.open(&fake).is_err());
+            assert!(server.open_in_place(&mut fake).is_err());
+        }
+    }
+
+    #[test]
+    fn open_in_place_leaves_buffer_untouched_on_tag_mismatch() {
+        for cipher in [PqeCipher::Aes256Gcm, PqeCipher::ChaCha20Poly1305] {
+            let (mut client, mut server) = pair(cipher);
+            let mut sealed = client.seal(b"sensitive payload data").unwrap();
+            let last = sealed.len() - 1;
+            sealed[last] ^= 0x80;
+            let snapshot = sealed.clone();
+            assert!(server.open_in_place(&mut sealed).is_err());
+            assert_eq!(sealed, snapshot);
+            assert_eq!(server.recv.seq, 0);
         }
     }
 }
