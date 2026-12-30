@@ -69,7 +69,11 @@ impl Blocks for TcpBlocks {
             generation_stamp: loc.generation,
             num_bytes: Some(loc.length),
         };
-        hdfs_datanode::client_replica_visible_length(&block, &transfer_nodes(&loc.locations))
+        hdfs_datanode::client_replica_visible_length(
+            &block,
+            &transfer_nodes(&loc.locations),
+            loc.token.as_ref(),
+        )
     }
 
     fn read_under_construction(

@@ -386,6 +386,12 @@ fn handle_frame(
             ),
         );
     }
+    if request.method_name == "getReplicaVisibleLength" {
+        match visible_length_for_peer(&body, replicas, pqe_binding) {
+            Ok(bytes) => return write_success(stream, header.call_id, &bytes),
+            Err(failure) => return write_failure(stream, header.call_id, failure),
+        }
+    }
     match dispatch(
         &request.method_name,
         &body,
@@ -728,11 +734,75 @@ fn block_local_path(
 }
 
 fn visible_length(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailure> {
+    visible_length_for_peer(body, replicas, None)
+}
+
+/// Hadoop 3.5.0 DataNode.checkReadAccess: reading a replica's visible length
+/// requires a READ block token when block tokens are enabled.
+pub(crate) fn authorize_visible_length(
+    replicas: &ReplicaSet,
+    block: &ExtendedBlockProto,
+    token: Option<&hdfs_proto::vendor::hadoop::common::TokenProto>,
+    pqe: bool,
+) -> Result<(), String> {
+    let local = replicas.tokens_enabled();
+    if !local && !crate::block_tokens::tokens_required() {
+        return Ok(());
+    }
+    let Some(token) = token.filter(|t| !t.identifier.is_empty() || !t.password.is_empty()) else {
+        if pqe {
+            return Err("block access token is required for getReplicaVisibleLength".into());
+        }
+        // Stock Java clients send this token only through DIGEST-MD5 SASL,
+        // which this DataNode does not support. Simple authentication does not
+        // verify client identity, so allow a missing token there for compatibility.
+        return Ok(());
+    };
+    if token.identifier.is_empty() || token.password.is_empty() {
+        return Err("invalid block access token for getReplicaVisibleLength".into());
+    }
+    if local {
+        return replicas.check_block_token(
+            Some(token),
+            &block.pool_id,
+            block.block_id,
+            hdfs_pqe::AccessMode::READ,
+        );
+    }
+    crate::block_tokens::check_token(
+        Some(token),
+        &block.pool_id,
+        block.block_id,
+        hdfs_pqe::AccessMode::READ,
+    )
+}
+
+fn visible_length_for_peer(
+    body: &[u8],
+    replicas: &ReplicaSet,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
+) -> Result<Vec<u8>, IpcFailure> {
     let request = GetReplicaVisibleLengthRequest::decode(body)
         .map_err(|err| IpcFailure::application("java.io.IOException", err.to_string()))?;
     let block = request.block.as_ref().ok_or_else(|| {
         IpcFailure::application(REPLICA_NOT_FOUND, "replica is not on this datanode")
     })?;
+    let trusted_daemon = pqe_binding.is_some_and(|binding| {
+        binding.has_role(hdfs_pqe::PeerRole::DataNode)
+            || binding.has_role(hdfs_pqe::PeerRole::NameNode)
+            || binding.is_admin()
+    });
+    if !trusted_daemon {
+        authorize_visible_length(
+            replicas,
+            block,
+            request.token.as_ref(),
+            pqe_binding.is_some() || hdfs_pqe::current_rpc_security().requires_pqe(),
+        )
+        .map_err(|err| {
+            IpcFailure::application("org.apache.hadoop.security.AccessControlException", err)
+        })?;
+    }
     let length = replica_length(replicas, block)?;
     Ok(GetReplicaVisibleLengthResponse {
         length: Some(length),
@@ -745,10 +815,9 @@ fn visible_length(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFail
 pub fn client_replica_visible_length(
     block: &ExtendedBlockProto,
     nodes: &[crate::data_xceiver::TransferNode],
+    token: Option<&hdfs_proto::vendor::hadoop::common::TokenProto>,
 ) -> Result<u64, HdfsError> {
-    use hdfs_proto::vendor::hadoop::hdfs::{
-        GetReplicaVisibleLengthRequestProto, GetReplicaVisibleLengthResponseProto,
-    };
+    use hdfs_proto::vendor::hadoop::hdfs::GetReplicaVisibleLengthResponseProto;
     use std::net::{TcpStream, ToSocketAddrs};
 
     if nodes.is_empty() {
@@ -760,8 +829,9 @@ pub fn client_replica_visible_length(
             block.block_id
         )));
     }
-    let body = GetReplicaVisibleLengthRequestProto {
-        block: block.clone(),
+    let body = GetReplicaVisibleLengthRequest {
+        block: Some(block.clone()),
+        token: token.cloned(),
     }
     .encode_to_vec();
     let mut missing = 0;
@@ -1035,6 +1105,10 @@ impl IpcFailure {
 struct GetReplicaVisibleLengthRequest {
     #[prost(message, optional, tag = "1")]
     block: Option<ExtendedBlockProto>,
+    /// Optional extension carrying the block token over PQE or to a Rust
+    /// DataNode. Hadoop ignores this unknown field.
+    #[prost(message, optional, tag = "100")]
+    token: Option<hdfs_proto::vendor::hadoop::common::TokenProto>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -1374,7 +1448,7 @@ mod tests {
             ipc_port: u32::from(unavailable),
         };
         assert_eq!(
-            client_replica_visible_length(&block, &[down, node]).unwrap(),
+            client_replica_visible_length(&block, &[down, node], None).unwrap(),
             b"rbw-replica".len() as u64
         );
 
@@ -1387,14 +1461,17 @@ mod tests {
             ipc_port: u32::from(port),
         };
         block.generation_stamp = 1002;
-        assert!(client_replica_visible_length(&block, std::slice::from_ref(&node)).is_err());
+        assert!(client_replica_visible_length(&block, std::slice::from_ref(&node), None).is_err());
 
         block.block_id = 99999;
         block.generation_stamp = 1001;
-        assert_eq!(client_replica_visible_length(&block, &[node]).unwrap(), 0);
-        assert_eq!(client_replica_visible_length(&block, &[]).unwrap(), 0);
+        assert_eq!(
+            client_replica_visible_length(&block, &[node], None).unwrap(),
+            0
+        );
+        assert_eq!(client_replica_visible_length(&block, &[], None).unwrap(), 0);
         block.num_bytes = Some(5);
-        assert!(client_replica_visible_length(&block, &[]).is_err());
+        assert!(client_replica_visible_length(&block, &[], None).is_err());
 
         server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
@@ -1438,6 +1515,7 @@ mod tests {
                         generation_stamp: 1001,
                         num_bytes: None,
                     }),
+                    token: None,
                 }
                 .encode_to_vec(),
             )
@@ -1763,6 +1841,7 @@ mod tests {
                 generation_stamp: 1001,
                 num_bytes: None,
             }),
+            token: None,
         }
         .encode_to_vec();
         crate::rpc::write_delimited_bytes(&mut call, &body);
@@ -1836,6 +1915,26 @@ mod tests {
             .prepare()
             .unwrap();
         let replicas = ReplicaSet::new(storage);
+        let key = hdfs_pqe::BlockKey {
+            key_id: 1,
+            expiry_ms: u64::MAX,
+            hmac_key: [9u8; 64],
+            namenode_public: None,
+        };
+        replicas.install_block_keys(&hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+            is_block_token_enabled: true,
+            key_update_interval: 600_000,
+            token_life_time: 600_000,
+            current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+                key_id: 1,
+                expiry_date: u64::MAX,
+                key_bytes: Some(key.to_bytes()),
+            },
+            all_keys: Vec::new(),
+        });
+        let read_token = replicas
+            .issue_block_token(&sample.pool_id, 42, hdfs_pqe::AccessMode::READ)
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let replicas_bg = replicas.clone();
@@ -1861,6 +1960,20 @@ mod tests {
             &client_sec,
         )
         .unwrap();
+        let denied = rpc.call(
+            "getReplicaVisibleLength",
+            &GetReplicaVisibleLengthRequest {
+                block: Some(ExtendedBlockProto {
+                    pool_id: sample.pool_id.clone(),
+                    block_id: 42,
+                    generation_stamp: 1001,
+                    num_bytes: None,
+                }),
+                token: None,
+            }
+            .encode_to_vec(),
+        );
+        assert!(denied.is_err());
         let length = GetReplicaVisibleLengthResponse::decode(
             rpc.call(
                 "getReplicaVisibleLength",
@@ -1871,6 +1984,7 @@ mod tests {
                         generation_stamp: 1001,
                         num_bytes: None,
                     }),
+                    token: Some(read_token),
                 }
                 .encode_to_vec(),
             )
@@ -2456,6 +2570,172 @@ mod tests {
             rpc_response_header_proto::RpcStatusProto::Error as i32
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn visible_length_checks_block_tokens_for_each_authentication_mode() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-visible-auth-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let block = ExtendedBlockProto {
+            pool_id: sample.pool_id.clone(),
+            block_id: 42,
+            generation_stamp: 1001,
+            num_bytes: None,
+        };
+
+        let call = |token: Option<TokenProto>,
+                    binding: Option<&hdfs_pqe::PeerBinding>|
+         -> RpcResponseHeaderProto {
+            let body = GetReplicaVisibleLengthRequest {
+                block: Some(block.clone()),
+                token,
+            }
+            .encode_to_vec();
+            let rh = RpcRequestHeaderProto {
+                rpc_kind: Some(2),
+                rpc_op: Some(0),
+                call_id: 1,
+                client_id: vec![1u8; 16],
+                retry_count: Some(-1),
+                trace_info: None,
+                caller_context: None,
+                state_id: None,
+                router_federated_state: None,
+                authorization_header: None,
+            };
+            let req = RequestHeaderProto {
+                method_name: "getReplicaVisibleLength".into(),
+                declaring_class_protocol_name:
+                    "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol".into(),
+                client_protocol_version: 1,
+            };
+            let mut frame = Vec::new();
+            write_delimited_bytes(&mut frame, &rh.encode_to_vec());
+            write_delimited_bytes(&mut frame, &req.encode_to_vec());
+            write_delimited_bytes(&mut frame, &body);
+            let mut response = Vec::new();
+            let mut user = "alice".to_string();
+            handle_frame(
+                &mut response,
+                &frame,
+                &replicas,
+                &ident,
+                &ShortCircuitConfig::default(),
+                &mut user,
+                binding,
+            )
+            .unwrap();
+            // The response is length-prefixed by write_frame.
+            let (header, _) = split_delimited(&response[4..]).unwrap();
+            RpcResponseHeaderProto::decode(header.as_slice()).unwrap()
+        };
+        let success = rpc_response_header_proto::RpcStatusProto::Success as i32;
+
+        // Default configuration: block tokens are disabled.
+        assert_eq!(call(None, None).status, success);
+
+        let key = hdfs_pqe::BlockKey {
+            key_id: 1,
+            expiry_ms: u64::MAX,
+            hmac_key: [7u8; 64],
+            namenode_public: None,
+        };
+        let exported = hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto {
+            key_id: 1,
+            expiry_date: u64::MAX,
+            key_bytes: Some(key.to_bytes()),
+        };
+        replicas.install_block_keys(&hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+            is_block_token_enabled: true,
+            key_update_interval: 600_000,
+            token_life_time: 600_000,
+            current_key: exported,
+            all_keys: Vec::new(),
+        });
+        let read = replicas
+            .issue_block_token(&sample.pool_id, 42, hdfs_pqe::AccessMode::READ)
+            .unwrap();
+        let write = replicas
+            .issue_block_token(&sample.pool_id, 42, hdfs_pqe::AccessMode::WRITE)
+            .unwrap();
+        let other = replicas
+            .issue_block_token(&sample.pool_id, 43, hdfs_pqe::AccessMode::READ)
+            .unwrap();
+        let mut forged = read.clone();
+        forged.password[0] ^= 1;
+
+        let client = hdfs_pqe::PeerBinding::new(
+            "alice",
+            hdfs_pqe::TrustDomain::Client,
+            [hdfs_pqe::PeerRole::Client],
+        )
+        .unwrap();
+        let datanode = hdfs_pqe::PeerBinding::new(
+            "dn2",
+            hdfs_pqe::TrustDomain::Daemon,
+            [hdfs_pqe::PeerRole::DataNode],
+        )
+        .unwrap();
+
+        let mut partial = read.clone();
+        partial.password.clear();
+
+        // Simple authentication with block tokens verifies any presented token.
+        assert_eq!(call(None, None).status, success);
+        assert_eq!(call(Some(TokenProto::default()), None).status, success);
+        assert_eq!(call(Some(read.clone()), None).status, success);
+        for denied in [
+            write.clone(),
+            other.clone(),
+            forged.clone(),
+            partial.clone(),
+        ] {
+            let response = call(Some(denied), None);
+            assert_ne!(response.status, success);
+            assert_eq!(
+                response.exception_class_name.as_deref(),
+                Some("org.apache.hadoop.security.AccessControlException")
+            );
+        }
+
+        // PQE requires a valid READ token when block tokens are enabled.
+        for denied in [
+            None,
+            Some(TokenProto::default()),
+            Some(write),
+            Some(other),
+            Some(forged.clone()),
+            Some(partial),
+        ] {
+            let response = call(denied, Some(&client));
+            assert_ne!(response.status, success);
+            assert_eq!(
+                response.exception_class_name.as_deref(),
+                Some("org.apache.hadoop.security.AccessControlException")
+            );
+        }
+        assert_eq!(call(Some(read), Some(&client)).status, success);
+        assert_eq!(call(None, Some(&datanode)).status, success);
+
+        // With block tokens disabled, neither authentication mode checks them.
+        replicas.install_block_keys(&hdfs_proto::vendor::hadoop::hdfs::ExportedBlockKeysProto {
+            is_block_token_enabled: false,
+            key_update_interval: 600_000,
+            token_life_time: 600_000,
+            current_key: hdfs_proto::vendor::hadoop::hdfs::BlockKeyProto::default(),
+            all_keys: Vec::new(),
+        });
+        assert!(!replicas.tokens_enabled());
+        for binding in [None, Some(&client)] {
+            assert_eq!(call(None, binding).status, success);
+            assert_eq!(call(Some(forged.clone()), binding).status, success);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -660,6 +660,13 @@ fn resolve_visible_webhdfs_length(
     let Some(mut last) = locations.last_block.clone() else {
         return Ok(locations.file_length);
     };
+    crate::ipc::authorize_visible_length(
+        &state.replicas,
+        &last.b,
+        non_empty_token(&last.block_token).as_ref(),
+        hdfs_pqe::current_rpc_security().requires_pqe(),
+    )
+    .map_err(HdfsError::Protocol)?;
     let local = state.replicas.locate(last.b.block_id).filter(|replica| {
         !replica.block_pool_id.is_empty()
             && replica.block_pool_id == last.b.pool_id
@@ -667,9 +674,11 @@ fn resolve_visible_webhdfs_length(
     });
     let visible = match local {
         Some(replica) => replica.length,
-        None => {
-            crate::ipc::client_replica_visible_length(&last.b, &transfer_nodes_from_located(&last))?
-        }
+        None => crate::ipc::client_replica_visible_length(
+            &last.b,
+            &transfer_nodes_from_located(&last),
+            non_empty_token(&last.block_token).as_ref(),
+        )?,
     };
     last.b.num_bytes = Some(visible);
     locations

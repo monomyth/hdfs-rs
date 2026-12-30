@@ -44,6 +44,14 @@ Fresh data directories format in the Hadoop 3.5.0 Java layout by default. Existi
 
 Authentication defaults to Hadoop `SIMPLE`; PQE is optional. Kerberos is not implemented.
 
+Under simple authentication with block tokens enabled, `getReplicaVisibleLength`
+verifies a block token when the caller presents one and rejects an invalid token
+or a token for another block. It allows a call without a token, unlike Java
+Hadoop, because stock Java clients send that token only through DIGEST-MD5 SASL,
+which is not supported. Under PQE with block tokens enabled, a client must
+present a valid READ block token. With block tokens disabled (the default), the
+call requires no token.
+
 ## JournalNode
 
 `hdfs-journalnode` serves Hadoop 3.5.0 `QJournalProtocol`, and
