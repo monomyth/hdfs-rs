@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use std::os::unix::fs::MetadataExt;
 
@@ -36,10 +36,17 @@ use crate::storage::BlockStorage;
 /// boards this process runs on.
 const MAX_NATIVE_SIDECAR: u64 = 8 * 1024 * 1024;
 
+#[derive(Default)]
+struct IbrSync {
+    /// Per-actor (is_active, last_flushed_published_seq).
+    actors: BTreeMap<String, (bool, u64)>,
+}
+
 #[derive(Clone)]
 pub struct ReplicaSet {
     storage: BlockStorage,
     inner: Arc<Mutex<Queues>>,
+    ibr_wait: Arc<(Mutex<IbrSync>, Condvar)>,
     short_circuit: crate::short_circuit::ShortCircuitRegistry,
     bandwidth: BalancerBandwidth,
     security: Arc<RwLock<crate::block_tokens::DataSecurity>>,
@@ -95,6 +102,7 @@ fn dataset_scan_error(err: &io::Error, complete: &mut bool) {
 
 struct Queues {
     by_actor: BTreeMap<String, Vec<BlockEvent>>,
+    published_seq: u64,
     wake: Vec<Sender<()>>,
     /// Checksum scan plus the storage epoch it was built from.
     native_cache: Option<(u64, Vec<StoredReplica>)>,
@@ -231,6 +239,7 @@ impl ReplicaSet {
             short_circuit: crate::short_circuit::ShortCircuitRegistry::disabled(),
             inner: Arc::new(Mutex::new(Queues {
                 by_actor: BTreeMap::new(),
+                published_seq: 0,
                 wake: Vec::new(),
                 native_cache: None,
                 dataset_cache: None,
@@ -256,6 +265,7 @@ impl ReplicaSet {
                 refresh_namenodes_count: 0,
                 started_at: std::time::Instant::now(),
             })),
+            ibr_wait: Arc::new((Mutex::new(IbrSync::default()), Condvar::new())),
             bandwidth: BalancerBandwidth::default(),
             security: Arc::new(RwLock::new(crate::block_tokens::DataSecurity::default())),
             #[cfg(test)]
@@ -1111,6 +1121,17 @@ impl ReplicaSet {
         }
     }
 
+    /// Refresh the cached periodic dataset snapshot in the background so
+    /// heartbeat actors reuse a fresh scan without stalling IBR delivery.
+    pub(crate) fn refresh_report_dfs_snapshot(&self) {
+        if !self.storage.root_path().is_dir() {
+            return;
+        }
+        let scan_lock = self.lock().dataset_scan.clone();
+        let _scanning = scan_lock.lock().unwrap_or_else(|err| err.into_inner());
+        let _ = self.scan_dataset();
+    }
+
     fn scan_allocated_bytes(&self, complete: &mut bool) -> u64 {
         if let Some(files) = self.storage.java_data_files() {
             let mut total = 0u64;
@@ -1345,20 +1366,86 @@ impl ReplicaSet {
         let _ = self.fresh_invalidate(block_id);
     }
 
-    pub fn publish(&self, event: BlockEvent) {
+    pub fn publish(&self, event: BlockEvent) -> u64 {
         let mut queues = self.lock();
+        queues.published_seq = queues.published_seq.wrapping_add(1);
+        let seq = queues.published_seq;
         for pending in queues.by_actor.values_mut() {
             pending.push(event.clone());
         }
         queues.wake.retain(|tx| tx.send(()).is_ok());
+        seq
     }
 
     pub fn take(&self, actor: &str) -> Vec<BlockEvent> {
-        self.lock()
+        self.take_with_seq(actor).0
+    }
+
+    pub fn take_with_seq(&self, actor: &str) -> (Vec<BlockEvent>, u64) {
+        let mut queues = self.lock();
+        let seq = queues.published_seq;
+        let events = queues
             .by_actor
             .get_mut(actor)
             .map(std::mem::take)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (events, seq)
+    }
+
+    pub fn note_actor_role(&self, actor: &str, active: bool) {
+        let (lock, cvar) = &*self.ibr_wait;
+        let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let entry = state.actors.entry(actor.to_string()).or_insert((false, 0));
+        entry.0 = active;
+        cvar.notify_all();
+    }
+
+    pub fn note_ibr_flushed(&self, actor: &str, seq: u64) {
+        let (lock, cvar) = &*self.ibr_wait;
+        let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let entry = state.actors.entry(actor.to_string()).or_insert((false, 0));
+        if seq > entry.1 {
+            entry.1 = seq;
+        }
+        cvar.notify_all();
+    }
+
+    /// Wait up to timeout for an active NameNode actor to flush IBRs through seq.
+    /// Returns immediately when no actor is currently known to be active.
+    pub fn wait_active_ibr_flushed(&self, seq: u64, timeout: std::time::Duration) -> bool {
+        let (lock, cvar) = &*self.ibr_wait;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = lock.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            let mut any_active = false;
+            for &(active, flushed) in state.actors.values() {
+                if active {
+                    any_active = true;
+                    if flushed >= seq {
+                        return true;
+                    }
+                }
+            }
+            if !any_active {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = cvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|err| err.into_inner());
+            state = next;
+            if result.timed_out() {
+                let any_active = state.actors.values().any(|&(active, _)| active);
+                let flushed = state
+                    .actors
+                    .values()
+                    .any(|&(active, flushed)| active && flushed >= seq);
+                return !any_active || flushed;
+            }
+        }
     }
 
     pub fn requeue(&self, actor: &str, events: Vec<BlockEvent>) {
@@ -4060,6 +4147,60 @@ fn promote_native(root: &Path, block_id: u64, record_meta: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wait_active_ibr_flushed_unblocks_on_flush_or_demotion() {
+        let dir = std::env::temp_dir().join(format!("hdfs-dn-ibr-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let replicas = ReplicaSet::new(crate::storage::BlockStorage::open(
+            dir.to_str().unwrap(),
+            "crc32c",
+        ));
+        let _rx = replicas.register_actor("nn1:8020");
+        let seq1 = replicas.publish(super::BlockEvent {
+            block_id: 1,
+            generation: 1001,
+            num_bytes: 16,
+            change: super::BlockChange::Received,
+            block_pool_id: "BP-1".into(),
+        });
+        assert!(replicas.wait_active_ibr_flushed(seq1, std::time::Duration::from_millis(50)));
+
+        replicas.note_actor_role("nn1:8020", true);
+        let seq2 = replicas.publish(super::BlockEvent {
+            block_id: 2,
+            generation: 1002,
+            num_bytes: 16,
+            change: super::BlockChange::Received,
+            block_pool_id: "BP-1".into(),
+        });
+        let bg = replicas.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let (_ev, taken_seq) = bg.take_with_seq("nn1:8020");
+            bg.note_ibr_flushed("nn1:8020", taken_seq);
+        });
+        assert!(replicas.wait_active_ibr_flushed(seq2, std::time::Duration::from_millis(500)));
+        handle.join().unwrap();
+
+        let seq3 = replicas.publish(super::BlockEvent {
+            block_id: 3,
+            generation: 1003,
+            num_bytes: 16,
+            change: super::BlockChange::Received,
+            block_pool_id: "BP-1".into(),
+        });
+        let bg2 = replicas.clone();
+        let handle2 = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            bg2.note_actor_role("nn1:8020", false);
+        });
+        assert!(replicas.wait_active_ibr_flushed(seq3, std::time::Duration::from_millis(500)));
+        handle2.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     mod usage_tests {
         include!("replica_usage_tests.rs");
     }

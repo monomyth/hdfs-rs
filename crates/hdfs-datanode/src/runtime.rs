@@ -130,11 +130,30 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
             settings.dfs_datanode_ipc_address
         ))
     })?;
+    let workers = CommandWorkers::spawn(replicas.clone(), metrics.clone())?;
+    {
+        let bg_replicas = replicas.clone();
+        thread::Builder::new()
+            .name("dataset-refresh".into())
+            .spawn(move || {
+                let mut elapsed = 0u64;
+                while bg_replicas.shutdown_requested().is_none() {
+                    thread::sleep(Duration::from_secs(1));
+                    elapsed += 1;
+                    if elapsed >= 20 {
+                        elapsed = 0;
+                        bg_replicas.refresh_report_dfs_snapshot();
+                    }
+                }
+            })
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    }
     for endpoint in endpoints {
         let reg = registration.clone();
         let metrics = metrics.clone();
         let status = status.clone();
         let replicas = replicas.clone();
+        let workers = workers.clone();
         thread::Builder::new()
             .name(format!("bp-{}", endpoint.namenode_id))
             .spawn(move || {
@@ -146,6 +165,7 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
                     reserved,
                     replicas,
                     ActorShared { metrics, status },
+                    workers,
                 )
             })
             .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -220,6 +240,85 @@ struct ActorShared {
     status: DnStatus,
 }
 
+#[derive(Clone)]
+struct CommandWorkers {
+    invalidate_tx: std::sync::mpsc::Sender<Vec<(String, Vec<u64>)>>,
+    transfer_tx: std::sync::mpsc::Sender<Vec<crate::commands::TransferJob>>,
+}
+
+impl CommandWorkers {
+    fn spawn(replicas: ReplicaSet, metrics: DnMetrics) -> Result<Self, HdfsError> {
+        let (invalidate_tx, invalidate_rx) = std::sync::mpsc::channel::<Vec<(String, Vec<u64>)>>();
+        let inv_replicas = replicas.clone();
+        thread::Builder::new()
+            .name("dn-invalidate".into())
+            .spawn(move || {
+                while let Ok(batches) = invalidate_rx.recv() {
+                    for (pool_id, block_ids) in batches {
+                        for id in block_ids {
+                            inv_replicas.invalidate_in_pool(&pool_id, id);
+                        }
+                    }
+                    inv_replicas.flush_deferred_invalidates();
+                }
+            })
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+
+        let (transfer_tx, transfer_rx) =
+            std::sync::mpsc::channel::<Vec<crate::commands::TransferJob>>();
+        thread::Builder::new()
+            .name("dn-transfer".into())
+            .spawn(move || {
+                while let Ok(jobs) = transfer_rx.recv() {
+                    for job in jobs {
+                        metrics.add_xmits_in_progress(1);
+                        let result = transfer_one(&replicas, &job);
+                        metrics.add_xmits_in_progress(-1);
+                        if let Err(err) = result {
+                            warn!(block_id = job.block_id, %err, "block transfer failed");
+                        }
+                    }
+                }
+            })
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+
+        Ok(Self {
+            invalidate_tx,
+            transfer_tx,
+        })
+    }
+
+    fn enqueue_invalidate(&self, effects: &[CommandEffect]) {
+        let batches: Vec<(String, Vec<u64>)> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                CommandEffect::Invalidate { pool_id, block_ids } if !block_ids.is_empty() => {
+                    Some((pool_id.clone(), block_ids.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if !batches.is_empty() {
+            let _ = self.invalidate_tx.send(batches);
+        }
+    }
+
+    fn enqueue_transfer(&self, effects: &[CommandEffect]) {
+        let jobs: Vec<crate::commands::TransferJob> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                CommandEffect::Transfer { jobs } => Some(jobs.iter().cloned()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        if !jobs.is_empty() {
+            let _ = self.transfer_tx.send(jobs);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn actor_loop(
     endpoint: crate::endpoints::NamenodeEndpoint,
     registration: Registration,
@@ -228,6 +327,7 @@ fn actor_loop(
     reserved: u64,
     replicas: ReplicaSet,
     shared: ActorShared,
+    workers: CommandWorkers,
 ) {
     let metrics = shared.metrics;
     let status = shared.status;
@@ -275,6 +375,7 @@ fn actor_loop(
                     &metrics,
                     wake,
                     None,
+                    Some(&workers),
                 );
                 status.note_actor(&addr, "EXITED");
             }
@@ -298,6 +399,7 @@ fn run_actor_session<C: NamenodeRpc>(
     metrics: &DnMetrics,
     wake: Receiver<()>,
     stop: Option<&std::sync::atomic::AtomicBool>,
+    workers: Option<&CommandWorkers>,
 ) {
     let mut last_report = Instant::now();
     // First pass heartbeats immediately, matching the previous loop.
@@ -312,13 +414,14 @@ fn run_actor_session<C: NamenodeRpc>(
         }
         if let Some(incremental) = replicas.take_triggered_report(addr) {
             if incremental {
-                let pending = replicas.take(addr);
+                let (pending, seq) = replicas.take_with_seq(addr);
                 if !pending.is_empty() {
                     if let Err(err) = actor.send_incremental(&pending) {
                         replicas.requeue(addr, pending);
                         warn!(namenode = %addr, %err, "triggered incremental block report failed");
                         break;
                     }
+                    replicas.note_ibr_flushed(addr, seq);
                 }
             } else if let Err(err) = actor.send_full_report(replicas) {
                 warn!(namenode = %addr, %err, "triggered full block report failed");
@@ -327,7 +430,7 @@ fn run_actor_session<C: NamenodeRpc>(
                 last_report = Instant::now();
             }
         }
-        let events = replicas.take(addr);
+        let (events, seq) = replicas.take_with_seq(addr);
         if !events.is_empty() {
             #[cfg(test)]
             replicas.note_ibr_flush();
@@ -336,6 +439,7 @@ fn run_actor_session<C: NamenodeRpc>(
                 warn!(namenode = %addr, %err, "incremental block report failed");
                 break;
             }
+            replicas.note_ibr_flushed(addr, seq);
         }
         let bad_blocks = replicas.take_bad_blocks(addr);
         if !bad_blocks.is_empty() {
@@ -353,9 +457,9 @@ fn run_actor_session<C: NamenodeRpc>(
                 match actor.send_full_report(replicas) {
                     Ok(beat) => {
                         last_report = Instant::now();
+                        replicas.note_actor_role(addr, beat.role == HaRole::Active);
                         if beat.role == HaRole::Active {
-                            apply_invalidate(replicas, &beat.effects);
-                            replicas.flush_deferred_invalidates();
+                            dispatch_invalidate(workers, replicas, &beat.effects);
                         }
                     }
                     Err(err) => {
@@ -394,14 +498,15 @@ fn run_actor_session<C: NamenodeRpc>(
                             }
                         }
                     }
+                    replicas.note_actor_role(addr, beat.role == HaRole::Active);
                     if beat.report_after_active {
                         match actor.send_full_report(replicas) {
                             Ok(report) => {
                                 last_report = Instant::now();
+                                replicas.note_actor_role(addr, report.role == HaRole::Active);
                                 apply_balancer_bandwidth(replicas, &report.effects);
                                 if report.role == HaRole::Active {
-                                    apply_invalidate(replicas, &report.effects);
-                                    replicas.flush_deferred_invalidates();
+                                    dispatch_invalidate(workers, replicas, &report.effects);
                                 }
                             }
                             Err(err) => {
@@ -412,9 +517,8 @@ fn run_actor_session<C: NamenodeRpc>(
                     }
                     apply_balancer_bandwidth(replicas, &beat.effects);
                     if beat.role == HaRole::Active {
-                        apply_invalidate(replicas, &beat.effects);
-                        replicas.flush_deferred_invalidates();
-                        apply_transfer(replicas, metrics, &beat.effects);
+                        dispatch_invalidate(workers, replicas, &beat.effects);
+                        dispatch_transfer(workers, replicas, metrics, &beat.effects);
                         apply_recovery(actor, replicas, &beat.effects);
                     }
                 }
@@ -431,6 +535,33 @@ fn run_actor_session<C: NamenodeRpc>(
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
+    }
+    replicas.note_actor_role(addr, false);
+}
+
+fn dispatch_invalidate(
+    workers: Option<&CommandWorkers>,
+    replicas: &ReplicaSet,
+    effects: &[CommandEffect],
+) {
+    if let Some(workers) = workers {
+        workers.enqueue_invalidate(effects);
+    } else {
+        apply_invalidate(replicas, effects);
+        replicas.flush_deferred_invalidates();
+    }
+}
+
+fn dispatch_transfer(
+    workers: Option<&CommandWorkers>,
+    replicas: &ReplicaSet,
+    metrics: &DnMetrics,
+    effects: &[CommandEffect],
+) {
+    if let Some(workers) = workers {
+        workers.enqueue_transfer(effects);
+    } else {
+        apply_transfer(replicas, metrics, effects);
     }
 }
 
@@ -1271,6 +1402,7 @@ mod tests {
                 &metrics,
                 wake,
                 Some(worker_stop.as_ref()),
+                None,
             );
         });
 
