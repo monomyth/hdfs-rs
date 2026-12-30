@@ -1916,8 +1916,11 @@ impl BlockManager {
     }
 
     /// Hadoop 3.5.0 `BlockPlacementPolicyDefault.chooseReplicasToDelete`:
-    /// prefer a replica on a rack holding more than one copy, then the node
-    /// with the least remaining space.
+    /// when the replicas span exactly two racks, prefer a replica on a rack
+    /// holding more than one copy; then a node with a stale heartbeat, then
+    /// the node with the least remaining space. The delete hint is not
+    /// applied: excess is chosen later in `schedule`, after the hint from
+    /// `blockReceivedAndDeleted` is gone.
     fn excess_victim(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(&id)?;
         let eligible: Vec<(&String, &str)> = block
@@ -1943,12 +1946,40 @@ impl BlockManager {
         for &(_, rack) in &eligible {
             *rack_counts.entry(rack).or_insert(0) += 1;
         }
-        let has_multi_rack = rack_counts.values().any(|&count| count > 1);
-        eligible
-            .into_iter()
-            .filter(|&(_, rack)| !has_multi_rack || rack_counts[rack] > 1)
-            .min_by_key(|&(uuid, _)| (self.placement.remaining_bytes(uuid), uuid.as_str()))
-            .map(|(uuid, _)| uuid.clone())
+        // Hadoop `pickupReplicaSet`: prefer replicas on a rack that holds more
+        // than one copy only when the replicas span exactly two racks.
+        let prefer_multi_rack =
+            rack_counts.len() == 2 && rack_counts.values().any(|&count| count > 1);
+        let candidates: Vec<&String> = eligible
+            .iter()
+            .filter(|&&(_, rack)| !prefer_multi_rack || rack_counts[rack] > 1)
+            .map(|&(uuid, _)| uuid)
+            .collect();
+        // Hadoop `chooseReplicaToDelete`: a node whose last heartbeat is older
+        // than heartbeatInterval * tolerateHeartbeatMultiplier (default 4)
+        // goes first, oldest first; otherwise the least remaining space.
+        let tolerate_ms = self.heartbeat_sec.saturating_mul(1000).saturating_mul(4);
+        let stale = candidates
+            .iter()
+            .copied()
+            .filter(|uuid| {
+                self.nodes
+                    .get(*uuid)
+                    .is_some_and(|node| self.now_ms.saturating_sub(node.last) > tolerate_ms)
+            })
+            .min_by_key(|uuid| {
+                (
+                    self.nodes.get(*uuid).map_or(0, |node| node.last),
+                    uuid.as_str(),
+                )
+            });
+        stale
+            .or_else(|| {
+                candidates
+                    .into_iter()
+                    .min_by_key(|uuid| (self.placement.remaining_bytes(uuid), uuid.as_str()))
+            })
+            .cloned()
     }
 
     /// Replicas that count toward the file's replication: alive, in service,
@@ -3605,7 +3636,7 @@ mod tests {
     }
 
     #[test]
-    fn excess_victim_prefers_multi_replica_rack_then_least_remaining_space() {
+    fn excess_victim_with_three_racks_picks_least_remaining_space() {
         let mut blocks = BlockMap::new(1);
         for (uuid, rack, remaining) in [
             ("dn1", "/r1", 1_000),
@@ -3633,12 +3664,75 @@ mod tests {
                 .unwrap();
         }
         blocks.schedule();
-        // /r2 has two copies (dn2: 5000, dn3: 2000), while /r1 and /r3 have one each.
-        // Even though dn4 has less space (500), dn3 is on the multi-replica rack /r2
-        // and has less remaining space than dn2.
-        assert!(blocks.replica_excess(99, "dn3"));
+        // Three racks: Hadoop `pickupReplicaSet` picks from all replicas, so
+        // dn4 with the least remaining space (500) is the excess replica.
+        assert!(blocks.replica_excess(99, "dn4"));
         assert!(!blocks.replica_excess(99, "dn1"));
         assert!(!blocks.replica_excess(99, "dn2"));
-        assert!(!blocks.replica_excess(99, "dn4"));
+        assert!(!blocks.replica_excess(99, "dn3"));
+    }
+
+    fn excess_setup(nodes: &[(&str, &str, u64)], replication: u32, id: u64) -> BlockMap {
+        let mut blocks = BlockMap::new(1);
+        for (uuid, rack, remaining) in nodes {
+            blocks.register_datanode(uuid);
+            blocks.set_node_rack(uuid, rack);
+            blocks.placement.set_storages(uuid, vec![*remaining]);
+            blocks.send_heartbeat(uuid).unwrap();
+        }
+        blocks.initialize_repl_queues();
+        blocks.remember_block(id, replication, 1024, 1001, true);
+        for (uuid, _, _) in nodes {
+            blocks
+                .block_received_and_deleted(
+                    uuid,
+                    &format!("stor-{uuid}"),
+                    id,
+                    1024,
+                    1001,
+                    BlockChange::Received,
+                )
+                .unwrap();
+        }
+        blocks
+    }
+
+    #[test]
+    fn excess_victim_with_two_racks_prefers_multi_replica_rack() {
+        // Two racks: /r1 has dn1 (1000), /r2 has dn2 (5000) and dn3 (2000).
+        // Hadoop restricts to /r2 and picks dn3, although dn1 has less space.
+        let mut blocks = excess_setup(
+            &[
+                ("dn1", "/r1", 1_000),
+                ("dn2", "/r2", 5_000),
+                ("dn3", "/r2", 2_000),
+            ],
+            2,
+            98,
+        );
+        blocks.schedule();
+        assert!(blocks.replica_excess(98, "dn3"));
+        assert!(!blocks.replica_excess(98, "dn1"));
+        assert!(!blocks.replica_excess(98, "dn2"));
+    }
+
+    #[test]
+    fn excess_victim_prefers_stale_heartbeat_over_least_space() {
+        let mut blocks = excess_setup(
+            &[
+                ("dn1", "/r1", 9_000),
+                ("dn2", "/r1", 5_000),
+                ("dn3", "/r1", 100),
+            ],
+            2,
+            97,
+        );
+        // dn1 stops heartbeating for longer than 3 s * 4; the others keep up.
+        blocks.advance_ms(20_000);
+        blocks.send_heartbeat("dn2").unwrap();
+        blocks.send_heartbeat("dn3").unwrap();
+        blocks.schedule();
+        assert!(blocks.replica_excess(97, "dn1"));
+        assert!(!blocks.replica_excess(97, "dn3"));
     }
 }

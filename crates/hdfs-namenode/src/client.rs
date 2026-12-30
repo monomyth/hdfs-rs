@@ -5012,3 +5012,38 @@ mod placement_tests {
         assert_eq!(ns.blocks.transfer_target(block.id), None);
     }
 }
+
+#[cfg(test)]
+mod close_uc_pending_tests {
+    use super::*;
+
+    #[test]
+    fn close_uc_adds_expected_pending_only_for_the_last_block() {
+        let mut ns = ClientNamesystem::new(3);
+        for uuid in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            ns.register_datanode(uuid, 1_000_000_000, 0, 1_000_000_000);
+        }
+        ns.mkdirs("/cu", 0o755).unwrap();
+        ns.create("/cu/f", "client", "127.0.0.1", 3, 0o644).unwrap();
+        let (first, first_targets) = ns.add_block("/cu/f", "client", None, &[]).unwrap();
+        assert_eq!(first_targets.len(), 3);
+        let (second, second_targets) = ns.add_block("/cu/f", "client", Some(&first), &[]).unwrap();
+        assert_eq!(second_targets.len(), 3);
+        assert_ne!(first.id, second.id);
+        // No replica has reported either block, so any expected target added
+        // at close shows up as pending.
+        assert_eq!(ns.blocks.pending_count(first.id), 0);
+        assert_eq!(ns.blocks.pending_count(second.id), 0);
+        ns.close_uc("/cu/f").unwrap();
+        assert_eq!(
+            ns.blocks.pending_count(first.id),
+            0,
+            "earlier blocks must not get expected pending targets"
+        );
+        assert_eq!(
+            ns.blocks.pending_count(second.id),
+            3,
+            "the last block gets its pipeline targets as expected pending"
+        );
+    }
+}
