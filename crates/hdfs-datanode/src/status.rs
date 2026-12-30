@@ -154,15 +154,10 @@ impl DnStatus {
     pub fn view(&self, metrics: &DnMetrics, replicas: Option<&ReplicaSet>) -> InfoView {
         let inner = self.lock();
         let stats = metrics.storage_view();
-        let used = if let Some(replicas) = replicas {
-            replicas.allocated_bytes()
+        let (used, blocks) = if let Some(replicas) = replicas {
+            replicas.dataset_stats_for_report()
         } else {
-            stats.dfs_used
-        };
-        let blocks = if let Some(replicas) = replicas {
-            replicas.heartbeat_block_count()
-        } else {
-            stats.blocks
+            (stats.dfs_used, stats.blocks)
         };
         let remaining = stats.remaining;
         let volume_dir = if inner.volume_dir.is_empty() {

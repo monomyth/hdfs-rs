@@ -68,6 +68,9 @@ impl ActorProbe {
     }
 }
 
+/// How long heartbeat and metrics usage reports reuse the last dataset scan.
+const DATASET_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+
 struct Queues {
     by_actor: BTreeMap<String, Vec<BlockEvent>>,
     wake: Vec<Sender<()>>,
@@ -76,6 +79,11 @@ struct Queues {
     /// Allocated bytes, heartbeat block count, and the epoch they were built from.
     dataset_cache: Option<(u64, u64, u64)>,
     dataset_cache_mark: u64,
+    /// Last dataset scan result and when it finished. Kept when `dataset_cache`
+    /// is dropped so usage reports can reuse a recent scan.
+    dataset_last: Option<(std::time::Instant, u64, u64, u64)>,
+    /// Serializes dataset scans so concurrent reporters share one scan.
+    dataset_scan: Arc<Mutex<()>>,
     /// Startup-existing pairs that still need native-to-Java adoption.
     /// Fresh writes that already carry a pool id are not added here.
     adoption_pending: BTreeSet<u64>,
@@ -204,6 +212,8 @@ impl ReplicaSet {
                 native_cache: None,
                 dataset_cache: None,
                 dataset_cache_mark: 0,
+                dataset_last: None,
+                dataset_scan: Arc::new(Mutex::new(())),
                 adoption_pending: pending,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
@@ -966,16 +976,64 @@ impl ReplicaSet {
                 }
             }
         }
+        self.scan_dataset(epoch)
+    }
+
+    fn scan_dataset(&self, epoch: u64) -> (u64, u64) {
+        let space = self.storage.disk_space();
         let mark = space.progress_mark();
         let bytes = self.scan_allocated_bytes();
         let blocks = self.scan_block_count();
         space.note_dfs_snapshot(mark);
+        let mut queues = self.lock();
+        queues.dataset_last = Some((std::time::Instant::now(), bytes, blocks, mark));
         if self.storage.epoch() == epoch {
-            let mut queues = self.lock();
             queues.dataset_cache = Some((epoch, bytes, blocks));
             queues.dataset_cache_mark = mark;
         }
         (bytes, blocks)
+    }
+
+    /// Allocated bytes and block count for periodic usage reports (heartbeats,
+    /// metrics, the info page).
+    ///
+    /// Scanning the volume stats every block file, which costs about a second
+    /// with a few hundred thousand blocks. While blocks are written and deleted
+    /// the storage epoch changes constantly and invalidations drop the cache, so
+    /// an exact answer rescanned the whole volume on every heartbeat of every
+    /// NameNode actor. These reports reuse the last scan for up to
+    /// [`DATASET_REPORT_MAX_AGE`], as Hadoop reports cached volume usage.
+    #[must_use]
+    pub fn dataset_stats_for_report(&self) -> (u64, u64) {
+        let recent = |queues: &Queues| {
+            queues.dataset_last.and_then(|(at, bytes, blocks, mark)| {
+                (at.elapsed() < DATASET_REPORT_MAX_AGE).then_some((bytes, blocks, mark))
+            })
+        };
+        if let Some((bytes, blocks, mark)) = recent(&self.lock()) {
+            self.storage.disk_space().note_dfs_snapshot(mark);
+            return (bytes, blocks);
+        }
+        let scan_lock = self.lock().dataset_scan.clone();
+        let _scanning = scan_lock.lock().unwrap_or_else(|err| err.into_inner());
+        // Another reporter may have scanned while this one waited.
+        if let Some((bytes, blocks, mark)) = recent(&self.lock()) {
+            self.storage.disk_space().note_dfs_snapshot(mark);
+            return (bytes, blocks);
+        }
+        let epoch = self.storage.epoch();
+        let cached = {
+            let queues = self.lock();
+            queues
+                .dataset_cache
+                .filter(|(cached_epoch, _, _)| *cached_epoch == epoch)
+                .map(|(_, bytes, blocks)| (bytes, blocks, queues.dataset_cache_mark))
+        };
+        if let Some((bytes, blocks, mark)) = cached {
+            self.storage.disk_space().note_dfs_snapshot(mark);
+            return (bytes, blocks);
+        }
+        self.scan_dataset(epoch)
     }
 
     fn scan_allocated_bytes(&self) -> u64 {
@@ -5136,6 +5194,26 @@ mod tests {
         assert_eq!(started.allocated_bytes(), used);
         write_native(&dir, "blocks", 2, 1, b"two-bytes", "BP-native");
         started.storage().bump_epoch();
+        assert_eq!(started.heartbeat_block_count(), 2);
+        assert!(started.allocated_bytes() >= used);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usage_reports_reuse_a_recent_dataset_scan_while_exact_stats_follow_changes() {
+        let dir = scratch("dataset-report-cache");
+        write_native(&dir, "blocks", 1, 1, b"one", "BP-native");
+        let started = start_datanode(&dir);
+        let (used, blocks) = started.dataset_stats_for_report();
+        assert_eq!(blocks, 1);
+        write_native(&dir, "blocks", 2, 1, b"two-bytes", "BP-native");
+        started.storage().bump_epoch();
+        started.clear_native_cache();
+        assert_eq!(
+            started.dataset_stats_for_report(),
+            (used, blocks),
+            "a usage report within the reuse window must not rescan the volume"
+        );
         assert_eq!(started.heartbeat_block_count(), 2);
         assert!(started.allocated_bytes() >= used);
         let _ = std::fs::remove_dir_all(&dir);

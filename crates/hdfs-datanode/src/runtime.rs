@@ -977,7 +977,7 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
             (0, 0)
         }
     };
-    let dfs_used = replicas.allocated_bytes();
+    let dfs_used = replicas.dataset_stats_for_report().0;
     let (capacity, remaining) = match replicas
         .storage()
         .disk_space()
@@ -986,7 +986,7 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
         Ok(report) => (report.capacity, report.available),
         Err(_) => (capacity, avail.saturating_sub(reserved)),
     };
-    let blocks = replicas.heartbeat_block_count();
+    let blocks = replicas.dataset_stats_for_report().1;
     metrics.set_dataset(capacity, dfs_used, remaining, blocks);
 }
 

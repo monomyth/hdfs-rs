@@ -639,7 +639,7 @@ fn refresh_dataset(state: &HttpState) {
         .get("dfs.datanode.du.reserved")
         .map(|raw| parse_bytes(raw))
         .unwrap_or(0);
-    let dfs_used = state.replicas.allocated_bytes();
+    let dfs_used = state.replicas.dataset_stats_for_report().0;
     let (capacity, remaining) = match state
         .replicas
         .storage()
@@ -649,7 +649,7 @@ fn refresh_dataset(state: &HttpState) {
         Ok(report) => (report.capacity, report.available),
         Err(_) => (capacity, avail.saturating_sub(reserved)),
     };
-    let blocks = state.replicas.heartbeat_block_count();
+    let blocks = state.replicas.dataset_stats_for_report().1;
     state
         .metrics
         .set_dataset(capacity, dfs_used, remaining, blocks);
