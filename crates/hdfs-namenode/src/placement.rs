@@ -43,14 +43,8 @@ impl NodeSpace {
 
 impl Placement {
     /// Record the remaining bytes of each writable storage.
-    /// Returns true if the node gained space.
-    pub(crate) fn note(&mut self, uuid: &str, remaining: Vec<u64>, now: u64) -> bool {
+    pub(crate) fn note(&mut self, uuid: &str, remaining: Vec<u64>, now: u64) {
         let node = self.nodes.entry(uuid.to_string()).or_default();
-        let before: Option<u64> = node
-            .remaining
-            .as_ref()
-            .map(|v| v.iter().copied().fold(0u64, u64::saturating_add));
-        let after = remaining.iter().copied().fold(0u64, u64::saturating_add);
         node.remaining = Some(remaining);
         match node.last_roll {
             None => node.last_roll = Some(now),
@@ -62,7 +56,6 @@ impl Placement {
             }
             Some(_) => {}
         }
-        before.is_some_and(|before| after > before)
     }
 
     pub(crate) fn set_storages(&mut self, uuid: &str, remaining: Vec<u64>) {

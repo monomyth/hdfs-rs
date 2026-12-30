@@ -3435,6 +3435,7 @@ impl NameNodeProcess {
         block_size: u64,
     ) -> Option<(String, u32)> {
         self.choose_webhdfs_round_robin(excluded, Some(block_size))
+            .or_else(|| self.choose_webhdfs_round_robin(excluded, None))
     }
 
     fn choose_webhdfs_round_robin(
@@ -5592,11 +5593,12 @@ mod placement_webhdfs_tests {
                 "dn2.local"
             );
         }
+        // Hadoop falls back to a live DataNode when none has room for the block.
         assert!(nn
             .choose_webhdfs_datanode_for_write_sized(&[], 2_000_000_000)
-            .is_none());
+            .is_some());
         nn.heartbeat("dn-2", 1024, 0, 1024);
-        assert!(nn.choose_webhdfs_datanode_for_write(&[]).is_none());
+        assert!(nn.choose_webhdfs_datanode_for_write(&[]).is_some());
         assert!(nn.choose_webhdfs_datanode("/missing", None, &[]).is_some());
     }
 }
