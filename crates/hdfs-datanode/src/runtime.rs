@@ -243,9 +243,10 @@ struct ActorShared {
 /// Batches each command queue holds. Sized for low-RAM DataNode boards:
 /// each batch is one heartbeat's commands (at most `dfs.block.invalidate.limit`
 /// blocks for invalidates, or `MAX_STREAMS` for transfers).
-/// - `dn-invalidate` applies backpressure (`send`) when full so no invalidate
-///   is ever dropped (matching Hadoop `FsDatasetAsyncDiskService`, where excess
-///   replica invalidates are not resent until failover).
+/// - `dn-invalidate` buffers overflow batches in memory without blocking the
+///   heartbeat thread and without dropping any invalidate (matching Hadoop
+///   `FsDatasetAsyncDiskService`, where excess replica invalidates are not
+///   resent until failover, while a hung disk must not stall heartbeats).
 /// - `dn-transfer` drops when full (`try_send`) so slow network transfers never
 ///   stall heartbeats; the NameNode reschedules under-replicated transfers
 ///   after `dfs.namenode.reconstruction.pending.timeout-sec`.
@@ -255,7 +256,8 @@ type InvalidateBatch = Vec<(String, Vec<(u64, u64)>)>;
 
 #[derive(Clone)]
 struct CommandWorkers {
-    invalidate_tx: std::sync::mpsc::SyncSender<InvalidateBatch>,
+    invalidate_tx: std::sync::mpsc::Sender<InvalidateBatch>,
+    invalidate_queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     transfer_tx: std::sync::mpsc::SyncSender<Vec<crate::commands::TransferJob>>,
 }
 
@@ -319,10 +321,36 @@ fn spawn_supervised<T: Send + 'static>(
     Ok(())
 }
 
-/// Send with backpressure so invalidate batches are never dropped.
-fn send_backpressure<T>(name: &str, tx: &std::sync::mpsc::SyncSender<T>, item: T) {
+/// Non-blocking enqueue for invalidates: buffers overflow batches without
+/// stalling the heartbeat thread and without dropping any invalidate.
+fn enqueue_lossless<T>(
+    name: &str,
+    tx: &std::sync::mpsc::Sender<T>,
+    queued: &std::sync::atomic::AtomicUsize,
+    item: T,
+) {
+    let depth = queued.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if depth > COMMAND_QUEUE_BATCHES
+        && (depth == COMMAND_QUEUE_BATCHES + 1 || depth.is_power_of_two())
+    {
+        warn!(
+            worker = name,
+            queued = depth,
+            soft_limit = COMMAND_QUEUE_BATCHES,
+            "invalidate queue above soft limit; buffering overflow without blocking heartbeats"
+        );
+    }
     if tx.send(item).is_err() {
+        queued.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         tracing::error!(worker = name, "worker is gone; dropping commands");
+    }
+}
+
+struct QueueDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for QueueDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -346,10 +374,12 @@ fn offer<T>(name: &str, tx: &std::sync::mpsc::SyncSender<T>, item: T) {
 
 impl CommandWorkers {
     fn spawn(replicas: ReplicaSet, metrics: DnMetrics) -> Result<Self, HdfsError> {
-        let (invalidate_tx, invalidate_rx) =
-            std::sync::mpsc::sync_channel::<InvalidateBatch>(COMMAND_QUEUE_BATCHES);
+        let (invalidate_tx, invalidate_rx) = std::sync::mpsc::channel::<InvalidateBatch>();
+        let invalidate_queued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inv_queued = std::sync::Arc::clone(&invalidate_queued);
         let inv_replicas = replicas.clone();
         spawn_supervised("dn-invalidate", invalidate_rx, move |batches| {
+            let _depth = QueueDepthGuard(&inv_queued);
             #[cfg(test)]
             inv_replicas.wait_invalidate_gate();
             for (pool_id, blocks) in batches {
@@ -378,6 +408,7 @@ impl CommandWorkers {
 
         Ok(Self {
             invalidate_tx,
+            invalidate_queued,
             transfer_tx,
         })
     }
@@ -393,7 +424,12 @@ impl CommandWorkers {
             })
             .collect();
         if !batches.is_empty() {
-            send_backpressure("dn-invalidate", &self.invalidate_tx, batches);
+            enqueue_lossless(
+                "dn-invalidate",
+                &self.invalidate_tx,
+                &self.invalidate_queued,
+                batches,
+            );
         }
     }
 
@@ -1743,23 +1779,33 @@ mod command_worker_tests {
     }
 
     #[test]
-    fn invalidate_backpressure_delivers_all_batches_without_drops() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(2);
-        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let producer = thread::spawn(move || {
-            for i in 0..8 {
-                send_backpressure("dn-invalidate", &tx, i);
-            }
-        });
-        let out = received.clone();
-        spawn_supervised("test-bp", rx, move |v| {
-            thread::sleep(Duration::from_millis(5));
-            out.lock().unwrap().push(v);
-        })
-        .unwrap();
-        producer.join().unwrap();
-        assert!(wait_until(|| received.lock().unwrap().len() == 8));
-        assert_eq!(*received.lock().unwrap(), (0..8).collect::<Vec<u32>>());
+    fn invalidate_overflow_never_blocks_heartbeat_thread_and_drops_nothing() {
+        let (dir, replicas) = replicas("inv-overflow");
+        let total = COMMAND_QUEUE_BATCHES + 16;
+        for i in 0..total {
+            let bid = 9400 + i as u64;
+            write_block(&dir, bid, 1001);
+            assert!(exists(&dir, bid));
+        }
+        let workers = CommandWorkers::spawn(replicas.clone(), DnMetrics::default()).unwrap();
+        // Stall dn-invalidate as if the disk is hung.
+        replicas.set_invalidate_gate(true);
+        let started = std::time::Instant::now();
+        for i in 0..total {
+            let bid = 9400 + i as u64;
+            workers.enqueue_invalidate(&[invalidate(vec![(bid, 1001)])]);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "enqueue_invalidate blocked the heartbeat thread for {elapsed:?} with stalled worker"
+        );
+        // Unblock disk and verify every queued invalidate runs without drops.
+        replicas.set_invalidate_gate(false);
+        assert!(wait_until(
+            || (0..total).all(|i| !exists(&dir, 9400 + i as u64))
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
