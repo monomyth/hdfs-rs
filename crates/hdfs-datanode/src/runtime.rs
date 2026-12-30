@@ -240,11 +240,15 @@ struct ActorShared {
     status: DnStatus,
 }
 
-/// Batches each command queue holds before new commands are dropped.
-/// Sized for low-RAM DataNode boards: each batch is one heartbeat's
-/// commands. A dropped command is logged; the NameNode resends invalidates
-/// until the DataNode reports the block deleted, and reschedules transfers
-/// while the block stays under-replicated.
+/// Batches each command queue holds. Sized for low-RAM DataNode boards:
+/// each batch is one heartbeat's commands (at most `dfs.block.invalidate.limit`
+/// blocks for invalidates, or `MAX_STREAMS` for transfers).
+/// - `dn-invalidate` applies backpressure (`send`) when full so no invalidate
+///   is ever dropped (matching Hadoop `FsDatasetAsyncDiskService`, where excess
+///   replica invalidates are not resent until failover).
+/// - `dn-transfer` drops when full (`try_send`) so slow network transfers never
+///   stall heartbeats; the NameNode reschedules under-replicated transfers
+///   after `dfs.namenode.reconstruction.pending.timeout-sec`.
 const COMMAND_QUEUE_BATCHES: usize = 64;
 
 type InvalidateBatch = Vec<(String, Vec<(u64, u64)>)>;
@@ -262,6 +266,15 @@ fn run_caught(name: &str, job: impl FnOnce()) {
     }
 }
 
+/// RAII guard so `xmits_in_progress` is decremented even if `transfer_one` panics.
+struct XmitGuard<'a>(&'a DnMetrics);
+
+impl Drop for XmitGuard<'_> {
+    fn drop(&mut self) {
+        self.0.add_xmits_in_progress(-1);
+    }
+}
+
 /// Serve `rx` until every sender is gone. The receiver sits behind a mutex so
 /// a supervisor can start a new worker on the same queue if this loop panics
 /// outside a command.
@@ -269,7 +282,7 @@ fn serve_queue<T>(
     name: &str,
     rx: &std::sync::Mutex<std::sync::mpsc::Receiver<T>>,
     mut handle: impl FnMut(T),
-) -> bool {
+) {
     loop {
         let item = {
             let guard = rx.lock().unwrap_or_else(|err| err.into_inner());
@@ -278,7 +291,7 @@ fn serve_queue<T>(
         match item {
             Ok(item) => run_caught(name, || handle(item)),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
         }
     }
 }
@@ -296,8 +309,7 @@ fn spawn_supervised<T: Send + 'static>(
                 serve_queue(name, &rx, &mut handle)
             }));
             match finished {
-                Ok(true) => break,
-                Ok(false) => break,
+                Ok(()) => break,
                 Err(_) => {
                     tracing::error!(worker = name, "worker thread panicked; restarting it");
                 }
@@ -307,6 +319,15 @@ fn spawn_supervised<T: Send + 'static>(
     Ok(())
 }
 
+/// Send with backpressure so invalidate batches are never dropped.
+fn send_backpressure<T>(name: &str, tx: &std::sync::mpsc::SyncSender<T>, item: T) {
+    if tx.send(item).is_err() {
+        tracing::error!(worker = name, "worker is gone; dropping commands");
+    }
+}
+
+/// Non-blocking offer for slow network transfers; NameNode reschedules after
+/// the pending timeout.
 fn offer<T>(name: &str, tx: &std::sync::mpsc::SyncSender<T>, item: T) {
     match tx.try_send(item) {
         Ok(()) => {}
@@ -314,7 +335,7 @@ fn offer<T>(name: &str, tx: &std::sync::mpsc::SyncSender<T>, item: T) {
             warn!(
                 worker = name,
                 limit = COMMAND_QUEUE_BATCHES,
-                "command queue full; dropping commands, the NameNode will resend them"
+                "transfer queue full; dropping batch, NameNode will reschedule after pending timeout"
             );
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
@@ -346,8 +367,8 @@ impl CommandWorkers {
         spawn_supervised("dn-transfer", transfer_rx, move |jobs| {
             for job in jobs {
                 metrics.add_xmits_in_progress(1);
+                let _guard = XmitGuard(&metrics);
                 let result = transfer_one(&replicas, &job);
-                metrics.add_xmits_in_progress(-1);
                 if let Err(err) = result {
                     warn!(block_id = job.block_id, %err, "block transfer failed");
                 }
@@ -372,7 +393,7 @@ impl CommandWorkers {
             })
             .collect();
         if !batches.is_empty() {
-            offer("dn-invalidate", &self.invalidate_tx, batches);
+            send_backpressure("dn-invalidate", &self.invalidate_tx, batches);
         }
     }
 
@@ -1699,5 +1720,57 @@ mod command_worker_tests {
         tx.send(3).unwrap();
         assert!(wait_until(|| seen.lock().unwrap().len() == 2));
         assert_eq!(*seen.lock().unwrap(), vec![2, 3]);
+    }
+
+    #[test]
+    fn invalidate_stamp_zero_is_not_a_wildcard() {
+        let (dir, replicas) = replicas("invalidate-no-wildcard");
+        write_block(&dir, 9301, 1500);
+        replicas.set_invalidate_gate(true);
+        let workers = CommandWorkers::spawn(replicas.clone(), DnMetrics::default()).unwrap();
+        // Stamp 0 must NOT match a stored replica at stamp 1500.
+        workers.enqueue_invalidate(&[invalidate(vec![(9301, 0)])]);
+        replicas.set_invalidate_gate(false);
+        thread::sleep(Duration::from_millis(80));
+        assert!(
+            exists(&dir, 9301),
+            "stamp 0 must not delete a replica with generation 1500"
+        );
+        // Exact stamp 1500 deletes it.
+        workers.enqueue_invalidate(&[invalidate(vec![(9301, 1500)])]);
+        assert!(wait_until(|| !exists(&dir, 9301)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalidate_backpressure_delivers_all_batches_without_drops() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(2);
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let producer = thread::spawn(move || {
+            for i in 0..8 {
+                send_backpressure("dn-invalidate", &tx, i);
+            }
+        });
+        let out = received.clone();
+        spawn_supervised("test-bp", rx, move |v| {
+            thread::sleep(Duration::from_millis(5));
+            out.lock().unwrap().push(v);
+        })
+        .unwrap();
+        producer.join().unwrap();
+        assert!(wait_until(|| received.lock().unwrap().len() == 8));
+        assert_eq!(*received.lock().unwrap(), (0..8).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn xmit_guard_decrements_on_panic() {
+        let metrics = DnMetrics::default();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.add_xmits_in_progress(1);
+            let _guard = XmitGuard(&metrics);
+            panic!("simulated transfer panic");
+        }));
+        assert!(res.is_err());
+        assert_eq!(metrics.xmits_in_progress(), 0);
     }
 }

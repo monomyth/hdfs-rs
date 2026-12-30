@@ -598,9 +598,16 @@ impl ClientNamesystem {
             .update(block, &previous, targets, &received);
     }
 
-    pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
+    pub(crate) fn set_placement_storages(
+        &mut self,
+        uuid: &str,
+        remaining: Vec<u64>,
+        by_storage: BTreeMap<String, u64>,
+    ) {
         let fit_before = self.blocks.placement.fits(uuid, self.default_block_size);
-        self.blocks.placement.set_storages(uuid, remaining);
+        self.blocks
+            .placement
+            .set_storage_reports(uuid, remaining, by_storage);
         if !fit_before && self.blocks.placement.fits(uuid, self.default_block_size) {
             self.blocks.recheck_placement();
         }
@@ -3318,6 +3325,10 @@ impl ClientNamesystem {
         self.blocks.set_heartbeat(recheck_ms, heartbeat_sec);
     }
 
+    pub fn set_invalidate_limit(&mut self, limit: usize) {
+        self.blocks.set_invalidate_limit(limit);
+    }
+
     pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
         self.blocks.set_pending_timeout_ms(pending_ms);
     }
@@ -4915,7 +4926,7 @@ mod placement_tests {
     fn add_block_excludes_datanodes_without_room_for_the_file_block() {
         let mut ns = system();
         ns.note_storage("dn-a", 100 * B, 99 * B, B - 1);
-        ns.set_placement_storages("dn-b", vec![B - 1, B - 1]);
+        ns.set_placement_storages("dn-b", vec![B - 1, B - 1], BTreeMap::new());
         file(&mut ns, "/f", 3);
         let (_, targets) = ns.add_block("/f", "client", None, &[]).unwrap();
         assert_eq!(targets, vec!["dn-c"]);

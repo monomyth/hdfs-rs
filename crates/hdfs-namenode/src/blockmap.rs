@@ -61,10 +61,19 @@ pub enum BlockChange {
     Deleted,
 }
 
+/// A block queued for `DNA_INVALIDATE` on a DataNode, carrying the
+/// metadata known when it was queued (matching Hadoop `InvalidateBlocks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidatedBlock {
+    pub id: u64,
+    pub bytes: u64,
+    pub stamp: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DatanodeCommand {
     Transfer { block: u64, target: String },
-    Invalidate { block: u64 },
+    Invalidate { block: u64, bytes: u64, stamp: u64 },
     Register,
 }
 
@@ -221,8 +230,8 @@ struct Node {
     /// is applied during safe mode and is still a diff, not a first report.
     open_reports: BTreeSet<String>,
     transfers: VecDeque<DatanodeCommand>,
-    invalidates: VecDeque<u64>,
-    invalidates_set: HashSet<u64>,
+    invalidates: VecDeque<InvalidatedBlock>,
+    invalidates_set: HashSet<(u64, u64)>,
     /// Storage ids this DataNode has reported.
     known: BTreeSet<String>,
     /// `DatanodeStorageInfo.blockContentsStale` after failover.
@@ -246,6 +255,8 @@ pub struct BlockManager {
     pending_ms: u64,
     recheck_ms: u64,
     heartbeat_sec: u64,
+    /// `dfs.block.invalidate.limit` (Hadoop `BlockManager.blockInvalidateLimit`).
+    invalidate_limit: usize,
     now_ms: u64,
     /// Optional fixed wall clock (Unix epoch ms) for deterministic tests.
     wall_clock_ms: Option<u64>,
@@ -287,6 +298,7 @@ impl BlockManager {
             pending_ms: DEFAULT_PENDING_MS,
             recheck_ms: DEFAULT_RECHECK_MS,
             heartbeat_sec: DEFAULT_HEARTBEAT_SEC,
+            invalidate_limit: INVALIDATE_LIMIT,
             now_ms: 0,
             wall_clock_ms: None,
             mode: Mode::Unset,
@@ -646,8 +658,18 @@ impl BlockManager {
                     }
                 }
                 if !in_safemode {
-                    for uuid in tracked.replicas.keys() {
-                        self.enqueue_invalidate(uuid, id);
+                    for (uuid, replica) in &tracked.replicas {
+                        let bytes = if tracked.bytes != 0 {
+                            tracked.bytes
+                        } else {
+                            replica.bytes
+                        };
+                        let stamp = if tracked.stamp != 0 {
+                            tracked.stamp
+                        } else {
+                            replica.stamp
+                        };
+                        self.enqueue_invalidate(uuid, InvalidatedBlock { id, bytes, stamp });
                     }
                 }
             }
@@ -691,6 +713,13 @@ impl BlockManager {
     pub fn set_heartbeat(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
         self.recheck_ms = recheck_ms;
         self.heartbeat_sec = heartbeat_sec;
+    }
+
+    /// `dfs.block.invalidate.limit` (Hadoop `BlockManager`:
+    /// `Math.max(20 * heartbeatIntervalSec, configuredLimit)`).
+    pub fn set_invalidate_limit(&mut self, configured: usize) {
+        let floor = usize::try_from(self.heartbeat_sec.saturating_mul(20)).unwrap_or(usize::MAX);
+        self.invalidate_limit = configured.max(floor).max(1);
     }
 
     pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {
@@ -849,10 +878,15 @@ impl BlockManager {
                 commands.push(command);
             }
         }
-        for _ in 0..INVALIDATE_LIMIT {
-            if let Some(block) = node.invalidates.pop_front() {
-                node.invalidates_set.remove(&block);
-                commands.push(DatanodeCommand::Invalidate { block });
+        let limit = self.invalidate_limit.max(1);
+        for _ in 0..limit {
+            if let Some(inv) = node.invalidates.pop_front() {
+                node.invalidates_set.remove(&(inv.id, inv.stamp));
+                commands.push(DatanodeCommand::Invalidate {
+                    block: inv.id,
+                    bytes: inv.bytes,
+                    stamp: inv.stamp,
+                });
                 if node.invalidates.is_empty() {
                     node.clear_invalidates();
                 }
@@ -1663,7 +1697,7 @@ impl BlockManager {
     ) {
         let Some(block) = self.blocks.get_mut(&id) else {
             if invalidate_unknown && !self.in_safemode() {
-                self.queue_invalidate(uuid, id);
+                self.queue_invalidate(uuid, InvalidatedBlock { id, bytes, stamp });
             }
             return;
         };
@@ -1723,7 +1757,7 @@ impl BlockManager {
     }
 
     fn drop_satisfied_corrupt_for(&mut self, id: u64) {
-        let corrupt_uuids: Vec<String> = {
+        let corrupt_replicas: Vec<(String, u64, u64)> = {
             let Some(block) = self.blocks.get(&id) else {
                 return;
             };
@@ -1737,20 +1771,20 @@ impl BlockManager {
                 .replicas
                 .iter()
                 .filter(|(_, replica)| replica.corrupt)
-                .map(|(uuid, _)| uuid.clone())
+                .map(|(uuid, replica)| (uuid.clone(), replica.bytes, replica.stamp))
                 .collect()
         };
-        if corrupt_uuids.is_empty() {
+        if corrupt_replicas.is_empty() {
             return;
         }
         if let Some(block) = self.blocks.get_mut(&id) {
-            for uuid in &corrupt_uuids {
+            for (uuid, _, _) in &corrupt_replicas {
                 block.replicas.remove(uuid);
                 block.excess.remove(uuid);
             }
         }
-        for uuid in corrupt_uuids {
-            self.queue_invalidate(&uuid, id);
+        for (uuid, bytes, stamp) in corrupt_replicas {
+            self.queue_invalidate(&uuid, InvalidatedBlock { id, bytes, stamp });
         }
         self.dirty_blocks.insert(id);
     }
@@ -1851,6 +1885,7 @@ impl BlockManager {
             return;
         }
         let replication = block.replication;
+        let (bytes, stamp) = (block.bytes, block.stamp);
         if self.is_under_replicated(block) {
             if let Some(target) = self.transfer_target(id) {
                 if let Some(source) = self.transfer_source(id) {
@@ -1865,7 +1900,7 @@ impl BlockManager {
             if let Some(block) = self.blocks.get_mut(&id) {
                 block.excess.insert(victim.clone());
             }
-            self.queue_invalidate(&victim, id);
+            self.queue_invalidate(&victim, InvalidatedBlock { id, bytes, stamp });
         }
         if let Some(block) = self.blocks.get(&id) {
             let still_under = self.is_under_replicated(block);
@@ -1923,7 +1958,7 @@ impl BlockManager {
     /// `blockReceivedAndDeleted` is gone.
     fn excess_victim(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(&id)?;
-        let eligible: Vec<(&String, &str)> = block
+        let eligible: Vec<(&String, &str, &str)> = block
             .replicas
             .iter()
             .filter_map(|(uuid, replica)| {
@@ -1933,7 +1968,7 @@ impl BlockManager {
                     && node.alive
                     && node.admin == AdminState::Normal
                 {
-                    Some((uuid, node.rack.as_str()))
+                    Some((uuid, replica.storage.as_str(), node.rack.as_str()))
                 } else {
                     None
                 }
@@ -1943,41 +1978,49 @@ impl BlockManager {
             return None;
         }
         let mut rack_counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for &(_, rack) in &eligible {
+        for &(_, _, rack) in &eligible {
             *rack_counts.entry(rack).or_insert(0) += 1;
         }
         // Hadoop `pickupReplicaSet`: prefer replicas on a rack that holds more
         // than one copy only when the replicas span exactly two racks.
         let prefer_multi_rack =
             rack_counts.len() == 2 && rack_counts.values().any(|&count| count > 1);
-        let candidates: Vec<&String> = eligible
+        let candidates: Vec<(&String, &str)> = eligible
             .iter()
-            .filter(|&&(_, rack)| !prefer_multi_rack || rack_counts[rack] > 1)
-            .map(|&(uuid, _)| uuid)
+            .filter(|&&(_, _, rack)| !prefer_multi_rack || rack_counts[rack] > 1)
+            .map(|&(uuid, storage, _)| (uuid, storage))
             .collect();
         // Hadoop `chooseReplicaToDelete`: a node whose last heartbeat is older
         // than heartbeatInterval * tolerateHeartbeatMultiplier (default 4)
-        // goes first, oldest first; otherwise the least remaining space.
+        // goes first, oldest first; otherwise the replica's storage with the
+        // least remaining space (`storage.getRemaining()`).
         let tolerate_ms = self.heartbeat_sec.saturating_mul(1000).saturating_mul(4);
         let stale = candidates
             .iter()
             .copied()
-            .filter(|uuid| {
+            .filter(|(uuid, _)| {
                 self.nodes
                     .get(*uuid)
                     .is_some_and(|node| self.now_ms.saturating_sub(node.last) > tolerate_ms)
             })
-            .min_by_key(|uuid| {
+            .min_by_key(|(uuid, _)| {
                 (
                     self.nodes.get(*uuid).map_or(0, |node| node.last),
                     uuid.as_str(),
                 )
-            });
+            })
+            .map(|(uuid, _)| uuid);
         stale
             .or_else(|| {
                 candidates
                     .into_iter()
-                    .min_by_key(|uuid| (self.placement.remaining_bytes(uuid), uuid.as_str()))
+                    .min_by_key(|(uuid, storage)| {
+                        (
+                            self.placement.storage_remaining_bytes(uuid, storage),
+                            uuid.as_str(),
+                        )
+                    })
+                    .map(|(uuid, _)| uuid)
             })
             .cloned()
     }
@@ -2098,7 +2141,7 @@ impl BlockManager {
         }
     }
 
-    fn queue_invalidate(&mut self, uuid: &str, block: u64) {
+    fn queue_invalidate(&mut self, uuid: &str, block: InvalidatedBlock) {
         if self.in_safemode() {
             return;
         }
@@ -2106,14 +2149,19 @@ impl BlockManager {
     }
 
     /// Queue an invalidation after the caller has checked safe mode.
-    fn enqueue_invalidate(&mut self, uuid: &str, block: u64) {
+    fn enqueue_invalidate(&mut self, uuid: &str, block: InvalidatedBlock) {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
-        if !node.invalidates_set.insert(block) {
+        if !node.invalidates_set.insert((block.id, block.stamp)) {
             return;
         }
-        tracing::debug!(block_id = block, datanode = %uuid, "DNA_INVALIDATE queued");
+        tracing::debug!(
+            block_id = block.id,
+            stamp = block.stamp,
+            datanode = %uuid,
+            "DNA_INVALIDATE queued"
+        );
         node.invalidates.push_back(block);
     }
 
@@ -2855,7 +2903,7 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
                     DatanodeCommand::Transfer { block, target } => {
                         format!("STATE {step} cmd {uuid} {ACTION_TRANSFER} {block} {target}")
                     }
-                    DatanodeCommand::Invalidate { block } => {
+                    DatanodeCommand::Invalidate { block, .. } => {
                         format!("STATE {step} cmd {uuid} {ACTION_INVALIDATE} {block} ")
                     }
                     DatanodeCommand::Register => {
@@ -3249,7 +3297,7 @@ mod tests {
         assert!(transfers >= 1);
         assert!(mixed
             .iter()
-            .any(|command| matches!(command, DatanodeCommand::Invalidate { block: 4 })));
+            .any(|command| matches!(command, DatanodeCommand::Invalidate { block: 4, .. })));
     }
 
     #[test]
@@ -3438,7 +3486,14 @@ mod tests {
         ids.push(1);
         ids.push(count);
         blocks.forget_blocks(&ids);
-        blocks.queue_invalidate("dn1", 1);
+        blocks.queue_invalidate(
+            "dn1",
+            InvalidatedBlock {
+                id: 1,
+                bytes: 1024,
+                stamp: 1001,
+            },
+        );
 
         assert_eq!(blocks.pending_deletion_blocks(), count * 3);
 
@@ -3450,7 +3505,8 @@ mod tests {
                 break;
             }
             for cmd in cmds {
-                if let DatanodeCommand::Invalidate { block } = cmd {
+                if let DatanodeCommand::Invalidate { block, stamp, .. } = cmd {
+                    assert_eq!(stamp, 1000 + block);
                     drained.push(block);
                 }
             }
@@ -3460,17 +3516,31 @@ mod tests {
         assert!(blocks.nodes["dn1"].invalidates_set.is_empty());
 
         // After draining, block 1 can be queued again.
-        blocks.queue_invalidate("dn1", 1);
+        blocks.queue_invalidate(
+            "dn1",
+            InvalidatedBlock {
+                id: 1,
+                bytes: 1024,
+                stamp: 1001,
+            },
+        );
         assert_eq!(blocks.nodes["dn1"].invalidates.len(), 1);
-        assert!(blocks.nodes["dn1"].invalidates_set.contains(&1));
+        assert!(blocks.nodes["dn1"].invalidates_set.contains(&(1, 1001)));
 
         // clear_command_queues and mark_dead clear both deque and dedup set.
         blocks.clear_command_queues();
         assert!(blocks.nodes["dn1"].invalidates_set.is_empty());
         assert!(blocks.nodes["dn2"].invalidates_set.is_empty());
 
-        blocks.queue_invalidate("dn3", 42);
-        assert!(blocks.nodes["dn3"].invalidates_set.contains(&42));
+        blocks.queue_invalidate(
+            "dn3",
+            InvalidatedBlock {
+                id: 42,
+                bytes: 1024,
+                stamp: 1042,
+            },
+        );
+        assert!(blocks.nodes["dn3"].invalidates_set.contains(&(42, 1042)));
         blocks.mark_dead("dn3");
         assert!(blocks.nodes["dn3"].invalidates_set.is_empty());
     }
@@ -3487,7 +3557,14 @@ mod tests {
         blocks.mode = Mode::Pending;
         assert!(!blocks.in_safemode());
         blocks.forget_blocks(&[1, 2]);
-        assert_eq!(blocks.nodes["dn1"].invalidates, VecDeque::from([1]));
+        assert_eq!(
+            blocks.nodes["dn1"].invalidates,
+            VecDeque::from([InvalidatedBlock {
+                id: 1,
+                bytes: 1024,
+                stamp: 1001
+            }])
+        );
 
         // Start in safe mode, then leave it after removing an unsafe block.
         let mut blocks = BlockManager::new(1).with_safemode(1.0, 1);
@@ -3501,8 +3578,18 @@ mod tests {
         assert!(blocks.in_safemode());
         blocks.forget_blocks(&[2, 1, 3]);
         // Removing safe block 2 in safe mode does not invalidate it.
-        assert_eq!(blocks.nodes["dn1"].invalidates, VecDeque::from([3]));
-        assert_eq!(blocks.nodes["dn1"].invalidates_set, HashSet::from([3]));
+        assert_eq!(
+            blocks.nodes["dn1"].invalidates,
+            VecDeque::from([InvalidatedBlock {
+                id: 3,
+                bytes: 1024,
+                stamp: 1003
+            }])
+        );
+        assert_eq!(
+            blocks.nodes["dn1"].invalidates_set,
+            HashSet::from([(3, 1003)])
+        );
     }
 
     #[test]
@@ -3512,14 +3599,23 @@ mod tests {
         blocks.initialize_repl_queues();
         let check = |blocks: &BlockManager| {
             let node = &blocks.nodes["dn1"];
-            let queued: HashSet<u64> = node.invalidates.iter().copied().collect();
+            let queued: HashSet<(u64, u64)> = node
+                .invalidates
+                .iter()
+                .map(|inv| (inv.id, inv.stamp))
+                .collect();
             assert_eq!(queued.len(), node.invalidates.len());
             assert_eq!(queued, node.invalidates_set);
         };
 
         for id in 0..5_000 {
-            blocks.queue_invalidate("dn1", id);
-            blocks.queue_invalidate("dn1", id);
+            let inv = InvalidatedBlock {
+                id,
+                bytes: 1024,
+                stamp: 1000 + id,
+            };
+            blocks.queue_invalidate("dn1", inv);
+            blocks.queue_invalidate("dn1", inv);
         }
         check(&blocks);
         assert_eq!(blocks.nodes["dn1"].invalidates.len(), 5_000);
@@ -3540,7 +3636,14 @@ mod tests {
         blocks.register_datanode("dn1");
         blocks.initialize_repl_queues();
         for id in 0..2_000 {
-            blocks.queue_invalidate("dn1", id);
+            blocks.queue_invalidate(
+                "dn1",
+                InvalidatedBlock {
+                    id,
+                    bytes: 1024,
+                    stamp: 1000 + id,
+                },
+            );
         }
         check(&blocks);
         let mut delivered = 0;
@@ -3557,13 +3660,27 @@ mod tests {
         assert_eq!(blocks.nodes["dn1"].invalidates_set.capacity(), 0);
 
         for id in 0..2_000 {
-            blocks.queue_invalidate("dn1", id);
+            blocks.queue_invalidate(
+                "dn1",
+                InvalidatedBlock {
+                    id,
+                    bytes: 1024,
+                    stamp: 1000 + id,
+                },
+            );
         }
         blocks.clear_command_queues();
         check(&blocks);
         assert_eq!(blocks.nodes["dn1"].invalidates_set.capacity(), 0);
-        blocks.queue_invalidate("dn1", 0);
-        assert!(blocks.nodes["dn1"].invalidates_set.contains(&0));
+        blocks.queue_invalidate(
+            "dn1",
+            InvalidatedBlock {
+                id: 0,
+                bytes: 0,
+                stamp: 1001,
+            },
+        );
+        assert!(blocks.nodes["dn1"].invalidates_set.contains(&(0, 1001)));
     }
 
     #[test]
@@ -3734,5 +3851,141 @@ mod tests {
         blocks.schedule();
         assert!(blocks.replica_excess(97, "dn1"));
         assert!(!blocks.replica_excess(97, "dn3"));
+    }
+
+    #[test]
+    fn excess_victim_compares_replica_own_storage_remaining() {
+        // dn1 has two storages: stor-dn1-full (100 B) and stor-dn1-big (10_000 B), total 10_100 B.
+        // dn2 has one storage: stor-dn2 (5_000 B).
+        // dn3 has one storage: stor-dn3 (8_000 B).
+        // The replica on dn1 sits on stor-dn1-full (100 B). Comparing node totals
+        // would pick dn2 (5_000 < 10_100), but Hadoop compares the replica's own
+        // storage (100 < 5_000) and picks dn1.
+        let mut blocks = BlockMap::new(1);
+        for (uuid, remaining) in [
+            ("dn1", vec![100, 10_000]),
+            ("dn2", vec![5_000]),
+            ("dn3", vec![8_000]),
+        ] {
+            blocks.register_datanode(uuid);
+            blocks.set_node_rack(uuid, "/r1");
+            blocks.placement.set_storages(uuid, remaining);
+            blocks.send_heartbeat(uuid).unwrap();
+        }
+        blocks
+            .placement
+            .set_storage_remaining("dn1", "stor-dn1-full", 100);
+        blocks
+            .placement
+            .set_storage_remaining("dn1", "stor-dn1-big", 10_000);
+        blocks
+            .placement
+            .set_storage_remaining("dn2", "stor-dn2", 5_000);
+        blocks
+            .placement
+            .set_storage_remaining("dn3", "stor-dn3", 8_000);
+        blocks.initialize_repl_queues();
+        blocks.remember_block(96, 2, 1024, 1001, true);
+        blocks
+            .block_received_and_deleted(
+                "dn1",
+                "stor-dn1-full",
+                96,
+                1024,
+                1001,
+                BlockChange::Received,
+            )
+            .unwrap();
+        blocks
+            .block_received_and_deleted("dn2", "stor-dn2", 96, 1024, 1001, BlockChange::Received)
+            .unwrap();
+        blocks
+            .block_received_and_deleted("dn3", "stor-dn3", 96, 1024, 1001, BlockChange::Received)
+            .unwrap();
+        blocks.schedule();
+        assert!(blocks.replica_excess(96, "dn1"));
+        assert!(!blocks.replica_excess(96, "dn2"));
+        assert!(!blocks.replica_excess(96, "dn3"));
+    }
+
+    #[test]
+    fn queued_invalidates_keep_queue_time_stamp_for_stray_corrupt_excess_and_deleted() {
+        let mut blocks = BlockManager::new(2).with_safemode(0.0, 0);
+        for dn in ["dn1", "dn2", "dn3"] {
+            blocks.register_datanode(dn);
+            blocks.send_heartbeat(dn).unwrap();
+        }
+        blocks.initialize_repl_queues();
+        // First report establishes reported storage on dn1.
+        blocks.block_report("dn1", "s1", &[]).unwrap();
+
+        // 1. Stray block 500 at stamp 1001 reported on a later report; before
+        // dn1 heartbeats, block 500 gets allocated at stamp 1500. The queued
+        // invalidate must still carry stamp 1001, NOT 1500.
+        blocks
+            .block_report("dn1", "s1", &[(500, 128, 1001)])
+            .unwrap();
+        blocks.remember_block(500, 2, 256, 1500, false);
+        let cmds = blocks.send_heartbeat("dn1").unwrap();
+        assert!(cmds.contains(&DatanodeCommand::Invalidate {
+            block: 500,
+            bytes: 128,
+            stamp: 1001,
+        }));
+
+        // 2. Corrupt replica on dn1 at stale stamp 1001 while valid replicas on
+        // dn2 and dn3 have stamp 1005. Corrupt invalidate must carry 1001.
+        blocks.remember_block(600, 2, 512, 1005, true);
+        blocks
+            .block_received_and_deleted("dn1", "s1", 600, 512, 1001, BlockChange::Received)
+            .unwrap();
+        blocks
+            .block_received_and_deleted("dn2", "s2", 600, 512, 1005, BlockChange::Received)
+            .unwrap();
+        blocks
+            .block_received_and_deleted("dn3", "s3", 600, 512, 1005, BlockChange::Received)
+            .unwrap();
+        let cmds = blocks.send_heartbeat("dn1").unwrap();
+        assert!(cmds.contains(&DatanodeCommand::Invalidate {
+            block: 600,
+            bytes: 512,
+            stamp: 1001,
+        }));
+
+        // 3. Excess replica on replication drop carries stored stamp 1005.
+        blocks.remember_block(600, 1, 512, 1005, true);
+        blocks.schedule();
+        let excess_cmds: Vec<_> = ["dn2", "dn3"]
+            .into_iter()
+            .flat_map(|dn| blocks.send_heartbeat(dn).unwrap())
+            .filter(|cmd| matches!(cmd, DatanodeCommand::Invalidate { block: 600, .. }))
+            .collect();
+        assert_eq!(
+            excess_cmds,
+            vec![DatanodeCommand::Invalidate {
+                block: 600,
+                bytes: 512,
+                stamp: 1005,
+            }]
+        );
+
+        // 4. Deleted block carries stored stamp 1005 even after removal from blocks map.
+        blocks.forget_blocks(&[600]);
+        let del_cmds: Vec<_> = ["dn2", "dn3"]
+            .into_iter()
+            .flat_map(|dn| blocks.send_heartbeat(dn).unwrap())
+            .filter(|cmd| matches!(cmd, DatanodeCommand::Invalidate { block: 600, .. }))
+            .collect();
+        assert!(!del_cmds.is_empty());
+        for cmd in del_cmds {
+            assert_eq!(
+                cmd,
+                DatanodeCommand::Invalidate {
+                    block: 600,
+                    bytes: 512,
+                    stamp: 1005,
+                }
+            );
+        }
     }
 }

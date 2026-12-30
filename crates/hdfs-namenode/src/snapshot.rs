@@ -1097,7 +1097,7 @@ mod tests {
         let invalidated: Vec<u64> = cmds
             .into_iter()
             .filter_map(|c| match c {
-                crate::blockmap::DatanodeCommand::Invalidate { block } => Some(block),
+                crate::blockmap::DatanodeCommand::Invalidate { block, .. } => Some(block),
                 _ => None,
             })
             .collect();

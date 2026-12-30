@@ -1501,9 +1501,7 @@ impl ReplicaSet {
     /// by block id and generation stamp and leaves a replica whose stamp
     /// differs in place.
     fn generation_mismatch(&self, block_id: u64, generation: Option<u64>) -> bool {
-        // Generation 0 means the NameNode no longer knows the block (for
-        // example a stray replica), so it names no generation to match.
-        let Some(wanted) = generation.filter(|stamp| *stamp != 0) else {
+        let Some(wanted) = generation else {
             return false;
         };
         match self.stored_generation(block_id) {

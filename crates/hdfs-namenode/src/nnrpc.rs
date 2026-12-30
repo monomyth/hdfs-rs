@@ -1637,19 +1637,34 @@ pub fn dispatch(
                 remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
             }
             process.try_heartbeat(&uuid, capacity, used, remaining)?;
-            let writable: Vec<u64> = request
-                .reports
-                .iter()
-                .filter(|report| {
-                    !report.failed.unwrap_or(false)
-                        && report
-                            .storage
-                            .as_ref()
-                            .is_none_or(|storage| storage.state.unwrap_or(0) == 0)
-                })
-                .map(|report| report.remaining.unwrap_or(0))
-                .collect();
-            process.set_placement_storages(&uuid, writable);
+            let mut writable = Vec::new();
+            let mut by_storage = std::collections::BTreeMap::new();
+            for report in &request.reports {
+                let rem = report.remaining.unwrap_or(0);
+                let sid = report
+                    .storage
+                    .as_ref()
+                    .filter(|storage| !storage.storage_uuid.is_empty())
+                    .map(|storage| storage.storage_uuid.clone())
+                    .unwrap_or_else(|| {
+                        #[allow(deprecated)]
+                        {
+                            report.storage_uuid.clone()
+                        }
+                    });
+                if !sid.is_empty() {
+                    by_storage.insert(sid, rem);
+                }
+                if !report.failed.unwrap_or(false)
+                    && report
+                        .storage
+                        .as_ref()
+                        .is_none_or(|storage| storage.state.unwrap_or(0) == 0)
+                {
+                    writable.push(rem);
+                }
+            }
+            process.set_placement_storages(&uuid, writable, by_storage);
             let failed_volumes = request.failed_volumes.unwrap_or(0);
             let vol_report = match &request.volume_failure_summary {
                 Some(summary) => crate::blockmap::VolumeFailureReport {
@@ -1992,12 +2007,15 @@ fn block_commands(
                     datanodes: vec![datanode(target, process.node(target))],
                 });
             }
-            crate::blockmap::DatanodeCommand::Invalidate { block } => {
-                let (bytes, stamp) = process.block_meta(*block);
+            crate::blockmap::DatanodeCommand::Invalidate {
+                block,
+                bytes,
+                stamp,
+            } => {
                 invalidates.push(BlockProto {
                     block_id: *block,
-                    gen_stamp: stamp,
-                    num_bytes: Some(bytes),
+                    gen_stamp: *stamp,
+                    num_bytes: Some(*bytes),
                 });
             }
             crate::blockmap::DatanodeCommand::Register => {}
@@ -5492,7 +5510,7 @@ mod tests {
         assert!(
             cmds_1
                 .iter()
-                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block, .. } if *block == bid)),
             "expected DNA_INVALIDATE for corrupt replica on dn-1, got {cmds_1:?}"
         );
 
@@ -5571,13 +5589,13 @@ mod tests {
         assert!(
             !inv_2
                 .iter()
-                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block, .. } if *block == bid)),
             "must not invalidate corrupt replica when no good copy exists: {inv_2:?}"
         );
         assert!(
             !inv_3
                 .iter()
-                .any(|c| matches!(c, DatanodeCommand::Invalidate { block } if *block == bid)),
+                .any(|c| matches!(c, DatanodeCommand::Invalidate { block, .. } if *block == bid)),
             "must not invalidate corrupt replica when no good copy exists: {inv_3:?}"
         );
         let (files, _) = process.list_corrupt_file_blocks("/", None).unwrap();

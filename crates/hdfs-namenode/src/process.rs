@@ -323,6 +323,17 @@ pub fn set_served_replication_timing(recheck_ms: u64, heartbeat_sec: u64, pendin
     }
 }
 
+/// `dfs.block.invalidate.limit`, floored at `20 * heartbeat_sec` as in Hadoop.
+pub fn set_served_invalidate_limit(limit: usize) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_invalidate_limit(limit);
+}
+
 /// `dfs.namenode.lease-hard-limit-sec`, in milliseconds, on the served process.
 pub fn set_served_hard_limit_ms(hard_ms: u64) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
@@ -2204,8 +2215,13 @@ impl NameNodeProcess {
         Ok(path)
     }
 
-    pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
-        self.ns.set_placement_storages(uuid, remaining);
+    pub(crate) fn set_placement_storages(
+        &mut self,
+        uuid: &str,
+        remaining: Vec<u64>,
+        by_storage: BTreeMap<String, u64>,
+    ) {
+        self.ns.set_placement_storages(uuid, remaining, by_storage);
     }
 
     pub(crate) fn default_webhdfs_block_size(&self) -> u64 {
@@ -2465,6 +2481,10 @@ impl NameNodeProcess {
 
     pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
         self.ns.set_heartbeat_timing(recheck_ms, heartbeat_sec);
+    }
+
+    pub fn set_invalidate_limit(&mut self, limit: usize) {
+        self.ns.set_invalidate_limit(limit);
     }
 
     pub fn set_pending_timeout_ms(&mut self, pending_ms: u64) {

@@ -449,8 +449,19 @@ fn apply_replication_config(
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(300)
         .saturating_mul(1000);
+    let invalidate_limit = extra
+        .get("dfs.block.invalidate.limit")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(1000);
     hdfs_namenode::set_served_replication_timing(recheck, heartbeat, pending);
-    tracing::info!(recheck, heartbeat, pending, "replication timing");
+    hdfs_namenode::set_served_invalidate_limit(invalidate_limit);
+    tracing::info!(
+        recheck,
+        heartbeat,
+        pending,
+        invalidate_limit,
+        "replication timing"
+    );
     if let Some(path) = extra.get("dfs.hosts.exclude") {
         if !path.trim().is_empty() {
             hdfs_namenode::set_served_exclude_file(PathBuf::from(path.trim()));
