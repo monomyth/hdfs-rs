@@ -2474,6 +2474,8 @@ impl ClientNamesystem {
                     holders: Vec::new(),
                 })
             } else if last.num_bytes < block_size && !last_in_snapshot {
+                let replication = self.file_replication(path)?;
+                self.blocks.mark_under_construction(last.id, replication);
                 let holders = self.blocks.holders(last.id);
                 Some(AppendBlock {
                     block: last,

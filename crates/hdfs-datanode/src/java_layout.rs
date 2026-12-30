@@ -425,6 +425,36 @@ impl JavaVolume {
         inner.replicas.entry(block_id).or_default().set(replica);
     }
 
+    /// Record that a finalized replica was moved into `rbw/` for append,
+    /// clearing the old finalized slot so `locate` serves the RBW path.
+    pub fn promote_finalized_to_rbw(
+        &self,
+        block_id: u64,
+        generation: u64,
+        length: u64,
+        pool: &str,
+        data: PathBuf,
+        meta: PathBuf,
+    ) {
+        let pool = self
+            .pool_for(block_id)
+            .map(|found| found.block_pool_id)
+            .unwrap_or_else(|_| pool.to_string());
+        let replica = StoredReplica {
+            block_id,
+            generation,
+            length,
+            state: ReplicaState::Rbw,
+            block_pool_id: pool,
+            data,
+            meta,
+        };
+        let mut inner = self.lock();
+        let slot = inner.replicas.entry(block_id).or_default();
+        slot.finalized = None;
+        slot.rbw = Some(replica);
+    }
+
     /// Point an in-memory RBW replica at the meta file just written.
     pub fn retarget_rbw(&self, block_id: u64, meta: PathBuf, generation: u64, length: u64) {
         let mut inner = self.lock();

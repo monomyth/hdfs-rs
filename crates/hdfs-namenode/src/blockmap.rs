@@ -458,6 +458,22 @@ impl BlockManager {
         }
     }
 
+    /// Reopen an existing block for append so the redundancy monitor does not
+    /// schedule transfers or mark new-generation replicas corrupt before the
+    /// client commits the appended block.
+    pub fn mark_under_construction(&mut self, block: u64, replication: u32) {
+        if let Some(tracked) = self.blocks.get_mut(&block) {
+            tracked.complete = false;
+            if replication != 0 {
+                tracked.replication = replication;
+            }
+            tracked.pending.clear();
+            tracked.excess.clear();
+        } else {
+            self.expect_under_construction(block, replication);
+        }
+    }
+
     /// The file closed. Reconstruction may start if a replica is missing.
     pub fn mark_complete(&mut self, block: u64, bytes: u64, stamp: u64) {
         if let Some(tracked) = self.blocks.get_mut(&block) {
@@ -1531,7 +1547,8 @@ impl BlockManager {
             }
             return;
         };
-        let corrupt = block.bytes != 0 && (block.bytes != bytes || block.stamp != stamp);
+        let corrupt =
+            block.complete && block.bytes != 0 && (block.bytes != bytes || block.stamp != stamp);
         block.replicas.insert(
             uuid.to_string(),
             Replica {
@@ -2751,6 +2768,55 @@ mod tests {
             let one = left_lines.get(index).copied().unwrap_or("<missing>");
             let two = right_lines.get(index).copied().unwrap_or("<missing>");
             assert_eq!(one, two, "line {index}");
+        }
+    }
+
+    #[test]
+    fn reopened_append_block_does_not_trigger_corrupt_or_transfer() {
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
+        blocks.expect_meta(9, 3, 1000, 1001);
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            blocks.register_datanode(dn);
+        }
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            blocks.block_report(dn, "stor", &[(9, 1000, 1001)]).unwrap();
+        }
+        blocks.schedule();
+
+        // Reopen block 9 for append.
+        blocks.mark_under_construction(9, 3);
+        // DataNodes report Received with the appended length and new gen_stamp
+        // before addBlock/complete commits them.
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            blocks
+                .block_received_and_deleted(dn, "stor", 9, 5000, 1002, BlockChange::Received)
+                .unwrap();
+            blocks.schedule();
+        }
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            let cmds = blocks.send_heartbeat(dn).unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, DatanodeCommand::Transfer { .. })),
+                "reopened append block must not schedule DNA_TRANSFER on {dn}: {cmds:?}"
+            );
+        }
+        blocks.mark_complete(9, 5000, 1002);
+        blocks.schedule();
+        let health = blocks.block_health();
+        assert_eq!(health.corrupt_blocks, 0);
+        assert_eq!(health.under_replicated_blocks, 0);
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            let cmds = blocks.send_heartbeat(dn).unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, DatanodeCommand::Transfer { .. })),
+                "completed appended block must not schedule DNA_TRANSFER on {dn}: {cmds:?}"
+            );
         }
     }
 

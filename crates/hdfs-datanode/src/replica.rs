@@ -1368,6 +1368,7 @@ pub struct RbwMetaOpen<'a> {
     pub existing: &'a ChunkChecksum,
     pub len: u64,
     pub create: bool,
+    pub keep_existing_meta: bool,
 }
 
 /// Open RBW checksum file that appends only the checksums a packet adds.
@@ -1424,7 +1425,11 @@ impl RbwMeta {
             )?
         };
         meta.file = file;
-        meta.rewrite_checksums(spec.existing, spec.len)?;
+        if java && !spec.create && spec.keep_existing_meta {
+            meta.adopt_existing_java_checksums(spec.existing, spec.len)?;
+        } else {
+            meta.rewrite_checksums(spec.existing, spec.len)?;
+        }
         Ok(meta)
     }
 
@@ -1583,6 +1588,32 @@ impl RbwMeta {
             staged_epoch: u64::MAX,
             staged_completed_len: 0,
         })
+    }
+
+    /// Reuse an already-valid Java `.meta` file on disk without rewriting
+    /// the completed-chunk CRCs. Only updates/truncates the tail if needed.
+    fn adopt_existing_java_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
+        let completed = sums.completed();
+        let partial = sums.partial_checksum();
+        let expected_crc_bytes = completed.len() + usize::from(partial.is_some()) * 4;
+        let expected_len = META_HEADER_LEN as u64 + expected_crc_bytes as u64;
+        let file_len = self.file.metadata()?.len();
+        if file_len < META_HEADER_LEN as u64 + completed.len() as u64 {
+            return self.rewrite_checksums(sums, len);
+        }
+        if file_len != expected_len {
+            if let Some(p) = partial {
+                let offset = META_HEADER_LEN as u64 + completed.len() as u64;
+                self.file.seek(SeekFrom::Start(offset))?;
+                self.file.write_all(&p)?;
+            }
+            self.file.set_len(expected_len)?;
+        }
+        self.crc_bytes = expected_crc_bytes;
+        self.partial_on_disk = partial.is_some();
+        self.stage_checksums(sums, len);
+        self.dirty = false;
+        Ok(())
     }
 
     /// Replace the checksum trailer with `sums` truncated to `len`.
@@ -4299,6 +4330,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         meta.append_checksums(&sums, 512).unwrap();
@@ -4387,6 +4419,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         sums.push(&[7u8; 512]);
@@ -4423,6 +4456,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         sums.push(&[1u8; 512]);
@@ -4464,6 +4498,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         sums.push(&[1u8; 1024]);

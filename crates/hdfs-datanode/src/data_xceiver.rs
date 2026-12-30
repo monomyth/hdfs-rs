@@ -18,7 +18,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 use hdfs_proto::vendor::hadoop::hdfs::{
     BlockChecksumOptionsProto, BlockChecksumTypeProto, BlockOpResponseProto, ChecksumProto,
@@ -374,12 +374,23 @@ fn write_block(
             return Ok(());
         }
     };
-    let (file, mut on_disk) = opened;
-    let mut sums = if on_disk == 0 {
-        ChunkChecksum::new(kind, bpc)
+    let file = opened.file;
+    let mut on_disk = opened.on_disk;
+    let (mut sums, existing_meta_valid) = if on_disk == 0 {
+        (ChunkChecksum::new(kind, bpc), false)
+    } else if let Some((loaded, meta_ok)) = load_existing_checksums(
+        &file,
+        replicas,
+        block_id,
+        on_disk,
+        kind,
+        bpc,
+        opened.truncated,
+    ) {
+        (loaded, meta_ok && opened.existing_meta_on_rbw)
     } else {
         match checksums_on_disk(replicas, block_id, kind, bpc) {
-            Ok(sums) => sums,
+            Ok(sums) => (sums, false),
             Err(err) => {
                 write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
                 return Err(err);
@@ -395,6 +406,7 @@ fn write_block(
         op.stage,
         STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
     );
+    let keep_existing_meta = existing_meta_valid && !opened.copied && !create;
     let mut meta = match open_rbw_meta(RbwSetup {
         replicas,
         block_id,
@@ -405,6 +417,7 @@ fn write_block(
         sums: &sums,
         pool: &op.header.base_header.block.pool_id,
         create,
+        keep_existing_meta,
     }) {
         Ok(mut meta) => {
             meta.reserve_checksums(crc_cap);
@@ -416,12 +429,17 @@ fn write_block(
         }
     };
     if recovery {
-        // Generation-stamp bump and pipeline recovery persist the truncated
-        // replica before more packets arrive.
-        file.sync_data()?;
-        meta.as_mut()
-            .expect("rbw meta stays open until the last packet")
-            .sync()?;
+        // Generation-stamp bump and pipeline recovery persist any copied or
+        // truncated replica before more packets arrive. A clean in-place rename
+        // for append has no dirty data pages to flush.
+        if opened.copied || opened.truncated {
+            file.sync_data()?;
+        }
+        if opened.copied || opened.truncated || !keep_existing_meta {
+            meta.as_mut()
+                .expect("rbw meta stays open until the last packet")
+                .sync()?;
+        }
     }
     // Hadoop sends the connect ack for a client write that is not a
     // TRANSFER_RBW / TRANSFER_FINALIZED. Those stages reply after the last
@@ -473,9 +491,9 @@ fn write_block(
     let should_verify = downstream.is_none() || op.header.client_name.is_empty();
 
     let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?;
-    // Sequential CREATE from offset 0 can reuse verified packet CRCs and skip
-    // the finalize re-read. Recovery, append, and mid-chunk packets fall back.
-    let mut reuse_meta = create && on_disk == 0 && !recovery;
+    // `sums` and `RbwMeta` track every chunk CRC across create, append, and
+    // recovery (via verified packet CRCs or incremental `sums.push`), so
+    // finalize can reuse the open `.meta` without re-reading the whole block.
     let mut write_buf =
         SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
     let mut tail_ack_buf = Vec::with_capacity(128);
@@ -514,9 +532,7 @@ fn write_block(
                         "packet offset is past the replica length",
                     ));
                 }
-                if !packet.data().is_empty() && starts_mid_chunk {
-                    reuse_meta = false;
-                }
+                let _ = starts_mid_chunk;
                 // Hadoop DFSOutputStream's default 64 KiB packet carries 127 x 512 B
                 // chunks = 65,024 data bytes (less than 65,536 after header + CRCs).
                 // Treat >= 63 KiB chunk-aligned packets as full so SeqWriteBuf actually
@@ -576,11 +592,8 @@ fn write_block(
                         && sums.push_verified(new_bytes, packet.checksums());
                     if !reused {
                         sums.push(new_bytes);
-                        reuse_meta = false;
                     }
                     on_disk = on_disk.saturating_add(u64::try_from(new_bytes.len()).unwrap_or(0));
-                } else if skip > 0 {
-                    reuse_meta = false;
                 }
             }
             if early_ack {
@@ -643,7 +656,7 @@ fn write_block(
                     if let Some(mut open_meta) = meta.take() {
                         open_meta.flush()?;
                     }
-                    finalize_replica(replicas, block_id, reuse_meta, on_disk, kind, bpc, &sums)?;
+                    finalize_replica(replicas, block_id, !create, on_disk, kind, bpc, &sums)?;
                     replicas.clear_live_rbw(block_id);
                     replicas.publish(BlockEvent {
                         block_id,
@@ -906,6 +919,14 @@ fn flush_tail_acks(
     stream.flush()
 }
 
+struct OpenedReplica {
+    file: File,
+    on_disk: u64,
+    truncated: bool,
+    copied: bool,
+    existing_meta_on_rbw: bool,
+}
+
 fn open_replica(
     replicas: &ReplicaSet,
     block_id: u64,
@@ -914,8 +935,9 @@ fn open_replica(
     min_bytes_rcvd: u64,
     pool: &str,
     block_size: u64,
-) -> io::Result<(File, u64)> {
+) -> io::Result<OpenedReplica> {
     let storage = replicas.storage();
+    let prior_meta = storage.current_meta(block_id);
     storage.note_generation(block_id, generation);
     if storage.is_protected(block_id) {
         return Err(io::Error::new(
@@ -934,7 +956,7 @@ fn open_replica(
         STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
     );
     if create {
-        if let Some(meta_path) = storage.current_meta(block_id) {
+        if let Some(meta_path) = prior_meta {
             if let Some(existing) = replica::read_sidecar(&meta_path) {
                 if existing.generation > generation {
                     return Err(io::Error::new(
@@ -952,15 +974,72 @@ fn open_replica(
         }
         let _ = block_size;
         let file = replica::open_write_nofollow(&rbw, true, true)?;
-        return Ok((file, 0));
+        return Ok(OpenedReplica {
+            file,
+            on_disk: 0,
+            truncated: false,
+            copied: false,
+            existing_meta_on_rbw: false,
+        });
+    }
+    if recovery {
+        if let Some(existing) = prior_meta.as_deref().and_then(replica::read_sidecar) {
+            if existing.generation > generation {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "newer replica generation",
+                ));
+            }
+        }
     }
     let block_path = io_path(storage.block_file(block_id))?;
+    let rbw_meta = io_path(storage.rbw_sidecar(block_id))?;
+    let mut copied = false;
+    let mut existing_meta_on_rbw = false;
     let source = if replica::open_read_nofollow(&rbw).is_ok() {
-        require_native_pool(&io_path(storage.rbw_sidecar(block_id))?, pool)?;
+        require_native_pool(&rbw_meta, pool)?;
+        if rbw_meta.exists() {
+            existing_meta_on_rbw = true;
+        } else if let Some(prev) = prior_meta.as_deref() {
+            if prev.exists() && prev != rbw_meta && fs::rename(prev, &rbw_meta).is_ok() {
+                existing_meta_on_rbw = true;
+            }
+        }
         rbw.clone()
     } else if replica::open_read_nofollow(&block_path).is_ok() {
-        require_native_pool(&io_path(storage.sidecar_file(block_id))?, pool)?;
-        copy_regular(&block_path, &rbw)?;
+        let old_meta = prior_meta
+            .clone()
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| {
+                io_path(storage.sidecar_file(block_id)).unwrap_or_else(|_| rbw_meta.clone())
+            });
+        require_native_pool(&old_meta, pool)?;
+        let _guard = storage.lock_disk();
+        let meta_stat = fs::symlink_metadata(&block_path)?;
+        // Move finalized -> rbw in O(1) when not hard-linked (matches Hadoop
+        // FsDatasetImpl.append); copy-on-write only if nlink > 1 or EXDEV.
+        if meta_stat.nlink() == 1 && fs::rename(&block_path, &rbw).is_ok() {
+            if old_meta.exists()
+                && old_meta != rbw_meta
+                && fs::symlink_metadata(&old_meta)
+                    .map(|m| m.nlink() == 1)
+                    .unwrap_or(false)
+                && fs::rename(&old_meta, &rbw_meta).is_ok()
+            {
+                existing_meta_on_rbw = true;
+            }
+            storage.promote_finalized_to_rbw(
+                block_id,
+                generation,
+                meta_stat.len(),
+                pool,
+                rbw.clone(),
+                rbw_meta.clone(),
+            );
+        } else {
+            copy_regular(&block_path, &rbw)?;
+            copied = true;
+        }
         rbw.clone()
     } else if stage == STAGE_CLOSE {
         replica::open_write_nofollow(&rbw, true, true)?;
@@ -972,31 +1051,34 @@ fn open_replica(
         ));
     };
     let file = replica::open_write_nofollow(&source, false, false)?;
+    let old_len = file.metadata()?.len();
     if recovery {
-        let existing = storage
-            .current_meta(block_id)
-            .as_deref()
-            .and_then(replica::read_sidecar);
-        if let Some(existing) = existing {
-            if existing.generation > generation {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "newer replica generation",
-                ));
-            }
+        let kept = min_bytes_rcvd.min(old_len);
+        let truncated = kept < old_len;
+        if truncated {
+            file.set_len(kept)?;
         }
-        let kept = min_bytes_rcvd.min(file.metadata()?.len());
-        file.set_len(kept)?;
-        return Ok((file, kept));
+        return Ok(OpenedReplica {
+            file,
+            on_disk: kept,
+            truncated,
+            copied,
+            existing_meta_on_rbw,
+        });
     }
-    let len = file.metadata()?.len();
-    Ok((file, len))
+    Ok(OpenedReplica {
+        file,
+        on_disk: old_len,
+        truncated: false,
+        copied,
+        existing_meta_on_rbw,
+    })
 }
 
 fn finalize_replica(
     replicas: &ReplicaSet,
     block_id: u64,
-    reuse_meta: bool,
+    clean_old_metas: bool,
     on_disk: u64,
     kind: ChecksumKind,
     bpc: u32,
@@ -1021,17 +1103,19 @@ fn finalize_replica(
     // append, and partial-chunk writes still rebuild `.meta` from the bytes.
     // Coverage is checked from the in-memory checksum state so finalize does
     // not re-read and hex-decode the `.chk` file.
-    if reuse_meta && checksums_cover_memory(on_disk, kind, bpc, sums) {
+    let rebuilt = if checksums_cover_memory(on_disk, kind, bpc, sums) {
         REPLICA_CHECKSUM_REUSES.fetch_add(1, Ordering::Relaxed);
+        false
     } else {
         refresh_replica_checksums(&data_src, &meta_src)?;
-    }
+        true
+    };
     fs::rename(&data_src, &data_dst)?;
     if let Err(err) = fs::rename(&meta_src, &meta_dst) {
         let _ = fs::rename(&data_dst, &data_src);
         return Err(err);
     }
-    if storage.is_java() && !reuse_meta {
+    if storage.is_java() && (clean_old_metas || rebuilt) {
         if let Some(rbw_dir) = data_src.parent() {
             remove_block_metas_in(rbw_dir, block_id, &meta_dst);
         }
@@ -1044,6 +1128,54 @@ fn finalize_replica(
         .map_err(|err| io::Error::other(err.to_string()))?;
     storage.bump_epoch();
     Ok(())
+}
+
+/// Load existing full-chunk CRCs from the replica sidecar and read only the
+/// trailing partial chunk (`< bpc` bytes) from `file`, avoiding a full-block
+/// disk read and CRC32C recomputation on append reopen.
+fn load_existing_checksums(
+    file: &File,
+    replicas: &ReplicaSet,
+    block_id: u64,
+    on_disk: u64,
+    kind: ChecksumKind,
+    bpc: u32,
+    truncated: bool,
+) -> Option<(ChunkChecksum, bool)> {
+    let meta_path = io_path(replicas.storage().rbw_sidecar(block_id))
+        .ok()
+        .filter(|p| p.exists())
+        .or_else(|| replicas.storage().current_meta(block_id))?;
+    let sidecar = replica::read_sidecar(&meta_path)?;
+    if sidecar.kind != kind || sidecar.bpc != bpc {
+        return None;
+    }
+    if kind == ChecksumKind::Null {
+        return Some((ChunkChecksum::new(kind, bpc), true));
+    }
+    let chunk = u64::from(bpc.max(1));
+    let full_chunks = on_disk / chunk;
+    let rem = usize::try_from(on_disk % chunk).ok()?;
+    let need_completed = usize::try_from(full_chunks.saturating_mul(4)).ok()?;
+    if sidecar.crcs.len() < need_completed {
+        return None;
+    }
+    let mut tail = vec![0u8; rem];
+    if rem > 0 && file.read_exact_at(&mut tail, full_chunks * chunk).is_err() {
+        return None;
+    }
+    let sums =
+        ChunkChecksum::from_existing(kind, bpc, sidecar.crcs[..need_completed].to_vec(), &tail);
+    let partial_matches = if rem == 0 {
+        sidecar.crcs.len() == need_completed
+    } else if truncated {
+        false
+    } else {
+        let expect = sums.partial_checksum()?;
+        sidecar.crcs.len() == need_completed + 4
+            && sidecar.crcs.get(need_completed..need_completed + 4) == Some(expect.as_slice())
+    };
+    Some((sums, partial_matches))
 }
 
 fn checksums_on_disk(
@@ -1110,6 +1242,7 @@ struct RbwSetup<'a> {
     sums: &'a ChunkChecksum,
     pool: &'a str,
     create: bool,
+    keep_existing_meta: bool,
 }
 
 fn open_rbw_meta(setup: RbwSetup<'_>) -> io::Result<RbwMeta> {
@@ -1130,6 +1263,7 @@ fn open_rbw_meta(setup: RbwSetup<'_>) -> io::Result<RbwMeta> {
         existing: setup.sums,
         len,
         create: setup.create,
+        keep_existing_meta: setup.keep_existing_meta,
     })?;
     // A new generation stamp is a new filename. Java refuses a directory
     // that still has the previous `blk_<id>_<stamp>.meta`. Skip the directory
@@ -1612,7 +1746,7 @@ fn replace_block(
     let generation = block.generation_stamp;
     let pool = block.pool_id.clone();
     let block_id = block.block_id;
-    let (file, _) = open_replica(replicas, block_id, generation, STAGE_CREATE, 0, &pool, 0)?;
+    let file = open_replica(replicas, block_id, generation, STAGE_CREATE, 0, &pool, 0)?.file;
     let mut sums = ChunkChecksum::new(kind, bpc);
     let mut meta = open_rbw_meta(RbwSetup {
         replicas,
@@ -1624,6 +1758,7 @@ fn replace_block(
         sums: &sums,
         pool: &pool,
         create: true,
+        keep_existing_meta: false,
     })?;
     let mut reader = PacketReader::new(&mut proxy, kind, bpc)?;
     let mut on_disk = 0u64;
@@ -1645,7 +1780,7 @@ fn replace_block(
     }
     meta.flush()?;
     drop(meta);
-    finalize_replica(replicas, block_id, true, on_disk, kind, bpc, &sums)?;
+    finalize_replica(replicas, block_id, false, on_disk, kind, bpc, &sums)?;
     replicas.publish(BlockEvent {
         block_id,
         generation,
@@ -5605,6 +5740,107 @@ mod tests {
         assert!(
             after > before,
             "sequential finalize rebuilt checksums instead of reusing packet CRCs"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_unaligned_reuses_meta_and_moves_finalized_in_place() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-append-fast-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let node = TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "local".into(),
+            uuid: "dn".into(),
+            xfer_port: u32::from(port),
+            info_port: 0,
+            ipc_port: 0,
+        };
+        let initial: Vec<u8> = (0..(4096 + 1000)).map(|i| ((i * 31) % 251) as u8).collect();
+        client_write_block(
+            "hdfs-rs",
+            "BP",
+            43,
+            1001,
+            512,
+            std::slice::from_ref(&node),
+            &initial,
+        )
+        .unwrap();
+        let data = dir.join("blocks").join("43");
+        let meta = dir.join("blocks").join("43.chk");
+        let ino_before = fs::metadata(&data).unwrap().ino();
+
+        let extra: Vec<u8> = (0..(65_536 + 500))
+            .map(|i| ((i * 17 + 7) % 251) as u8)
+            .collect();
+        let reuses_before = REPLICA_CHECKSUM_REUSES.load(Ordering::Relaxed);
+        let refreshes_before = REPLICA_CHECKSUM_REFRESHES.load(Ordering::Relaxed);
+        client_append_block(
+            "hdfs-rs",
+            "BP",
+            43,
+            1002,
+            512,
+            std::slice::from_ref(&node),
+            initial.len() as u64,
+            &extra,
+        )
+        .unwrap();
+        let reuses_after = REPLICA_CHECKSUM_REUSES.load(Ordering::Relaxed);
+        let refreshes_after = REPLICA_CHECKSUM_REFRESHES.load(Ordering::Relaxed);
+
+        let mut expected = initial.clone();
+        expected.extend_from_slice(&extra);
+        assert_eq!(fs::read(&data).unwrap(), expected);
+        let stored = crate::replica::read_sidecar(&meta).unwrap();
+        assert_eq!(
+            stored.crcs,
+            checksum_bytes(ChecksumKind::Crc32c, 512, &expected)
+        );
+        assert_eq!(
+            fs::metadata(&data).unwrap().ino(),
+            ino_before,
+            "nlink == 1 append should rename finalized block in place without copying"
+        );
+        assert!(
+            reuses_after > reuses_before,
+            "append finalize should reuse incremental checksums"
+        );
+        assert_eq!(
+            refreshes_after, refreshes_before,
+            "append finalize should not re-read the whole block to rebuild checksums"
+        );
+
+        // Hard-linked block (nlink > 1) must copy-on-write so the link stays intact.
+        let snapshot_link = dir.join("snapshot-43");
+        fs::hard_link(&data, &snapshot_link).unwrap();
+        let tail: Vec<u8> = (0..2048).map(|i| ((i * 13 + 3) % 251) as u8).collect();
+        client_append_block(
+            "hdfs-rs",
+            "BP",
+            43,
+            1003,
+            512,
+            std::slice::from_ref(&node),
+            expected.len() as u64,
+            &tail,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&snapshot_link).unwrap(), expected);
+        expected.extend_from_slice(&tail);
+        assert_eq!(fs::read(&data).unwrap(), expected);
+        assert_ne!(
+            fs::metadata(&data).unwrap().ino(),
+            ino_before,
+            "hard-linked block must copy-on-write on append"
+        );
+        let stored = crate::replica::read_sidecar(&meta).unwrap();
+        assert_eq!(
+            stored.crcs,
+            checksum_bytes(ChecksumKind::Crc32c, 512, &expected)
         );
         let _ = fs::remove_dir_all(&dir);
     }
