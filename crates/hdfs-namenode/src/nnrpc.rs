@@ -4261,6 +4261,7 @@ mod tests {
         assert_eq!(corrupt.cookie, "0");
 
         // getDatanodeReport: Live has dn-1 with capacity, Dead is empty
+        nn.heartbeat("dn-1", 10_000, 1_000, 9_000);
         let (live_bytes, _) = rpc(
             "getDatanodeReport",
             &hdfs_proto::vendor::hadoop::hdfs::GetDatanodeReportRequestProto {

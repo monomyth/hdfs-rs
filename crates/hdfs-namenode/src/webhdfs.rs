@@ -3061,6 +3061,12 @@ mod tests {
         assert!(b.contains("/user/alice/.Trash"), "{b}");
 
         // GETSERVERDEFAULTS & GETSTATUS
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            nn.heartbeat("dn-1", 100_000, 10_000, 90_000);
+            nn.heartbeat("dn-2", 100_000, 20_000, 80_000);
+        }
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETSERVERDEFAULTS");
         assert!(h.contains("200 OK"), "{h} {b}");
         assert!(
@@ -3074,6 +3080,13 @@ mod tests {
             b.contains("\"FsStatus\"") && b.contains("\"capacity\":200000"),
             "{b}"
         );
+
+        {
+            let guard = service.read().unwrap();
+            let mut nn = guard.namesystem();
+            nn.heartbeat("dn-1", 1_000_010_000, 10_000, 1_000_000_000);
+            nn.heartbeat("dn-2", 1_000_020_000, 20_000, 1_000_000_000);
+        }
 
         // GETALLSTORAGEPOLICY, GETSTORAGEPOLICY, GETECPOLICY, GETECPOLICIES, GETECCODECS
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETALLSTORAGEPOLICY");

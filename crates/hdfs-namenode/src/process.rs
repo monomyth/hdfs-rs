@@ -289,7 +289,6 @@ pub fn set_served_hosts_provider(classname: String) {
         .set_hosts_provider(classname);
 }
 
-/// `dfs.namenode.maintenance.replication.min`.
 /// dfs.namenode.block-placement.min-blocks-for.write.
 pub fn set_served_min_blocks_for_write(min: u64) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
@@ -301,6 +300,7 @@ pub fn set_served_min_blocks_for_write(min: u64) {
         .set_min_blocks_for_write(min);
 }
 
+/// `dfs.namenode.maintenance.replication.min`.
 pub fn set_served_min_maintenance_replication(min_repl: u32) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
