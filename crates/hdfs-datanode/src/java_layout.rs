@@ -34,6 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1323,6 +1324,63 @@ pub fn read_meta(path: &Path) -> Result<MetaHeader, HdfsError> {
     })
 }
 
+/// Read the `.meta` header and only the checksum bytes covering
+/// `[crc_byte_off, crc_byte_off + crc_nbytes)`.
+///
+/// A ranged `OP_READ_BLOCK` needs that slice. Loading the whole trailer
+/// allocates one checksum per chunk of the replica on every small read.
+pub fn read_meta_crc_range(
+    path: &Path,
+    crc_byte_off: usize,
+    crc_nbytes: usize,
+) -> Result<(ChecksumKind, u32, Vec<u8>), HdfsError> {
+    let mut file = File::open(path)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+    let mut header = [0u8; META_HEADER_LEN];
+    file.read_exact(&mut header)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+    let version = i16::from_be_bytes([header[0], header[1]]);
+    if version != META_VERSION {
+        return Err(HdfsError::Protocol(format!(
+            "{} meta version {version} is not {META_VERSION}",
+            path.display()
+        )));
+    }
+    let kind = kind_from_id(header[2])
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+    let bytes_per_checksum = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+    if kind != ChecksumKind::Null && bytes_per_checksum == 0 {
+        return Err(HdfsError::Protocol(format!(
+            "{} has bytesPerChecksum 0",
+            path.display()
+        )));
+    }
+    let meta_len = file
+        .metadata()
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?
+        .len();
+    let trailer = meta_len.saturating_sub(META_HEADER_LEN as u64);
+    let width = kind.width();
+    if width != 0 && trailer % width as u64 != 0 {
+        return Err(HdfsError::Protocol(format!(
+            "{} checksum trailer is not a whole number of chunks",
+            path.display()
+        )));
+    }
+    if kind == ChecksumKind::Null || crc_nbytes == 0 {
+        return Ok((kind, bytes_per_checksum, Vec::new()));
+    }
+    let start = META_HEADER_LEN as u64 + crc_byte_off as u64;
+    let available = meta_len.saturating_sub(start);
+    let take = (crc_nbytes as u64).min(available) as usize;
+    let mut crcs = vec![0u8; take];
+    if take > 0 {
+        file.read_exact_at(&mut crcs, start)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", path.display())))?;
+    }
+    Ok((kind, bytes_per_checksum, crcs))
+}
+
 /// Check the block bytes against the checksums stored in its `.meta` file.
 pub fn verify_block(data: &Path, meta: &Path) -> Result<(), HdfsError> {
     let header = read_meta(meta)?;
@@ -1961,6 +2019,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn meta_crc_range_reads_only_the_requested_slice() {
+        let dir = scratch("meta-range");
+        let path = dir.join("blk_1_1.meta");
+        let crcs: Vec<u8> = (0..32).collect();
+        let encoded = encode_meta(&MetaHeader {
+            version: META_VERSION,
+            kind: ChecksumKind::Crc32c,
+            bytes_per_checksum: 512,
+            crcs: crcs.clone(),
+        })
+        .unwrap();
+        fs::write(&path, encoded).unwrap();
+        let (kind, bpc, slice) = read_meta_crc_range(&path, 8, 8).unwrap();
+        assert_eq!(kind, ChecksumKind::Crc32c);
+        assert_eq!(bpc, 512);
+        assert_eq!(slice, crcs[8..16]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

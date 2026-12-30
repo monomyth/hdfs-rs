@@ -582,6 +582,7 @@ impl ReplicaSet {
                 bpc,
                 len,
                 crcs: Vec::new(),
+                crc_base: 0,
                 block_pool_id: pool.to_string(),
             },
             reset_epoch: u64::MAX,
@@ -1461,6 +1462,9 @@ pub struct Sidecar {
     pub bpc: u32,
     pub len: u64,
     pub crcs: Vec<u8>,
+    /// Byte offset in the replica checksum trailer that `crcs[0]` holds.
+    /// Zero when `crcs` is the whole trailer.
+    pub crc_base: usize,
     /// Empty when the file was written before a pool was recorded.
     pub block_pool_id: String,
 }
@@ -2124,6 +2128,7 @@ pub fn read_sidecar(path: &Path) -> Option<Sidecar> {
         len: len?,
         crcs,
         block_pool_id,
+        crc_base: 0,
     })
 }
 
@@ -2169,6 +2174,63 @@ fn read_meta_sidecar(path: &Path) -> Option<Sidecar> {
         bpc: header.bytes_per_checksum,
         len,
         crcs: header.crcs,
+        crc_base: 0,
+        block_pool_id: pool_from_path(path),
+    })
+}
+
+/// Load a finalized sidecar for one read range.
+///
+/// Java `.meta` files keep only the checksum bytes that cover
+/// `[offset, offset + len)`. Native `.chk` sidecars stay fully decoded.
+pub fn read_sidecar_for_read(path: &Path, offset: u64, len: u64) -> Option<Sidecar> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("meta") {
+        return read_sidecar(path);
+    }
+    let info = fs::symlink_metadata(path).ok()?;
+    if !info.file_type().is_file() || info.len() > MAX_NATIVE_SIDECAR {
+        return None;
+    }
+    let generation = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(java_layout::generation_from_meta_name)?;
+    let data = data_path_for_meta(path, generation)?;
+    let data_len = fs::symlink_metadata(&data)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    let (kind, bpc, _) = java_layout::read_meta_crc_range(path, 0, 0).ok()?;
+    let chunk = u64::from(bpc.max(1));
+    let chunk_offset = offset - (offset % chunk);
+    let end = offset.saturating_add(len);
+    let send_len = end.saturating_sub(chunk_offset);
+    let width = kind.width();
+    let crc_base = if width == 0 {
+        0
+    } else {
+        usize::try_from((chunk_offset / chunk).saturating_mul(width as u64)).unwrap_or(usize::MAX)
+    };
+    let chunks = if send_len == 0 || width == 0 {
+        0
+    } else {
+        send_len.div_ceil(chunk)
+    };
+    let need = usize::try_from(chunks.saturating_mul(width as u64)).unwrap_or(usize::MAX);
+    // The packet writers use the end of this checksum slice to recognize the
+    // replica's final partial chunk. Include one following checksum, if any,
+    // so a read ending inside an earlier chunk still recomputes that tail's CRC.
+    let lookahead = if need > 0 { width } else { 0 };
+    let (kind, bpc, crcs) =
+        java_layout::read_meta_crc_range(path, crc_base, need.saturating_add(lookahead)).ok()?;
+    Some(Sidecar {
+        generation,
+        kind,
+        bpc,
+        len: data_len,
+        crcs,
+        crc_base,
         block_pool_id: pool_from_path(path),
     })
 }
@@ -2540,6 +2602,7 @@ fn copy_on_truncate_native(
             len: new_length,
             crcs,
             block_pool_id: side.block_pool_id,
+            crc_base: 0,
         },
     )
     .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_meta.display())))?;
@@ -3384,6 +3447,7 @@ fn shrink_replica(
             bpc: side.bpc,
             len: new_length,
             crcs,
+            crc_base: 0,
             block_pool_id: side.block_pool_id,
         },
     )
@@ -3605,6 +3669,7 @@ mod tests {
                 bpc: 512,
                 len: bytes.len() as u64,
                 crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                crc_base: 0,
                 block_pool_id: pool.to_string(),
             },
         )
@@ -3764,6 +3829,7 @@ mod tests {
                 bpc: 512,
                 len: bytes.len() as u64,
                 crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                crc_base: 0,
                 block_pool_id: "BP-native".into(),
             },
         )
@@ -3799,6 +3865,7 @@ mod tests {
                 bpc: 512,
                 len: newer.len() as u64,
                 crcs: checksum_bytes(ChecksumKind::Crc32c, 512, newer),
+                crc_base: 0,
                 block_pool_id: "BP-native".into(),
             },
         )
@@ -3905,6 +3972,7 @@ mod tests {
                 bpc: 512,
                 len: bytes.len() as u64,
                 crcs: checksum_bytes(ChecksumKind::Crc32c, 512, bytes),
+                crc_base: 0,
                 block_pool_id: String::new(),
             },
         )
@@ -4289,6 +4357,7 @@ mod tests {
                 bpc: 512,
                 len: 4,
                 crcs,
+                crc_base: 0,
                 block_pool_id: String::new(),
             },
         )
@@ -4597,6 +4666,7 @@ mod tests {
                 bpc: 512,
                 len: 4,
                 crcs,
+                crc_base: 0,
                 block_pool_id: String::new(),
             },
         )
@@ -4721,6 +4791,7 @@ mod tests {
                 bpc: 512,
                 len: 1,
                 crcs: checksum_bytes(ChecksumKind::Crc32c, 512, b"z"),
+                crc_base: 0,
                 block_pool_id: "BP-a".into(),
             },
         )
@@ -5047,6 +5118,7 @@ mod tests {
                 kind: ChecksumKind::Crc32c,
                 bpc: 512,
                 len: data.len() as u64,
+                crc_base: 0,
                 block_pool_id: "BP-1".into(),
                 crcs,
             },
@@ -5131,6 +5203,7 @@ mod tests {
                 len: 1500,
                 crcs: orig_crcs,
                 block_pool_id: "BP-native".into(),
+                crc_base: 0,
             },
         )
         .unwrap();
@@ -5190,6 +5263,7 @@ mod tests {
                 len: 1500,
                 crcs: orig_crcs,
                 block_pool_id: "BP-native".into(),
+                crc_base: 0,
             },
         )
         .unwrap();
@@ -5237,6 +5311,7 @@ mod tests {
                 len: 600,
                 crcs: crcs.clone(),
                 block_pool_id: "BP-native".into(),
+                crc_base: 0,
             },
         )
         .unwrap();
@@ -5325,6 +5400,7 @@ mod tests {
                     len: payload.len() as u64,
                     crcs: orig_crcs.clone(),
                     block_pool_id: "BP-cm".into(),
+                    crc_base: 0,
                 },
             )
             .unwrap();
@@ -5416,6 +5492,7 @@ mod tests {
                 len: 1024,
                 crcs,
                 block_pool_id: "BP-rur".into(),
+                crc_base: 0,
             },
         )
         .unwrap();
