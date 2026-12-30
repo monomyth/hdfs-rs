@@ -94,7 +94,19 @@ pub fn serve(loaded: &LoadedConfig) -> Result<(), HdfsError> {
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     replicas.set_transfer_security(transfer.clone());
     hdfs_pqe::install_transfer_security(transfer);
-    let reserved = reserved_bytes(&loaded.extra);
+    storage
+        .disk_space()
+        .configure(
+            &loaded.extra,
+            storage.root_path(),
+            &crate::storage::configured_data_dir(&settings.dfs_datanode_data_dir),
+        )
+        .map_err(HdfsError::Protocol)?;
+    let reserved = storage
+        .disk_space()
+        .report(storage.root_path(), || replicas.allocated_bytes())
+        .map(|report| report.reserved)
+        .unwrap_or_else(|_| reserved_bytes(&loaded.extra));
     status.set_identity(&registration, storage.data_dir(), reserved);
     let interval = Duration::from_secs(settings.dfs_heartbeat_interval_sec.max(1));
     let report_every = block_report_interval(&loaded.extra);
@@ -966,7 +978,14 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
         }
     };
     let dfs_used = replicas.allocated_bytes();
-    let remaining = avail.saturating_sub(reserved);
+    let (capacity, remaining) = match replicas
+        .storage()
+        .disk_space()
+        .report(replicas.storage().root_path(), || dfs_used)
+    {
+        Ok(report) => (report.capacity, report.available),
+        Err(_) => (capacity, avail.saturating_sub(reserved)),
+    };
     let blocks = replicas.heartbeat_block_count();
     metrics.set_dataset(capacity, dfs_used, remaining, blocks);
 }

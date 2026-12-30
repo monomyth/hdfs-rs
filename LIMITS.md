@@ -41,6 +41,8 @@ way; only the block layout differs. With `NEW_BLOCK` both behave the same.
 
 ## DataNode
 
+The DataNode reserves disk space for each replica being written. Hadoop's round-robin volume chooser additionally requires 1 GiB of free space by default. Here that extra margin is zero unless dfs.datanode.round-robin-volume-choosing-policy.additional-available-space is set, so DataNodes on 512 MB boards can accept writes. Unlike Hadoop 3.5.0, a write that grows past its reserved block length extends the reservation or fails, and checksum metadata must also fit on disk.
+
 Registering a new DataNode UUID at a transfer address the NameNode already
 knows makes the NameNode drop that node's replicas. The process reuses an
 identifier already stored in its data directory. Without one, it refuses to

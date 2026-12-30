@@ -640,7 +640,15 @@ fn refresh_dataset(state: &HttpState) {
         .map(|raw| parse_bytes(raw))
         .unwrap_or(0);
     let dfs_used = state.replicas.allocated_bytes();
-    let remaining = avail.saturating_sub(reserved);
+    let (capacity, remaining) = match state
+        .replicas
+        .storage()
+        .disk_space()
+        .report(state.replicas.storage().root_path(), || dfs_used)
+    {
+        Ok(report) => (report.capacity, report.available),
+        Err(_) => (capacity, avail.saturating_sub(reserved)),
+    };
     let blocks = state.replicas.heartbeat_block_count();
     state
         .metrics

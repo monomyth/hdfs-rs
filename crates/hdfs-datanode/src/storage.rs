@@ -34,6 +34,7 @@ pub struct BlockStorage {
     layout: Layout,
     disk: Arc<Mutex<()>>,
     epoch: Arc<AtomicU64>,
+    disk_space: crate::disk_space::DiskSpace,
 }
 
 impl BlockStorage {
@@ -48,6 +49,7 @@ impl BlockStorage {
             layout: Layout::Native,
             disk: Arc::new(Mutex::new(())),
             epoch: Arc::new(AtomicU64::new(0)),
+            disk_space: crate::disk_space::DiskSpace::default(),
         }
     }
 
@@ -76,6 +78,7 @@ impl BlockStorage {
             layout,
             disk: self.disk.clone(),
             epoch: self.epoch.clone(),
+            disk_space: self.disk_space.clone(),
         })
     }
 
@@ -91,6 +94,7 @@ impl BlockStorage {
             layout: Layout::Native,
             disk: self.disk.clone(),
             epoch: self.epoch.clone(),
+            disk_space: self.disk_space.clone(),
         })
     }
 
@@ -125,6 +129,15 @@ impl BlockStorage {
             Layout::Java(volume) => volume.is_formatted(),
             Layout::Native => false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn disk_space(&self) -> &crate::disk_space::DiskSpace {
+        &self.disk_space
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
     }
 
     pub fn lock_disk(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -420,6 +433,14 @@ fn java_dir_error() -> HdfsError {
 fn conflicts_with_java(path: &Path) -> bool {
     let java = lexical_data_path(JAVA_DATA_DIR);
     path == java || path.starts_with(&java) || java.starts_with(path)
+}
+
+pub(crate) fn configured_data_dir(raw: &str) -> String {
+    let entries = storage_entries(raw);
+    entries
+        .first()
+        .map(|entry| lexical_data_path(entry).display().to_string())
+        .unwrap_or_default()
 }
 
 fn storage_entries(raw: &str) -> Vec<String> {
