@@ -541,12 +541,12 @@ fn on_open(
         rpc_call_retry(&nn_addr, &user, &mut conn, "getBlockLocations", &loc_req)?;
     checkin_nn(nn_addr, user, conn.client);
 
-    let Some(locations) = loc_resp.locations else {
+    let Some(mut locations) = loc_resp.locations else {
         return Err(HdfsError::NotFound(format!(
             "File does not exist: {fs_path}"
         )));
     };
-    let file_len = locations.file_length;
+    let file_len = resolve_visible_webhdfs_length(state, &mut locations)?;
     if offset > file_len {
         return Err(HdfsError::InvalidArgument(format!(
             "Offset {offset} exceeds file length {file_len}"
@@ -646,6 +646,39 @@ fn on_open(
         set_http_keep_alive(false);
     }
     Ok(())
+}
+
+/// Determine the readable length of an incomplete file as Hadoop's
+/// WebHdfsHandler does through DFSInputStream.getVisibleLength().
+fn resolve_visible_webhdfs_length(
+    state: &HttpState,
+    locations: &mut hdfs_proto::vendor::hadoop::hdfs::LocatedBlocksProto,
+) -> Result<u64, HdfsError> {
+    if locations.is_last_block_complete {
+        return Ok(locations.file_length);
+    }
+    let Some(mut last) = locations.last_block.clone() else {
+        return Ok(locations.file_length);
+    };
+    let local = state.replicas.locate(last.b.block_id).filter(|replica| {
+        !replica.block_pool_id.is_empty()
+            && replica.block_pool_id == last.b.pool_id
+            && replica.generation >= last.b.generation_stamp
+    });
+    let visible = match local {
+        Some(replica) => replica.length,
+        None => {
+            crate::ipc::client_replica_visible_length(&last.b, &transfer_nodes_from_located(&last))?
+        }
+    };
+    last.b.num_bytes = Some(visible);
+    locations
+        .blocks
+        .retain(|b| b.b.block_id != last.b.block_id && b.offset < last.offset);
+    if visible > 0 {
+        locations.blocks.push(last.clone());
+    }
+    Ok(last.offset.saturating_add(visible))
 }
 
 fn on_get_file_checksum(

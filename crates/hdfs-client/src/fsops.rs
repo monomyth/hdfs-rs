@@ -613,15 +613,27 @@ pub fn read_range<R: Rpc, B: Blocks>(
     if entry.kind != INodeKind::File {
         return Err(HdfsError::NotAFile(remote));
     }
-    if offset >= entry.length || length == 0 {
+    if length == 0 {
         return Ok(Vec::new());
     }
-    let want = length.min(entry.length - offset);
+    let (locations, open) = crate::dfs::visible_locations_at(names, blocks, &remote, entry.length)?;
+    let readable = if open {
+        locations
+            .last()
+            .map(|loc| loc.offset.saturating_add(loc.length))
+            .unwrap_or(0)
+    } else {
+        entry.length
+    };
+    if offset >= readable {
+        return Ok(Vec::new());
+    }
+    let want = length.min(readable - offset);
     let end = offset
         .checked_add(want)
         .ok_or_else(|| HdfsError::Protocol("read range overflow".into()))?;
     let mut out = Vec::new();
-    for loc in locations_at(names, &remote, entry.length)? {
+    for loc in locations {
         let loc_end = loc
             .offset
             .checked_add(loc.length)
@@ -632,7 +644,13 @@ pub fn read_range<R: Rpc, B: Blocks>(
         let start = offset.max(loc.offset);
         let stop = end.min(loc_end);
         let local = start - loc.offset;
-        out.extend(blocks.read(&loc, local, stop - start)?);
+        out.extend(crate::dfs::read_located(
+            blocks,
+            &loc,
+            local,
+            stop - start,
+            open,
+        )?);
     }
     Ok(out)
 }

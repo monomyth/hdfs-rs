@@ -29,6 +29,21 @@ pub trait Blocks {
     fn write(&mut self, loc: &BlockLoc, data: &[u8]) -> Result<(), HdfsError>;
     fn read(&mut self, loc: &BlockLoc, offset: u64, length: u64) -> Result<Vec<u8>, HdfsError>;
 
+    /// Visible length of a block that is still being written.
+    fn visible_length(&mut self, loc: &BlockLoc) -> Result<u64, HdfsError> {
+        Ok(loc.length)
+    }
+
+    /// Read from a file that is under construction.
+    fn read_under_construction(
+        &mut self,
+        loc: &BlockLoc,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, HdfsError> {
+        self.read(loc, offset, length)
+    }
+
     /// Append `data` to a replica that already holds `existing` bytes.
     fn append(&mut self, loc: &BlockLoc, existing: u64, data: &[u8]) -> Result<(), HdfsError> {
         let _ = (loc, existing, data);

@@ -36,7 +36,7 @@ pub use balancer::{
 pub use blocks::{BlockChecksum, BlockLoc, Blocks, DataNode, MemoryBlocks};
 pub use dfs::{
     cat, format_entry, get, list_status, mkdir, put, put_with, read_locations, remove,
-    set_replication, Entry, Listing,
+    set_replication, visible_file_length, Entry, Listing,
 };
 pub use fsck::{
     fsck_exit_code, fsck_http, fsck_query, fsck_text, namenode_http_is_active, FsckOptions,

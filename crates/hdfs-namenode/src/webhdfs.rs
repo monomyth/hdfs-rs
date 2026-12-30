@@ -2179,25 +2179,26 @@ fn located_blocks_json(
     offset: u64,
     length: u64,
 ) -> Result<String, HdfsError> {
-    let Some(info) = nn.get_file_info(path)? else {
+    if nn.get_file_info(path)?.is_none() {
         return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
-    };
-    let blocks = nn.block_locations(path)?;
+    }
+    let view = nn.reader_block_locations(path)?;
+    let blocks = &view.blocks;
     let end = offset.saturating_add(length);
     let pool_id = nn.block_pool();
 
     let mut filtered = Vec::new();
     let mut cur_off = 0u64;
     let mut last_block_json = String::from("null");
-    let mut is_last_complete = true;
+    let mut is_last_complete = false;
 
-    for (block, dns) in &blocks {
+    for (block, dns) in blocks {
         let block_start = cur_off;
         let block_end = cur_off.saturating_add(block.num_bytes);
         cur_off = block_end;
         let bj = located_block_json(nn, pool_id, block, block_start, dns);
         last_block_json = bj.clone();
-        is_last_complete = nn.block_complete_flag(block.id);
+        is_last_complete = view.in_snapshot || nn.block_complete_flag(block.id);
         if block_end > offset && block_start < end
             || (block.num_bytes == 0 && block_start == offset)
         {
@@ -2207,9 +2208,13 @@ fn located_blocks_json(
 
     Ok(format!(
         "{{\"LocatedBlocks\":{{\"fileLength\":{},\"isLastBlockComplete\":{},\"isUnderConstruction\":{},\"lastLocatedBlock\":{},\"locatedBlocks\":[{}]}}}}",
-        info.len,
+        if is_last_complete || blocks.is_empty() {
+            cur_off
+        } else {
+            cur_off.saturating_sub(blocks.last().map(|(b, _)| b.num_bytes).unwrap_or(0))
+        },
         is_last_complete,
-        info.under_construction,
+        view.under_construction,
         last_block_json,
         filtered.join(",")
     ))
@@ -2270,7 +2275,7 @@ fn block_locations_array_json(
     if nn.get_file_info(path)?.is_none() {
         return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
     }
-    let blocks = nn.block_locations(path)?;
+    let blocks = nn.reader_block_locations(path)?.blocks;
     let end = offset.saturating_add(length);
     let mut entries = Vec::new();
     let mut cur_off = 0u64;

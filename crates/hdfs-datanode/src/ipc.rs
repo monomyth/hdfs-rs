@@ -740,6 +740,95 @@ fn visible_length(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFail
     .encode_to_vec())
 }
 
+/// Ask DataNodes for the visible length of a block still being written.
+/// Hadoop 3.5.0 DFSInputStream.readBlockLength tries each replica in order.
+pub fn client_replica_visible_length(
+    block: &ExtendedBlockProto,
+    nodes: &[crate::data_xceiver::TransferNode],
+) -> Result<u64, HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        GetReplicaVisibleLengthRequestProto, GetReplicaVisibleLengthResponseProto,
+    };
+    use std::net::{TcpStream, ToSocketAddrs};
+
+    if nodes.is_empty() {
+        if block.num_bytes.unwrap_or(0) == 0 {
+            return Ok(0);
+        }
+        return Err(HdfsError::Protocol(format!(
+            "block {} under construction has no datanode",
+            block.block_id
+        )));
+    }
+    let body = GetReplicaVisibleLengthRequestProto {
+        block: block.clone(),
+    }
+    .encode_to_vec();
+    let mut missing = 0;
+    let mut errors = Vec::new();
+    for node in nodes {
+        let host = if node.ip.is_empty() {
+            &node.host
+        } else {
+            &node.ip
+        };
+        let result = (|| {
+            let port = u16::try_from(node.ipc_port).map_err(|_| {
+                HdfsError::Protocol(format!("invalid datanode IPC port {}", node.ipc_port))
+            })?;
+            let addrs = (host.as_str(), port)
+                .to_socket_addrs()
+                .map_err(|e| HdfsError::from_io(&e))?;
+            let mut connected = None;
+            let mut last = None;
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(5)) {
+                    Ok(stream) => {
+                        connected = Some(stream);
+                        break;
+                    }
+                    Err(e) => last = Some(HdfsError::from_io(&e)),
+                }
+            }
+            let stream = connected.ok_or_else(|| {
+                last.unwrap_or_else(|| HdfsError::Protocol(format!("cannot connect to {host}")))
+            })?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_nodelay(true);
+            let mut rpc = crate::rpc::RpcClient::handshake(
+                stream,
+                &process_user(),
+                [0x56; 16],
+                "org.apache.hadoop.hdfs.protocol.ClientDatanodeProtocol",
+                // The protobuf protocol version on the wire is 1.
+                1,
+            )?;
+            let response = rpc.call("getReplicaVisibleLength", &body)?;
+            let response = GetReplicaVisibleLengthResponseProto::decode(response.as_slice())
+                .map_err(|e| HdfsError::Protocol(format!("getReplicaVisibleLength decode: {e}")))?;
+            Ok(response.length)
+        })();
+        match result {
+            Ok(length) => return Ok(length),
+            Err(HdfsError::Remote { class, message }) if class == REPLICA_NOT_FOUND => {
+                missing += 1;
+                errors.push(message);
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if missing == nodes.len() {
+        // The writer may still be creating the pipeline.
+        return Ok(0);
+    }
+    Err(HdfsError::Protocol(format!(
+        "could not obtain visible length of block {}: {}",
+        block.block_id,
+        errors.join("; ")
+    )))
+}
+
 const RECOVERY_IN_PROGRESS: &str = "org.apache.hadoop.hdfs.protocol.RecoveryInProgressException";
 
 fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailure> {
@@ -1237,6 +1326,78 @@ mod tests {
             block_pool_id: pool.into(),
             storage_uuid: storage_uuid.into(),
         }
+    }
+
+    #[test]
+    fn client_queries_visible_length_and_tries_another_datanode() {
+        let dir =
+            std::env::temp_dir().join(format!("hdfs-rs-visible-client-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (sock, _) = listener.accept().unwrap();
+                let _ = serve_connection(sock, &replicas, &ident);
+            }
+        });
+        let node = crate::data_xceiver::TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "localhost".into(),
+            uuid: "dn".into(),
+            xfer_port: 0,
+            info_port: 0,
+            ipc_port: u32::from(port),
+        };
+        let mut block = ExtendedBlockProto {
+            pool_id: sample.pool_id.clone(),
+            block_id: 42,
+            generation_stamp: 1001,
+            num_bytes: Some(0),
+        };
+        let unavailable = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let down = crate::data_xceiver::TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "localhost".into(),
+            uuid: "down".into(),
+            xfer_port: 0,
+            info_port: 0,
+            ipc_port: u32::from(unavailable),
+        };
+        assert_eq!(
+            client_replica_visible_length(&block, &[down, node]).unwrap(),
+            b"rbw-replica".len() as u64
+        );
+
+        let node = crate::data_xceiver::TransferNode {
+            ip: "127.0.0.1".into(),
+            host: "localhost".into(),
+            uuid: "dn".into(),
+            xfer_port: 0,
+            info_port: 0,
+            ipc_port: u32::from(port),
+        };
+        block.generation_stamp = 1002;
+        assert!(client_replica_visible_length(&block, std::slice::from_ref(&node)).is_err());
+
+        block.block_id = 99999;
+        block.generation_stamp = 1001;
+        assert_eq!(client_replica_visible_length(&block, &[node]).unwrap(), 0);
+        assert_eq!(client_replica_visible_length(&block, &[]).unwrap(), 0);
+        block.num_bytes = Some(5);
+        assert!(client_replica_visible_length(&block, &[]).is_err());
+
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

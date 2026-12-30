@@ -359,13 +359,25 @@ pub fn dispatch_readonly_with_auth(
         "getBlockLocations" => {
             process.require_readable("getBlockLocations")?;
             let request = GetBlockLocationsRequestProto::decode(body).map_err(proto)?;
-            let blocks = process.block_locations(&request.src)?;
-            let file_length = blocks.iter().map(|(block, _)| block.num_bytes).sum();
+            let view = process.reader_block_locations(&request.src)?;
+            let blocks = view.blocks;
+            let mut file_length: u64 = blocks.iter().map(|(block, _)| block.num_bytes).sum();
+            let is_last_block_complete = match blocks.last() {
+                Some((block, _)) => view.in_snapshot || process.block_complete_flag(block.id),
+                None => false,
+            };
+            if !view.in_snapshot && !is_last_block_complete {
+                if let Some((block, _)) = blocks.last() {
+                    file_length = file_length.saturating_sub(block.num_bytes);
+                }
+            }
+            let mut next_offset = 0u64;
             let located = blocks
                 .iter()
                 .enumerate()
                 .map(|(index, (block, holders))| {
-                    let offset = blocks[..index].iter().map(|(item, _)| item.num_bytes).sum();
+                    let offset = next_offset;
+                    next_offset = next_offset.saturating_add(block.num_bytes);
                     // Sort by network distance to the reader: local node,
                     // then same rack, then remote rack. Equal-distance
                     // holders rotate by block id so `locs[0]` is not pinned
@@ -385,7 +397,10 @@ pub fn dispatch_readonly_with_auth(
                             .iter()
                             .map(|uuid| datanode(uuid, process.node(uuid)))
                             .collect(),
-                        corrupt: process.block_corrupt(block.id),
+                        corrupt: (view.in_snapshot
+                            || index + 1 != blocks.len()
+                            || is_last_block_complete)
+                            && process.block_corrupt(block.id),
                         block_token: crate::block_tokens::block_token(
                             process.block_pool(),
                             block.id,
@@ -404,10 +419,10 @@ pub fn dispatch_readonly_with_auth(
             GetBlockLocationsResponseProto {
                 locations: Some(LocatedBlocksProto {
                     file_length,
+                    last_block: located.last().cloned(),
                     blocks: located,
-                    under_construction: false,
-                    last_block: None,
-                    is_last_block_complete: true,
+                    under_construction: view.under_construction,
+                    is_last_block_complete,
                     file_encryption_info: None,
                     ec_policy: None,
                 }),
@@ -2183,7 +2198,11 @@ fn build_located_blocks_for_node(
     let mut offset = 0u64;
     let mut located = Vec::with_capacity(node.blocks.len());
     for block in &node.blocks {
-        let mut holders = process.block_holders(block.id);
+        let mut holders = if under_construction && !process.block_complete_flag(block.id) {
+            process.reader_holders(block.id)
+        } else {
+            process.block_holders(block.id)
+        };
         process.sort_holders_for_reader(&mut holders, peer_ip, block.id);
         located.push(LocatedBlockProto {
             b: ExtendedBlockProto {
@@ -3177,6 +3196,91 @@ mod tests {
         assert_eq!(located.file_length, lengths.iter().sum::<u64>());
     }
 
+    #[test]
+    fn get_block_locations_exposes_blocks_of_open_files() {
+        let mut nn = active_with_dn();
+        nn.create("/open", "client", 1, 0o644, true, 1024).unwrap();
+        let empty = locations(&mut nn, "/open");
+        assert!(empty.blocks.is_empty());
+        assert!(empty.under_construction);
+        assert!(!empty.is_last_block_complete);
+        assert!(empty.last_block.is_none());
+
+        let (first, _) = add_block_rpc(&mut nn, "/open", None);
+        let allocated = locations(&mut nn, "/open");
+        assert_eq!(allocated.blocks.len(), 1);
+        assert_eq!(allocated.blocks[0].locs.len(), 1);
+        assert_eq!(allocated.blocks[0].locs[0].id.datanode_uuid, "dn-a");
+        assert_eq!(
+            allocated.last_block.as_ref().unwrap().b.block_id,
+            first.b.block_id
+        );
+
+        nn.fsync("/open", "client", 700, 0).unwrap();
+        let flushed = locations(&mut nn, "/open");
+        assert!(flushed.under_construction);
+        assert!(!flushed.is_last_block_complete);
+        assert_eq!(flushed.file_length, 0);
+        let last = flushed.last_block.unwrap();
+        assert_eq!(last.b.num_bytes, Some(700));
+        assert_eq!(last.offset, 0);
+        assert_eq!(last.storage_i_ds.len(), 1);
+
+        nn.received(
+            "dn-a",
+            "s1",
+            first.b.block_id,
+            1024,
+            first.b.generation_stamp,
+        )
+        .unwrap();
+        let mut previous = first.b.clone();
+        previous.num_bytes = Some(1024);
+        let (second, _) = add_block_rpc(&mut nn, "/open", Some(previous));
+        nn.update_pipeline(
+            "client",
+            second.b.block_id,
+            second.b.block_id,
+            second.b.generation_stamp + 1,
+            0,
+            &["dn-a".to_string()],
+        )
+        .unwrap();
+        let multi = locations(&mut nn, "/open");
+        assert_eq!(multi.file_length, 1024);
+        let last = multi.last_block.unwrap();
+        assert_eq!(last.offset, 1024);
+        assert_eq!(last.b.block_id, second.b.block_id);
+        assert_eq!(last.b.generation_stamp, second.b.generation_stamp + 1);
+        assert_eq!(last.locs[0].id.datanode_uuid, "dn-a");
+
+        nn.received(
+            "dn-a",
+            "s1",
+            second.b.block_id,
+            20,
+            second.b.generation_stamp + 1,
+        )
+        .unwrap();
+        assert!(nn.complete("/open", "client", Some(20)).unwrap().0);
+        let closed = locations(&mut nn, "/open");
+        assert_committed_blocks(&closed, &[1024, 20]);
+        assert!(!closed.under_construction);
+        assert!(closed.is_last_block_complete);
+        assert_eq!(closed.last_block.as_ref(), closed.blocks.last());
+
+        nn.append("/open", "client", "client-machine", false)
+            .unwrap();
+        let appended = locations(&mut nn, "/open");
+        assert!(appended.under_construction);
+        assert!(!appended.is_last_block_complete);
+        assert_eq!(appended.file_length, 1024);
+        assert_eq!(
+            appended.last_block.unwrap().locs[0].id.datanode_uuid,
+            "dn-a"
+        );
+    }
+
     fn journal(edits: &[PendingEdit], bytes: &mut Vec<u8>, txid: &mut u64) {
         for edit in edits {
             bytes.extend(hdfs_journalnode::encode_edit(edit.code, *txid, &edit.body).unwrap());
@@ -3339,7 +3443,9 @@ mod tests {
         edits.extend(synced);
         let located = locations(&mut nn, "/fsync/f");
         assert_eq!(located.blocks[0].b.num_bytes, Some(4));
-        assert_eq!(located.file_length, 4);
+        // Hadoop excludes the length of the last block under construction.
+        assert_eq!(located.file_length, 0);
+        assert!(located.under_construction);
         let info = nn.get_file_info("/fsync/f").unwrap().unwrap();
         assert!(info.under_construction);
 
@@ -3358,8 +3464,7 @@ mod tests {
         FsyncResponseProto::decode(bytes.as_slice()).unwrap();
         assert_eq!(skipped.len(), 1);
         edits.extend(skipped);
-        let located = locations(&mut nn, "/fsync/f");
-        assert_eq!(located.file_length, 4);
+        assert_eq!(locations(&mut nn, "/fsync/f").file_length, 0);
 
         let wrong = rpc(
             "fsync",
@@ -3698,7 +3803,8 @@ mod tests {
         );
         let still = locations(&mut nn, "/keep/f");
         assert_eq!(still.blocks[0].b.num_bytes, Some(10));
-        assert_eq!(still.file_length, 10);
+        assert_eq!(still.file_length, 0);
+        assert!(still.under_construction);
 
         nn.received("dn-a", "s1", block.b.block_id, 10, block.b.generation_stamp)
             .unwrap();

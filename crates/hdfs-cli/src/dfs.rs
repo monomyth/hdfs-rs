@@ -710,16 +710,16 @@ pub fn follow_tail<R: Rpc, B: Blocks>(
     mut emit: impl FnMut(&[u8]) -> Result<(), HdfsError>,
 ) -> Result<(), HdfsError> {
     let path = one_expanded(names, path)?;
-    let mut offset = file_stat(names, &path)?.length;
+    let mut offset = hdfs_client::visible_file_length(names, blocks, &path)?;
     loop {
         thread::sleep(Duration::from_millis(sleep_ms.max(1)));
-        let entry = file_stat(names, &path)?;
-        if entry.length > offset {
-            let chunk = read_range(names, blocks, &path, offset, entry.length - offset)?;
+        let length = hdfs_client::visible_file_length(names, blocks, &path)?;
+        if length > offset {
+            let chunk = read_range(names, blocks, &path, offset, length - offset)?;
             emit(&chunk)?;
-            offset = entry.length;
-        } else if entry.length < offset {
-            offset = entry.length;
+            offset = offset.saturating_add(chunk.len() as u64);
+        } else if length < offset {
+            offset = length;
         }
     }
 }
@@ -1589,8 +1589,9 @@ fn tail_bytes<R: Rpc, B: Blocks>(
     if entry.kind != INodeKind::File {
         return Err(HdfsError::NotAFile(path.to_string()));
     }
-    let start = entry.length.saturating_sub(1024);
-    read_range(names, blocks, path, start, entry.length - start)
+    let length = hdfs_client::visible_file_length(names, blocks, path)?;
+    let start = length.saturating_sub(1024);
+    read_range(names, blocks, path, start, length - start)
 }
 
 fn text_bytes<R: Rpc, B: Blocks>(

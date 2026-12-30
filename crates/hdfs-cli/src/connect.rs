@@ -62,6 +62,35 @@ impl Blocks for TcpBlocks {
         )
     }
 
+    fn visible_length(&mut self, loc: &BlockLoc) -> Result<u64, HdfsError> {
+        let block = hdfs_proto::vendor::hadoop::hdfs::ExtendedBlockProto {
+            pool_id: loc.pool_id.clone(),
+            block_id: loc.block_id,
+            generation_stamp: loc.generation,
+            num_bytes: Some(loc.length),
+        };
+        hdfs_datanode::client_replica_visible_length(&block, &transfer_nodes(&loc.locations))
+    }
+
+    fn read_under_construction(
+        &mut self,
+        loc: &BlockLoc,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, HdfsError> {
+        // Hadoop disables short-circuit reads for files under construction.
+        hdfs_datanode::set_transfer_token(loc.token.clone());
+        client_read_block(
+            &self.client_name,
+            &loc.pool_id,
+            loc.block_id,
+            loc.generation,
+            &transfer_nodes(&loc.locations),
+            offset,
+            length,
+        )
+    }
+
     fn append(&mut self, loc: &BlockLoc, existing: u64, data: &[u8]) -> Result<(), HdfsError> {
         hdfs_datanode::set_transfer_token(loc.token.clone());
         client_append_block(

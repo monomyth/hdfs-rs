@@ -2322,11 +2322,16 @@ impl NameNodeProcess {
         self.ns.admin_state(uuid).proto()
     }
 
-    pub(crate) fn block_locations(
+    pub(crate) fn reader_block_locations(
         &self,
         path: &str,
-    ) -> Result<Vec<(BlockMeta, Vec<String>)>, HdfsError> {
-        self.ns.block_locations(path)
+    ) -> Result<crate::client::ReaderBlockLocations, HdfsError> {
+        self.ns.reader_block_locations(path)
+    }
+
+    #[must_use]
+    pub(crate) fn reader_holders(&self, block: u64) -> Vec<String> {
+        self.ns.reader_holders(block)
     }
 
     #[must_use]
@@ -3432,6 +3437,11 @@ impl NameNodeProcess {
                 Some(off) => located
                     .iter()
                     .find(|b| off >= b.offset && off < b.offset.saturating_add(b.len))
+                    .or_else(|| {
+                        located
+                            .last()
+                            .filter(|b| off >= b.offset && !self.block_complete_flag(b.id))
+                    })
                     .or_else(|| located.first()),
                 None => located.last(),
             };
