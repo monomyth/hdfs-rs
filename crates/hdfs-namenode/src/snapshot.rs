@@ -83,7 +83,7 @@ impl SnapshotNode {
             ns_quota: -1,
             ds_quota: -1,
             target: String::new(),
-            child_ids: Vec::new(),
+            child_ids: std::collections::BTreeSet::new(),
             acls: self.acls.clone(),
             xattrs: self.xattrs.clone(),
             snapshottable: false,

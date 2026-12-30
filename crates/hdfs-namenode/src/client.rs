@@ -464,7 +464,8 @@ impl ClientNamesystem {
     }
 
     /// Replace the namespace loaded from an fsimage and the edits after it.
-    pub fn install_namespace(&mut self, namespace: crate::namespace::Namespace) {
+    pub fn install_namespace(&mut self, mut namespace: crate::namespace::Namespace) {
+        namespace.rebuild_uc_index();
         self.namespace = namespace;
         self.seed_blocks_from_namespace();
     }
@@ -1107,7 +1108,7 @@ impl ClientNamesystem {
             under_construction: true,
         })?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         self.leases.grant(client, path, self.now)
     }
 
@@ -1211,7 +1212,7 @@ impl ClientNamesystem {
         let id = self.namespace.file_id_of(path)?;
         let blocks = self.namespace.node(id)?.blocks.clone();
         if blocks.is_empty() {
-            self.close_uc(path)?;
+            self.close_uc_by_id(id, path)?;
             return Ok(true);
         }
         if blocks.len() >= 2 {
@@ -1262,7 +1263,7 @@ impl ClientNamesystem {
         if !replicated {
             return Ok(false);
         }
-        self.close_uc(path)?;
+        self.close_uc_by_id(id, path)?;
         Ok(true)
     }
 
@@ -1620,17 +1621,16 @@ impl ClientNamesystem {
         };
         node.blocks.remove(pos);
         self.pipeline.remove(&block);
-        self.blocks.forget_blocks(&[block]);
+        self.forget_blocks(&[block]);
         Ok(())
     }
 
     pub fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
-        let gone = self.namespace.collect_block_ids(path)?;
+        let gone = self.namespace.delete_returning_blocks(path, self.now)?;
         self.leases.release(path);
-        self.namespace.delete(path, self.now)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         Ok(())
     }
 
@@ -1646,7 +1646,7 @@ impl ClientNamesystem {
         self.verify_rename_quota(src, dst, overwrite)?;
         self.namespace.rename(src, dst, self.now, overwrite)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         if let Some(holder) = holder {
             self.leases.release(src);
             self.leases.grant(&holder, dst, self.now)?;
@@ -1859,7 +1859,7 @@ impl ClientNamesystem {
             let unreferenced = self
                 .namespace
                 .filter_blocks_not_in_live_or_snapshots(&snap_blocks);
-            self.blocks.forget_blocks(&unreferenced);
+            self.forget_blocks(&unreferenced);
         }
         Ok(())
     }
@@ -2082,7 +2082,7 @@ impl ClientNamesystem {
             self.close_uc(&path)?;
             if live_block_id != block_id {
                 let unreferenced = self.namespace.filter_unreferenced_blocks(&[block_id]);
-                self.blocks.forget_blocks(&unreferenced);
+                self.forget_blocks(&unreferenced);
             }
         }
         Ok(edits)
@@ -2337,7 +2337,7 @@ impl ClientNamesystem {
             if current != holder {
                 self.leases.release(path);
                 self.leases.grant(holder, path, self.now)?;
-                self.namespace.node_mut_of(id)?.client_name = Some(holder.to_string());
+                self.namespace.set_client_name(id, holder)?;
             }
             edits.push(LeaseEdit::Reassign {
                 holder: current,
@@ -2431,29 +2431,22 @@ impl ClientNamesystem {
     }
 
     fn path_of_block(&self, block_id: u64) -> Result<Option<String>, HdfsError> {
-        for (path, _) in self.namespace.open_files() {
-            let id = self.namespace.file_id_of(&path)?;
-            if self
-                .namespace
-                .node(id)?
-                .blocks
-                .iter()
-                .any(|block| block.id == block_id)
-            {
-                return Ok(Some(path));
-            }
-        }
-        Ok(None)
+        let Some(id) = self.namespace.uc_block_inode(block_id) else {
+            return Ok(None);
+        };
+        let path = self.namespace.full_path(id)?;
+        Ok(Some(path))
     }
 
     fn remove_block(&mut self, path: &str, block_id: u64) -> Result<(), HdfsError> {
         let id = self.namespace.file_id_of(path)?;
         let node = self.namespace.node_mut_of(id)?;
         node.blocks.retain(|block| block.id != block_id);
+        self.namespace.unindex_uc_block(block_id);
         self.pipeline.remove(&block_id);
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
-        self.blocks.forget_blocks(&[block_id]);
+        self.forget_blocks(&[block_id]);
         Ok(())
     }
 
@@ -2471,12 +2464,23 @@ impl ClientNamesystem {
         })
     }
 
+    fn forget_blocks(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.pipeline.remove(id);
+        }
+        self.blocks.forget_blocks(ids);
+    }
+
     fn close_uc(&mut self, path: &str) -> Result<(), HdfsError> {
-        self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
+        self.close_uc_by_id(id, path)
+    }
+
+    fn close_uc_by_id(&mut self, id: u64, path: &str) -> Result<(), HdfsError> {
+        self.leases.release(path);
         let blocks = self.namespace.node(id)?.blocks.clone();
         let last_id = blocks.last().map(|block| block.id);
-        for block in blocks {
+        for block in &blocks {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
         }
@@ -2485,10 +2489,11 @@ impl ClientNamesystem {
                 self.blocks.add_expected_pending(last_id, expected);
             }
         }
+        for block in &blocks {
+            self.pipeline.remove(&block.id);
+        }
         self.namespace.clear_pending_truncate(id);
-        let node = self.namespace.node_mut_of(id)?;
-        node.client_name = None;
-        node.client_machine = None;
+        self.namespace.mark_file_closed(id)?;
         Ok(())
     }
 
@@ -2900,7 +2905,7 @@ impl ClientNamesystem {
             )?;
             self.leases.grant(client, path, self.now)?;
             let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
-            self.blocks.forget_blocks(&unreferenced);
+            self.forget_blocks(&unreferenced);
             if copy_on_truncate {
                 self.blocks
                     .expect_under_construction(new_block_id, replication);
@@ -2966,7 +2971,7 @@ impl ClientNamesystem {
         self.namespace
             .truncate(path, new_length, mtime, client, machine, None)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         Ok(TruncateAction::Apply(TruncateOutcome {
             ready: true,
             mtime,
@@ -3321,6 +3326,12 @@ impl ClientNamesystem {
         self.blocks.live_heartbeat_count()
     }
 
+    /// Read-only live DataNode count using the last clock tick (for `/jmx`).
+    #[must_use]
+    pub fn live_datanode_count_read(&self) -> usize {
+        self.blocks.live_heartbeat_count()
+    }
+
     pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
         self.blocks.set_heartbeat(recheck_ms, heartbeat_sec);
     }
@@ -3466,7 +3477,7 @@ impl ClientNamesystem {
             stamp,
             crate::blockmap::BlockChange::Received,
         );
-        if result.is_ok() {
+        if result.is_ok() && self.blocks.block_complete(block) == Some(false) {
             let locations = self.pipeline.entry(block).or_default();
             if !locations.iter().any(|known| known == uuid) {
                 locations.push(uuid.to_string());
@@ -3547,7 +3558,7 @@ impl ClientNamesystem {
         }
         let gone: Vec<u64> = before.into_iter().filter(|id| !keep.contains(id)).collect();
         let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         self.sync_pending_truncates();
         Ok(())
     }
@@ -5021,6 +5032,150 @@ mod placement_tests {
         assert_eq!(ns.blocks.transfer_target(block.id), Some(others[1].clone()));
         ns.note_storage(&others[1], 100 * B, 100 * B, 0);
         assert_eq!(ns.blocks.transfer_target(block.id), None);
+    }
+
+    #[test]
+    fn uc_block_index_tracks_live_ops() {
+        let mut ns = ClientNamesystem::new(1);
+        ns.register_datanode("dn1", 10_000_000, 0, 10_000_000);
+        ns.create("/live", "c1", "127.0.0.1", 1024, 1).unwrap();
+        let (blk, _) = ns.add_block("/live", "c1", None, &[]).unwrap();
+        assert_eq!(ns.path_of_block(blk.id).unwrap().as_deref(), Some("/live"));
+
+        // updateBlockForPipeline and updatePipeline use path_of_block.
+        let (path, upd, _) = ns.bump_block_generation_stamp(blk.id, "c1").unwrap();
+        assert_eq!(path, "/live");
+        ns.update_pipeline(&path, "c1", upd.gen_stamp, &["dn1".to_string()])
+            .unwrap();
+        ns.block_received("dn1", "DS-1", blk.id, 100, upd.gen_stamp)
+            .unwrap();
+        assert!(ns.complete("/live", "c1", Some(100)).unwrap());
+        assert_eq!(ns.path_of_block(blk.id).unwrap(), None);
+
+        // Re-opening via append re-indexes existing blocks.
+        let _ = ns.append("/live", "c2", "127.0.0.1", false).unwrap();
+        assert_eq!(ns.path_of_block(blk.id).unwrap().as_deref(), Some("/live"));
+        ns.delete("/live").unwrap();
+        assert_eq!(ns.path_of_block(blk.id).unwrap(), None);
+    }
+
+    #[test]
+    fn uc_block_index_tracks_standby_edit_replay_and_fsimage_load() {
+        let mut ns = crate::namespace::Namespace::fresh(1);
+        let blk1 = crate::namespace::BlockMeta {
+            id: 1_073_741_825,
+            num_bytes: 0,
+            gen_stamp: 1001,
+        };
+        let blk2 = crate::namespace::BlockMeta {
+            id: 1_073_741_826,
+            num_bytes: 512,
+            gen_stamp: 1002,
+        };
+        // Replay OP_ADD (under construction) + OP_ADD_BLOCK.
+        ns.add_file(crate::namespace::NewFile {
+            inode_id: 16_386,
+            path: "/replayed".into(),
+            replication: 1,
+            block_size: 1024,
+            mtime: 1,
+            atime: 1,
+            user: "hdfs".into(),
+            group: "supergroup".into(),
+            mode: 0o644,
+            blocks: vec![],
+            client_name: "c1".into(),
+            client_machine: "127.0.0.1".into(),
+            overwrite: false,
+            storage_policy: 0,
+            under_construction: true,
+        })
+        .unwrap();
+        ns.add_block("/replayed", None, blk1.clone()).unwrap();
+        assert_eq!(ns.uc_block_inode(blk1.id), Some(16_386));
+        assert_eq!(ns.open_files().len(), 1);
+
+        // Round-trip through fsimage while open under construction.
+        let img = std::env::temp_dir().join(format!("hdfs-uc-idx-{}.img", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(&ns, &mut f).unwrap();
+        }
+        let mut loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+        assert_eq!(loaded.uc_block_inode(blk1.id), Some(16_386));
+        assert_eq!(loaded.open_files().len(), 1);
+
+        // Replay OP_CLOSE -> unindexed; OP_APPEND -> re-indexed; OP_UPDATE_BLOCKS -> updated.
+        loaded
+            .close_file(crate::namespace::NewFile {
+                inode_id: 16_386,
+                path: "/replayed".into(),
+                replication: 1,
+                block_size: 1024,
+                mtime: 2,
+                atime: 2,
+                user: "hdfs".into(),
+                group: "supergroup".into(),
+                mode: 0o644,
+                blocks: vec![blk1.clone()],
+                client_name: String::new(),
+                client_machine: String::new(),
+                overwrite: false,
+                storage_policy: 0,
+                under_construction: false,
+            })
+            .unwrap();
+        assert_eq!(loaded.uc_block_inode(blk1.id), None);
+        assert!(loaded.open_files().is_empty());
+
+        loaded.append("/replayed", "c2", "127.0.0.1").unwrap();
+        assert_eq!(loaded.uc_block_inode(blk1.id), Some(16_386));
+        loaded
+            .update_blocks("/replayed", vec![blk1.clone(), blk2.clone()])
+            .unwrap();
+        assert_eq!(loaded.uc_block_inode(blk2.id), Some(16_386));
+
+        loaded.delete("/replayed", 3).unwrap();
+        assert_eq!(loaded.uc_block_inode(blk1.id), None);
+        assert_eq!(loaded.uc_block_inode(blk2.id), None);
+        assert!(loaded.open_files().is_empty());
+    }
+
+    #[test]
+    fn pipeline_map_pruned_on_close_post_close_ibr_and_delete() {
+        let mut ns = ClientNamesystem::new(2);
+        ns.register_datanode("dn-1", 10_000, 0, 10_000);
+        ns.register_datanode("dn-2", 10_000, 0, 10_000);
+        ns.create("/p1", "c1", "127.0.0.1", 1024, 2).unwrap();
+        let (b1, _) = ns.add_block("/p1", "c1", None, &[]).unwrap();
+        assert!(ns.pipeline.contains_key(&b1.id));
+        ns.block_received("dn-1", "DS-1", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        ns.block_received("dn-2", "DS-2", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        assert!(ns.complete("/p1", "c1", Some(b1.id)).unwrap());
+        assert!(
+            !ns.pipeline.contains_key(&b1.id),
+            "pipeline must be pruned on close"
+        );
+        // Late/post-close IBR must NOT re-insert completed block into pipeline.
+        ns.block_received("dn-1", "DS-1", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        assert!(
+            !ns.pipeline.contains_key(&b1.id),
+            "post-close IBR must not leak into pipeline"
+        );
+
+        // Unclosed file deleted directly must also prune pipeline.
+        ns.create("/p2", "c1", "127.0.0.1", 1024, 2).unwrap();
+        let (b2, _) = ns.add_block("/p2", "c1", None, &[]).unwrap();
+        assert!(ns.pipeline.contains_key(&b2.id));
+        ns.delete("/p2").unwrap();
+        assert!(
+            !ns.pipeline.contains_key(&b2.id),
+            "pipeline must be pruned on delete"
+        );
     }
 }
 
