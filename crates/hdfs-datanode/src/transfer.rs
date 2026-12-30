@@ -154,6 +154,28 @@ impl<W: Write> PacketWriter<W> {
         self.write_data(data, false)
     }
 
+    /// Test helper: empty packet with `syncBlock` that does not end the block,
+    /// like a repeated Java `hsync` with no new data.
+    #[cfg(test)]
+    fn write_empty_non_last(&mut self) -> io::Result<()> {
+        let offset = i64::try_from(self.offset).unwrap();
+        let header = PacketHeaderProto {
+            offset_in_block: offset,
+            seqno: self.next_seqno,
+            last_packet_in_block: false,
+            data_len: 0,
+            sync_block: Some(true),
+        };
+        let mut header_buf = Vec::new();
+        header.encode(&mut header_buf).unwrap();
+        self.inner.write_all(&4u32.to_be_bytes())?;
+        self.inner
+            .write_all(&u16::try_from(header_buf.len()).unwrap().to_be_bytes())?;
+        self.inner.write_all(&header_buf)?;
+        self.next_seqno += 1;
+        Ok(())
+    }
+
     /// Empty packet with `lastPacketInBlock`. Hadoop sends this after the data.
     pub fn finish(&mut self, sync_block: bool) -> io::Result<()> {
         self.write_data(&[], sync_block)?;
@@ -827,7 +849,6 @@ pub struct PacketReader<R> {
     inner: R,
     kind: ChecksumKind,
     bytes_per_checksum: u32,
-    prev_seqno: Option<i64>,
     finished: bool,
     wire: Vec<u8>,
 }
@@ -844,7 +865,6 @@ impl<R: Read> PacketReader<R> {
             inner,
             kind,
             bytes_per_checksum,
-            prev_seqno: None,
             finished: false,
             wire: Vec::new(),
         })
@@ -862,7 +882,6 @@ impl<R: Read> PacketReader<R> {
 
     /// Prepare this reader for the next block on a reused connection.
     pub fn reset_block(&mut self) {
-        self.prev_seqno = None;
         self.finished = false;
     }
 
@@ -886,17 +905,11 @@ impl<R: Read> PacketReader<R> {
         if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
             return Ok(Some(packet));
         }
-        if let Some(prev) = self.prev_seqno {
-            if packet.seqno != prev.saturating_add(1) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("packet seqno {} does not follow {prev}", packet.seqno),
-                ));
-            }
-        }
-        if packet.seqno >= 0 {
-            self.prev_seqno = Some(packet.seqno);
-        }
+        // Hadoop `BlockReceiver.receivePacket` does not require consecutive
+        // sequence numbers. A repeated hsync with no new data can skip one:
+        // `DFSOutputStream.flushOrSync` re-checksums the kept partial chunk into
+        // a new packet, then replaces that unsent packet with an empty sync
+        // packet whose seqno is one higher.
         if packet.last_in_block {
             if !packet.data().is_empty() {
                 return Err(io::Error::new(
@@ -1389,5 +1402,39 @@ mod tests {
         packet.wire[at] ^= 0xff;
         let err = reader.verify_packet(&packet).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn accepts_seqno_gap_from_repeated_hsync_empty_sync_packet() {
+        // Java DFSOutputStream, second hsync with no new data after a partial
+        // chunk: packet seqno 0 carries the data, then the
+        // empty sync packet arrives with seqno 2 (seqno 1 was allocated for a
+        // packet that was never sent).
+        let mut writer =
+            PacketWriter::with_packet_size(Vec::new(), ChecksumKind::Crc32c, 512, 64 * 1024)
+                .unwrap();
+        writer.write_slice(&[7u8; 1000]).unwrap();
+        writer.next_seqno = 2;
+        writer.write_empty_non_last().unwrap();
+        writer.finish(false).unwrap();
+        let mut reader = PacketReader::new(
+            std::io::Cursor::new(writer.inner),
+            ChecksumKind::Crc32c,
+            512,
+        )
+        .unwrap();
+        let mut seqnos = Vec::new();
+        while let Some(packet) = reader.read_packet().unwrap() {
+            seqnos.push((packet.seqno, packet.sync_block, packet.last_in_block));
+            let last = packet.last_in_block;
+            reader.recycle(packet);
+            if last {
+                break;
+            }
+        }
+        assert_eq!(
+            seqnos,
+            vec![(0, false, false), (2, true, false), (3, false, true)]
+        );
     }
 }
