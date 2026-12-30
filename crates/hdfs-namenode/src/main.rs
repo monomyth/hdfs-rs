@@ -351,6 +351,12 @@ fn install_ha_shutdown_signals() -> std::io::Result<()> {
             eprintln!("hdfs-namenode: shutdown did not finish within 10 s");
             std::process::exit(2);
         });
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        eprintln!("hdfs-namenode: second stop signal, exiting now");
+        std::process::exit(2);
     });
     Ok(())
 }

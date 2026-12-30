@@ -908,8 +908,11 @@ impl NameNodeProcess {
             .map_err(io)?;
             digest_file.sync_all().map_err(io)?;
             drop(digest_file);
-            std::fs::rename(&md5_tmp, &md5).map_err(io)?;
+            // Publish the image before its checksum. A crash between the two
+            // renames then leaves a new image without a matching md5, rather
+            // than a new md5 beside the previous image.
             std::fs::rename(&tmp, &image).map_err(io)?;
+            std::fs::rename(&md5_tmp, &md5).map_err(io)?;
             std::fs::File::open(&current)
                 .and_then(|dir| dir.sync_all())
                 .map_err(io)?;

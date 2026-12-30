@@ -504,3 +504,161 @@ fn active_and_standby_save_namespace_and_stop_cleanly() {
     }
     cluster.stop(0, "-TERM");
 }
+
+struct JournalProxy {
+    port: u16,
+    pause: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn start_journal_proxy(target: std::net::SocketAddr) -> JournalProxy {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let pause = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&pause);
+    std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let Ok(client) = incoming else { continue };
+            let Ok(server) = TcpStream::connect(target) else {
+                continue;
+            };
+            let pause_a = std::sync::Arc::clone(&flag);
+            let pause_b = std::sync::Arc::clone(&flag);
+            let mut client_read = client.try_clone().unwrap();
+            let mut server_write = server.try_clone().unwrap();
+            let mut server_read = server;
+            let mut client_write = client;
+            std::thread::spawn(move || {
+                copy_until_closed(&mut client_read, &mut server_write, &pause_a)
+            });
+            std::thread::spawn(move || {
+                copy_until_closed(&mut server_read, &mut client_write, &pause_b)
+            });
+        }
+    });
+    JournalProxy { port, pause }
+}
+
+fn copy_until_closed(
+    from: &mut TcpStream,
+    to: &mut TcpStream,
+    pause: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        while pause.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = from.set_read_timeout(Some(Duration::from_millis(50)));
+        match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+}
+
+#[test]
+fn second_stop_signal_exits_before_the_shutdown_deadline() {
+    let root = std::env::temp_dir().join(format!(
+        "hdfs-nn-second-signal-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let format = JournalFormat::hadoop_3_5(7, "CID-tail-ha");
+    let mut proxies = Vec::new();
+    let mut journal_ports = Vec::new();
+    for index in 0..3 {
+        let edits = root.join(format!("jn{index}"));
+        fs::create_dir_all(&edits).unwrap();
+        let (rpc, _) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+        format_journal(rpc, &format);
+        let proxy = start_journal_proxy(rpc);
+        journal_ports.push(format!("127.0.0.1:{}", proxy.port));
+        proxies.push(proxy);
+    }
+    let uri = format!("qjournal://{}/ns1", journal_ports.join(";"));
+    let port = free_port();
+    let dir = root.join("nn0");
+    hdfs_namenode::write_fresh_name_dir(&dir).unwrap();
+    let config = serde_json::json!({
+        "dfs.blocksize": 134217728,
+        "dfs.checksum.type": "CRC32C",
+        "dfs.datanode.address": "127.0.0.1:9866",
+        "dfs.datanode.data.dir": format!("file://{}", root.join("data").display()),
+        "dfs.datanode.hostname": "",
+        "dfs.datanode.http.address": "127.0.0.1:9864",
+        "dfs.datanode.ipc.address": "127.0.0.1:9867",
+        "dfs.heartbeat.interval": 3,
+        "dfs.namenode.name.dir": format!("file://{}", dir.display()),
+        "dfs.namenode.rpc-address": format!("127.0.0.1:{port}"),
+        "dfs.namenode.shared.edits.dir": uri,
+        "dfs.namenode.http-address": "127.0.0.1:0",
+        "dfs.replication": 1,
+        "fs.defaultFS": format!("hdfs://127.0.0.1:{port}"),
+        "dfs.ha.tail-edits.period": "100ms",
+        "dfs.ha.tail-edits.in-progress": "true"
+    });
+    let config_path = root.join("nn0.json");
+    fs::write(&config_path, config.to_string()).unwrap();
+    let log = fs::File::create(root.join("nn0.log")).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_hdfs-namenode"))
+        .args(["--config", config_path.to_str().unwrap(), "--no-drop-in"])
+        .stdout(Stdio::null())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    until("namenode listen", || {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    let promoted = transition_to_active(port);
+    assert!(success(&promoted), "{promoted:?}");
+    mkdir(port, "/before-stop");
+
+    for proxy in &proxies {
+        proxy.pause.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    let pid = child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    std::thread::sleep(Duration::from_millis(400));
+    let start = Instant::now();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(4) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let log = fs::read_to_string(root.join("nn0.log")).unwrap_or_default();
+            panic!("second stop signal did not force exit: {log}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(2), "second signal exit: {status}");
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "second signal exit took {:?}",
+        start.elapsed()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
