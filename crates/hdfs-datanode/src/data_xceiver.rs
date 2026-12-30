@@ -997,12 +997,23 @@ fn open_replica(
     let mut copied = false;
     let mut existing_meta_on_rbw = false;
     let source = if replica::open_read_nofollow(&rbw).is_ok() {
-        require_native_pool(&rbw_meta, pool)?;
+        let pool_meta = if rbw_meta.exists() {
+            rbw_meta.as_path()
+        } else if let Some(prev) = prior_meta.as_deref().filter(|p| p.exists()) {
+            prev
+        } else {
+            rbw_meta.as_path()
+        };
+        require_native_pool(pool_meta, pool)?;
         if rbw_meta.exists() {
             existing_meta_on_rbw = true;
-        } else if let Some(prev) = prior_meta.as_deref() {
-            if prev.exists() && prev != rbw_meta && fs::rename(prev, &rbw_meta).is_ok() {
-                existing_meta_on_rbw = true;
+        } else if storage.is_java() {
+            if let Some(prev) = prior_meta.as_deref() {
+                if prev.exists() && prev != rbw_meta && fs::rename(prev, &rbw_meta).is_ok() {
+                    existing_meta_on_rbw = true;
+                    let len = fs::metadata(&rbw).map(|m| m.len()).unwrap_or(0);
+                    storage.retarget_rbw(block_id, rbw_meta.clone(), generation, len);
+                }
             }
         }
         rbw.clone()
@@ -1019,7 +1030,11 @@ fn open_replica(
         // Move finalized -> rbw in O(1) when not hard-linked (matches Hadoop
         // FsDatasetImpl.append); copy-on-write only if nlink > 1 or EXDEV.
         if meta_stat.nlink() == 1 && fs::rename(&block_path, &rbw).is_ok() {
-            if old_meta.exists()
+            // On Java layout, rename .meta into rbw/ so it can be adopted in
+            // place. On legacy native layout, keep blocks/<id>.chk intact as
+            // the crash-safe sidecar until finalize atomically replaces it.
+            if storage.is_java()
+                && old_meta.exists()
                 && old_meta != rbw_meta
                 && fs::symlink_metadata(&old_meta)
                     .map(|m| m.nlink() == 1)
@@ -1028,13 +1043,18 @@ fn open_replica(
             {
                 existing_meta_on_rbw = true;
             }
+            let promoted_meta = if existing_meta_on_rbw {
+                rbw_meta.clone()
+            } else {
+                old_meta.clone()
+            };
             storage.promote_finalized_to_rbw(
                 block_id,
                 generation,
                 meta_stat.len(),
                 pool,
                 rbw.clone(),
-                rbw_meta.clone(),
+                promoted_meta,
             );
         } else {
             copy_regular(&block_path, &rbw)?;
@@ -1157,7 +1177,10 @@ fn load_existing_checksums(
     let full_chunks = on_disk / chunk;
     let rem = usize::try_from(on_disk % chunk).ok()?;
     let need_completed = usize::try_from(full_chunks.saturating_mul(4)).ok()?;
-    if sidecar.crcs.len() < need_completed {
+    let expected_crc_bytes = need_completed.checked_add(if rem > 0 { 4 } else { 0 })?;
+    if sidecar.crcs.len() < need_completed
+        || (!truncated && sidecar.crcs.len() != expected_crc_bytes)
+    {
         return None;
     }
     let mut tail = vec![0u8; rem];
@@ -6801,6 +6824,44 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "abort stalled for {:?}",
             started.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_existing_checksums_rejects_mismatched_meta_length() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-bad-meta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        fs::create_dir_all(dir.join("rbw")).unwrap();
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare_native()
+                .unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let data_path = dir.join("rbw").join("88");
+        let meta_path = dir.join("rbw").join("88.chk");
+        let data = vec![42u8; 1024];
+        fs::write(&data_path, &data).unwrap();
+        // Write 3 chunks of CRCs (12 bytes) for a 1024-byte (2-chunk) block.
+        let bogus_crcs = checksum_bytes(ChecksumKind::Crc32c, 512, &[99u8; 1536]);
+        crate::replica::write_sidecar(
+            &meta_path,
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 1024,
+                block_pool_id: "BP".into(),
+                crcs: bogus_crcs,
+            },
+        )
+        .unwrap();
+        let file = File::open(&data_path).unwrap();
+        assert!(
+            load_existing_checksums(&file, &replicas, 88, 1024, ChecksumKind::Crc32c, 512, false)
+                .is_none(),
+            "mismatched .meta CRC length on non-truncated reopen must force full recomputation"
         );
         let _ = fs::remove_dir_all(&dir);
     }

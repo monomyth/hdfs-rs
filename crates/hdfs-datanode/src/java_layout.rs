@@ -1231,14 +1231,79 @@ fn scan_pool(
     collect_files(&pool.current.join("finalized"), true, &mut finalized)?;
     let mut rbw = Vec::new();
     collect_files(&pool.current.join("rbw"), false, &mut rbw)?;
-    push_pairs(
+    let (fin_orphan_data, mut fin_orphan_metas) = push_pairs(
         pool,
         ReplicaState::Finalized,
         &finalized,
         replicas,
         protected_ids,
     );
-    push_pairs(pool, ReplicaState::Rbw, &rbw, replicas, protected_ids);
+    let (rbw_orphan_data, mut rbw_orphan_metas) =
+        push_pairs(pool, ReplicaState::Rbw, &rbw, replicas, protected_ids);
+
+    // Reconcile a crash between renaming block data and .meta during append
+    // reopen (data moved to rbw/, .meta still in finalized/) or finalize
+    // (data moved to finalized/, .meta still in rbw/).
+    for (block_id, data) in rbw_orphan_data {
+        let Some(choices) = fin_orphan_metas.get_mut(&block_id) else {
+            continue;
+        };
+        choices.sort_by_key(|(generation, _)| *generation);
+        let Some((generation, old_meta)) = choices.last() else {
+            continue;
+        };
+        let meta = match (data.parent(), old_meta.file_name()) {
+            (Some(dir), Some(name)) => {
+                let target = dir.join(name);
+                if fs::rename(old_meta, &target).is_ok() {
+                    target
+                } else {
+                    old_meta.clone()
+                }
+            }
+            _ => old_meta.clone(),
+        };
+        let length = fs::metadata(&data).map(|m| m.len()).unwrap_or(0);
+        replicas.push(StoredReplica {
+            block_id,
+            generation: *generation,
+            length,
+            state: ReplicaState::Rbw,
+            block_pool_id: pool.block_pool_id.clone(),
+            data,
+            meta,
+        });
+    }
+    for (block_id, data) in fin_orphan_data {
+        let Some(choices) = rbw_orphan_metas.get_mut(&block_id) else {
+            continue;
+        };
+        choices.sort_by_key(|(generation, _)| *generation);
+        let Some((generation, old_meta)) = choices.last() else {
+            continue;
+        };
+        let meta = match (data.parent(), old_meta.file_name()) {
+            (Some(dir), Some(name)) => {
+                let target = dir.join(name);
+                if fs::rename(old_meta, &target).is_ok() {
+                    target
+                } else {
+                    old_meta.clone()
+                }
+            }
+            _ => old_meta.clone(),
+        };
+        let length = fs::metadata(&data).map(|m| m.len()).unwrap_or(0);
+        replicas.push(StoredReplica {
+            block_id,
+            generation: *generation,
+            length,
+            state: ReplicaState::Finalized,
+            block_pool_id: pool.block_pool_id.clone(),
+            data,
+            meta,
+        });
+    }
     Ok(())
 }
 
@@ -1280,13 +1345,16 @@ fn collect_files(dir: &Path, recurse: bool, out: &mut Vec<FoundFile>) -> Result<
     Ok(())
 }
 
+type OrphanData = BTreeMap<u64, PathBuf>;
+type OrphanMetas = BTreeMap<u64, Vec<(u64, PathBuf)>>;
+
 fn push_pairs(
     pool: &Pool,
     state: ReplicaState,
     files: &[FoundFile],
     replicas: &mut Vec<StoredReplica>,
     protected_ids: &mut BTreeSet<u64>,
-) {
+) -> (OrphanData, OrphanMetas) {
     let mut data_files: BTreeMap<u64, PathBuf> = BTreeMap::new();
     let mut metas: BTreeMap<u64, Vec<(u64, PathBuf)>> = BTreeMap::new();
     for file in files {
@@ -1303,12 +1371,15 @@ fn push_pairs(
                 .push((generation, file.path.clone()));
         }
     }
+    let mut orphan_data = BTreeMap::new();
     for (block_id, data) in data_files {
-        let Some(choices) = metas.get_mut(&block_id) else {
+        let Some(mut choices) = metas.remove(&block_id) else {
+            orphan_data.insert(block_id, data);
             continue;
         };
         choices.sort_by_key(|(generation, _)| *generation);
         let Some((generation, meta)) = choices.last() else {
+            orphan_data.insert(block_id, data);
             continue;
         };
         let length = fs::metadata(&data).map(|meta| meta.len()).unwrap_or(0);
@@ -1322,6 +1393,7 @@ fn push_pairs(
             meta: meta.clone(),
         });
     }
+    (orphan_data, metas)
 }
 
 fn parse_block_id(text: &str) -> Option<u64> {
@@ -1906,5 +1978,49 @@ mod tests {
         assert_eq!(subdir_indexes(76_288, -58).unwrap(), (1, 10));
         assert_eq!(subdir_indexes(76_288, -56).unwrap(), (1, 42));
         assert!(subdir_indexes(76_288, -55).is_err());
+    }
+
+    #[test]
+    fn scan_pool_recovers_split_reopen_and_finalize_crashes() {
+        let dir = scratch("split-reopen-finalize");
+        let sample = write_sample_volume(&dir);
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        volume
+            .write_new_block(2001, 1001, b"reopen-crash-data", ChecksumKind::Crc32c)
+            .unwrap();
+        volume
+            .write_new_block(2002, 1002, b"finalize-crash-data", ChecksumKind::Crc32c)
+            .unwrap();
+        let r1 = volume.locate(2001).unwrap();
+        let r2 = volume.locate(2002).unwrap();
+        let rbw_dir = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("rbw");
+        fs::create_dir_all(&rbw_dir).unwrap();
+        drop(volume);
+
+        // Crash 1 (split-reopen): block 2001 data moved to rbw/, .meta still in finalized/.
+        fs::rename(&r1.data, rbw_dir.join(r1.data.file_name().unwrap())).unwrap();
+        // Crash 2 (split-finalize): block 2002 data in finalized/, .meta still in rbw/.
+        fs::rename(&r2.meta, rbw_dir.join(r2.meta.file_name().unwrap())).unwrap();
+
+        let reopened = JavaVolume::open(&sample.root).unwrap();
+        let got1 = reopened
+            .locate(2001)
+            .expect("split-reopen block 2001 must not be lost on restart");
+        assert_eq!(got1.state, ReplicaState::Rbw);
+        assert_eq!(got1.generation, 1001);
+        assert_eq!(fs::read(&got1.data).unwrap(), b"reopen-crash-data");
+
+        let got2 = reopened
+            .locate(2002)
+            .expect("split-finalize block 2002 must not be lost on restart");
+        assert_eq!(got2.state, ReplicaState::Finalized);
+        assert_eq!(got2.generation, 1002);
+        assert_eq!(fs::read(&got2.data).unwrap(), b"finalize-crash-data");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

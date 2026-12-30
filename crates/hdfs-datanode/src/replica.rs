@@ -1602,12 +1602,9 @@ impl RbwMeta {
             return self.rewrite_checksums(sums, len);
         }
         if file_len != expected_len {
-            if let Some(p) = partial {
-                let offset = META_HEADER_LEN as u64 + completed.len() as u64;
-                self.file.seek(SeekFrom::Start(offset))?;
-                self.file.write_all(&p)?;
-            }
-            self.file.set_len(expected_len)?;
+            self.rewrite_checksums(sums, len)?;
+            self.file.sync_data()?;
+            return Ok(());
         }
         self.crc_bytes = expected_crc_bytes;
         self.partial_on_disk = partial.is_some();
@@ -2792,15 +2789,31 @@ fn load_native_sidecar_with(
     );
     // Append finalize renames the data first. The new checksum can still be
     // in rbw while the previous checksum is still in blocks.
+    let blocks_data = root.join("blocks").join(block_id.to_string());
+    let blocks_meta = root.join("blocks").join(format!("{block_id}.chk"));
     let rbw_data = root.join("rbw").join(block_id.to_string());
     let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
     if !is_regular(&rbw_data) && is_regular(&rbw_meta) {
         consider_pair(
             root,
             block_id,
-            &root.join("blocks").join(block_id.to_string()),
+            &blocks_data,
             &rbw_meta,
             ReplicaState::Finalized,
+            verify_bytes,
+            &mut found,
+        );
+    }
+    // Append reopen renames the finalized data into rbw/ while leaving
+    // blocks/<id>.chk intact until finalize. If the DataNode crashes before
+    // rbw/<id>.chk is written or flushed, recover the RBW data with blocks/<id>.chk.
+    if !is_regular(&blocks_data) && is_regular(&rbw_data) && is_regular(&blocks_meta) {
+        consider_pair(
+            root,
+            block_id,
+            &rbw_data,
+            &blocks_meta,
+            ReplicaState::Rbw,
             verify_bytes,
             &mut found,
         );
@@ -4565,5 +4578,46 @@ mod tests {
         replicas.clear_live_rbw(21);
         assert!(replicas.live_sidecar(21).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_split_reopen_crash_recovers_replica() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-split-reopen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        fs::create_dir_all(dir.join("rbw")).unwrap();
+        let data = b"hello-split-reopen-crash";
+        let crcs = crate::checksum::checksum_bytes(ChecksumKind::Crc32c, 512, data);
+        // Simulate crash after rename(blocks/77 -> rbw/77) before rbw/77.chk exists.
+        fs::write(dir.join("rbw").join("77"), data).unwrap();
+        write_sidecar(
+            &dir.join("blocks").join("77.chk"),
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: data.len() as u64,
+                block_pool_id: "BP-1".into(),
+                crcs,
+            },
+        )
+        .unwrap();
+
+        let (found, side) =
+            locate_native_sidecar(&dir, 77).expect("split-reopen replica must recover");
+        assert_eq!(found.state, ReplicaState::Rbw);
+        assert_eq!(found.generation, 1001);
+        assert_eq!(found.length, data.len() as u64);
+        assert_eq!(side.block_pool_id, "BP-1");
+
+        // Also recover when rbw/77.chk exists but was truncated to 0 bytes mid-write.
+        fs::write(dir.join("rbw").join("77.chk"), b"").unwrap();
+        let (found2, _) =
+            locate_native_sidecar_for_read(&dir, 77).expect("zero-byte rbw.chk must fall back");
+        assert_eq!(found2.state, ReplicaState::Rbw);
+        assert_eq!(found2.generation, 1001);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

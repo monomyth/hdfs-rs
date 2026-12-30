@@ -71,9 +71,8 @@ pub(crate) fn affected_paths(code: u8, body: &[u8]) -> Result<Vec<String>, HdfsE
             let file = read_add_prefix(&mut cursor, code == OP_CLOSE)?;
             Ok(vec![file.path])
         }
-        OP_ADD_BLOCK | OP_UPDATE_BLOCKS | OP_SET_REPLICATION | OP_DELETE | OP_TRUNCATE => {
-            Ok(vec![cursor.utf8()?])
-        }
+        OP_APPEND | OP_ADD_BLOCK | OP_UPDATE_BLOCKS | OP_SET_REPLICATION | OP_DELETE
+        | OP_TRUNCATE => Ok(vec![cursor.utf8()?]),
         OP_SET_ACL | OP_SET_XATTR | OP_REMOVE_XATTR | OP_ALLOW_SNAPSHOT | OP_DISALLOW_SNAPSHOT
         | OP_CREATE_SNAPSHOT | OP_DELETE_SNAPSHOT | OP_RENAME_SNAPSHOT => Ok(Vec::new()),
         OP_RENAME_OLD | OP_RENAME => {
