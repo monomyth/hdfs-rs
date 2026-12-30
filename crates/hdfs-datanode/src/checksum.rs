@@ -352,6 +352,32 @@ impl ChunkChecksum {
         }
     }
 
+    /// Initialize from already-verified full-chunk CRCs and any trailing
+    /// partial chunk bytes read from disk.
+    #[must_use]
+    pub fn from_existing(
+        kind: ChecksumKind,
+        bytes_per_checksum: u32,
+        completed_crcs: Vec<u8>,
+        partial_tail: &[u8],
+    ) -> Self {
+        let mut sums = Self {
+            kind,
+            bytes_per_checksum: bytes_per_checksum.max(1),
+            partial: Vec::new(),
+            crcs: if kind == ChecksumKind::Null {
+                Vec::new()
+            } else {
+                completed_crcs
+            },
+            reset_epoch: 0,
+        };
+        if !partial_tail.is_empty() {
+            sums.push(partial_tail);
+        }
+        sums
+    }
+
     /// Reserve space for checksums covering `data_len` bytes.
     pub fn reserve_data_len(&mut self, data_len: u64) {
         if self.kind == ChecksumKind::Null {

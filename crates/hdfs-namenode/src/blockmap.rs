@@ -89,6 +89,8 @@ enum Mode {
 #[derive(Debug)]
 struct Replica {
     storage: String,
+    bytes: u64,
+    stamp: u64,
     corrupt: bool,
 }
 
@@ -458,9 +460,25 @@ impl BlockManager {
         }
     }
 
+    /// Reopen an existing block for append so the redundancy monitor does not
+    /// schedule transfers or mark new-generation replicas corrupt before the
+    /// client commits the appended block.
+    pub fn mark_under_construction(&mut self, block: u64, replication: u32) {
+        if let Some(tracked) = self.blocks.get_mut(&block) {
+            tracked.complete = false;
+            if replication != 0 {
+                tracked.replication = replication;
+            }
+            tracked.pending.clear();
+            tracked.excess.clear();
+        } else {
+            self.expect_under_construction(block, replication);
+        }
+    }
+
     /// The file closed. Reconstruction may start if a replica is missing.
     pub fn mark_complete(&mut self, block: u64, bytes: u64, stamp: u64) {
-        if let Some(tracked) = self.blocks.get_mut(&block) {
+        let exists = if let Some(tracked) = self.blocks.get_mut(&block) {
             tracked.complete = true;
             if bytes != 0 {
                 tracked.bytes = bytes;
@@ -469,6 +487,12 @@ impl BlockManager {
                 tracked.stamp = stamp;
             }
             self.dirty_blocks.insert(block);
+            true
+        } else {
+            false
+        };
+        if exists {
+            self.recheck_complete_replicas(block);
         }
     }
 
@@ -493,6 +517,10 @@ impl BlockManager {
                 tracked.bytes = bytes;
                 tracked.stamp = stamp;
                 tracked.complete = complete;
+                if !complete {
+                    tracked.pending.clear();
+                    tracked.excess.clear();
+                }
             }
             None => {
                 self.blocks.insert(
@@ -510,6 +538,33 @@ impl BlockManager {
             }
         }
         self.dirty_blocks.insert(block);
+        if complete {
+            self.recheck_complete_replicas(block);
+        }
+    }
+
+    /// Once a block is complete, flag any stored replica whose reported length
+    /// or generation stamp disagrees with the committed block so stale or
+    /// corrupt replicas reported while under construction are not hidden.
+    fn recheck_complete_replicas(&mut self, block: u64) {
+        let mut any_corrupt = false;
+        if let Some(tracked) = self.blocks.get_mut(&block) {
+            if !tracked.complete || tracked.bytes == 0 {
+                return;
+            }
+            let expected_bytes = tracked.bytes;
+            let expected_stamp = tracked.stamp;
+            for (uuid, replica) in &mut tracked.replicas {
+                if replica.bytes != expected_bytes || replica.stamp != expected_stamp {
+                    replica.corrupt = true;
+                    tracked.excess.remove(uuid);
+                    any_corrupt = true;
+                }
+            }
+        }
+        if any_corrupt {
+            self.drop_satisfied_corrupt_for(block);
+        }
     }
 
     /// Drop blocks the namespace no longer owns and invalidate their replicas.
@@ -1531,11 +1586,14 @@ impl BlockManager {
             }
             return;
         };
-        let corrupt = block.bytes != 0 && (block.bytes != bytes || block.stamp != stamp);
+        let corrupt =
+            block.complete && block.bytes != 0 && (block.bytes != bytes || block.stamp != stamp);
         block.replicas.insert(
             uuid.to_string(),
             Replica {
                 storage: storage.to_string(),
+                bytes,
+                stamp,
                 corrupt,
             },
         );
@@ -2752,6 +2810,99 @@ mod tests {
             let two = right_lines.get(index).copied().unwrap_or("<missing>");
             assert_eq!(one, two, "line {index}");
         }
+    }
+
+    #[test]
+    fn reopened_append_block_does_not_trigger_corrupt_or_transfer() {
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
+        blocks.expect_meta(9, 3, 1000, 1001);
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            blocks.register_datanode(dn);
+        }
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            blocks.block_report(dn, "stor", &[(9, 1000, 1001)]).unwrap();
+        }
+        blocks.schedule();
+
+        // Reopen block 9 for append.
+        blocks.mark_under_construction(9, 3);
+        // DataNodes report Received with the appended length and new gen_stamp
+        // before addBlock/complete commits them.
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            blocks
+                .block_received_and_deleted(dn, "stor", 9, 5000, 1002, BlockChange::Received)
+                .unwrap();
+            blocks.schedule();
+        }
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            let cmds = blocks.send_heartbeat(dn).unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, DatanodeCommand::Transfer { .. })),
+                "reopened append block must not schedule DNA_TRANSFER on {dn}: {cmds:?}"
+            );
+        }
+        blocks.mark_complete(9, 5000, 1002);
+        blocks.schedule();
+        let health = blocks.block_health();
+        assert_eq!(health.corrupt_blocks, 0);
+        assert_eq!(health.under_replicated_blocks, 0);
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            let cmds = blocks.send_heartbeat(dn).unwrap();
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, DatanodeCommand::Transfer { .. })),
+                "completed appended block must not schedule DNA_TRANSFER on {dn}: {cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mark_complete_flags_stale_and_corrupt_append_replicas() {
+        let mut blocks = BlockManager::new(3)
+            .with_safemode(1.0, 1)
+            .with_extension_ms(0);
+        blocks.expect_meta(9, 3, 1000, 1001);
+        for dn in ["dn-a", "dn-b", "dn-c", "dn-d"] {
+            blocks.register_datanode(dn);
+        }
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            blocks.block_report(dn, "stor", &[(9, 1000, 1001)]).unwrap();
+        }
+        blocks.schedule();
+
+        // Reopen block 9 for append: dn-a and dn-b finish the append, dn-c
+        // never receives the append (stays at old length/gen), and dn-d
+        // reports a truncated/corrupt copy while UC.
+        blocks.mark_under_construction(9, 3);
+        for dn in ["dn-a", "dn-b"] {
+            blocks
+                .block_received_and_deleted(dn, "stor", 9, 5000, 1002, BlockChange::Received)
+                .unwrap();
+        }
+        blocks
+            .block_received_and_deleted("dn-d", "stor", 9, 2500, 1002, BlockChange::Received)
+            .unwrap();
+
+        blocks.mark_complete(9, 5000, 1002);
+        let census = blocks.replica_census(9);
+        assert_eq!(
+            census.live, 2,
+            "only dn-a and dn-b match the committed block"
+        );
+        assert_eq!(
+            census.corrupt, 2,
+            "stale dn-c and truncated dn-d must be flagged corrupt"
+        );
+        let readable = blocks.readable_holders(9);
+        assert_eq!(readable, vec!["dn-a".to_string(), "dn-b".to_string()]);
+        blocks.schedule();
+        let health = blocks.block_health();
+        assert_eq!(health.under_replicated_blocks, 1);
     }
 
     #[test]

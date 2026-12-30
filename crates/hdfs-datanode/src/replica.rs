@@ -1368,6 +1368,7 @@ pub struct RbwMetaOpen<'a> {
     pub existing: &'a ChunkChecksum,
     pub len: u64,
     pub create: bool,
+    pub keep_existing_meta: bool,
 }
 
 /// Open RBW checksum file that appends only the checksums a packet adds.
@@ -1424,7 +1425,11 @@ impl RbwMeta {
             )?
         };
         meta.file = file;
-        meta.rewrite_checksums(spec.existing, spec.len)?;
+        if java && !spec.create && spec.keep_existing_meta {
+            meta.adopt_existing_java_checksums(spec.existing, spec.len)?;
+        } else {
+            meta.rewrite_checksums(spec.existing, spec.len)?;
+        }
         Ok(meta)
     }
 
@@ -1583,6 +1588,26 @@ impl RbwMeta {
             staged_epoch: u64::MAX,
             staged_completed_len: 0,
         })
+    }
+
+    /// Reuse an already-valid Java `.meta` file on disk without rewriting
+    /// the completed-chunk CRCs. Only updates/truncates the tail if needed.
+    fn adopt_existing_java_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
+        let completed = sums.completed();
+        let partial = sums.partial_checksum();
+        let expected_crc_bytes = completed.len() + usize::from(partial.is_some()) * 4;
+        let expected_len = META_HEADER_LEN as u64 + expected_crc_bytes as u64;
+        let file_len = self.file.metadata()?.len();
+        if file_len != expected_len {
+            self.rewrite_checksums(sums, len)?;
+            self.file.sync_data()?;
+            return Ok(());
+        }
+        self.crc_bytes = expected_crc_bytes;
+        self.partial_on_disk = partial.is_some();
+        self.stage_checksums(sums, len);
+        self.dirty = false;
+        Ok(())
     }
 
     /// Replace the checksum trailer with `sums` truncated to `len`.
@@ -2198,7 +2223,7 @@ pub fn recover_native(
         restamp_replica(&record, new_generation)?;
     }
     if record.state == ReplicaState::Rbw {
-        promote_native(root, block_id)?;
+        promote_native(root, block_id, &record.meta)?;
     }
     load_native(root, block_id)
         .ok_or_else(|| HdfsError::Protocol(format!("recovered replica {block_id} is missing")))
@@ -2761,15 +2786,31 @@ fn load_native_sidecar_with(
     );
     // Append finalize renames the data first. The new checksum can still be
     // in rbw while the previous checksum is still in blocks.
+    let blocks_data = root.join("blocks").join(block_id.to_string());
+    let blocks_meta = root.join("blocks").join(format!("{block_id}.chk"));
     let rbw_data = root.join("rbw").join(block_id.to_string());
     let rbw_meta = root.join("rbw").join(format!("{block_id}.chk"));
     if !is_regular(&rbw_data) && is_regular(&rbw_meta) {
         consider_pair(
             root,
             block_id,
-            &root.join("blocks").join(block_id.to_string()),
+            &blocks_data,
             &rbw_meta,
             ReplicaState::Finalized,
+            verify_bytes,
+            &mut found,
+        );
+    }
+    // Append reopen renames the finalized data into rbw/ while leaving
+    // blocks/<id>.chk intact until finalize. If the DataNode crashes before
+    // rbw/<id>.chk is written or flushed, recover the RBW data with blocks/<id>.chk.
+    if !is_regular(&blocks_data) && is_regular(&rbw_data) && is_regular(&blocks_meta) {
+        consider_pair(
+            root,
+            block_id,
+            &rbw_data,
+            &blocks_meta,
+            ReplicaState::Rbw,
             verify_bytes,
             &mut found,
         );
@@ -2990,7 +3031,7 @@ fn restamp_replica(record: &StoredReplica, new_generation: u64) -> Result<(), Hd
     Ok(())
 }
 
-fn promote_native(root: &Path, block_id: u64) -> Result<(), HdfsError> {
+fn promote_native(root: &Path, block_id: u64, record_meta: &Path) -> Result<(), HdfsError> {
     ensure_real_directory(&root.join("blocks")).map_err(|err| {
         HdfsError::Protocol(format!(
             "cannot create {}: {err}",
@@ -3010,7 +3051,13 @@ fn promote_native(root: &Path, block_id: u64) -> Result<(), HdfsError> {
             ))
         })?;
     }
-    if is_regular(&meta_src) {
+    if record_meta == meta_dst {
+        // Split-reopen recovery already updated blocks/<id>.chk in place; drop
+        // any stale/truncated rbw/<id>.chk rather than overwriting it.
+        if is_regular(&meta_src) {
+            let _ = fs::remove_file(&meta_src);
+        }
+    } else if is_regular(&meta_src) {
         if let Err(err) = fs::rename(&meta_src, &meta_dst) {
             if is_regular(&data_dst) && !is_regular(&data_src) {
                 let _ = fs::rename(&data_dst, &data_src);
@@ -4299,6 +4346,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         meta.append_checksums(&sums, 512).unwrap();
@@ -4387,6 +4435,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         sums.push(&[7u8; 512]);
@@ -4423,6 +4472,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         sums.push(&[1u8; 512]);
@@ -4464,6 +4514,7 @@ mod tests {
             existing: &ChunkChecksum::new(ChecksumKind::Crc32c, 512),
             len: 0,
             create: true,
+            keep_existing_meta: false,
         })
         .unwrap();
         sums.push(&[1u8; 1024]);
@@ -4530,5 +4581,56 @@ mod tests {
         replicas.clear_live_rbw(21);
         assert!(replicas.live_sidecar(21).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_split_reopen_crash_recovers_replica() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-split-reopen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        fs::create_dir_all(dir.join("rbw")).unwrap();
+        let data = b"hello-split-reopen-crash";
+        let crcs = crate::checksum::checksum_bytes(ChecksumKind::Crc32c, 512, data);
+        // Simulate crash after rename(blocks/77 -> rbw/77) before rbw/77.chk exists.
+        fs::write(dir.join("rbw").join("77"), data).unwrap();
+        write_sidecar(
+            &dir.join("blocks").join("77.chk"),
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: data.len() as u64,
+                block_pool_id: "BP-1".into(),
+                crcs,
+            },
+        )
+        .unwrap();
+
+        let (found, side) =
+            locate_native_sidecar(&dir, 77).expect("split-reopen replica must recover");
+        assert_eq!(found.state, ReplicaState::Rbw);
+        assert_eq!(found.generation, 1001);
+        assert_eq!(found.length, data.len() as u64);
+        assert_eq!(side.block_pool_id, "BP-1");
+
+        // Also recover when rbw/77.chk exists but was truncated to 0 bytes mid-write.
+        fs::write(dir.join("rbw").join("77.chk"), b"").unwrap();
+        let (found2, _) =
+            locate_native_sidecar_for_read(&dir, 77).expect("zero-byte rbw.chk must fall back");
+        assert_eq!(found2.state, ReplicaState::Rbw);
+        assert_eq!(found2.generation, 1001);
+
+        // Lease/block recovery with a 0-byte rbw/77.chk must promote rbw/77
+        // without overwriting blocks/77.chk with the 0-byte file.
+        let recovered = super::recover_native(&dir, 77, 1002, data.len() as u64)
+            .expect("recover_native must preserve blocks/77.chk when rbw/77.chk is 0 bytes");
+        assert_eq!(recovered.state, ReplicaState::Finalized);
+        assert_eq!(recovered.generation, 1002);
+        assert_eq!(recovered.length, data.len() as u64);
+        assert!(!dir.join("rbw").join("77.chk").exists());
+        assert_eq!(fs::read(dir.join("blocks").join("77")).unwrap(), data);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

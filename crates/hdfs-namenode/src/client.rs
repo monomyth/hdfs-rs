@@ -2474,6 +2474,8 @@ impl ClientNamesystem {
                     holders: Vec::new(),
                 })
             } else if last.num_bytes < block_size && !last_in_snapshot {
+                let replication = self.file_replication(path)?;
+                self.blocks.mark_under_construction(last.id, replication);
                 let holders = self.blocks.holders(last.id);
                 Some(AppendBlock {
                     block: last,
@@ -3995,5 +3997,51 @@ mod tests {
                 assert_eq!(one, two, "line {index}");
             }
         }
+    }
+
+    #[test]
+    fn standby_op_append_replay_marks_reopened_block_under_construction() {
+        let mut active = ClientNamesystem::new(3);
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            active.blocks.register_datanode(dn);
+        }
+        active.create("/f", "c1", "m1", 3, 0o644).unwrap();
+        let (blk, _) = active.add_block("/f", "c1", None, &[]).unwrap();
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            active
+                .block_received(dn, "s", blk.id, 1000, blk.gen_stamp)
+                .unwrap();
+        }
+        assert!(active.complete("/f", "c1", Some(1000)).unwrap());
+
+        // Clone namespace state into standby and seed its BlockManager as a closed file.
+        let mut standby = ClientNamesystem::new(3);
+        standby.namespace = active.namespace.clone();
+        standby.seed_blocks_from_namespace();
+        for dn in ["dn-a", "dn-b", "dn-c"] {
+            standby.blocks.register_datanode(dn);
+            standby
+                .block_report(dn, "s", &[(blk.id, 1000, blk.gen_stamp)])
+                .unwrap();
+        }
+        assert_eq!(standby.blocks.block_complete(blk.id), Some(true));
+
+        // Encode OP_APPEND (code 47) and replay through apply_replayed_edit.
+        let mut body = Vec::new();
+        for s in ["/f", "c2", "m2"] {
+            let b = s.as_bytes();
+            body.extend_from_slice(&(b.len() as u16).to_be_bytes());
+            body.extend_from_slice(b);
+        }
+        body.push(0); // new_block = false
+        body.extend_from_slice(&0u16.to_be_bytes()); // client_id len (absent)
+        body.extend_from_slice(&(-2i32).to_be_bytes()); // call_id
+        standby.apply_replayed_edit(47, &body).unwrap();
+
+        assert_eq!(
+            standby.blocks.block_complete(blk.id),
+            Some(false),
+            "standby replaying OP_APPEND must mark the reopened last block under construction"
+        );
     }
 }

@@ -213,6 +213,20 @@ impl BlockStorage {
         }
     }
 
+    pub fn promote_finalized_to_rbw(
+        &self,
+        block_id: u64,
+        generation: u64,
+        length: u64,
+        pool: &str,
+        data: PathBuf,
+        meta: PathBuf,
+    ) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.promote_finalized_to_rbw(block_id, generation, length, pool, data, meta);
+        }
+    }
+
     /// Finalize an RBW replica at `new_generation` without rewriting a finalized
     /// block that was already on disk.
     pub fn recover_open_replica(
