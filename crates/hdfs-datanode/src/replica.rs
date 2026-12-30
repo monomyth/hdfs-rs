@@ -75,6 +75,7 @@ struct Queues {
     native_cache: Option<(u64, Vec<StoredReplica>)>,
     /// Allocated bytes, heartbeat block count, and the epoch they were built from.
     dataset_cache: Option<(u64, u64, u64)>,
+    dataset_cache_mark: u64,
     /// Startup-existing pairs that still need native-to-Java adoption.
     /// Fresh writes that already carry a pool id are not added here.
     adoption_pending: BTreeSet<u64>,
@@ -178,6 +179,9 @@ pub struct LiveRbw {
     reset_epoch: u64,
     synced_completed_len: usize,
     pipeline: Option<Arc<crate::data_xceiver::PipelineView>>,
+    /// Checksums were streamed to disk; readers load them from the sidecar.
+    streamed: bool,
+    streamed_base: usize,
 }
 
 impl ReplicaSet {
@@ -199,6 +203,7 @@ impl ReplicaSet {
                 wake: Vec::new(),
                 native_cache: None,
                 dataset_cache: None,
+                dataset_cache_mark: 0,
                 adoption_pending: pending,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
@@ -577,17 +582,47 @@ impl ReplicaSet {
     /// Sidecar for a live native RBW replica, if this process is receiving it.
     #[must_use]
     pub fn live_sidecar(&self, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
+        self.live_sidecar_inner(block_id, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_checksums_streamed(&self, block_id: u64) -> bool {
+        self.live_handle(block_id).is_some_and(|live| {
+            let guard = read_live(&live);
+            guard.streamed
+        })
+    }
+
+    /// Live sidecar for a ranged read. Streamed Java checksums are read only
+    /// for the requested range.
+    pub(crate) fn live_sidecar_for_read(
+        &self,
+        block_id: u64,
+        offset: u64,
+        len: u64,
+    ) -> Option<(StoredReplica, Sidecar)> {
+        self.live_sidecar_inner(block_id, Some((offset, len)))
+    }
+
+    fn live_sidecar_inner(
+        &self,
+        block_id: u64,
+        range: Option<(u64, u64)>,
+    ) -> Option<(StoredReplica, Sidecar)> {
         let live = self.live_handle(block_id)?;
         let (mut replica, mut sidecar, pipeline) = {
             let guard = read_live(&live);
-            (
-                guard.replica.clone(),
-                guard.sidecar.clone(),
-                guard.pipeline.clone(),
-            )
+            if guard.streamed && guard.pipeline.is_none() {
+                return streamed_live_sidecar(&guard, range);
+            }
+            let mut sidecar = guard.sidecar.clone();
+            if guard.streamed {
+                sidecar.crcs.clear();
+            }
+            (guard.replica.clone(), sidecar, guard.pipeline.clone())
         };
         if let Some(pipeline) = pipeline {
-            match pipeline.read_snapshot(&mut sidecar) {
+            match pipeline.read_snapshot(&replica.meta, &mut sidecar, range) {
                 Ok(len) => replica.length = len,
                 Err(err) => {
                     tracing::warn!("failed to read live replica {block_id}: {err}");
@@ -638,6 +673,8 @@ impl ReplicaSet {
             reset_epoch: u64::MAX,
             synced_completed_len: 0,
             pipeline: None,
+            streamed: false,
+            streamed_base: 0,
         }));
         publish_live_rbw(&live, generation, len, sums);
         let mut queues = self.lock();
@@ -919,15 +956,24 @@ impl ReplicaSet {
 
     fn dataset_stats(&self) -> (u64, u64) {
         let epoch = self.storage.epoch();
-        if let Some((cached_epoch, bytes, blocks)) = self.lock().dataset_cache {
-            if cached_epoch == epoch {
-                return (bytes, blocks);
+        let space = self.storage.disk_space();
+        {
+            let queues = self.lock();
+            if let Some((cached_epoch, bytes, blocks)) = queues.dataset_cache {
+                if cached_epoch == epoch {
+                    space.note_dfs_snapshot(queues.dataset_cache_mark);
+                    return (bytes, blocks);
+                }
             }
         }
+        let mark = space.progress_mark();
         let bytes = self.scan_allocated_bytes();
         let blocks = self.scan_block_count();
+        space.note_dfs_snapshot(mark);
         if self.storage.epoch() == epoch {
-            self.lock().dataset_cache = Some((epoch, bytes, blocks));
+            let mut queues = self.lock();
+            queues.dataset_cache = Some((epoch, bytes, blocks));
+            queues.dataset_cache_mark = mark;
         }
         (bytes, blocks)
     }
@@ -1215,6 +1261,9 @@ impl ReplicaSet {
         let _ = fs::remove_file(&rbw);
         let _ = fs::remove_file(&rbw_side);
         self.storage.bump_epoch();
+        if existed {
+            self.storage.disk_space().release_block(block_id);
+        }
         self.clear_native_cache();
         self.forget_adoption(block_id);
         self.storage.forget(block_id);
@@ -1551,7 +1600,10 @@ pub(crate) fn attach_pipeline_view(
 /// Reserve checksum space on a live RBW sidecar so a 128 MiB write does
 /// not reallocate the published CRC vector on every packet.
 pub fn reserve_live_rbw(live: &RwLock<LiveRbw>, crc_bytes: usize) {
-    write_live(live).sidecar.crcs.reserve(crc_bytes);
+    let mut guard = write_live(live);
+    let target = crc_bytes.min(crate::checksum::MAX_WRITE_CHECKSUM_MEMORY);
+    let additional = target.saturating_sub(guard.sidecar.crcs.len());
+    guard.sidecar.crcs.reserve(additional);
 }
 
 /// Append checksums that arrived since the last publish. A changed
@@ -1565,7 +1617,122 @@ pub fn publish_live_rbw(live: &RwLock<LiveRbw>, generation: u64, len: u64, sums:
     sync_sidecar_checksums(&mut guard, sums);
 }
 
+/// Assemble streamed checksums up to the completed-chunk boundary full.
+/// Bytes before memory_base are on disk; the rest come from memory.
+/// Returns the absolute checksum offset of the first returned byte.
+pub(crate) fn streamed_checksums(
+    meta: &Path,
+    range: Option<(u64, u64)>,
+    bpc: u32,
+    end: usize,
+    memory_base: usize,
+    memory: &[u8],
+) -> io::Result<(usize, Vec<u8>)> {
+    let missing = || io::Error::new(io::ErrorKind::InvalidData, "live checksums are missing");
+    let chunk = u64::from(bpc.max(1));
+    let (mut start, mut stop) = (0usize, end);
+    if let Some((offset, len)) = range {
+        if meta.extension().and_then(|e| e.to_str()) == Some("meta") {
+            let first = offset / chunk;
+            let last = offset.saturating_add(len).div_ceil(chunk);
+            start = usize::try_from(first.saturating_mul(4))
+                .unwrap_or(usize::MAX)
+                .min(end);
+            // Include one following checksum, as read_sidecar_for_read does.
+            stop = if len == 0 {
+                start
+            } else {
+                usize::try_from(last.saturating_add(1).saturating_mul(4))
+                    .unwrap_or(usize::MAX)
+                    .min(end)
+            };
+        }
+    }
+    let mut out = Vec::with_capacity(stop.saturating_sub(start));
+    let disk_end = stop.min(memory_base);
+    if start < disk_end {
+        let need = disk_end - start;
+        if meta.extension().and_then(|e| e.to_str()) == Some("meta") {
+            let info = fs::symlink_metadata(meta)?;
+            if !info.file_type().is_file() {
+                return Err(missing());
+            }
+            let (_, _, bytes) =
+                java_layout::read_meta_crc_range(meta, start, need).map_err(|_| missing())?;
+            out.extend_from_slice(&bytes);
+        } else {
+            let disk = read_sidecar(meta).ok_or_else(missing)?;
+            out.extend_from_slice(disk.crcs.get(start..disk_end).ok_or_else(missing)?);
+        }
+        if out.len() != need {
+            return Err(missing());
+        }
+    }
+    let mem_start = start.max(memory_base);
+    if mem_start < stop {
+        out.extend_from_slice(
+            memory
+                .get(mem_start - memory_base..stop - memory_base)
+                .ok_or_else(missing)?,
+        );
+    }
+    Ok((start, out))
+}
+
+fn streamed_live_sidecar(
+    live: &LiveRbw,
+    range: Option<(u64, u64)>,
+) -> Option<(StoredReplica, Sidecar)> {
+    let mut side = live.sidecar.clone();
+    side.crc_base = 0;
+    side.crcs.clear();
+    if side.kind != ChecksumKind::Null {
+        let bpc = u64::from(side.bpc.max(1));
+        let end = usize::try_from(side.len.div_ceil(bpc).saturating_mul(4)).ok()?;
+        let (base, crcs) = streamed_checksums(
+            &live.replica.meta,
+            range,
+            side.bpc,
+            end,
+            live.streamed_base,
+            &live.sidecar.crcs,
+        )
+        .ok()?;
+        side.crc_base = base;
+        side.crcs = crcs;
+    }
+    if side.block_pool_id.is_empty() {
+        side.block_pool_id = live.replica.block_pool_id.clone();
+    }
+    Some((live.replica.clone(), side))
+}
+
 fn sync_sidecar_checksums(live: &mut LiveRbw, sums: &ChunkChecksum) {
+    if sums.base() > 0 {
+        // Keep the published window only: earlier checksums are on disk.
+        let completed = sums.completed();
+        let reset = !live.streamed
+            || live.streamed_base != sums.base()
+            || live.reset_epoch != sums.reset_epoch()
+            || completed.len() < live.synced_completed_len;
+        if reset {
+            live.sidecar.crcs.clear();
+            live.sidecar.crcs.extend_from_slice(completed);
+        } else {
+            live.sidecar.crcs.truncate(live.synced_completed_len);
+            live.sidecar
+                .crcs
+                .extend_from_slice(&completed[live.synced_completed_len..]);
+        }
+        if let Some(partial) = sums.partial_checksum() {
+            live.sidecar.crcs.extend_from_slice(&partial);
+        }
+        live.streamed = true;
+        live.streamed_base = sums.base();
+        live.synced_completed_len = completed.len();
+        live.reset_epoch = sums.reset_epoch();
+        return;
+    }
     let completed = sums.completed();
     let partial = sums.partial_checksum();
     let epoch = sums.reset_epoch();
@@ -1645,6 +1812,9 @@ pub struct RbwMeta {
     hex_buf: Vec<u8>,
     staged_epoch: u64,
     staged_completed_len: usize,
+    /// Absolute checksum bytes discarded from the in-memory window.
+    base: usize,
+    streamed_live: Option<Arc<RwLock<LiveRbw>>>,
 }
 
 impl RbwMeta {
@@ -1740,6 +1910,8 @@ impl RbwMeta {
             hex_buf: Vec::new(),
             staged_epoch: u64::MAX,
             staged_completed_len: 0,
+            base: 0,
+            streamed_live: None,
         })
     }
 
@@ -1780,6 +1952,8 @@ impl RbwMeta {
                 hex_buf: Vec::new(),
                 staged_epoch: u64::MAX,
                 staged_completed_len: 0,
+                base: 0,
+                streamed_live: None,
             });
         }
         // Rebuild a padded sidecar once so later packets only append hex.
@@ -1812,6 +1986,8 @@ impl RbwMeta {
                 hex_buf: Vec::new(),
                 staged_epoch: u64::MAX,
                 staged_completed_len: 0,
+                base: 0,
+                streamed_live: None,
             });
         }
         file.set_len(0)?;
@@ -1838,6 +2014,8 @@ impl RbwMeta {
             hex_buf: Vec::new(),
             staged_epoch: u64::MAX,
             staged_completed_len: 0,
+            base: 0,
+            streamed_live: None,
         })
     }
 
@@ -1863,6 +2041,7 @@ impl RbwMeta {
 
     /// Replace the checksum trailer with `sums` truncated to `len`.
     pub fn rewrite_checksums(&mut self, sums: &ChunkChecksum, len: u64) -> io::Result<()> {
+        self.base = sums.base();
         self.crc_bytes = 0;
         self.partial_on_disk = false;
         self.dirty = false;
@@ -1898,6 +2077,10 @@ impl RbwMeta {
         Ok(())
     }
 
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
     /// Bytes of checksums staged since the last flush.
     #[must_use]
     pub fn pending_checksum_bytes(&self) -> usize {
@@ -1906,10 +2089,48 @@ impl RbwMeta {
 
     /// Reserve staging space for a block's checksum trailer.
     pub fn reserve_checksums(&mut self, crc_bytes: usize) {
-        self.pending_crcs.reserve(crc_bytes);
+        let target = crc_bytes.min(crate::checksum::MAX_WRITE_CHECKSUM_MEMORY);
+        self.pending_crcs
+            .reserve(target.saturating_sub(self.pending_crcs.len()));
         if !self.java {
-            self.hex_buf.reserve(crc_bytes.saturating_mul(2));
+            let hex_target = target.saturating_mul(2).min(256 * 1024);
+            self.hex_buf
+                .reserve(hex_target.saturating_sub(self.hex_buf.len()));
         }
+    }
+
+    /// Drop completed checksums from memory after flushing them to disk.
+    /// Later writes append at absolute offsets in the same sidecar.
+    pub(crate) fn stream_completed(
+        &mut self,
+        sums: &mut ChunkChecksum,
+        len: u64,
+        live: Option<&Arc<RwLock<LiveRbw>>>,
+    ) -> io::Result<()> {
+        self.append_checksums(sums, len)?;
+        self.flush()?;
+        let discarded = sums.completed().len();
+        if discarded == 0 {
+            return Ok(());
+        }
+        if self.pending_crcs.len() < discarded || self.crc_bytes < discarded {
+            return Err(io::Error::other(
+                "checksum window does not match staged metadata",
+            ));
+        }
+        self.pending_crcs.drain(..discarded);
+        self.crc_bytes -= discarded;
+        self.staged_completed_len = self.staged_completed_len.saturating_sub(discarded);
+        self.base = self.base.saturating_add(discarded);
+        sums.discard_completed();
+        if self.pending_crcs.capacity() > crate::checksum::MAX_WRITE_CHECKSUM_MEMORY * 2 + 4 {
+            self.pending_crcs
+                .shrink_to(crate::checksum::MAX_WRITE_CHECKSUM_MEMORY);
+        }
+        if let Some(live) = live {
+            self.streamed_live = Some(Arc::clone(live));
+        }
+        Ok(())
     }
 
     /// Write staged checksums. Call before acknowledging `hsync`, the last
@@ -1918,6 +2139,9 @@ impl RbwMeta {
         if !self.dirty {
             return Ok(());
         }
+        // Keep streamed live reads consistent with the metadata on disk.
+        let live = self.streamed_live.clone();
+        let _guard = live.as_ref().map(|live| write_live(live));
         let sums_len = self.pending_len;
         let crcs = std::mem::take(&mut self.pending_crcs);
         let partial = self.pending_partial;
@@ -2023,6 +2247,7 @@ impl RbwMeta {
         partial: Option<[u8; 4]>,
         snapshot: &[u8],
     ) -> io::Result<()> {
+        let base = self.base as u64;
         let stable = if self.partial_on_disk {
             self.crc_bytes.saturating_sub(4)
         } else {
@@ -2032,13 +2257,15 @@ impl RbwMeta {
             self.crc_bytes = 0;
             self.partial_on_disk = false;
             if self.java {
-                self.file.set_len(META_HEADER_LEN as u64)?;
-                self.file.seek(SeekFrom::Start(META_HEADER_LEN as u64))?;
+                self.file.set_len(META_HEADER_LEN as u64 + base)?;
+                self.file
+                    .seek(SeekFrom::Start(META_HEADER_LEN as u64 + base))?;
                 self.file.write_all(snapshot)?;
             } else {
                 self.write_native_len(len)?;
-                self.file.set_len(self.crc_offset)?;
-                self.file.seek(SeekFrom::Start(self.crc_offset))?;
+                self.file.set_len(self.crc_offset + base * 2)?;
+                self.file
+                    .seek(SeekFrom::Start(self.crc_offset + base * 2))?;
                 self.encode_hex(snapshot);
                 self.file.write_all(&self.hex_buf)?;
                 self.file.write_all(b"\n")?;
@@ -2053,27 +2280,29 @@ impl RbwMeta {
             chunk.extend_from_slice(&partial);
         }
         if self.java {
-            let offset = META_HEADER_LEN as u64 + stable as u64;
+            let offset = META_HEADER_LEN as u64 + base + stable as u64;
             self.file.seek(SeekFrom::Start(offset))?;
             if !chunk.is_empty() {
                 self.file.write_all(&chunk)?;
             }
-            let new_len =
-                META_HEADER_LEN as u64 + completed.len() as u64 + u64::from(partial.is_some()) * 4;
+            let new_len = META_HEADER_LEN as u64
+                + base
+                + completed.len() as u64
+                + u64::from(partial.is_some()) * 4;
             let current = self.file.metadata()?.len();
             if new_len < current {
                 self.file.set_len(new_len)?;
             }
         } else {
             self.write_native_len(len)?;
-            let hex_at = self.crc_offset + (stable as u64).saturating_mul(2);
+            let hex_at = self.crc_offset + (base + stable as u64).saturating_mul(2);
             self.file.seek(SeekFrom::Start(hex_at))?;
             if !chunk.is_empty() {
                 self.encode_hex(&chunk);
                 self.file.write_all(&self.hex_buf)?;
             }
             self.file.write_all(b"\n")?;
-            let hex_len = (completed.len() + usize::from(partial.is_some()) * 4) * 2;
+            let hex_len = (self.base + completed.len() + usize::from(partial.is_some()) * 4) * 2;
             let end = self.crc_offset + hex_len as u64 + 1;
             let current = self.file.seek(SeekFrom::End(0))?;
             if end < current {
@@ -2616,6 +2845,8 @@ fn copy_on_truncate_native(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
+    let _reservation = crate::disk_space::reserve_copy(new_block_id, new_length, root, true)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let blocks_dir = root.join("blocks");
     ensure_real_directory(&blocks_dir).map_err(|err| {
         HdfsError::Protocol(format!("cannot create {}: {err}", blocks_dir.display()))
@@ -3492,6 +3723,19 @@ fn shrink_replica(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
+    let _reservation = if native_hard_link_count(&record.data) > 1 {
+        let root = record
+            .data
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
+        Some(
+            crate::disk_space::reserve_copy(record.block_id, new_length, root, true)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?,
+        )
+    } else {
+        None
+    };
     let prefix = open_read_nofollow(&record.data)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?
         .take(new_length);

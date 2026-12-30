@@ -477,6 +477,16 @@ fn write_block(
     }
     let kind = kind_of(op.requested_checksum.r#type);
     let bpc = op.requested_checksum.bytes_per_checksum.max(1);
+    // Hadoop DataXceiver.writeBlock: the request's numBytes is the estimated
+    // block length; zero means use the DataNode's dfs.blocksize.
+    let (mut reservation, reserved_start) = match reserve_write(replicas, &op, block_id, block_size)
+    {
+        Ok(reserved) => reserved,
+        Err(err) => {
+            write_response(upstream, Status::Error, None, None, Some(&err.to_string()))?;
+            return Ok(());
+        }
+    };
     let downstream = match connect_downstream(&op, identity, replicas) {
         Ok(stream) => stream,
         Err(link) => {
@@ -523,6 +533,7 @@ fn write_block(
             return Ok(());
         }
     };
+    reservation.finish_open(opened.copied);
     let file = opened.file;
     let mut on_disk = opened.on_disk;
     let (mut sums, existing_meta_valid) = if on_disk == 0 {
@@ -624,6 +635,14 @@ fn write_block(
     if let Some(live) = live_rbw.as_ref() {
         reserve_live_rbw(live, crc_cap);
     }
+    if sums.completed().len() > crate::checksum::MAX_WRITE_CHECKSUM_MEMORY {
+        meta.as_mut()
+            .expect("rbw meta stays open until the last packet")
+            .stream_completed(&mut sums, on_disk, live_rbw.as_ref())?;
+        if let Some(live) = live_rbw.as_ref() {
+            publish_live_rbw(live, generation, on_disk, &sums);
+        }
+    }
 
     let pipeline = if !transfer && downstream.is_some() {
         let view = Arc::new(PipelineView {
@@ -674,6 +693,7 @@ fn write_block(
     // finalize can reuse the open `.meta` without re-reading the whole block.
     let mut write_buf =
         SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
+    write_buf.block_size = write_buf.block_size.min(reservation.limit());
     if let Some(view) = pipeline.as_ref() {
         {
             let mut data = view.lock();
@@ -698,6 +718,38 @@ fn write_block(
             let Some(mut packet) = reader.read_unverified()? else {
                 break;
             };
+            let incoming_data = packet.data();
+            if !incoming_data.is_empty() && packet.offset_in_block <= on_disk {
+                let end = packet
+                    .offset_in_block
+                    .saturating_add(incoming_data.len() as u64);
+                let flushed = meta.as_ref().is_none_or(|meta| !meta.is_dirty());
+                let metadata = metadata_disk_bytes(replicas.storage(), kind, bpc, on_disk, end);
+                let check = (|| {
+                    if end > reservation.limit() {
+                        let actual = match pipeline.as_ref() {
+                            Some(view) => view.lock().buffer.occupied_len(on_disk),
+                            None => write_buf.occupied_len(on_disk),
+                        };
+                        reservation.record_written(reserved_start, actual);
+                        reservation.ensure(replicas.storage().root_path(), end, 0, || {
+                            replicas.allocated_bytes()
+                        })?;
+                    }
+                    reservation.reserve_metadata(
+                        replicas.storage().root_path(),
+                        metadata,
+                        flushed,
+                        || replicas.allocated_bytes(),
+                    )
+                })();
+                if let Err(err) = check {
+                    if ack_pipe.is_none() && !transfer {
+                        let _ = write_ack(upstream, packet.seqno, &[Status::Error as i32]);
+                    }
+                    return Err(err);
+                }
+            }
             let backing = if let Some(fwd) = forwarder.as_mut() {
                 let wire = Arc::new(std::mem::take(&mut packet.wire));
                 fwd.send(Arc::clone(&wire))?;
@@ -842,6 +894,10 @@ fn write_block(
                     .as_mut()
                     .expect("rbw meta stays open until the last packet");
                 meta_ref.append_checksums(sums, on_disk)?;
+                if sums.completed().len() > crate::checksum::MAX_WRITE_CHECKSUM_MEMORY {
+                    write_buf.flush_to(&file)?;
+                    meta_ref.stream_completed(sums, on_disk, live_rbw.as_ref())?;
+                }
                 if flush_data || packet.sync_block || packet.last_in_block || short_packet {
                     if on_disk != published_len {
                         if let Some(live) = live_rbw.as_ref() {
@@ -853,6 +909,9 @@ fn write_block(
                         || packet.last_in_block
                         || meta_ref.pending_checksum_bytes() >= CHECKSUM_FLUSH_BYTES
                     {
+                        // Recovery must not find checksums for data that has
+                        // not reached the block file.
+                        write_buf.flush_to(&file)?;
                         meta_ref.flush()?;
                     }
                 }
@@ -868,6 +927,7 @@ fn write_block(
                     .expect("rbw meta stays open until the last packet")
                     .sync()?;
             }
+            reservation.record_written(reserved_start, write_buf.occupied_len(on_disk));
             if packet.last_in_block {
                 write_buf.flush_to(&file)?;
                 write_buf.release_excess_preallocation(&file, on_disk)?;
@@ -883,6 +943,7 @@ fn write_block(
                         open_meta.flush()?;
                     }
                     finalize_replica(replicas, block_id, !create, on_disk, kind, bpc, sums)?;
+                    reservation.release();
                     replicas.clear_live_rbw(block_id);
                     replicas.publish(BlockEvent {
                         block_id,
@@ -940,6 +1001,7 @@ fn write_block(
                     // Verifying, sync, and single-DN packets ACK only after the
                     // bytes are on disk so hflush/hsync readers can see them.
                     write_buf.flush_to(&file)?;
+                    reservation.record_written(reserved_start, write_buf.occupied_len(on_disk));
                     if on_disk != published_len {
                         if let Some(live) = live_rbw.as_ref() {
                             publish_live_rbw(live, generation, on_disk, sums);
@@ -994,6 +1056,9 @@ fn write_block(
             .retarget_rbw(block_id, meta_path, generation, on_disk);
         replicas.clear_live_rbw(block_id);
     }
+    // Finalized, transferred, aborted, or disconnected: Hadoop releases any
+    // remaining reservation when opWriteBlock ends.
+    reservation.release();
     let fwd_result = if let Some(mut fwd) = forwarder.take() {
         fwd.finish()
     } else {
@@ -1008,6 +1073,94 @@ fn write_block(
         write_response(upstream, Status::Success, None, None, None)?;
     }
     Ok(())
+}
+
+/// Disk bytes of sidecar checksums added when a replica grows from start
+/// to end. Native sidecars store each checksum as eight hex characters.
+fn metadata_disk_bytes(
+    storage: &crate::storage::BlockStorage,
+    kind: ChecksumKind,
+    bpc: u32,
+    start: u64,
+    end: u64,
+) -> u64 {
+    if kind == ChecksumKind::Null {
+        return 0;
+    }
+    let chunk = u64::from(bpc.max(1));
+    let added = end.div_ceil(chunk).saturating_sub(start.div_ceil(chunk));
+    added.saturating_mul(if storage.is_java() { 4 } else { 8 })
+}
+
+/// Reserve disk space before touching the replica, so a rejected write leaves
+/// an existing replica unchanged.
+fn reserve_write(
+    replicas: &ReplicaSet,
+    op: &OpWriteBlockProto,
+    block_id: u64,
+    block_size: u64,
+) -> io::Result<(crate::disk_space::Reservation, u64)> {
+    use crate::disk_space::Admission;
+    let storage = replicas.storage();
+    let requested = op.header.base_header.block.num_bytes.unwrap_or(0);
+    let estimate = if requested == 0 {
+        block_size
+    } else {
+        requested
+    };
+    let create = matches!(
+        op.stage,
+        STAGE_CREATE | STAGE_TRANSFER_RBW | STAGE_TRANSFER_FINALIZED
+    );
+    let (start, copy_bytes, admission) = if create {
+        (0, 0, Admission::Create)
+    } else {
+        let rbw = storage
+            .rbw_file(block_id)
+            .ok()
+            .and_then(|path| fs::symlink_metadata(path).ok());
+        let (existing, copy) = if let Some(meta) = rbw {
+            (meta.len(), 0)
+        } else if let Some(meta) = storage
+            .block_file(block_id)
+            .ok()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+        {
+            (meta.len(), if meta.nlink() > 1 { meta.len() } else { 0 })
+        } else {
+            (0, 0)
+        };
+        let recovery = matches!(
+            op.stage,
+            STAGE_APPEND | STAGE_APPEND_RECOVERY | STAGE_STREAMING_RECOVERY | STAGE_CLOSE_RECOVERY
+        );
+        let start = if recovery {
+            op.min_bytes_rcvd.min(existing)
+        } else {
+            existing
+        };
+        let admission = if op.stage == STAGE_APPEND {
+            Admission::Append
+        } else {
+            Admission::Recovery
+        };
+        (start, copy, admission)
+    };
+    let end = if matches!(op.stage, STAGE_CLOSE | STAGE_CLOSE_RECOVERY) {
+        start
+    } else {
+        estimate.max(start)
+    };
+    let reservation = storage.disk_space().reserve(
+        storage.root_path(),
+        block_id,
+        start,
+        end,
+        copy_bytes,
+        admission,
+        || replicas.allocated_bytes(),
+    )?;
+    Ok((reservation, start))
 }
 
 fn crc_bytes_for_len(len: u64, bpc: u32) -> usize {
@@ -1028,6 +1181,7 @@ struct SeqWriteBuf {
     preallocate: bool,
     block_size: u64,
     preallocated_to: u64,
+    allocated_to: u64,
 }
 
 impl SeqWriteBuf {
@@ -1038,11 +1192,26 @@ impl SeqWriteBuf {
             preallocate,
             block_size,
             preallocated_to: 0,
+            allocated_to: 0,
         }
     }
 
     fn is_empty(&self) -> bool {
         self.bytes.is_empty()
+    }
+
+    fn flushed_len(&self, logical: u64) -> u64 {
+        if self.bytes.is_empty() {
+            logical
+        } else {
+            self.offset
+        }
+    }
+
+    /// End of the range that already occupies disk, including successful
+    /// KEEP_SIZE preallocation.
+    fn occupied_len(&self, logical: u64) -> u64 {
+        self.flushed_len(logical).max(self.allocated_to)
     }
 
     fn len(&self) -> usize {
@@ -1073,7 +1242,9 @@ impl SeqWriteBuf {
                 .saturating_add(PREALLOCATE_CHUNK_BYTES)
                 .min(self.block_size);
             if target > self.preallocated_to {
-                preallocate_range(file, self.preallocated_to, target - self.preallocated_to);
+                if preallocate_range(file, self.preallocated_to, target - self.preallocated_to) {
+                    self.allocated_to = target;
+                }
                 self.preallocated_to = target;
             }
         }
@@ -1103,24 +1274,26 @@ impl SeqWriteBuf {
         if self.preallocated_to > on_disk {
             file.set_len(on_disk)?;
             self.preallocated_to = on_disk;
+            self.allocated_to = self.allocated_to.min(on_disk);
         }
         Ok(())
     }
 }
 
-fn preallocate_range(file: &File, offset: u64, len: u64) {
+fn preallocate_range(file: &File, offset: u64, len: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
         if len == 0 {
-            return;
+            return false;
         }
         // Best-effort KEEP_SIZE preallocation. Ignore unsupported filesystems
         // and space errors; the subsequent writes still extend the file.
-        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, offset, len);
+        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, offset, len).is_ok()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (file, offset, len);
+        false
     }
 }
 
@@ -1144,6 +1317,52 @@ fn has_more_packet_bytes(reader: &BufReader<hdfs_pqe::TransferStream>) -> bool {
     {
         false
     }
+}
+
+/// Read the next downstream ACK, relaying out-of-band ACKs like Hadoop
+/// PacketResponder. Plain and encrypted forwarding share this path.
+fn read_downstream_ack(
+    up: &mut hdfs_pqe::TransferStream,
+    down: &mut BufReader<hdfs_pqe::TransferStream>,
+    read_buf: &mut Vec<u8>,
+    incoming: &mut PipelineAckProto,
+) -> io::Result<()> {
+    loop {
+        read_ack_into(down, read_buf, incoming)?;
+        let oob = incoming.seqno == -2
+            && incoming.reply.iter().any(|reply| {
+                (Status::OobRestart as i32..=Status::OobReserved3 as i32).contains(reply)
+            });
+        if !oob {
+            return Ok(());
+        }
+        write_ack(up, -2, &incoming.reply)?;
+    }
+}
+
+/// Hadoop compares the downstream ACK with the packet that was actually
+/// received, not with the previous sequence number plus one. Empty hsync
+/// packets can leave gaps, and heartbeats use -1.
+fn fail_ack_mismatch(
+    up: &mut hdfs_pqe::TransferStream,
+    down: &hdfs_pqe::TransferStream,
+    expected: i64,
+    received: i64,
+) -> io::Error {
+    let message = format!("downstream ack seqno: expected={expected}, received={received}");
+    tracing::warn!("{message}");
+    // Hadoop marks the downstream node bad so the client starts pipeline recovery.
+    let _ = write_ack(
+        up,
+        expected,
+        &[Status::Success as i32, Status::Error as i32],
+    );
+    let _ = down.shutdown(std::net::Shutdown::Both);
+    let _ = up.shutdown(std::net::Shutdown::Write);
+    // Wake the receiver if it is blocked reading more packets, releasing the
+    // disk reservation.
+    let _ = up.shutdown(std::net::Shutdown::Read);
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn flush_tail_acks(
@@ -1629,7 +1848,12 @@ impl PipelineView {
         Ok(visible)
     }
 
-    pub(crate) fn read_snapshot(&self, sidecar: &mut Sidecar) -> io::Result<u64> {
+    pub(crate) fn read_snapshot(
+        &self,
+        meta: &Path,
+        sidecar: &mut Sidecar,
+        range: Option<(u64, u64)>,
+    ) -> io::Result<u64> {
         let mut data = self.lock();
         let visible = self.visible_len();
         self.flush_locked(&mut data, visible)?;
@@ -1643,12 +1867,48 @@ impl PipelineView {
         let full = usize::try_from((visible / chunk) * 4)
             .map_err(|_| io::Error::other("checksum length overflow"))?;
         let completed = data.sums.completed();
-        let prefix = completed.get(..full).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "live checksums are missing")
-        })?;
-        sidecar.crcs.extend_from_slice(prefix);
         let tail = (visible % chunk) as usize;
-        if tail != 0 {
+        let mut need_tail = tail != 0;
+        if data.sums.base() == 0 {
+            let prefix = completed.get(..full).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "live checksums are missing")
+            })?;
+            sidecar.crcs.extend_from_slice(prefix);
+        } else {
+            let completed_visible = completed
+                .get(..full.saturating_sub(data.sums.base()))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "live checksums are missing")
+                })?;
+            // Include the tail slot to determine whether this range needs it.
+            let end = full + if tail != 0 { 4 } else { 0 };
+            let mut memory = Vec::new();
+            let window = if tail != 0 {
+                memory.reserve_exact(completed_visible.len() + 4);
+                memory.extend_from_slice(completed_visible);
+                memory.extend_from_slice(&[0; 4]);
+                memory.as_slice()
+            } else {
+                completed_visible
+            };
+            let (base, crcs) = crate::replica::streamed_checksums(
+                meta,
+                range,
+                sidecar.bpc,
+                end,
+                data.sums.base(),
+                window,
+            )?;
+            sidecar.crc_base = base;
+            sidecar.crcs = crcs;
+            if tail != 0 && base + sidecar.crcs.len() == end && !sidecar.crcs.is_empty() {
+                let n = sidecar.crcs.len();
+                sidecar.crcs.truncate(n - 4);
+            } else {
+                need_tail = false;
+            }
+        }
+        if need_tail {
             let mut bytes = vec![0u8; tail];
             self.file.read_exact_at(&mut bytes, visible - tail as u64)?;
             sidecar
@@ -1740,6 +2000,17 @@ impl AckQueue {
         incoming: &PipelineAckProto,
         view: Option<&PipelineView>,
     ) -> io::Result<QueuedPacket> {
+        let expected = self.front()?.seqno;
+        if incoming.seqno != expected {
+            self.failed = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "downstream ack seqno: expected={expected}, received={}",
+                    incoming.seqno
+                ),
+            ));
+        }
         let packet = self.pop()?;
         if let Some(view) = view {
             let success = incoming.reply.len() == view.downstream
@@ -1893,6 +2164,20 @@ impl Drop for AckPipeline {
     }
 }
 
+fn check_ack_seqno(
+    queue: &mut AckQueue,
+    received: i64,
+    up: &mut hdfs_pqe::TransferStream,
+    down: &hdfs_pqe::TransferStream,
+) -> io::Result<()> {
+    let expected = queue.front()?.seqno;
+    if received != expected {
+        queue.failed = true;
+        return Err(fail_ack_mismatch(up, down, expected, received));
+    }
+    Ok(())
+}
+
 fn ack_loop(
     up: &mut hdfs_pqe::TransferStream,
     down: hdfs_pqe::TransferStream,
@@ -1914,9 +2199,8 @@ fn ack_loop(
             Ok(AckCmd::Packet(packet)) => {
                 queue.push(packet);
                 let seqno = queue.front()?.seqno;
-                read_ack_into(&mut down, &mut read_buf, &mut incoming)?;
-                // Downstream sequence validation belongs here, before this
-                // packet changes the visible length or its ACK goes upstream.
+                read_downstream_ack(up, &mut down, &mut read_buf, &mut incoming)?;
+                check_ack_seqno(&mut queue, incoming.seqno, up, down.get_ref())?;
                 let packet = queue.acknowledge(&incoming, view)?;
                 debug_assert_eq!(packet.seqno, seqno);
                 replies.clear();
@@ -1928,7 +2212,9 @@ fn ack_loop(
             Ok(AckCmd::Last(packet)) => {
                 queue.push(packet);
                 let seqno = queue.front()?.seqno;
-                if let Err(err) = read_ack_into(&mut down, &mut read_buf, &mut incoming) {
+                if let Err(err) = read_downstream_ack(up, &mut down, &mut read_buf, &mut incoming)
+                    .and_then(|()| check_ack_seqno(&mut queue, incoming.seqno, up, down.get_ref()))
+                {
                     let _ = last_ready.send(Err(io::Error::new(err.kind(), err.to_string())));
                     return Err(err);
                 }
@@ -1975,8 +2261,8 @@ fn checksums_cover_memory(len: u64, kind: ChecksumKind, bpc: u32, sums: &ChunkCh
     let chunks = if len == 0 { 0 } else { len.div_ceil(chunk) };
     let need = usize::try_from(chunks.saturating_mul(4)).unwrap_or(usize::MAX);
     let have = sums
-        .completed()
-        .len()
+        .base()
+        .saturating_add(sums.completed().len())
         .saturating_add(usize::from(sums.partial_checksum().is_some()) * 4);
     have == need
 }
@@ -2255,6 +2541,21 @@ fn replace_block(
     let generation = block.generation_stamp;
     let pool = block.pool_id.clone();
     let block_id = block.block_id;
+    let mut reservation = match replicas.storage().disk_space().reserve(
+        replicas.storage().root_path(),
+        block_id,
+        0,
+        block.num_bytes.unwrap_or(0),
+        0,
+        crate::disk_space::Admission::Create,
+        || replicas.allocated_bytes(),
+    ) {
+        Ok(reservation) => reservation,
+        Err(err) => {
+            write_response(client, Status::Error, None, None, Some(&err.to_string()))?;
+            return Ok(());
+        }
+    };
     let file = open_replica(replicas, block_id, generation, STAGE_CREATE, 0, &pool, 0)?.file;
     let mut sums = ChunkChecksum::new(kind, bpc);
     let mut meta = open_rbw_meta(RbwSetup {
@@ -2273,13 +2574,29 @@ fn replace_block(
     let mut on_disk = 0u64;
     while let Some(packet) = reader.read_packet()? {
         if !packet.data().is_empty() {
+            let end = on_disk.saturating_add(packet.data().len() as u64);
+            if end > reservation.limit() {
+                reservation.ensure(replicas.storage().root_path(), end, 0, || {
+                    replicas.allocated_bytes()
+                })?;
+            }
+            reservation.reserve_metadata(
+                replicas.storage().root_path(),
+                metadata_disk_bytes(replicas.storage(), kind, bpc, on_disk, end),
+                !meta.is_dirty(),
+                || replicas.allocated_bytes(),
+            )?;
             file.write_all_at(packet.data(), on_disk)?;
+            reservation.record_written(0, end);
             if !sums.push_verified(packet.data(), packet.checksums()) {
                 sums.push(packet.data());
             }
             on_disk = on_disk.saturating_add(u64::try_from(packet.data().len()).unwrap_or(0));
             replicas.throttle_balance(u64::try_from(packet.data().len()).unwrap_or(0));
             meta.append_checksums(&sums, on_disk)?;
+            if sums.completed().len() > crate::checksum::MAX_WRITE_CHECKSUM_MEMORY {
+                meta.stream_completed(&mut sums, on_disk, None)?;
+            }
         }
         let last = packet.last_in_block;
         reader.recycle(packet);
@@ -2464,7 +2781,7 @@ fn locate_readable(
 ) -> Option<(crate::java_layout::StoredReplica, Sidecar)> {
     let want = op.header.base_header.block.generation_stamp;
     // Native volumes decode the `.chk` once here. `read_block` reuses it.
-    if let Some(live) = replicas.live_sidecar(block_id) {
+    if let Some(live) = replicas.live_sidecar_for_read(block_id, op.offset, op.len) {
         return Some(live);
     }
     if !replicas.storage().is_java() {
@@ -8501,4 +8818,5 @@ mod tests {
         // 2 full 256 KiB packets + 1 tail packet = 3 data packets (vs 9 at 64 KiB)
         assert_eq!(data_packets, 3);
     }
+    mod reserve_ack_tests;
 }

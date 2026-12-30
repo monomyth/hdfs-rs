@@ -13,6 +13,7 @@ mod block_tokens;
 mod checksum;
 mod commands;
 mod data_xceiver;
+mod disk_space;
 mod domain;
 #[cfg(unix)]
 mod domain_watcher;

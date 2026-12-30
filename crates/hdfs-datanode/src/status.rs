@@ -171,11 +171,14 @@ impl DnStatus {
             inner.volume_dir.clone()
         };
         let volume_info = format!(
-            "{{\"{dir}\":{{\"usedSpace\":{used},\"freeSpace\":{free},\"reservedSpace\":{reserved},\"reservedSpaceForReplicas\":0,\"numBlocks\":{blocks},\"storageType\":\"DISK\"}}}}",
+            "{{\"{dir}\":{{\"usedSpace\":{used},\"freeSpace\":{free},\"reservedSpace\":{reserved},\"reservedSpaceForReplicas\":{reserved_for_replicas},\"numBlocks\":{blocks},\"storageType\":\"DISK\"}}}}",
             dir = json_escape(&volume_dir),
             used = used,
             free = remaining,
             reserved = inner.reserved,
+            reserved_for_replicas = replicas
+                .map(|r| r.storage().disk_space().reserved_for_replicas())
+                .unwrap_or(0),
             blocks = blocks,
         );
         let mut namenode_addresses = String::from("{");

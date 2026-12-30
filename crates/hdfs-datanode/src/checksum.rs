@@ -45,6 +45,7 @@ impl ChecksumKind {
     }
 }
 
+#[derive(Clone)]
 /// Incremental CRC32 or CRC32C, same bytes as [`ChecksumKind::of_chunk`].
 pub struct RunningCrc {
     kind: ChecksumKind,
@@ -324,6 +325,20 @@ pub fn checksum_reader(
     Ok(out)
 }
 
+/// Checksum bytes a writer keeps in each in-memory buffer before streaming
+/// completed checksums to disk. 1 MiB covers a 128 MiB block at 512 bytes.
+pub const MAX_WRITE_CHECKSUM_MEMORY: usize = 1024 * 1024;
+
+/// Chunks larger than this are checksummed incrementally instead of keeping
+/// the whole unfinished chunk in memory.
+const MAX_PARTIAL_CHUNK_BUFFER: u32 = 64 * 1024;
+
+#[derive(Clone)]
+struct LargePartial {
+    len: usize,
+    crc: RunningCrc,
+}
+
 /// Running chunk checksums for one replica.
 ///
 /// Completed chunks are stored as big-endian words. A short tail is included
@@ -333,7 +348,10 @@ pub struct ChunkChecksum {
     kind: ChecksumKind,
     bytes_per_checksum: u32,
     partial: Vec<u8>,
+    large_partial: Option<Box<LargePartial>>,
     crcs: Vec<u8>,
+    /// Completed checksum bytes already streamed to disk and dropped from memory.
+    base: usize,
     /// Bumped on truncation, rewrite, or [`Self::reset`]. Callers that
     /// append from [`Self::completed`] can treat an unchanged epoch as
     /// proof that `completed` only grew.
@@ -347,7 +365,9 @@ impl ChunkChecksum {
             kind,
             bytes_per_checksum: bytes_per_checksum.max(1),
             partial: Vec::new(),
+            large_partial: None,
             crcs: Vec::new(),
+            base: 0,
             reset_epoch: 0,
         }
     }
@@ -365,11 +385,13 @@ impl ChunkChecksum {
             kind,
             bytes_per_checksum: bytes_per_checksum.max(1),
             partial: Vec::new(),
+            large_partial: None,
             crcs: if kind == ChecksumKind::Null {
                 Vec::new()
             } else {
                 completed_crcs
             },
+            base: 0,
             reset_epoch: 0,
         };
         if !partial_tail.is_empty() {
@@ -385,9 +407,27 @@ impl ChunkChecksum {
         }
         let chunk = u64::from(self.bytes_per_checksum.max(1));
         let crc_bytes = usize::try_from(data_len.div_ceil(chunk).saturating_mul(4)).unwrap_or(0);
-        self.crcs.reserve(crc_bytes);
+        let crc_bytes = crc_bytes.min(MAX_WRITE_CHECKSUM_MEMORY);
+        self.crcs.reserve(crc_bytes.saturating_sub(self.crcs.len()));
+        let partial = usize::try_from(chunk).unwrap_or(usize::MAX).min(64 * 1024);
         self.partial
-            .reserve(usize::try_from(chunk).unwrap_or(usize::MAX));
+            .reserve(partial.saturating_sub(self.partial.len()));
+    }
+
+    /// Byte offset of the first checksum still held in memory.
+    #[must_use]
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// Drop completed checksums after they have been written to disk.
+    /// The partial chunk and its checksum state are retained.
+    pub fn discard_completed(&mut self) {
+        self.base = self.base.saturating_add(self.crcs.len());
+        self.crcs.clear();
+        if self.crcs.capacity() > MAX_WRITE_CHECKSUM_MEMORY * 2 {
+            self.crcs.shrink_to(MAX_WRITE_CHECKSUM_MEMORY);
+        }
     }
 
     /// Epoch of the last truncation, rewrite, or reset.
@@ -399,7 +439,9 @@ impl ChunkChecksum {
     /// Drop every checksum and bump [`Self::reset_epoch`].
     pub fn reset(&mut self) {
         self.partial.clear();
+        self.large_partial = None;
         self.crcs.clear();
+        self.base = 0;
         self.reset_epoch = self.reset_epoch.saturating_add(1);
     }
 
@@ -408,15 +450,43 @@ impl ChunkChecksum {
     pub fn truncate_completed(&mut self, completed_len: usize) {
         let keep = completed_len.min(self.crcs.len());
         let keep = keep - (keep % 4);
-        if keep < self.crcs.len() || !self.partial.is_empty() {
+        if keep < self.crcs.len() || self.has_partial() {
             self.crcs.truncate(keep);
             self.partial.clear();
+            self.large_partial = None;
             self.reset_epoch = self.reset_epoch.saturating_add(1);
         }
     }
 
+    fn has_partial(&self) -> bool {
+        !self.partial.is_empty() || self.large_partial.as_ref().is_some_and(|p| p.len > 0)
+    }
+
     pub fn push(&mut self, mut data: &[u8]) {
         if self.kind == ChecksumKind::Null || data.is_empty() {
+            return;
+        }
+        if self.bytes_per_checksum > MAX_PARTIAL_CHUNK_BUFFER {
+            let chunk = self.bytes_per_checksum as usize;
+            let kind = self.kind;
+            let state = self.large_partial.get_or_insert_with(|| {
+                Box::new(LargePartial {
+                    len: 0,
+                    crc: RunningCrc::new(kind).expect("CRC checksum"),
+                })
+            });
+            while !data.is_empty() {
+                let take = (chunk - state.len).min(data.len());
+                state.crc.update(&data[..take]);
+                state.len += take;
+                data = &data[take..];
+                if state.len == chunk {
+                    self.crcs
+                        .extend_from_slice(&state.crc.clone().finish().to_be_bytes());
+                    state.len = 0;
+                    state.crc = RunningCrc::new(kind).expect("CRC checksum");
+                }
+            }
             return;
         }
         let chunk = self.bytes_per_checksum as usize;
@@ -442,7 +512,7 @@ impl ChunkChecksum {
         if self.kind == ChecksumKind::Null {
             return checksums.is_empty();
         }
-        if !self.partial.is_empty() {
+        if self.has_partial() || self.bytes_per_checksum > MAX_PARTIAL_CHUNK_BUFFER {
             return false;
         }
         let chunk = self.bytes_per_checksum as usize;
@@ -477,8 +547,8 @@ impl ChunkChecksum {
             return Vec::new();
         }
         let mut out = self.crcs.clone();
-        if !self.partial.is_empty() {
-            out.extend_from_slice(&self.kind.of_chunk(&self.partial).to_be_bytes());
+        if let Some(partial) = self.partial_checksum() {
+            out.extend_from_slice(&partial);
         }
         out
     }
@@ -492,6 +562,9 @@ impl ChunkChecksum {
     /// Checksum of the short tail, when the last chunk is still open.
     #[must_use]
     pub fn partial_checksum(&self) -> Option<[u8; 4]> {
+        if let Some(large) = self.large_partial.as_ref() {
+            return (large.len > 0).then(|| large.crc.clone().finish().to_be_bytes());
+        }
         if self.kind == ChecksumKind::Null || self.partial.is_empty() {
             None
         } else {
@@ -511,8 +584,39 @@ fn read_chunk(data: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
+impl std::fmt::Debug for RunningCrc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunningCrc")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for LargePartial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LargePartial")
+            .field("len", &self.len)
+            .field("crc", &self.crc)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn large_checksum_chunks_use_bounded_incremental_state() {
+        for kind in [super::ChecksumKind::Crc32, super::ChecksumKind::Crc32c] {
+            let bpc = 200_003u32;
+            let data: Vec<u8> = (0..450_000usize).map(|i| (i % 239) as u8).collect();
+            let mut sums = super::ChunkChecksum::new(kind, bpc);
+            for part in data.chunks(17_777) {
+                sums.push(part);
+                assert!(sums.partial.len() <= 64 * 1024);
+            }
+            assert_eq!(sums.snapshot(), super::checksum_bytes(kind, bpc, &data));
+        }
+    }
+
     use super::*;
 
     #[test]
