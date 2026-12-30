@@ -533,6 +533,7 @@ fn write_block(
             return Ok(());
         }
     };
+    reservation.finish_open(opened.copied);
     let file = opened.file;
     let mut on_disk = opened.on_disk;
     let (mut sums, existing_meta_valid) = if on_disk == 0 {
@@ -692,6 +693,7 @@ fn write_block(
     // finalize can reuse the open `.meta` without re-reading the whole block.
     let mut write_buf =
         SeqWriteBuf::with_capacity(WRITE_BUFFER_BYTES, op.stage == STAGE_CREATE, block_size);
+    write_buf.block_size = write_buf.block_size.min(reservation.limit());
     if let Some(view) = pipeline.as_ref() {
         {
             let mut data = view.lock();
@@ -706,17 +708,6 @@ fn write_block(
     let mut tail_ack = PipelineAckProto::default();
     let mut pending_tail_acks: Vec<i64> = Vec::with_capacity(8);
     let mut published_len = on_disk;
-    {
-        let mut access = match pipeline.as_ref() {
-            Some(view) => PipelineAccess::Shared(view.lock()),
-            None => PipelineAccess::Local {
-                buffer: &mut write_buf,
-                sums: &mut sums,
-            },
-        };
-        let (write_buf, _) = access.split();
-        write_buf.block_size = write_buf.block_size.min(reservation.limit());
-    }
     let loop_result = (|| -> io::Result<()> {
         loop {
             if let Some(fwd) = forwarder.as_mut() {
@@ -737,8 +728,8 @@ fn write_block(
                 let check = (|| {
                     if end > reservation.limit() {
                         let actual = match pipeline.as_ref() {
-                            Some(view) => view.lock().buffer.flushed_len(on_disk),
-                            None => write_buf.flushed_len(on_disk),
+                            Some(view) => view.lock().buffer.occupied_len(on_disk),
+                            None => write_buf.occupied_len(on_disk),
                         };
                         reservation.record_written(reserved_start, actual);
                         reservation.ensure(replicas.storage().root_path(), end, 0, || {
@@ -906,9 +897,6 @@ fn write_block(
                 if sums.completed().len() > crate::checksum::MAX_WRITE_CHECKSUM_MEMORY {
                     write_buf.flush_to(&file)?;
                     meta_ref.stream_completed(sums, on_disk, live_rbw.as_ref())?;
-                } else if sums.base() > 0 {
-                    // Streamed live readers load checksums from disk.
-                    meta_ref.flush()?;
                 }
                 if flush_data || packet.sync_block || packet.last_in_block || short_packet {
                     if on_disk != published_len {
@@ -921,6 +909,9 @@ fn write_block(
                         || packet.last_in_block
                         || meta_ref.pending_checksum_bytes() >= CHECKSUM_FLUSH_BYTES
                     {
+                        // Recovery must not find checksums for data that has
+                        // not reached the block file.
+                        write_buf.flush_to(&file)?;
                         meta_ref.flush()?;
                     }
                 }
@@ -936,7 +927,7 @@ fn write_block(
                     .expect("rbw meta stays open until the last packet")
                     .sync()?;
             }
-            reservation.record_written(reserved_start, write_buf.flushed_len(on_disk));
+            reservation.record_written(reserved_start, write_buf.occupied_len(on_disk));
             if packet.last_in_block {
                 write_buf.flush_to(&file)?;
                 write_buf.release_excess_preallocation(&file, on_disk)?;
@@ -1010,7 +1001,7 @@ fn write_block(
                     // Verifying, sync, and single-DN packets ACK only after the
                     // bytes are on disk so hflush/hsync readers can see them.
                     write_buf.flush_to(&file)?;
-                    reservation.record_written(reserved_start, write_buf.flushed_len(on_disk));
+                    reservation.record_written(reserved_start, write_buf.occupied_len(on_disk));
                     if on_disk != published_len {
                         if let Some(live) = live_rbw.as_ref() {
                             publish_live_rbw(live, generation, on_disk, sums);
@@ -1190,6 +1181,7 @@ struct SeqWriteBuf {
     preallocate: bool,
     block_size: u64,
     preallocated_to: u64,
+    allocated_to: u64,
 }
 
 impl SeqWriteBuf {
@@ -1200,6 +1192,7 @@ impl SeqWriteBuf {
             preallocate,
             block_size,
             preallocated_to: 0,
+            allocated_to: 0,
         }
     }
 
@@ -1213,6 +1206,12 @@ impl SeqWriteBuf {
         } else {
             self.offset
         }
+    }
+
+    /// End of the range that already occupies disk, including successful
+    /// KEEP_SIZE preallocation.
+    fn occupied_len(&self, logical: u64) -> u64 {
+        self.flushed_len(logical).max(self.allocated_to)
     }
 
     fn len(&self) -> usize {
@@ -1243,7 +1242,9 @@ impl SeqWriteBuf {
                 .saturating_add(PREALLOCATE_CHUNK_BYTES)
                 .min(self.block_size);
             if target > self.preallocated_to {
-                preallocate_range(file, self.preallocated_to, target - self.preallocated_to);
+                if preallocate_range(file, self.preallocated_to, target - self.preallocated_to) {
+                    self.allocated_to = target;
+                }
                 self.preallocated_to = target;
             }
         }
@@ -1273,24 +1274,26 @@ impl SeqWriteBuf {
         if self.preallocated_to > on_disk {
             file.set_len(on_disk)?;
             self.preallocated_to = on_disk;
+            self.allocated_to = self.allocated_to.min(on_disk);
         }
         Ok(())
     }
 }
 
-fn preallocate_range(file: &File, offset: u64, len: u64) {
+fn preallocate_range(file: &File, offset: u64, len: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
         if len == 0 {
-            return;
+            return false;
         }
         // Best-effort KEEP_SIZE preallocation. Ignore unsupported filesystems
         // and space errors; the subsequent writes still extend the file.
-        let _ = rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, offset, len);
+        rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, offset, len).is_ok()
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (file, offset, len);
+        false
     }
 }
 

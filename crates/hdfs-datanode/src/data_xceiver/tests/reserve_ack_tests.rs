@@ -631,3 +631,271 @@ fn deleted_replica_releases_its_reservation() {
     let ack = read_ack(&mut client).unwrap();
     assert_eq!(ack.reply, vec![Status::Error as i32]);
 }
+
+#[test]
+fn forwarded_streamed_checksums_are_readable_only_through_matching_acks() {
+    let dir = Temp::new("stream-pipeline");
+    let server = Server::start(&dir.0, false, None);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tail_port = listener.local_addr().unwrap().port();
+    let bpc = 2u32;
+    let chunk = 64 * 1024;
+    let count = 12usize;
+    let mut data: Vec<u8> = (0..chunk * count + 3).map(|i| (i % 251) as u8).collect();
+    let total = data.len();
+
+    let tail = thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut stream = hdfs_pqe::TransferStream::plain(sock);
+        let mut prefix = [0u8; 3];
+        stream.read_exact(&mut prefix).unwrap();
+        let _ = read_delimited(&mut stream).unwrap();
+        write_response(&mut stream, Status::Success, None, None, None).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut packets = PacketReader::new(&mut reader, ChecksumKind::Crc32c, bpc)
+            .unwrap()
+            .for_block_writes();
+        while let Ok(Some(pkt)) = packets.read_packet() {
+            // The packet after the published data carries a wrong ACK.
+            if pkt.seqno == count as i64 + 1 {
+                let _ = write_ack(&mut stream, pkt.seqno + 10, &[Status::Success as i32]);
+                break;
+            }
+            if write_ack(&mut stream, pkt.seqno, &[Status::Success as i32]).is_err() {
+                break;
+            }
+        }
+    });
+
+    let nodes = [
+        transfer_node(server.port, "head"),
+        transfer_node(tail_port, "tail"),
+    ];
+    let mut op = write_op(61, STAGE_CREATE, 2 * MIB);
+    op.requested_checksum.bytes_per_checksum = bpc;
+    op.targets = write_request("test", "BP-reserve", 61, 1001, 2 * MIB, bpc, &nodes).targets;
+    op.pipeline_size = 2;
+    let mut client = begin(&server, &op);
+
+    for i in 0..count {
+        packet(
+            &mut client,
+            bpc,
+            i as i64,
+            (i * chunk) as u64,
+            &data[i * chunk..(i + 1) * chunk],
+            false,
+        );
+        let ack = read_ack(&mut client).unwrap();
+        assert_eq!(ack.reply, vec![Status::Success as i32; 2], "{ack:?}");
+    }
+    packet(
+        &mut client,
+        bpc,
+        count as i64,
+        (count * chunk) as u64,
+        &data[count * chunk..],
+        false,
+    );
+    let ack = read_ack(&mut client).unwrap();
+    assert_eq!(ack.reply, vec![Status::Success as i32; 2], "{ack:?}");
+
+    // Early ACKs can precede the forwarding node's local publication.
+    let started = std::time::Instant::now();
+    while !server.replicas.live_checksums_streamed(61) && started.elapsed() < Duration::from_secs(5)
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread::sleep(Duration::from_millis(20));
+    assert!(server.replicas.live_checksums_streamed(61));
+    let expected = checksum_bytes(ChecksumKind::Crc32c, bpc, &data);
+    let (live, whole) = server.replicas.live_sidecar(61).unwrap();
+    assert_eq!(live.length, total as u64);
+    assert_eq!(whole.crcs, expected);
+    assert_eq!(fs::read(&live.data).unwrap(), data);
+
+    for (offset, len) in [(100u64, 50u64), (550_000, 20_000), (total as u64 - 5, 5)] {
+        let (_, side) = server
+            .replicas
+            .live_sidecar_for_read(61, offset, len)
+            .unwrap();
+        let first = (offset / u64::from(bpc)) as usize * 4;
+        let last = whole
+            .crcs
+            .len()
+            .min(((offset + len).div_ceil(u64::from(bpc))) as usize * 4);
+        assert!(side.crc_base <= first);
+        assert_eq!(
+            &side.crcs[first - side.crc_base..last - side.crc_base],
+            &expected[first..last]
+        );
+    }
+
+    data.extend_from_slice(&[9; 13]);
+    packet(
+        &mut client,
+        bpc,
+        count as i64 + 1,
+        total as u64 - 1,
+        &data[total - 1..],
+        false,
+    );
+    let ack = read_ack(&mut client).unwrap();
+    assert_eq!(
+        ack.reply,
+        vec![Status::Success as i32, Status::Error as i32]
+    );
+    if let Some((live, _)) = server.replicas.live_sidecar(61) {
+        assert_eq!(live.length, total as u64);
+    }
+    drop(client);
+    tail.join().unwrap();
+    wait_reserved(&server.replicas, 0);
+}
+
+#[test]
+fn copy_on_truncate_respects_and_releases_disk_reservations() {
+    for native in [false, true] {
+        let dir = Temp::new(if native {
+            "truncate-native"
+        } else {
+            "truncate-java"
+        });
+        let server = Server::start(&dir.0, native, None);
+        let data = vec![3u8; 4096];
+        let mut client = begin(&server, &write_op(71, STAGE_CREATE, 4096));
+        send(&mut client, 0, 0, &data);
+        expect_success(&mut client);
+        finish(&mut client, 1, 4096);
+        wait_reserved(&server.replicas, 0);
+        let storage = server.replicas.storage();
+        let disk = storage.disk_space();
+
+        let hold = {
+            disk.set_fake(MIB, 0);
+            disk.reserve(
+                storage.root_path(),
+                99,
+                0,
+                MIB - 100,
+                0,
+                crate::disk_space::Admission::Append,
+                || 0,
+            )
+            .unwrap()
+        };
+        let err = storage
+            .recover_or_truncate(71, 1002, 1024, Some(72), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("DiskOutOfSpaceException"), "{err}");
+        assert_eq!(fs::read(storage.block_file(71).unwrap()).unwrap(), data);
+        drop(hold);
+        assert_eq!(server.reserved(), 0);
+
+        let copied = storage
+            .recover_or_truncate(71, 1002, 1024, Some(72), true)
+            .unwrap();
+        assert_eq!(copied.length, 1024);
+        assert_eq!(fs::read(&copied.data).unwrap(), data[..1024]);
+        assert_eq!(server.reserved(), 0);
+    }
+}
+
+#[test]
+fn cached_dfs_usage_does_not_count_active_writes_twice() {
+    let dir = Temp::new("dfs-cache");
+    let server = Server::start(&dir.0, true, None);
+    let storage = server.replicas.storage();
+    let space = storage.disk_space();
+    let extra = std::collections::BTreeMap::from([(
+        "dfs.datanode.du.reserved".to_string(),
+        "2m".to_string(),
+    )]);
+    space
+        .configure(&extra, storage.root_path(), &dir.0.to_string_lossy())
+        .unwrap();
+
+    let before = server.replicas.allocated_bytes();
+    let mut reservation = space
+        .reserve(
+            storage.root_path(),
+            81,
+            0,
+            2 * MIB,
+            MIB,
+            crate::disk_space::Admission::Append,
+            || server.replicas.allocated_bytes(),
+        )
+        .unwrap();
+    assert_eq!(space.reserved_for_replicas(), 3 * MIB);
+    fs::write(
+        storage.root_path().join("blocks").join("81"),
+        vec![1u8; MIB as usize + 4096],
+    )
+    .unwrap();
+    reservation.finish_open(true);
+    assert_eq!(space.reserved_for_replicas(), 2 * MIB);
+    reservation.record_written(0, 4096);
+    assert_eq!(space.reserved_for_replicas(), 2 * MIB - 4096);
+
+    // Refresh the cache while the writer is active.
+    storage.bump_epoch();
+    let cached = server.replicas.allocated_bytes();
+    assert!(cached > before);
+
+    // Model the same filesystem usage as HDFS usage plus no external data.
+    space.set_fake(8 * MIB, 0);
+    let report = space
+        .report(storage.root_path(), || server.replicas.allocated_bytes())
+        .unwrap();
+    // Fake usage equals the cached DFS bytes. With no non-DFS data, the full
+    // configured reserve remains unavailable.
+    let expected = 8 * MIB - cached - 2 * MIB - space.reserved_for_replicas();
+    assert_eq!(report.available, expected);
+    drop(reservation);
+    assert_eq!(space.reserved_for_replicas(), 0);
+}
+
+#[test]
+fn successful_preallocation_reduces_the_outstanding_reservation() {
+    let dir = Temp::new("preallocate");
+    let path = dir.0.join("data");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let space = crate::disk_space::DiskSpace::default();
+    let reservation = space
+        .reserve(
+            &dir.0,
+            91,
+            0,
+            16 * MIB,
+            0,
+            crate::disk_space::Admission::Create,
+            || 0,
+        )
+        .unwrap();
+    let mut buf = SeqWriteBuf::with_capacity(0, true, 16 * MIB);
+    buf.write_direct(&file, &vec![1; MIB as usize], 0).unwrap();
+    let occupied = buf.occupied_len(MIB);
+    if buf.allocated_to > 0 {
+        assert_eq!(occupied, 9 * MIB);
+        assert_eq!(file.metadata().unwrap().len(), MIB);
+    } else {
+        // Filesystems without fallocate support count only written data.
+        assert_eq!(occupied, MIB);
+    }
+    reservation.record_written(0, occupied);
+    assert_eq!(space.reserved_for_replicas(), 16 * MIB - occupied);
+    reservation.record_written(0, buf.occupied_len(2 * MIB));
+    assert_eq!(
+        space.reserved_for_replicas(),
+        16 * MIB - occupied.max(2 * MIB)
+    );
+}

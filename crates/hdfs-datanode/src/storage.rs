@@ -259,7 +259,7 @@ impl BlockStorage {
         new_block_id: Option<u64>,
         allow_truncate_finalized: bool,
     ) -> Result<StoredReplica, HdfsError> {
-        match &self.layout {
+        crate::disk_space::with_copy_context(self, || match &self.layout {
             Layout::Java(volume) => volume.recover_or_truncate(
                 block_id,
                 new_generation,
@@ -280,7 +280,39 @@ impl BlockStorage {
                 self.bump_epoch();
                 updated
             }
-        }
+        })
+    }
+
+    /// Fresh allocated data bytes, used by infrequent copy-on-truncate.
+    /// The scan records a new baseline for subsequent reservations.
+    pub(crate) fn scan_data_allocated_bytes(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let mark = self.disk_space.progress_mark();
+        let allocated = |path: &Path| {
+            fs::metadata(path)
+                .map(|meta| meta.blocks().saturating_mul(512))
+                .unwrap_or(0)
+        };
+        let bytes = if let Some(files) = self.java_data_files() {
+            files
+                .iter()
+                .fold(0u64, |sum, path| sum.saturating_add(allocated(path)))
+        } else {
+            let mut total = 0u64;
+            for sub in ["blocks", "rbw"] {
+                if let Ok(entries) = fs::read_dir(self.root.join(sub)) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("chk") {
+                            total = total.saturating_add(allocated(&path));
+                        }
+                    }
+                }
+            }
+            total
+        };
+        self.disk_space.note_dfs_snapshot(mark);
+        bytes
     }
 
     pub fn note_finalized(&self, block_id: u64) -> Result<(), HdfsError> {

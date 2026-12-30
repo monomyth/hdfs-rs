@@ -75,6 +75,7 @@ struct Queues {
     native_cache: Option<(u64, Vec<StoredReplica>)>,
     /// Allocated bytes, heartbeat block count, and the epoch they were built from.
     dataset_cache: Option<(u64, u64, u64)>,
+    dataset_cache_mark: u64,
     /// Startup-existing pairs that still need native-to-Java adoption.
     /// Fresh writes that already carry a pool id are not added here.
     adoption_pending: BTreeSet<u64>,
@@ -202,6 +203,7 @@ impl ReplicaSet {
                 wake: Vec::new(),
                 native_cache: None,
                 dataset_cache: None,
+                dataset_cache_mark: 0,
                 adoption_pending: pending,
                 fresh_adopted: BTreeMap::new(),
                 reports_sent: 0,
@@ -954,15 +956,24 @@ impl ReplicaSet {
 
     fn dataset_stats(&self) -> (u64, u64) {
         let epoch = self.storage.epoch();
-        if let Some((cached_epoch, bytes, blocks)) = self.lock().dataset_cache {
-            if cached_epoch == epoch {
-                return (bytes, blocks);
+        let space = self.storage.disk_space();
+        {
+            let queues = self.lock();
+            if let Some((cached_epoch, bytes, blocks)) = queues.dataset_cache {
+                if cached_epoch == epoch {
+                    space.note_dfs_snapshot(queues.dataset_cache_mark);
+                    return (bytes, blocks);
+                }
             }
         }
+        let mark = space.progress_mark();
         let bytes = self.scan_allocated_bytes();
         let blocks = self.scan_block_count();
+        space.note_dfs_snapshot(mark);
         if self.storage.epoch() == epoch {
-            self.lock().dataset_cache = Some((epoch, bytes, blocks));
+            let mut queues = self.lock();
+            queues.dataset_cache = Some((epoch, bytes, blocks));
+            queues.dataset_cache_mark = mark;
         }
         (bytes, blocks)
     }
@@ -2834,6 +2845,8 @@ fn copy_on_truncate_native(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
+    let _reservation = crate::disk_space::reserve_copy(new_block_id, new_length, root, true)
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let blocks_dir = root.join("blocks");
     ensure_real_directory(&blocks_dir).map_err(|err| {
         HdfsError::Protocol(format!("cannot create {}: {err}", blocks_dir.display()))
@@ -3710,6 +3723,19 @@ fn shrink_replica(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
+    let _reservation = if native_hard_link_count(&record.data) > 1 {
+        let root = record
+            .data
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new("."));
+        Some(
+            crate::disk_space::reserve_copy(record.block_id, new_length, root, true)
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?,
+        )
+    } else {
+        None
+    };
     let prefix = open_read_nofollow(&record.data)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?
         .take(new_length);

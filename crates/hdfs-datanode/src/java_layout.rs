@@ -1040,6 +1040,15 @@ fn hard_link_count(path: &Path) -> u64 {
 }
 
 fn copy_prefix_atomic(src: &Path, dst: &Path, len: u64) -> Result<(), HdfsError> {
+    let id = dst
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("blk_"))
+        .and_then(|id| id.parse::<i64>().ok())
+        .map_or(0, |id| id as u64);
+    let _reservation =
+        crate::disk_space::reserve_copy(id, len, dst.parent().unwrap_or(Path::new(".")), false)
+            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let mut reader = File::open(src)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", src.display())))?
         .take(len);

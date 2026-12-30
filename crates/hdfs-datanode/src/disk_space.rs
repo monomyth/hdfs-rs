@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,26 +48,52 @@ struct Usage {
     available: u64,
 }
 
+/// Accounting owned by one writer. Publishing progress here avoids taking
+/// the volume mutex for every packet.
+#[derive(Debug, Default)]
+struct Progress {
+    /// Data or preallocated bytes already occupying disk.
+    written: AtomicU64,
+    /// Copy bytes still reserved before the copy is on disk.
+    copy: AtomicU64,
+    metadata: AtomicU64,
+    deleted: AtomicBool,
+}
+
 #[derive(Debug)]
 struct Entry {
     block_id: u64,
     /// Absolute replica length covered by this reservation.
     limit: u64,
-    /// Bytes of this replica already written to disk.
-    written: u64,
-    remaining: u64,
-    /// Checksum metadata reserved for packets whose sidecar is not yet flushed.
-    metadata: u64,
+    data: u64,
+    progress: Arc<Progress>,
+}
+
+impl Entry {
+    fn reserved(&self) -> u64 {
+        let p = &self.progress;
+        self.data
+            .saturating_sub(p.written.load(Ordering::Acquire))
+            .saturating_add(p.copy.load(Ordering::Acquire))
+            .saturating_add(p.metadata.load(Ordering::Acquire))
+    }
 }
 
 #[derive(Debug, Default)]
 struct State {
     config: Config,
     entries: HashMap<u64, Entry>,
-    total: u64,
     next_id: u64,
     #[cfg(test)]
     fake: Option<FakeDisk>,
+}
+
+impl State {
+    fn total(&self) -> u64 {
+        self.entries
+            .values()
+            .fold(0u64, |sum, e| sum.saturating_add(e.reserved()))
+    }
 }
 
 #[cfg(test)]
@@ -79,6 +106,10 @@ struct FakeDisk {
 #[derive(Debug, Default)]
 struct Inner {
     state: Mutex<State>,
+    /// All bytes writers have placed on disk, including completed writers.
+    cumulative: AtomicU64,
+    /// Cumulative bytes when the cached DFS usage was last scanned.
+    cached_at: AtomicU64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,6 +140,7 @@ pub(crate) struct Reservation {
     id: u64,
     limit: u64,
     metadata_credit: u64,
+    progress: Arc<Progress>,
 }
 
 fn out_of_space(message: String) -> io::Error {
@@ -308,7 +340,7 @@ impl DiskSpace {
         }
     }
 
-    fn report_locked(state: &State, usage: Usage, dfs: u64) -> SpaceReport {
+    fn report_locked(&self, state: &State, usage: Usage, dfs: u64) -> SpaceReport {
         #[cfg(test)]
         let mut usage = usage;
         #[cfg(test)]
@@ -324,30 +356,31 @@ impl DiskSpace {
         if reserved == 0 {
             return SpaceReport {
                 capacity: usage.capacity,
-                available: usage.available.saturating_sub(state.total),
+                available: usage.available.saturating_sub(state.total()),
                 reserved,
-                reserved_for_replicas: state.total,
+                reserved_for_replicas: state.total(),
             };
         }
-        // Active writes may not yet be in the cached DFS byte count.
-        let active: u64 = state
-            .entries
-            .values()
-            .fold(0u64, |sum, e| sum.saturating_add(e.written));
+        // Only add writes made after the DFS usage snapshot was taken.
+        let active = self
+            .inner
+            .cumulative
+            .load(Ordering::Acquire)
+            .saturating_sub(self.inner.cached_at.load(Ordering::Acquire));
         let dfs = dfs.saturating_add(active);
         let non_dfs = usage.used.saturating_sub(dfs);
         let remaining_reserved = reserved.saturating_sub(non_dfs);
         let capacity = usage.capacity.saturating_sub(reserved);
-        let by_capacity = capacity.saturating_sub(dfs).saturating_sub(state.total);
+        let by_capacity = capacity.saturating_sub(dfs).saturating_sub(state.total());
         let by_available = usage
             .available
             .saturating_sub(remaining_reserved)
-            .saturating_sub(state.total);
+            .saturating_sub(state.total());
         SpaceReport {
             capacity,
             available: by_capacity.min(by_available),
             reserved,
-            reserved_for_replicas: state.total,
+            reserved_for_replicas: state.total(),
         }
     }
 
@@ -360,14 +393,22 @@ impl DiskSpace {
         let state = self.lock();
         #[cfg(test)]
         if state.fake.is_some() {
-            return Ok(Self::report_locked(&state, usage, dfs));
+            return Ok(self.report_locked(&state, usage, dfs));
         }
         result?;
-        Ok(Self::report_locked(&state, usage, dfs))
+        Ok(self.report_locked(&state, usage, dfs))
+    }
+
+    pub(crate) fn progress_mark(&self) -> u64 {
+        self.inner.cumulative.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_dfs_snapshot(&self, mark: u64) {
+        self.inner.cached_at.store(mark, Ordering::Release);
     }
 
     pub(crate) fn reserved_for_replicas(&self) -> u64 {
-        self.lock().total
+        self.lock().total()
     }
 
     /// Reserve space for a replica. `start` is the existing length and
@@ -388,7 +429,7 @@ impl DiskSpace {
         if !Self::is_fake(&state) {
             result?;
         }
-        let report = Self::report_locked(&state, usage, dfs);
+        let report = self.report_locked(&state, usage, dfs);
         let mut bytes = end.saturating_sub(start);
         let need = bytes.saturating_add(copy_bytes);
         let available = report.available;
@@ -412,26 +453,26 @@ impl DiskSpace {
                 return Err(out_of_space(message));
             }
         }
-        let reserved = bytes.saturating_add(copy_bytes);
         state.next_id = state.next_id.wrapping_add(1);
         let id = state.next_id;
         let limit = start.saturating_add(bytes);
+        let progress = Arc::new(Progress::default());
+        progress.copy.store(copy_bytes, Ordering::Release);
         state.entries.insert(
             id,
             Entry {
                 block_id,
                 limit,
-                written: 0,
-                remaining: reserved,
-                metadata: 0,
+                data: bytes,
+                progress: Arc::clone(&progress),
             },
         );
-        state.total = state.total.saturating_add(reserved);
         Ok(Reservation {
             space: self.clone(),
             id,
             limit,
             metadata_credit: 0,
+            progress,
         })
     }
 
@@ -449,18 +490,14 @@ impl DiskSpace {
     /// Release reservations for a block deleted by the NameNode.
     pub(crate) fn release_block(&self, block_id: u64) {
         let mut state = self.lock();
-        let mut released = 0u64;
         state.entries.retain(|_, entry| {
             if entry.block_id == block_id {
-                released = released
-                    .saturating_add(entry.remaining)
-                    .saturating_add(entry.metadata);
+                entry.progress.deleted.store(true, Ordering::Release);
                 false
             } else {
                 true
             }
         });
-        state.total = state.total.saturating_sub(released);
     }
 
     #[cfg(test)]
@@ -504,7 +541,7 @@ impl Reservation {
         if !DiskSpace::is_fake(&state) {
             result?;
         }
-        let report = DiskSpace::report_locked(&state, usage, dfs);
+        let report = self.space.report_locked(&state, usage, dfs);
         let Some(entry) = state.entries.get_mut(&self.id) else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -520,28 +557,38 @@ impl Reservation {
             )));
         }
         entry.limit = end;
-        entry.remaining = entry.remaining.saturating_add(extra);
-        state.total = state.total.saturating_add(extra);
+        entry.data = entry.data.saturating_add(extra);
         self.limit = end;
         Ok(())
     }
 
-    /// Bytes up to `flushed` are on disk, so the filesystem now counts them
-    /// as used. `start` is where this writer began.
+    /// Bytes up to flushed are on disk, so the filesystem now counts them
+    /// as used. start is where this writer began.
     pub(crate) fn record_written(&self, start: u64, flushed: u64) {
         let written = flushed.saturating_sub(start);
-        let mut state = self.space.lock();
-        let Some(entry) = state.entries.get_mut(&self.id) else {
-            return;
-        };
-        if written <= entry.written {
+        let previous = self.progress.written.load(Ordering::Relaxed);
+        if written <= previous {
             return;
         }
-        let delta = written - entry.written;
-        entry.written = written;
-        let copied_or_written = delta.min(entry.remaining);
-        entry.remaining -= copied_or_written;
-        state.total = state.total.saturating_sub(copied_or_written);
+        self.progress.written.store(written, Ordering::Release);
+        if !self.progress.deleted.load(Ordering::Acquire) {
+            self.space
+                .inner
+                .cumulative
+                .fetch_add(written - previous, Ordering::AcqRel);
+        }
+    }
+
+    /// The replica has been opened. Any copy made while opening is now on
+    /// disk, and an unused copy reservation can be released.
+    pub(crate) fn finish_open(&mut self, copied: bool) {
+        let copy = self.progress.copy.swap(0, Ordering::AcqRel);
+        if copied && copy > 0 {
+            self.space
+                .inner
+                .cumulative
+                .fetch_add(copy, Ordering::AcqRel);
+        }
     }
 
     fn deleted() -> io::Error {
@@ -562,16 +609,13 @@ impl Reservation {
         dfs_used: impl FnOnce() -> u64,
     ) -> io::Result<()> {
         const BATCH: u64 = 16 * 1024;
-        {
-            let mut state = self.space.lock();
-            let Some(entry) = state.entries.get_mut(&self.id) else {
-                return Err(Self::deleted());
-            };
-            if previous_flushed {
-                let freed = entry.metadata.saturating_sub(self.metadata_credit);
-                entry.metadata -= freed;
-                state.total = state.total.saturating_sub(freed);
-            }
+        if self.progress.deleted.load(Ordering::Acquire) {
+            return Err(Self::deleted());
+        }
+        let mut metadata = self.progress.metadata.load(Ordering::Relaxed);
+        if previous_flushed && metadata > self.metadata_credit {
+            metadata = self.metadata_credit;
+            self.progress.metadata.store(metadata, Ordering::Release);
         }
         if bytes == 0 {
             return Ok(());
@@ -582,12 +626,12 @@ impl Reservation {
         }
         let need = bytes - self.metadata_credit;
         let (usage, dfs, result) = self.space.usage_and_dfs(root, dfs_used);
-        let mut state = self.space.lock();
+        let state = self.space.lock();
         if !DiskSpace::is_fake(&state) {
             result?;
         }
-        let report = DiskSpace::report_locked(&state, usage, dfs);
-        let Some(entry) = state.entries.get_mut(&self.id) else {
+        let report = self.space.report_locked(&state, usage, dfs);
+        let Some(entry) = state.entries.get(&self.id) else {
             return Err(Self::deleted());
         };
         if report.available < need {
@@ -601,29 +645,82 @@ impl Reservation {
         } else {
             need
         };
-        entry.metadata = entry.metadata.saturating_add(take);
-        state.total = state.total.saturating_add(take);
+        self.progress
+            .metadata
+            .store(metadata.saturating_add(take), Ordering::Release);
         self.metadata_credit = take - need;
         Ok(())
     }
 
     pub(crate) fn release(&mut self) {
-        release(&self.space, self.id);
+        if !self.progress.deleted.load(Ordering::Acquire) {
+            release(&self.space, self.id);
+        }
     }
 }
 
 fn release(space: &DiskSpace, id: u64) {
     let mut state = space.lock();
     if let Some(entry) = state.entries.remove(&id) {
-        state.total = state
-            .total
-            .saturating_sub(entry.remaining)
-            .saturating_sub(entry.metadata);
+        entry.progress.deleted.store(true, Ordering::Release);
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        release(&self.space, self.id);
+        self.release();
+    }
+}
+
+thread_local! {
+    static COPY_CONTEXT: std::cell::RefCell<Option<crate::storage::BlockStorage>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Share this volume's reservations with synchronous copy-on-truncate code.
+pub(crate) fn with_copy_context<T>(
+    storage: &crate::storage::BlockStorage,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<crate::storage::BlockStorage>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            COPY_CONTEXT.with(|c| *c.borrow_mut() = self.0.take());
+        }
+    }
+    let _reset = Reset(COPY_CONTEXT.with(|c| c.borrow_mut().replace(storage.clone())));
+    run()
+}
+
+/// Reserve a temporary copy and its checksum metadata before creating it.
+pub(crate) fn reserve_copy(
+    block_id: u64,
+    len: u64,
+    fallback_root: &Path,
+    native: bool,
+) -> io::Result<Reservation> {
+    let context = COPY_CONTEXT.with(|c| c.borrow().clone());
+    let per_chunk = if native { 8 } else { 4 };
+    let metadata = len.div_ceil(512).saturating_mul(per_chunk);
+    let bytes = len.saturating_add(metadata);
+    match context {
+        Some(storage) => storage.disk_space().reserve(
+            storage.root_path(),
+            block_id,
+            0,
+            bytes,
+            0,
+            Admission::Append,
+            || storage.scan_data_allocated_bytes(),
+        ),
+        None => DiskSpace::default().reserve(
+            fallback_root,
+            block_id,
+            0,
+            bytes,
+            0,
+            Admission::Append,
+            || 0,
+        ),
     }
 }
