@@ -1086,7 +1086,8 @@ impl ReplicaSet {
     #[must_use]
     pub fn dataset_stats_for_report(&self) -> (u64, u64) {
         let report = self.report_dfs_snapshot();
-        (report.dfs.bytes(), report.blocks)
+        let bytes = self.storage.disk_space().dfs_bytes_for_report(report.dfs);
+        (bytes, report.blocks)
     }
 
     pub(crate) fn report_dfs_snapshot(&self) -> DatasetReport {
