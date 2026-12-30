@@ -14,6 +14,8 @@ mod checksum;
 mod commands;
 mod data_xceiver;
 mod domain;
+#[cfg(unix)]
+mod domain_watcher;
 mod endpoints;
 mod heartbeat;
 mod http;
