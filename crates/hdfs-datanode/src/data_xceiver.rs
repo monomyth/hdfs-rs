@@ -8,6 +8,7 @@
 //! `blk_<id>` and `blk_<id>_<generation>.meta` instead, and does not rewrite
 //! a block file that was already there.
 
+use crate::checksum::checksums_match;
 use std::cell::RefCell;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -15,6 +16,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -38,6 +40,7 @@ use crate::replica::{
 };
 use crate::transfer::{
     write_block_packets_stream, BlockPacketRead, PacketReader, PacketWriter, DEFAULT_PACKET_DATA,
+    PQE_PACKET_DATA,
 };
 
 /// Hadoop 3.5.0 DataNode transfer settings used by one xceiver.
@@ -202,7 +205,7 @@ pub fn handle_connection_with_config(
 /// Socket read-ahead for packet headers and payloads. One buffer is shared
 /// for the life of the connection so a later op still sees bytes already
 /// pulled off the socket.
-const PACKET_READ_BUFFER: usize = 256 * 1024;
+const PACKET_READ_BUFFER: usize = 512 * 1024;
 
 /// Staged native checksums flush once the trailer grows by this many bytes.
 const CHECKSUM_FLUSH_BYTES: usize = 256 * 1024;
@@ -284,6 +287,133 @@ fn dispatch(
             }
         }
     }
+}
+
+/// Backing storage for a received packet's wire bytes: owned on plain/tail
+/// hops, or shared with `DownstreamForwarder` on encrypted forwarding hops so
+/// decrypt, local disk write, and downstream encrypt+send overlap across cores
+/// with zero extra copies.
+enum PacketBacking {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+impl PacketBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(buf) => buf.as_slice(),
+            Self::Shared(buf) => buf.as_slice(),
+        }
+    }
+}
+
+/// Asynchronous downstream packet forwarder for encrypted DataNode hops.
+///
+/// Overlaps upstream AES-256-GCM decryption and local disk writes on the
+/// receiver thread with downstream AES-256-GCM encryption and TCP writes on a
+/// dedicated thread, recycling `Vec<u8>` buffers through a bounded channel.
+struct DownstreamForwarder {
+    tx: Option<mpsc::SyncSender<Arc<Vec<u8>>>>,
+    recycle_rx: mpsc::Receiver<Arc<Vec<u8>>>,
+    free_bufs: Vec<Vec<u8>>,
+    handle: Option<thread::JoinHandle<io::Result<()>>>,
+}
+
+impl DownstreamForwarder {
+    const QUEUE_DEPTH: usize = 16;
+
+    fn start(mut downstream: hdfs_pqe::TransferStream) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(Self::QUEUE_DEPTH);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Arc<Vec<u8>>>(Self::QUEUE_DEPTH);
+        let handle =
+            thread::Builder::new()
+                .name("dn-pqe-fwd".into())
+                .spawn(move || -> io::Result<()> {
+                    while let Ok(buf) = rx.recv() {
+                        downstream.write_all(&buf)?;
+                        let _ = recycle_tx.try_send(buf);
+                    }
+                    downstream.flush()?;
+                    Ok(())
+                })?;
+        Ok(Self {
+            tx: Some(tx),
+            recycle_rx,
+            free_bufs: Vec::with_capacity(Self::QUEUE_DEPTH),
+            handle: Some(handle),
+        })
+    }
+
+    fn try_recycle(&mut self) -> Option<Vec<u8>> {
+        while let Ok(arc) = self.recycle_rx.try_recv() {
+            if let Ok(buf) = Arc::try_unwrap(arc) {
+                self.free_bufs.push(buf);
+            }
+        }
+        self.free_bufs.pop()
+    }
+
+    fn send(&mut self, buf: Arc<Vec<u8>>) -> io::Result<()> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "downstream forwarder already finished",
+            ));
+        };
+        if tx.send(buf).is_err() {
+            self.finish()?;
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "downstream forwarder stopped",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            match handle.join() {
+                Ok(res) => return res,
+                Err(_) => {
+                    return Err(io::Error::other("downstream forwarder panicked"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DownstreamForwarder {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Write `[DATA_TRANSFER_VERSION, opcode, varint(len), op_bytes]` in one
+/// `write_all` so PQE streams seal the entire op header as a single AEAD frame.
+fn write_op_header(stream: &mut impl Write, opcode: u8, op_bytes: &[u8]) -> io::Result<()> {
+    let mut frame = Vec::with_capacity(3 + 10 + op_bytes.len());
+    frame.extend_from_slice(&DATA_TRANSFER_VERSION.to_be_bytes());
+    frame.push(opcode);
+    let mut len = op_bytes.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        frame.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    frame.extend_from_slice(op_bytes);
+    stream.write_all(&frame)?;
+    stream.flush()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -493,6 +623,15 @@ fn write_block(
     // requested polynomial, so translation is not required.
     let should_verify = downstream.is_none() || op.header.client_name.is_empty();
 
+    // On encrypted forwarding hops, overlap upstream decrypt + local disk writes
+    // with downstream encrypt + TCP writes on a dedicated thread.
+    let mut forwarder = if downstream.as_ref().is_some_and(|s| s.is_encrypted()) {
+        let next = downstream.take().expect("checked is_some");
+        Some(DownstreamForwarder::start(next)?)
+    } else {
+        None
+    };
+
     let mut reader = PacketReader::new(&mut *read_half, kind, bpc)?;
     // `sums` and `RbwMeta` track every chunk CRC across create, append, and
     // recovery (via verified packet CRCs or incremental `sums.push`), so
@@ -504,22 +643,46 @@ fn write_block(
     let mut pending_tail_acks: Vec<i64> = Vec::with_capacity(8);
     let mut published_len = on_disk;
     let loop_result = (|| -> io::Result<()> {
-        while let Some(packet) = reader.read_unverified()? {
-            if let Some(next) = downstream.as_mut() {
-                next.write_all(&packet.wire)?;
+        loop {
+            if let Some(fwd) = forwarder.as_mut() {
+                if let Some(buf) = fwd.try_recycle() {
+                    reader.recycle_wire(buf);
+                }
             }
-            if should_verify {
-                reader.verify_packet(&packet)?;
+            let Some(mut packet) = reader.read_unverified()? else {
+                break;
+            };
+            let backing = if let Some(fwd) = forwarder.as_mut() {
+                let wire = Arc::new(std::mem::take(&mut packet.wire));
+                fwd.send(Arc::clone(&wire))?;
+                PacketBacking::Shared(wire)
+            } else {
+                if let Some(next) = downstream.as_mut() {
+                    next.write_all(&packet.wire)?;
+                }
+                PacketBacking::Owned(std::mem::take(&mut packet.wire))
+            };
+            let wire_bytes = backing.as_slice();
+            let pkt_data = wire_bytes.get(packet.data_range.clone()).unwrap_or(&[]);
+            let pkt_crcs = wire_bytes.get(packet.checksum_range.clone()).unwrap_or(&[]);
+            if should_verify
+                && !(packet.seqno == -1 && pkt_data.is_empty() && !packet.last_in_block)
+                && !checksums_match(kind, bpc, pkt_data, pkt_crcs)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "packet checksum mismatch",
+                ));
             }
             // Overlap the downstream ACK with the local disk write on
             // non-verifying DNs. Sync, last, and verifying packets stay
             // strictly after local write/flush/sync/finalize.
             let early_ack = !should_verify && !packet.sync_block && !packet.last_in_block;
-            let heartbeat = packet.seqno == -1 && packet.data().is_empty();
+            let heartbeat = packet.seqno == -1 && pkt_data.is_empty();
             let chunk = u64::from(bpc);
             let mut short_packet = false;
             if !heartbeat {
-                let data_len = u64::try_from(packet.data().len()).unwrap_or(u64::MAX);
+                let data_len = u64::try_from(pkt_data.len()).unwrap_or(u64::MAX);
                 let end = packet.offset_in_block.saturating_add(data_len);
                 // Hadoop rejects only an offset past the bytes already on disk.
                 // hflush keeps a short chunk, and the next packet (or a retry, or
@@ -541,8 +704,8 @@ fn write_block(
                 // Treat >= 63 KiB chunk-aligned packets as full so SeqWriteBuf actually
                 // coalesces contiguous non-tail pwrites.
                 const FULL_PACKET_DATA_FLOOR: usize = 63 * 1024;
-                short_packet = !packet.data().is_empty()
-                    && (packet.data().len() < FULL_PACKET_DATA_FLOOR
+                short_packet = !pkt_data.is_empty()
+                    && (pkt_data.len() < FULL_PACKET_DATA_FLOOR
                         || starts_mid_chunk
                         || end % chunk.max(1) != 0);
                 let skip = usize::try_from(on_disk - packet.offset_in_block).unwrap_or(usize::MAX);
@@ -563,7 +726,7 @@ fn write_block(
                         )?;
                     }
                 }
-                let new_bytes = packet.data().get(skip..).unwrap_or(&[]);
+                let new_bytes = pkt_data.get(skip..).unwrap_or(&[]);
                 let batch_tail = !early_ack && ack_pipe.is_none() && !transfer;
                 if !new_bytes.is_empty() {
                     if !early_ack && !batch_tail && write_buf.is_empty() {
@@ -592,7 +755,7 @@ fn write_block(
                     // would checksum those bytes twice.
                     let reused = skip == 0
                         && packet.offset_in_block % chunk.max(1) == 0
-                        && sums.push_verified(new_bytes, packet.checksums());
+                        && sums.push_verified(new_bytes, pkt_crcs);
                     if !reused {
                         sums.push(new_bytes);
                     }
@@ -615,9 +778,7 @@ fn write_block(
             // Stage checksums in memory. Persist them on hsync, the last packet,
             // or when the staged trailer reaches CHECKSUM_FLUSH_BYTES. Drop still
             // flushes if the connection closes after hflush.
-            if !heartbeat
-                && (!packet.data().is_empty() || packet.sync_block || packet.last_in_block)
-            {
+            if !heartbeat && (!pkt_data.is_empty() || packet.sync_block || packet.last_in_block) {
                 let meta_ref = meta
                     .as_mut()
                     .expect("rbw meta stays open until the last packet");
@@ -651,6 +812,9 @@ fn write_block(
             if packet.last_in_block {
                 write_buf.flush_to(&file)?;
                 write_buf.release_excess_preallocation(&file, on_disk)?;
+                if let Some(fwd) = forwarder.as_mut() {
+                    fwd.finish()?;
+                }
                 if let Some(pipe) = ack_pipe.as_ref() {
                     pipe.expect_last(packet.seqno)?;
                     pipe.wait_last_downstream()?;
@@ -692,7 +856,14 @@ fn write_block(
                         &mut tail_ack,
                     )?;
                 }
-                reader.recycle(packet);
+                match backing {
+                    PacketBacking::Owned(w) => reader.recycle_wire(w),
+                    PacketBacking::Shared(arc) => {
+                        if let Ok(w) = Arc::try_unwrap(arc) {
+                            reader.recycle_wire(w);
+                        }
+                    }
+                }
                 break;
             }
             if !early_ack {
@@ -729,7 +900,14 @@ fn write_block(
                     }
                 }
             }
-            reader.recycle(packet);
+            match backing {
+                PacketBacking::Owned(w) => reader.recycle_wire(w),
+                PacketBacking::Shared(arc) => {
+                    if let Ok(w) = Arc::try_unwrap(arc) {
+                        reader.recycle_wire(w);
+                    }
+                }
+            }
         }
         write_buf.flush_to(&file)?;
         if on_disk != published_len {
@@ -751,7 +929,13 @@ fn write_block(
             .retarget_rbw(block_id, meta_path, generation, on_disk);
         replicas.clear_live_rbw(block_id);
     }
+    let fwd_result = if let Some(mut fwd) = forwarder.take() {
+        fwd.finish()
+    } else {
+        Ok(())
+    };
     loop_result?;
+    fwd_result?;
     if let Some(pipe) = ack_pipe.take() {
         pipe.finish()?;
     }
@@ -2415,30 +2599,36 @@ pub fn client_write_block(
         nodes,
     );
     let mut stream = connect_transfer(&nodes[0])?;
-    stream
-        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
-        .map_err(transfer_io)?;
-    stream.write_all(&[OP_WRITE_BLOCK]).map_err(transfer_io)?;
-    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    write_op_header(&mut stream, OP_WRITE_BLOCK, &op.encode_to_vec()).map_err(transfer_io)?;
     let status = read_response_status(&mut stream).map_err(transfer_io)?;
     if status != Status::Success as i32 {
         return Err(HdfsError::Protocol(format!(
             "write block {block_id} status {status}"
         )));
     }
+    let packet_data = if stream.is_encrypted() {
+        PQE_PACKET_DATA
+    } else {
+        DEFAULT_PACKET_DATA
+    };
     let mut acks = stream.try_clone().map_err(transfer_io)?;
     let expected_replies = nodes.len();
-    let data_packets = data.len().div_ceil(DEFAULT_PACKET_DATA);
+    let data_packets = data.len().div_ceil(packet_data);
     let total_packets = data_packets + 1;
     if total_packets <= 2 {
-        let mut writer = PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
-            .map_err(transfer_io)?;
+        let mut writer = PacketWriter::with_packet_size(
+            &mut stream,
+            ChecksumKind::Crc32c,
+            bytes_per_checksum,
+            packet_data,
+        )
+        .map_err(transfer_io)?;
         let mut expected_seqno = 0i64;
         let mut offset = 0usize;
         while offset < data.len() {
-            let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
+            let end = offset.saturating_add(packet_data).min(data.len());
             writer
-                .write_from(&mut io::Cursor::new(&data[offset..end]))
+                .write_slice(&data[offset..end])
                 .map_err(transfer_io)?;
             expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies)?;
             expected_seqno += 1;
@@ -2460,9 +2650,13 @@ pub fn client_write_block(
             }
         });
         let res = (|| -> Result<(), HdfsError> {
-            let mut writer =
-                PacketWriter::new(&mut stream, ChecksumKind::Crc32c, bytes_per_checksum)
-                    .map_err(transfer_io)?;
+            let mut writer = PacketWriter::with_packet_size(
+                &mut stream,
+                ChecksumKind::Crc32c,
+                bytes_per_checksum,
+                packet_data,
+            )
+            .map_err(transfer_io)?;
             let mut in_flight = 0usize;
             let mut offset = 0usize;
             while offset < data.len() {
@@ -2481,8 +2675,8 @@ pub fn client_write_block(
                     res?;
                     in_flight -= 1;
                 }
-                let end = offset.saturating_add(DEFAULT_PACKET_DATA).min(data.len());
-                if let Err(err) = writer.write_from(&mut io::Cursor::new(&data[offset..end])) {
+                let end = offset.saturating_add(packet_data).min(data.len());
+                if let Err(err) = writer.write_slice(&data[offset..end]) {
                     while let Ok(res) = ack_rx.try_recv() {
                         res?;
                     }
@@ -2937,11 +3131,7 @@ pub fn client_read_block_to_writer(
         ..op
     };
     let mut stream = connect_transfer(&nodes[0])?;
-    stream
-        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
-        .map_err(transfer_io)?;
-    stream.write_all(&[OP_READ_BLOCK]).map_err(transfer_io)?;
-    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    write_op_header(&mut stream, OP_READ_BLOCK, &op.encode_to_vec()).map_err(transfer_io)?;
     let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
     let resp = BlockOpResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -2979,7 +3169,9 @@ pub fn client_read_block_to_writer(
                 }
             }
         }
-        if packet.last_in_block {
+        let last = packet.last_in_block;
+        reader.recycle(packet);
+        if last {
             break;
         }
     }
@@ -3414,11 +3606,7 @@ pub fn client_read_block(
         ..op
     };
     let mut stream = connect_transfer(&nodes[0])?;
-    stream
-        .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
-        .map_err(transfer_io)?;
-    stream.write_all(&[OP_READ_BLOCK]).map_err(transfer_io)?;
-    write_delimited(&mut stream, &op.encode_to_vec()).map_err(transfer_io)?;
+    write_op_header(&mut stream, OP_READ_BLOCK, &op.encode_to_vec()).map_err(transfer_io)?;
     let bytes = read_delimited(&mut stream).map_err(transfer_io)?;
     let resp = BlockOpResponseProto::decode(bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -3434,29 +3622,41 @@ pub fn client_read_block(
     let kind = kind_of(info.checksum.r#type);
     let bpc = info.checksum.bytes_per_checksum.max(1);
     let mut reader = PacketReader::new(&mut stream, kind, bpc).map_err(transfer_io)?;
-    let mut raw = Vec::new();
+    let mut skip = usize::try_from(offset.saturating_sub(info.chunk_offset))
+        .map_err(|_| HdfsError::Protocol("read offset does not fit this platform".into()))?;
+    let want = usize::try_from(length)
+        .map_err(|_| HdfsError::Protocol("read length does not fit this platform".into()))?;
+    let mut out = Vec::with_capacity(want);
+    let mut total_received = 0usize;
     while let Some(packet) = reader.read_packet().map_err(transfer_io)? {
         if packet.seqno != -1 {
-            raw.extend_from_slice(packet.data());
+            let data = packet.data();
+            total_received = total_received.saturating_add(data.len());
+            if out.len() < want {
+                if skip >= data.len() {
+                    skip -= data.len();
+                } else {
+                    let slice = &data[skip..];
+                    skip = 0;
+                    let take = (want - out.len()).min(slice.len());
+                    if take > 0 {
+                        out.extend_from_slice(&slice[..take]);
+                    }
+                }
+            }
         }
-        if packet.last_in_block {
+        let last = packet.last_in_block;
+        reader.recycle(packet);
+        if last {
             break;
         }
     }
-    let skip = usize::try_from(offset.saturating_sub(info.chunk_offset))
-        .map_err(|_| HdfsError::Protocol("read offset does not fit this platform".into()))?;
-    let take = usize::try_from(length)
-        .map_err(|_| HdfsError::Protocol("read length does not fit this platform".into()))?;
-    let end = skip
-        .checked_add(take)
-        .ok_or_else(|| HdfsError::Protocol("read length overflow".into()))?;
-    if end > raw.len() {
+    if out.len() < want {
         return Err(HdfsError::Protocol(format!(
-            "read {offset}+{length} returned {} bytes",
-            raw.len()
+            "read {offset}+{length} returned {total_received} bytes"
         )));
     }
-    Ok(raw[skip..end].to_vec())
+    Ok(out)
 }
 
 pub(crate) fn write_request(
@@ -7128,5 +7328,98 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         ooo_server.join().unwrap();
+    }
+    #[test]
+    fn downstream_forwarder_streams_and_propagates_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recv_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            sock.read_to_end(&mut got).unwrap();
+            got
+        });
+        let sock = TcpStream::connect(addr).unwrap();
+        let mut fwd = DownstreamForwarder::start(hdfs_pqe::TransferStream::plain(sock)).unwrap();
+        let mut expected = Vec::new();
+        for i in 0u8..32 {
+            let mut buf = fwd.try_recycle().unwrap_or_default();
+            buf.clear();
+            buf.extend_from_slice(&[i; 4096]);
+            expected.extend_from_slice(&buf);
+            fwd.send(Arc::new(buf)).unwrap();
+        }
+        fwd.finish().unwrap();
+        let got = recv_thread.join().unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn pqe_transfer_256k_packets_round_trip_and_unaligned_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload: Vec<u8> = (0..(PQE_PACKET_DATA * 2 + 12345))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let payload_srv = payload.clone();
+        let block_path =
+            std::env::temp_dir().join(format!("hdfs-rs-pqe-256k-{}.blk", std::process::id()));
+        std::fs::write(&block_path, &payload_srv).unwrap();
+        let crcs = crate::checksum::checksum_bytes(ChecksumKind::Crc32c, 512, &payload_srv);
+
+        let keys = hdfs_pqe::SessionKeys {
+            client_to_server: [0x42u8; 32],
+            server_to_client: [0x84u8; 32],
+        };
+        let keys_srv = keys.clone();
+        let block_path_srv = block_path.clone();
+        let srv = thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            sock.set_nodelay(true).unwrap();
+            let ch =
+                hdfs_pqe::PqeChannel::new(hdfs_pqe::PqeCipher::Aes256Gcm, keys_srv, false).unwrap();
+            let mut stream =
+                hdfs_pqe::TransferStream::Pqe(hdfs_pqe::PqeTransferStream::new(sock, ch).unwrap());
+            let mut file = std::fs::File::open(&block_path_srv).unwrap();
+            write_block_packets_stream(
+                &mut stream,
+                &mut file,
+                BlockPacketRead {
+                    kind: ChecksumKind::Crc32c,
+                    bytes_per_checksum: 512,
+                    start: 0,
+                    len: payload_srv.len() as u64,
+                    stored_crcs: Some(&crcs),
+                    transfer_to: true,
+                },
+            )
+            .unwrap()
+        });
+
+        let sock = TcpStream::connect(addr).unwrap();
+        sock.set_nodelay(true).unwrap();
+        let ch = hdfs_pqe::PqeChannel::new(hdfs_pqe::PqeCipher::Aes256Gcm, keys, true).unwrap();
+        let mut stream =
+            hdfs_pqe::TransferStream::Pqe(hdfs_pqe::PqeTransferStream::new(sock, ch).unwrap());
+        let mut reader = PacketReader::new(&mut stream, ChecksumKind::Crc32c, 512).unwrap();
+        let mut got = Vec::with_capacity(payload.len());
+        let mut data_packets = 0usize;
+        while let Some(pkt) = reader.read_packet().unwrap() {
+            if !pkt.data().is_empty() {
+                data_packets += 1;
+                got.extend_from_slice(pkt.data());
+            }
+            let last = pkt.last_in_block;
+            reader.recycle(pkt);
+            if last {
+                break;
+            }
+        }
+        let sent = srv.join().unwrap();
+        let _ = std::fs::remove_file(&block_path);
+        assert_eq!(sent as usize, payload.len());
+        assert_eq!(got, payload);
+        // 2 full 256 KiB packets + 1 tail packet = 3 data packets (vs 9 at 64 KiB)
+        assert_eq!(data_packets, 3);
     }
 }

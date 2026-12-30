@@ -8,9 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-aes-gcm = { version = "0.11.1", features = ["zeroize"] }
 base64 = "0.22"
-chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 getrandom = "0.3"
 hkdf = "0.13.0"
 hmac = "0.13.0"
@@ -24,3 +22,14 @@ prost = { workspace = true }
 
 [lints]
 workspace = true
+
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+ring = "0.17"
+
+[target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
+
+[dev-dependencies]
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }

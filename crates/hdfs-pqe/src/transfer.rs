@@ -18,7 +18,7 @@ use crate::security::RpcSecurity;
 
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const DATA_TRANSFER_VERSION: u16 = 28;
-const READER_BUF_CAPACITY: usize = 128 * 1024;
+const READER_BUF_CAPACITY: usize = 512 * 1024;
 
 /// Process-wide DataTransfer security. Defaults keep tokens and encryption off.
 #[derive(Clone)]
@@ -201,12 +201,12 @@ impl PqeTransferReader {
             return Ok(0);
         }
         while self.pos >= self.end {
-            if !read_frame_opt_into(&mut self.inner, &mut self.buf)? {
+            let Some(frame_len) = read_frame_opt_no_zero(&mut self.inner, &mut self.buf)? else {
                 return Ok(0);
-            }
+            };
             let plain_len = self
                 .receiver
-                .open_in_place(&mut self.buf)
+                .open_in_place(&mut self.buf[..frame_len])
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
             self.pos = NONCE_LEN;
             self.end = NONCE_LEN + plain_len;
@@ -438,6 +438,10 @@ impl TransferStream {
     }
 
     #[must_use]
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Self::Pqe(_))
+    }
+
     pub fn as_plain_tcp_mut(&mut self) -> Option<&mut TcpStream> {
         match self {
             Self::Plain(stream) => Some(stream),
@@ -723,6 +727,33 @@ fn read_frame_into(input: &mut impl Read, body: &mut Vec<u8>) -> io::Result<()> 
 
 /// Reads one length-prefixed frame into `body`. Returns `Ok(false)` on clean
 /// EOF at a frame boundary and `Err(UnexpectedEof)` on a truncated frame.
+/// Reads one length-prefixed frame into `body[..len]`, growing `body` only
+/// when needed so subsequent smaller or equal frames never zero-fill.
+fn read_frame_opt_no_zero(input: &mut impl Read, body: &mut Vec<u8>) -> io::Result<Option<usize>> {
+    let mut len_buf = [0u8; 4];
+    loop {
+        match input.read(&mut len_buf[..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    input.read_exact(&mut len_buf[1..])?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_FRAME + NONCE_LEN + TAG_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PQE DataTransfer frame length is invalid",
+        ));
+    }
+    if body.len() < len {
+        body.resize(len, 0);
+    }
+    input.read_exact(&mut body[..len])?;
+    Ok(Some(len))
+}
+
 fn read_frame_opt_into(input: &mut impl Read, body: &mut Vec<u8>) -> io::Result<bool> {
     let mut len_buf = [0u8; 4];
     loop {
