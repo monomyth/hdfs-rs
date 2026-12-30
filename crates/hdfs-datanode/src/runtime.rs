@@ -487,79 +487,181 @@ fn apply_recovery<C: NamenodeRpc>(
     replicas: &ReplicaSet,
     effects: &[CommandEffect],
 ) {
+    use hdfs_proto::vendor::hadoop::hdfs::DatanodeIdProto;
+
     for effect in effects {
         let CommandEffect::Recover { blocks } = effect else {
             continue;
         };
+        let reg = actor.registration().clone();
         for block in blocks {
-            let Some(current) = replicas.locate(block.block_id) else {
-                warn!(
-                    block_id = block.block_id,
-                    "lease recovery: replica is not on this datanode"
-                );
-                continue;
+            let is_truncate = block.truncate_block.is_some();
+            let target_len = match &block.truncate_block {
+                Some(tb) => tb.num_bytes,
+                None => match replicas.locate_for_recovery(block.block_id) {
+                    Some(current) => current.length,
+                    None => {
+                        warn!(
+                            block_id = block.block_id,
+                            "lease recovery: replica is not on this datanode"
+                        );
+                        continue;
+                    }
+                },
             };
-            if block.new_generation < current.generation {
-                warn!(
-                    block_id = block.block_id,
-                    have = current.generation,
-                    want = block.new_generation,
-                    "lease recovery stamp is older than the replica"
-                );
-                continue;
-            }
-            match replicas.storage().recover_open_replica(
-                block.block_id,
-                block.new_generation,
-                current.length,
-            ) {
-                Ok(updated) => {
-                    let pool = if block.pool_id.is_empty() {
-                        updated.block_pool_id.clone()
-                    } else {
-                        block.pool_id.clone()
-                    };
-                    replicas.publish(BlockEvent {
-                        block_id: block.block_id,
-                        generation: updated.generation,
-                        num_bytes: updated.length,
-                        change: BlockChange::Received,
-                        block_pool_id: updated.block_pool_id.clone(),
-                    });
-                    if let Err(err) = actor.commit_block_synchronization(
-                        &pool,
-                        block.block_id,
-                        block.generation,
-                        updated.generation,
-                        updated.length,
-                    ) {
+            let new_block_id = block.truncate_block.as_ref().map(|tb| tb.block_id);
+            let mut pool = block.pool_id.clone();
+            let mut targets: Vec<DatanodeIdProto> = Vec::new();
+            let mut storages: Vec<String> = Vec::new();
+
+            let recover_local = |pool: &mut String,
+                                 targets: &mut Vec<DatanodeIdProto>,
+                                 storages: &mut Vec<String>| {
+                let Some(current) = replicas.locate_for_recovery(block.block_id) else {
+                    warn!(
+                        block_id = block.block_id,
+                        "block recovery: replica is not on this datanode"
+                    );
+                    return;
+                };
+                if block.new_generation < current.generation {
+                    warn!(
+                        block_id = block.block_id,
+                        have = current.generation,
+                        want = block.new_generation,
+                        "block recovery stamp is older than the replica"
+                    );
+                    return;
+                }
+                match replicas.storage().recover_or_truncate(
+                    block.block_id,
+                    block.new_generation,
+                    target_len,
+                    new_block_id,
+                    is_truncate,
+                ) {
+                    Ok(updated) => {
+                        replicas.clear_live_rbw(block.block_id);
+                        if pool.is_empty() {
+                            *pool = updated.block_pool_id.clone();
+                        }
+                        replicas.publish(BlockEvent {
+                            block_id: updated.block_id,
+                            generation: updated.generation,
+                            num_bytes: updated.length,
+                            change: BlockChange::Received,
+                            block_pool_id: updated.block_pool_id.clone(),
+                        });
+                        targets.push(DatanodeIdProto {
+                            ip_addr: reg.ip_addr.clone(),
+                            host_name: reg.hostname.clone(),
+                            datanode_uuid: reg.uuid.clone(),
+                            xfer_port: reg.xfer_port,
+                            info_port: reg.info_port,
+                            ipc_port: reg.ipc_port,
+                            info_secure_port: None,
+                        });
+                        storages.push(reg.storage_uuid.clone());
+                    }
+                    Err(err) => {
                         warn!(
                             block_id = block.block_id,
                             %err,
-                            "commitBlockSynchronization failed"
+                            "block recovery left local replica unchanged"
                         );
-                    } else {
-                        info!(
+                    }
+                }
+            };
+
+            let self_in_locs = block.locations.iter().any(|loc| loc.uuid == reg.uuid);
+            if block.locations.is_empty() || !self_in_locs {
+                recover_local(&mut pool, &mut targets, &mut storages);
+            }
+            for peer in &block.locations {
+                if peer.uuid == reg.uuid {
+                    recover_local(&mut pool, &mut targets, &mut storages);
+                    continue;
+                }
+                if peer.ipc_port == 0 {
+                    continue;
+                }
+                let effective_pool = if pool.is_empty() {
+                    reg.block_pool_id.as_str()
+                } else {
+                    pool.as_str()
+                };
+                match crate::ipc::recover_peer_replica(
+                    peer,
+                    effective_pool,
+                    block.block_id,
+                    block.generation,
+                    block.num_bytes,
+                    block.new_generation,
+                    target_len,
+                    block.truncate_block.as_ref(),
+                ) {
+                    Ok(storage_uuid) => {
+                        targets.push(DatanodeIdProto {
+                            ip_addr: peer.ip_addr.clone(),
+                            host_name: peer.hostname.clone(),
+                            datanode_uuid: peer.uuid.clone(),
+                            xfer_port: peer.xfer_port,
+                            info_port: peer.info_port,
+                            ipc_port: peer.ipc_port,
+                            info_secure_port: None,
+                        });
+                        storages.push(storage_uuid);
+                    }
+                    Err(err) => {
+                        warn!(
                             block_id = block.block_id,
-                            length = updated.length,
-                            generation = updated.generation,
-                            "lease recovery committed"
+                            peer = %peer.uuid,
+                            %err,
+                            "peer replica recovery failed"
                         );
                     }
-                    let addr = actor.endpoint().rpc_address.clone();
-                    let events = replicas.take(&addr);
-                    if let Err(err) = actor.send_incremental(&events) {
-                        replicas.requeue(&addr, events);
-                        warn!(%err, "lease recovery incremental report failed");
-                    }
                 }
-                Err(err) => {
-                    warn!(
-                        block_id = block.block_id,
-                        %err,
-                        "lease recovery left the replica unchanged"
-                    );
-                }
+            }
+
+            if targets.is_empty() {
+                warn!(
+                    block_id = block.block_id,
+                    "block recovery had no participating datanodes; skipping commit"
+                );
+                continue;
+            }
+            if pool.is_empty() {
+                pool = reg.block_pool_id.clone();
+            }
+            if let Err(err) = actor.commit_block_synchronization_targets(
+                &pool,
+                block.block_id,
+                block.generation,
+                block.new_generation,
+                target_len,
+                &targets,
+                &storages,
+            ) {
+                warn!(
+                    block_id = block.block_id,
+                    %err,
+                    "commitBlockSynchronization failed"
+                );
+            } else {
+                info!(
+                    block_id = block.block_id,
+                    length = target_len,
+                    generation = block.new_generation,
+                    targets = targets.len(),
+                    truncate = is_truncate,
+                    "block recovery committed"
+                );
+            }
+            let addr = actor.endpoint().rpc_address.clone();
+            let events = replicas.take(&addr);
+            if let Err(err) = actor.send_incremental(&events) {
+                replicas.requeue(&addr, events);
+                warn!(%err, "block recovery incremental report failed");
             }
         }
     }

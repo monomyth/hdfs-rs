@@ -22,7 +22,9 @@ import java.util.TreeMap;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.BlockStoragePolicySpi;
 import org.apache.hadoop.fs.ContentSummary;
+import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FSDataOutputStream;
+import org.apache.hadoop.fs.FileChecksum;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.LocatedFileStatus;
@@ -168,6 +170,7 @@ public class DiffBenchFindings {
       System.err.println("[stage] misc_rpcs"); out.put("misc_rpcs", testMiscRpcs(dfs, webhdfsBase));
       System.err.println("[stage] mkdir_times"); out.put("mkdir_times", testMkdirTimes(dfs));
       System.err.println("[stage] access_denial_and_tokens"); out.put("access_denial_and_tokens", testAccessDenialAndTokens(conf, dfs));
+      System.err.println("[stage] midblock_truncate"); out.put("midblock_truncate", testMidBlockTruncate(dfs));
       System.err.println("[stage] done");
     }
     return out;
@@ -217,6 +220,13 @@ public class DiffBenchFindings {
         symReplay.put(p, info);
       }
       out.put("symlink_replay", symReplay);
+
+      Map<String, Object> truncReplay = new LinkedHashMap<>();
+      byte[] full = makePayload(2500);
+      truncReplay.put("inplace", inspectTruncatedFile(dfs, new Path("/diff/trunc/inplace.bin"), Arrays.copyOf(full, 777)));
+      truncReplay.put("cot_live", inspectTruncatedFile(dfs, new Path("/diff/trunc/snaproot/file.bin"), Arrays.copyOf(full, 600)));
+      truncReplay.put("cot_snap", inspectTruncatedFile(dfs, new Path("/diff/trunc/snaproot/.snapshot/s1/file.bin"), full));
+      out.put("truncate_replay", truncReplay);
     }
     return out;
   }
@@ -955,6 +965,90 @@ public class DiffBenchFindings {
       }
       return null;
     });
+
+    return out;
+  }
+
+  private static byte[] makePayload(int len) {
+    byte[] data = new byte[len];
+    for (int i = 0; i < len; i++) {
+      data[i] = (byte) ((i * 31 + 7) & 0xff);
+    }
+    return data;
+  }
+
+  private static void waitClosed(DistributedFileSystem dfs, Path p) throws Exception {
+    long deadline = System.currentTimeMillis() + 30_000L;
+    while (!dfs.isFileClosed(p)) {
+      if (System.currentTimeMillis() > deadline) {
+        throw new IOException("Timed out waiting for truncate recovery on " + p);
+      }
+      Thread.sleep(100);
+    }
+  }
+
+  private static Map<String, Object> inspectTruncatedFile(
+      DistributedFileSystem dfs, Path p, byte[] expected) throws Exception {
+    Map<String, Object> m = new LinkedHashMap<>();
+    FileStatus st = dfs.getFileStatus(p);
+    m.put("len", st.getLen());
+    m.put("isClosed", dfs.isFileClosed(p));
+    byte[] got = new byte[(int) st.getLen()];
+    try (FSDataInputStream in = dfs.open(p)) {
+      in.readFully(got);
+    }
+    m.put("bytesMatch", Arrays.equals(got, expected));
+    FileChecksum cs = dfs.getFileChecksum(p);
+    m.put("checksumAlg", cs == null ? null : cs.getAlgorithmName());
+    m.put("checksumHex", cs == null ? null : bytesToHex(cs.getBytes()));
+    return m;
+  }
+
+  private static String bytesToHex(byte[] bytes) {
+    StringBuilder sb = new StringBuilder(bytes.length * 2);
+    for (byte b : bytes) {
+      sb.append(String.format("%02x", b & 0xff));
+    }
+    return sb.toString();
+  }
+
+  private static Map<String, Object> testMidBlockTruncate(DistributedFileSystem dfs) throws Exception {
+    Map<String, Object> out = new LinkedHashMap<>();
+    byte[] full = makePayload(2500);
+
+    // 1. In-place mid-block truncate (no snapshot)
+    Path inplace = new Path("/diff/trunc/inplace.bin");
+    try (FSDataOutputStream os = dfs.create(inplace, true)) {
+      os.write(full);
+    }
+    boolean readyInplace = dfs.truncate(inplace, 777);
+    out.put("inplace_initialReady", readyInplace);
+    waitClosed(dfs, inplace);
+    out.put("inplace_after", inspectTruncatedFile(dfs, inplace, Arrays.copyOf(full, 777)));
+    // Truncate to same length is a no-op returning true
+    out.put("inplace_sameLenReady", dfs.truncate(inplace, 777));
+    // Truncate larger than current size throws IllegalArgumentException
+    try {
+      dfs.truncate(inplace, 900);
+      out.put("inplace_growErr", "UNEXPECTED_OK");
+    } catch (Exception e) {
+      out.put("inplace_growErr", errMap(e));
+    }
+
+    // 2. Copy-on-truncate (with snapshot)
+    Path snapRoot = new Path("/diff/trunc/snaproot");
+    dfs.mkdirs(snapRoot);
+    dfs.allowSnapshot(snapRoot);
+    Path cotLive = new Path(snapRoot, "file.bin");
+    try (FSDataOutputStream os = dfs.create(cotLive, true)) {
+      os.write(full);
+    }
+    dfs.createSnapshot(snapRoot, "s1");
+    boolean readyCot = dfs.truncate(cotLive, 600);
+    out.put("cot_initialReady", readyCot);
+    waitClosed(dfs, cotLive);
+    out.put("cot_live_after", inspectTruncatedFile(dfs, cotLive, Arrays.copyOf(full, 600)));
+    out.put("cot_snap_after", inspectTruncatedFile(dfs, new Path("/diff/trunc/snaproot/.snapshot/s1/file.bin"), full));
 
     return out;
   }

@@ -24,7 +24,7 @@ The checkpoint fails closed. If an edit or an image carries something it
 cannot rebuild, it writes no new image. Replay applies storage-type quotas,
 cache pools, ACLs, extended attributes, snapshots, and delegation tokens.
 It refuses erasure-coding policy edits, erasure-coded file creation, striped
-block ids, copy-on-truncate, and any other opcode it does not apply.
+block ids, and any other opcode it does not apply.
 
 Checkpoints read only uncompressed images. Loading an image refuses the
 `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL`

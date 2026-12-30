@@ -751,7 +751,7 @@ fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailu
         }
         .encode_to_vec());
     };
-    let Some(replica) = replicas.locate(recovering.block.b.block_id) else {
+    let Some(replica) = replicas.locate_for_recovery(recovering.block.b.block_id) else {
         return Ok(InitReplicaRecoveryResponse {
             replica_found: Some(false),
             state: None,
@@ -792,17 +792,10 @@ fn update_recovery(
     let block = request.block.as_ref().ok_or_else(|| {
         IpcFailure::application(REPLICA_NOT_FOUND, "replica is not on this datanode")
     })?;
-    if let Some(new_id) = request.new_block_id {
-        if new_id != 0 && new_id != block.block_id {
-            return Err(IpcFailure::application(
-                "java.io.IOException",
-                "a new block id is not supported",
-            ));
-        }
-    }
+    let new_block_id = request.new_block_id.filter(|&id| id != 0);
     let recovery_id = request.recovery_id.unwrap_or(0);
     let new_length = request.new_length.unwrap_or(0);
-    if let Some(replica) = replicas.locate(block.block_id) {
+    if let Some(replica) = replicas.locate_for_recovery(block.block_id) {
         if replica.block_pool_id.is_empty() || replica.block_pool_id != block.pool_id {
             return Err(IpcFailure::application(
                 REPLICA_NOT_FOUND,
@@ -810,9 +803,9 @@ fn update_recovery(
             ));
         }
     }
-    replicas
+    let updated = replicas
         .storage()
-        .recover_open_replica(block.block_id, recovery_id, new_length)
+        .recover_or_truncate(block.block_id, recovery_id, new_length, new_block_id, true)
         .map_err(|err| {
             if err.to_string().contains("not on this datanode") {
                 IpcFailure::application(REPLICA_NOT_FOUND, err.to_string())
@@ -821,6 +814,13 @@ fn update_recovery(
             }
         })?;
     replicas.clear_live_rbw(block.block_id);
+    replicas.publish(crate::BlockEvent {
+        block_id: updated.block_id,
+        generation: updated.generation,
+        num_bytes: updated.length,
+        change: crate::BlockChange::Received,
+        block_pool_id: updated.block_pool_id.clone(),
+    });
     Ok(UpdateReplicaUnderRecoveryResponse {
         storage_uuid: Some(identity.storage_uuid.clone()),
     }
@@ -980,6 +980,100 @@ struct UpdateReplicaUnderRecoveryRequest {
 struct UpdateReplicaUnderRecoveryResponse {
     #[prost(string, optional, tag = "1")]
     storage_uuid: Option<String>,
+}
+
+/// Coordinate `initReplicaRecovery` + `updateReplicaUnderRecovery` on a peer
+/// DataNode over `InterDatanodeProtocol`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn recover_peer_replica(
+    target: &crate::commands::RecoveryTarget,
+    pool_id: &str,
+    block_id: u64,
+    old_generation: u64,
+    old_bytes: u64,
+    new_generation: u64,
+    new_length: u64,
+    truncate_block: Option<&crate::commands::TruncateBlockTarget>,
+) -> Result<String, HdfsError> {
+    use hdfs_proto::vendor::hadoop::common::TokenProto;
+    use hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let addr = format!("{}:{}", target.ip_addr, target.ipc_port);
+    let stream = TcpStream::connect(&addr)
+        .map_err(|err| HdfsError::Protocol(format!("inter-dn connect {addr}: {err}")))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let client_id = [0x44u8; 16];
+    let mut rpc = crate::rpc::RpcClient::handshake(
+        stream,
+        "hdfs",
+        client_id,
+        "org.apache.hadoop.hdfs.server.protocol.InterDatanodeProtocol",
+        1,
+    )?;
+    let init_req = InitReplicaRecoveryRequest {
+        block: Some(RecoveringBlockProto {
+            new_gen_stamp: new_generation,
+            block: LocatedBlockProto {
+                b: ExtendedBlockProto {
+                    pool_id: pool_id.to_string(),
+                    block_id,
+                    generation_stamp: old_generation,
+                    num_bytes: Some(old_bytes),
+                },
+                offset: 0,
+                locs: Vec::new(),
+                corrupt: false,
+                block_token: TokenProto {
+                    identifier: Vec::new(),
+                    password: Vec::new(),
+                    kind: String::new(),
+                    service: String::new(),
+                },
+                is_cached: Vec::new(),
+                storage_types: Vec::new(),
+                storage_i_ds: Vec::new(),
+                block_indices: None,
+                block_tokens: Vec::new(),
+            },
+            truncate_block: truncate_block.map(|tb| BlockProto {
+                block_id: tb.block_id,
+                gen_stamp: tb.generation,
+                num_bytes: Some(tb.num_bytes),
+            }),
+            ec_policy: None,
+            block_indices: None,
+        }),
+    };
+    let init_bytes = rpc.call("initReplicaRecovery", &init_req.encode_to_vec())?;
+    let init_resp = InitReplicaRecoveryResponse::decode(init_bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(format!("initReplicaRecovery decode: {err}")))?;
+    if !init_resp.replica_found.unwrap_or(false) {
+        return Err(HdfsError::Protocol(format!(
+            "peer {} does not hold replica {block_id}",
+            target.uuid
+        )));
+    }
+    let update_req = UpdateReplicaUnderRecoveryRequest {
+        block: Some(ExtendedBlockProto {
+            pool_id: pool_id.to_string(),
+            block_id,
+            generation_stamp: old_generation,
+            num_bytes: Some(old_bytes),
+        }),
+        recovery_id: Some(new_generation),
+        new_length: Some(new_length),
+        new_block_id: truncate_block.map(|tb| tb.block_id),
+    };
+    let update_bytes = rpc.call("updateReplicaUnderRecovery", &update_req.encode_to_vec())?;
+    let update_resp = UpdateReplicaUnderRecoveryResponse::decode(update_bytes.as_slice())
+        .map_err(|err| HdfsError::Protocol(format!("updateReplicaUnderRecovery decode: {err}")))?;
+    Ok(update_resp
+        .storage_uuid
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| target.storage_id.clone()))
 }
 
 #[cfg(test)]
@@ -1829,6 +1923,88 @@ mod tests {
         .unwrap();
         assert_eq!(replicas.shutdown_requested(), Some(false));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_update_recovery_supports_copy_on_truncate_and_finalized_truncate() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-ipc-cot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 233) as u8).collect();
+        storage.write_new_block(9001, 1001, &payload).unwrap();
+        let replicas = ReplicaSet::new(storage);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let replicas_bg = replicas.clone();
+        let ident = registration(&sample.storage_id, &sample.pool_id);
+        let server = thread::spawn(move || {
+            let (sock1, _) = listener.accept().unwrap();
+            serve_connection(sock1, &replicas_bg, &ident).unwrap();
+            let (sock2, _) = listener.accept().unwrap();
+            serve_connection(sock2, &replicas_bg, &ident).unwrap();
+        });
+
+        let target = crate::commands::RecoveryTarget {
+            ip_addr: "127.0.0.1".into(),
+            hostname: "localhost".into(),
+            uuid: "dn".into(),
+            xfer_port: 0,
+            info_port: 0,
+            ipc_port: u32::from(port),
+            storage_id: sample.storage_id.clone(),
+        };
+        // 1. Copy-on-truncate 9001 -> 9002 at 600 bytes
+        let storage_uuid = recover_peer_replica(
+            &target,
+            &sample.pool_id,
+            9001,
+            1001,
+            1500,
+            1005,
+            600,
+            Some(&crate::commands::TruncateBlockTarget {
+                block_id: 9002,
+                generation: 1005,
+                num_bytes: 600,
+            }),
+        )
+        .unwrap();
+        assert_eq!(storage_uuid, sample.storage_id);
+        assert_eq!(replicas.locate(9001).unwrap().length, 1500);
+        assert_eq!(replicas.locate(9002).unwrap().length, 600);
+        assert_eq!(
+            fs::read(&replicas.locate(9002).unwrap().data).unwrap(),
+            &payload[..600]
+        );
+
+        // 2. In-place finalized truncate 9001 -> 400 bytes
+        let storage_uuid = recover_peer_replica(
+            &target,
+            &sample.pool_id,
+            9001,
+            1001,
+            1500,
+            1006,
+            400,
+            Some(&crate::commands::TruncateBlockTarget {
+                block_id: 9001,
+                generation: 1006,
+                num_bytes: 400,
+            }),
+        )
+        .unwrap();
+        assert_eq!(storage_uuid, sample.storage_id);
+        assert_eq!(replicas.locate(9001).unwrap().length, 400);
+        assert_eq!(
+            fs::read(&replicas.locate(9001).unwrap().data).unwrap(),
+            &payload[..400]
+        );
+
+        server.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

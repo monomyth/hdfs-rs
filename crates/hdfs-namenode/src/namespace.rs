@@ -1129,6 +1129,11 @@ impl Namespace {
         }
     }
 
+    pub(crate) fn next_block_id(&mut self) -> u64 {
+        self.last_block_id += 1;
+        self.last_block_id
+    }
+
     pub(crate) fn next_stamp(&mut self) -> u64 {
         self.genstamp_v2 += 1;
         self.genstamp_v2
@@ -1541,15 +1546,17 @@ impl Namespace {
             )));
         };
         let old = partial.expect("partial block");
-        if recovery.id != old.id {
-            return Err(HdfsError::Protocol(format!(
-                "{path} copy-on-truncate is not checkpointed"
-            )));
-        }
-        // `recovery.num_bytes` is the length Java stores on the recovery
-        // block, not on this inode block.
         self.genstamp_v2 = self.genstamp_v2.max(recovery.gen_stamp);
-        kept.push(old);
+        if recovery.id != old.id {
+            // Copy-on-truncate (snapshot preserves `old`): live inode moves
+            // to the newly allocated recovery block id.
+            self.last_block_id = self.last_block_id.max(recovery.id);
+            kept.push(recovery);
+        } else {
+            // `recovery.num_bytes` is the length Java stores on the recovery
+            // block, not on this inode block.
+            kept.push(old);
+        }
         let node = self.node_mut(id)?;
         node.blocks = kept;
         node.client_name = Some(client.to_string());

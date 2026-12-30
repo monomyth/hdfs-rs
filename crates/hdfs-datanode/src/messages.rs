@@ -283,6 +283,35 @@ pub fn encode_commit_block_synchronization(
     new_generation: u64,
     new_length: u64,
 ) -> Vec<u8> {
+    encode_commit_block_synchronization_targets(
+        pool_id,
+        block_id,
+        generation,
+        new_generation,
+        new_length,
+        &[DatanodeIdProto {
+            ip_addr: reg.ip_addr.clone(),
+            host_name: reg.hostname.clone(),
+            datanode_uuid: reg.uuid.clone(),
+            xfer_port: reg.xfer_port,
+            info_port: reg.info_port,
+            ipc_port: reg.ipc_port,
+            info_secure_port: None,
+        }],
+        std::slice::from_ref(&reg.storage_uuid),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn encode_commit_block_synchronization_targets(
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    new_generation: u64,
+    new_length: u64,
+    targets: &[DatanodeIdProto],
+    storages: &[String],
+) -> Vec<u8> {
     CommitBlockSynchronizationRequestProto {
         block: ExtendedBlockProto {
             pool_id: pool_id.to_string(),
@@ -294,16 +323,8 @@ pub fn encode_commit_block_synchronization(
         new_length,
         close_file: true,
         delete_block: false,
-        new_taragets: vec![DatanodeIdProto {
-            ip_addr: reg.ip_addr.clone(),
-            host_name: reg.hostname.clone(),
-            datanode_uuid: reg.uuid.clone(),
-            xfer_port: reg.xfer_port,
-            info_port: reg.info_port,
-            ipc_port: reg.ipc_port,
-            info_secure_port: None,
-        }],
-        new_target_storages: vec![reg.storage_uuid.clone()],
+        new_taragets: targets.to_vec(),
+        new_target_storages: storages.to_vec(),
     }
     .encode_to_vec()
 }

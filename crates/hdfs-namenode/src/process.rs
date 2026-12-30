@@ -181,6 +181,7 @@ pub struct NodeAddr {
     pub host: String,
     pub xfer: u32,
     pub info: u32,
+    pub ipc: u32,
     pub rack: String,
 }
 
@@ -491,6 +492,18 @@ impl NameNodeProcess {
         xfer: u32,
         info: u32,
     ) -> Result<(), HdfsError> {
+        self.register_addr_ports(uuid, ip, host, xfer, info, 0)
+    }
+
+    pub fn register_addr_ports(
+        &mut self,
+        uuid: &str,
+        ip: &str,
+        host: &str,
+        xfer: u32,
+        info: u32,
+        ipc: u32,
+    ) -> Result<(), HdfsError> {
         self.require_included(uuid, host, ip, xfer)?;
         self.disallowed.remove(uuid);
         self.register(uuid);
@@ -502,6 +515,7 @@ impl NameNodeProcess {
                 host: host.to_string(),
                 xfer,
                 info: if info == 0 { 9864 } else { info },
+                ipc,
                 rack: rack.clone(),
             },
         );
@@ -1786,7 +1800,7 @@ impl NameNodeProcess {
     ) -> Result<(bool, Vec<PendingEdit>), HdfsError> {
         self.require_active("truncate")?;
         self.touch_clock();
-        let Some(mtime) = self.ns.truncate(path, new_length, client, machine)? else {
+        let Some(outcome) = self.ns.truncate(path, new_length, client, machine)? else {
             return Ok((true, Vec::new()));
         };
         let mut body = Vec::new();
@@ -1794,11 +1808,18 @@ impl NameNodeProcess {
         put_utf8(&mut body, client);
         put_utf8(&mut body, machine);
         body.extend_from_slice(&new_length.to_be_bytes());
-        body.extend_from_slice(&mtime.to_be_bytes());
-        // On a block boundary, TruncateOp writes 0 blocks in the compact block array.
-        put_vint(&mut body, 0);
+        body.extend_from_slice(&outcome.mtime.to_be_bytes());
+        if let Some(tb) = &outcome.truncate_block {
+            put_vint(&mut body, 1);
+            body.extend_from_slice(&tb.id.to_be_bytes());
+            put_vint(&mut body, tb.num_bytes as i64);
+            put_vint(&mut body, tb.gen_stamp as i64);
+        } else {
+            // On a block boundary, TruncateOp writes 0 blocks in the compact block array.
+            put_vint(&mut body, 0);
+        }
         Ok((
-            true,
+            outcome.ready,
             vec![PendingEdit {
                 code: OP_TRUNCATE,
                 body,

@@ -353,6 +353,16 @@ impl ReplicaSet {
         self.storage.locate(block_id)
     }
 
+    /// Locate a replica for recovery, preferring RBW over a stale finalized
+    /// copy on Java layouts after a COW append crash.
+    #[must_use]
+    pub fn locate_for_recovery(&self, block_id: u64) -> Option<StoredReplica> {
+        if let Some(live) = self.live_handle(block_id) {
+            return Some(read_live(&live).replica.clone());
+        }
+        self.storage.locate_for_recovery(block_id)
+    }
+
     /// Sidecar for a live native RBW replica, if this process is receiving it.
     #[must_use]
     pub fn live_sidecar(&self, block_id: u64) -> Option<(StoredReplica, Sidecar)> {
@@ -2184,11 +2194,23 @@ pub fn locate_native(root: &Path, block_id: u64) -> Option<StoredReplica> {
     load_native(root, block_id)
 }
 
+#[allow(dead_code)]
 pub fn recover_native(
     root: &Path,
     block_id: u64,
     new_generation: u64,
     new_length: u64,
+) -> Result<StoredReplica, HdfsError> {
+    recover_or_truncate_native(root, block_id, new_generation, new_length, None, false)
+}
+
+pub fn recover_or_truncate_native(
+    root: &Path,
+    block_id: u64,
+    new_generation: u64,
+    new_length: u64,
+    new_block_id: Option<u64>,
+    allow_truncate_finalized: bool,
 ) -> Result<StoredReplica, HdfsError> {
     let Some(record) = load_native(root, block_id) else {
         return Err(HdfsError::Protocol(format!(
@@ -2199,6 +2221,9 @@ pub fn recover_native(
         return Err(HdfsError::Protocol(format!(
             "replica {block_id} has no block pool and is not recoverable"
         )));
+    }
+    if let Some(target_id) = new_block_id.filter(|&id| id != 0 && id != block_id) {
+        return copy_on_truncate_native(root, &record, target_id, new_generation, new_length);
     }
     if new_generation < record.generation {
         return Err(HdfsError::Protocol(format!(
@@ -2212,7 +2237,10 @@ pub fn recover_native(
             record.length
         )));
     }
-    if record.state == ReplicaState::Finalized && new_length != record.length {
+    if record.state == ReplicaState::Finalized
+        && new_length != record.length
+        && !allow_truncate_finalized
+    {
         return Err(HdfsError::Protocol(format!(
             "refusing to rewrite finalized block {block_id}"
         )));
@@ -2227,6 +2255,82 @@ pub fn recover_native(
     }
     load_native(root, block_id)
         .ok_or_else(|| HdfsError::Protocol(format!("recovered replica {block_id} is missing")))
+}
+
+fn copy_on_truncate_native(
+    root: &Path,
+    record: &StoredReplica,
+    new_block_id: u64,
+    new_generation: u64,
+    new_length: u64,
+) -> Result<StoredReplica, HdfsError> {
+    if let Some(existing) = load_native(root, new_block_id) {
+        if existing.state == ReplicaState::Finalized
+            && existing.generation == new_generation
+            && existing.length == new_length
+        {
+            return Ok(existing);
+        }
+    }
+    if new_length > record.length {
+        return Err(HdfsError::Protocol(format!(
+            "copy-on-truncate length {new_length} is past the {} bytes on disk",
+            record.length
+        )));
+    }
+    let side = read_sidecar(&record.meta).ok_or_else(|| {
+        HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
+    })?;
+    let blocks_dir = root.join("blocks");
+    ensure_real_directory(&blocks_dir).map_err(|err| {
+        HdfsError::Protocol(format!("cannot create {}: {err}", blocks_dir.display()))
+    })?;
+    let dst_data = blocks_dir.join(new_block_id.to_string());
+    let tmp_data = blocks_dir.join(format!("{new_block_id}.cot.tmp"));
+    let dst_meta = blocks_dir.join(format!("{new_block_id}.chk"));
+    {
+        let mut reader = open_read_nofollow(&record.data)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?
+            .take(new_length);
+        let mut out = open_write_nofollow(&tmp_data, true, true)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp_data.display())))?;
+        let copied = io::copy(&mut reader, &mut out)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp_data.display())))?;
+        if copied != new_length {
+            let _ = fs::remove_file(&tmp_data);
+            return Err(HdfsError::Protocol(format!(
+                "short copy from {}: expected {new_length} bytes, got {copied}",
+                record.data.display()
+            )));
+        }
+        out.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp_data.display())))?;
+    }
+    fs::rename(&tmp_data, &dst_data).map_err(|err| {
+        let _ = fs::remove_file(&tmp_data);
+        HdfsError::Protocol(format!("{}: {err}", dst_data.display()))
+    })?;
+    let reread = open_read_nofollow(&dst_data)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_data.display())))?;
+    let crcs = checksum::checksum_reader(reread, side.kind, side.bpc)
+        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_data.display())))?;
+    write_sidecar(
+        &dst_meta,
+        &Sidecar {
+            generation: new_generation,
+            kind: side.kind,
+            bpc: side.bpc,
+            len: new_length,
+            crcs,
+            block_pool_id: side.block_pool_id,
+        },
+    )
+    .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_meta.display())))?;
+    load_native(root, new_block_id).ok_or_else(|| {
+        HdfsError::Protocol(format!(
+            "copy-on-truncate replica {new_block_id} is missing"
+        ))
+    })
 }
 
 fn collect_ids(dir: &Path, ids: &mut BTreeSet<u64>) {
@@ -2980,6 +3084,19 @@ fn finish_split_finalize(root: &Path, block_id: u64) {
     let _ = fs::rename(&rbw_meta, &final_meta);
 }
 
+fn native_hard_link_count(path: &Path) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|m| m.nlink()).unwrap_or(1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        1
+    }
+}
+
 fn shrink_replica(
     record: &StoredReplica,
     new_length: u64,
@@ -2988,12 +3105,38 @@ fn shrink_replica(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
-    let file = open_write_nofollow(&record.data, false, false)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
-    file.set_len(new_length)
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
-    file.sync_all()
-        .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    if native_hard_link_count(&record.data) > 1 {
+        let tmp = record.data.with_extension("trunc.tmp");
+        {
+            let mut reader = open_read_nofollow(&record.data)
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?
+                .take(new_length);
+            let mut out = open_write_nofollow(&tmp, true, true)
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+            let copied = io::copy(&mut reader, &mut out)
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+            if copied != new_length {
+                let _ = fs::remove_file(&tmp);
+                return Err(HdfsError::Protocol(format!(
+                    "short copy from {}: expected {new_length} bytes, got {copied}",
+                    record.data.display()
+                )));
+            }
+            out.sync_all()
+                .map_err(|err| HdfsError::Protocol(format!("{}: {err}", tmp.display())))?;
+        }
+        fs::rename(&tmp, &record.data).map_err(|err| {
+            let _ = fs::remove_file(&tmp);
+            HdfsError::Protocol(format!("{}: {err}", record.data.display()))
+        })?;
+    } else {
+        let file = open_write_nofollow(&record.data, false, false)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+        file.set_len(new_length)
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+        file.sync_all()
+            .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
+    }
     let reread = open_read_nofollow(&record.data)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", record.data.display())))?;
     let crcs = checksum::checksum_reader(reread, side.kind, side.bpc)
@@ -4632,5 +4775,36 @@ mod tests {
         assert_eq!(fs::read(dir.join("blocks").join("77")).unwrap(), data);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_midblock_truncate_inplace_hardlink_and_copy_on_truncate() {
+        let dir = scratch("native-midblock-truncate");
+        let pool = "BP-100-192.0.2.10-1000";
+        let payload: Vec<u8> = (0..1800u32).map(|i| (i % 199) as u8).collect();
+        write_native(&dir, "blocks", 501, 1001, &payload, pool);
+
+        // Normal lease recovery refuses shrinking finalized block
+        assert!(super::recover_native(&dir, 501, 1002, 700).is_err());
+
+        // Truncate recovery shrinks finalized block & updates checksums (breaking hard links)
+        let link = dir.join("link-501");
+        std::fs::hard_link(dir.join("blocks").join("501"), &link).unwrap();
+        let trunc = super::recover_or_truncate_native(&dir, 501, 1002, 700, None, true).unwrap();
+        assert_eq!(trunc.generation, 1002);
+        assert_eq!(trunc.length, 700);
+        assert_eq!(std::fs::read(&trunc.data).unwrap(), &payload[..700]);
+        assert_eq!(std::fs::read(&link).unwrap(), payload);
+
+        // Copy-on-truncate creates new finalized block 502 leaving 501 untouched
+        let cot = super::recover_or_truncate_native(&dir, 501, 1003, 300, Some(502), true).unwrap();
+        assert_eq!(cot.block_id, 502);
+        assert_eq!(cot.generation, 1003);
+        assert_eq!(cot.length, 300);
+        assert_eq!(std::fs::read(&cot.data).unwrap(), &payload[..300]);
+        assert_eq!(super::load_native(&dir, 501).unwrap().length, 700);
+        assert_eq!(super::load_native(&dir, 502).unwrap().length, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

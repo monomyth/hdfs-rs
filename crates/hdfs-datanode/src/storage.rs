@@ -235,15 +235,34 @@ impl BlockStorage {
         new_generation: u64,
         new_length: u64,
     ) -> Result<StoredReplica, HdfsError> {
+        self.recover_or_truncate(block_id, new_generation, new_length, None, false)
+    }
+
+    pub fn recover_or_truncate(
+        &self,
+        block_id: u64,
+        new_generation: u64,
+        new_length: u64,
+        new_block_id: Option<u64>,
+        allow_truncate_finalized: bool,
+    ) -> Result<StoredReplica, HdfsError> {
         match &self.layout {
-            Layout::Java(volume) => volume.recover_rbw(block_id, new_generation, new_length),
+            Layout::Java(volume) => volume.recover_or_truncate(
+                block_id,
+                new_generation,
+                new_length,
+                new_block_id,
+                allow_truncate_finalized,
+            ),
             Layout::Native => {
                 let _guard = self.lock_disk();
-                let updated = crate::replica::recover_native(
+                let updated = crate::replica::recover_or_truncate_native(
                     &self.root,
                     block_id,
                     new_generation,
                     new_length,
+                    new_block_id,
+                    allow_truncate_finalized,
                 );
                 self.bump_epoch();
                 updated
@@ -275,6 +294,16 @@ impl BlockStorage {
         match &self.layout {
             Layout::Java(volume) => volume
                 .locate(block_id)
+                .or_else(|| native_locate(self, block_id)),
+            Layout::Native => native_locate(self, block_id),
+        }
+    }
+
+    #[must_use]
+    pub fn locate_for_recovery(&self, block_id: u64) -> Option<StoredReplica> {
+        match &self.layout {
+            Layout::Java(volume) => volume
+                .locate_for_recovery(block_id)
                 .or_else(|| native_locate(self, block_id)),
             Layout::Native => native_locate(self, block_id),
         }

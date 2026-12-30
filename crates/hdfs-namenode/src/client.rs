@@ -29,12 +29,34 @@ pub struct BlockRecovery {
     pub new_stamp: u64,
     /// Live expected replicas. The primary is one of these.
     pub locations: Vec<String>,
+    /// Present for mid-block truncate recovery (in-place or copy-on-truncate).
+    pub(crate) truncate_block: Option<BlockMeta>,
+}
+
+/// Result of `ClientState::truncate`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TruncateOutcome {
+    /// `true` when truncate completed immediately (block boundary / 0);
+    /// `false` when DataNode block recovery was scheduled.
+    pub ready: bool,
+    pub mtime: u64,
+    /// Recovery block written to `OP_TRUNCATE` for mid-block truncate.
+    pub truncate_block: Option<BlockMeta>,
+}
+
+#[derive(Clone, Debug)]
+struct TruncateTarget {
+    path: String,
+    new_block_id: u64,
+    new_length: u64,
+    old_block: BlockMeta,
 }
 
 struct RecoveryAttempt {
     id: u64,
     timeout_at: u64,
     tried: BTreeSet<String>,
+    truncate_target: Option<TruncateTarget>,
 }
 
 /// Edits `internalReleaseLease` and `commitBlockSynchronization` sync.
@@ -1831,11 +1853,22 @@ impl ClientNamesystem {
         new_storages: &[String],
     ) -> Result<Vec<LeaseEdit>, HdfsError> {
         self.write_allowed(&format!("block {block_id}"))?;
-        let Some(path) = self.path_of_block(block_id)? else {
-            if delete_block {
-                return Ok(Vec::new());
+        let truncate_target = self
+            .recovery
+            .get(&block_id)
+            .and_then(|attempt| attempt.truncate_target.clone());
+        let path = if let Some(target) = &truncate_target {
+            target.path.clone()
+        } else {
+            match self.path_of_block(block_id)? {
+                Some(found) => found,
+                None => {
+                    if delete_block {
+                        return Ok(Vec::new());
+                    }
+                    return Err(HdfsError::Protocol(format!("block {block_id} not found")));
+                }
             }
-            return Err(HdfsError::Protocol(format!("block {block_id} not found")));
         };
         let id = self.namespace.file_id_of(&path)?;
         let under = self.namespace.node(id)?.client_name.is_some();
@@ -1852,12 +1885,20 @@ impl ClientNamesystem {
                 "recovery id {new_stamp} does not match current recovery id {expected} for block {block_id}"
             )));
         }
+        let live_block_id = truncate_target
+            .as_ref()
+            .map(|target| target.new_block_id)
+            .unwrap_or(block_id);
         if delete_block {
-            self.remove_block(&path, block_id)?;
+            self.remove_block(&path, live_block_id)?;
         } else {
             let found = {
                 let node = self.namespace.node_mut_of(id)?;
-                if let Some(block) = node.blocks.iter_mut().find(|block| block.id == block_id) {
+                if let Some(block) = node
+                    .blocks
+                    .iter_mut()
+                    .find(|block| block.id == live_block_id)
+                {
                     block.gen_stamp = new_stamp;
                     block.num_bytes = new_length;
                     true
@@ -1867,21 +1908,31 @@ impl ClientNamesystem {
             };
             if !found {
                 return Err(HdfsError::Protocol(format!(
-                    "{path} has no block {block_id} to synchronize"
+                    "{path} has no block {live_block_id} to synchronize"
                 )));
             }
             let replication = self.namespace.node(id)?.replication;
             self.blocks
-                .remember_block(block_id, replication, new_length, new_stamp, false);
+                .remember_block(live_block_id, replication, new_length, new_stamp, false);
         }
         for (index, uuid) in new_targets.iter().enumerate() {
-            if let Some(storage) = new_storages.get(index) {
-                self.blocks
-                    .remember_storages(uuid, std::slice::from_ref(storage));
+            let storage = new_storages.get(index).map(String::as_str).unwrap_or("");
+            if !storage.is_empty() {
+                self.blocks.remember_storages(uuid, &[storage.to_string()]);
+            }
+            if !delete_block && self.blocks.node_alive(uuid) == Some(true) {
+                let _ = self.blocks.block_received_and_deleted(
+                    uuid,
+                    storage,
+                    live_block_id,
+                    new_length,
+                    new_stamp,
+                    crate::blockmap::BlockChange::Received,
+                );
             }
         }
         if !new_targets.is_empty() && !delete_block {
-            self.pipeline.insert(block_id, new_targets.to_vec());
+            self.pipeline.insert(live_block_id, new_targets.to_vec());
         }
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
@@ -2065,32 +2116,66 @@ impl ClientNamesystem {
             });
         }
         let mut edits = Vec::new();
-        if self.recovery_attempt_allowed(last.id) {
+        // Check if this UC file has a pending mid-block truncate recovery
+        // (for copy-on-truncate, the recovery key is old_block.id while
+        // `last.id` on the live inode is `target.new_block_id`).
+        let truncate_key = self
+            .recovery
+            .iter()
+            .find(|(_, attempt)| {
+                attempt
+                    .truncate_target
+                    .as_ref()
+                    .is_some_and(|t| t.new_block_id == last.id || t.old_block.id == last.id)
+            })
+            .map(|(k, _)| *k);
+        let recovery_key = truncate_key.unwrap_or(last.id);
+        let recovery_block = truncate_key
+            .and_then(|k| self.recovery.get(&k))
+            .and_then(|a| a.truncate_target.as_ref())
+            .map(|t| t.old_block.clone())
+            .unwrap_or_else(|| last.clone());
+        let locations = if locations.is_empty() {
+            self.blocks.holders(recovery_block.id)
+        } else {
+            locations
+        };
+        if self.recovery_attempt_allowed(recovery_key) {
             let new_stamp = self.namespace.next_stamp();
             edits.push(LeaseEdit::GenStamp(new_stamp));
+            let truncate_block = self
+                .recovery
+                .get(&recovery_key)
+                .and_then(|a| a.truncate_target.as_ref())
+                .map(|t| BlockMeta {
+                    id: t.new_block_id,
+                    num_bytes: t.new_length,
+                    gen_stamp: new_stamp,
+                });
             let command_locations = self.recovery_locations(&locations);
-            let primary = self.rotate_primary(last.id, &locations);
+            let primary = self.rotate_primary(recovery_key, &locations);
             if let Some(primary) = &primary {
-                self.dequeue_block(last.id);
+                self.dequeue_block(recovery_key);
                 self.recover_queue
                     .entry(primary.clone())
                     .or_default()
                     .push(BlockRecovery {
-                        block_id: last.id,
-                        bytes: last.num_bytes,
-                        old_stamp: last.gen_stamp,
+                        block_id: recovery_block.id,
+                        bytes: recovery_block.num_bytes,
+                        old_stamp: recovery_block.gen_stamp,
                         new_stamp,
                         locations: command_locations.clone(),
+                        truncate_block,
                     });
                 tracing::info!(
-                    block_id = last.id,
+                    block_id = recovery_block.id,
                     %primary,
                     locations = command_locations.len(),
                     "DNA_RECOVERBLOCK queued"
                 );
             }
             let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
-            if let Some(attempt) = self.recovery.get_mut(&last.id) {
+            if let Some(attempt) = self.recovery.get_mut(&recovery_key) {
                 attempt.id = new_stamp;
                 attempt.timeout_at = timeout_at;
             }
@@ -2179,6 +2264,7 @@ impl ClientNamesystem {
                     id: 0,
                     timeout_at: 0,
                     tried,
+                    truncate_target: None,
                 },
             );
         }
@@ -2505,16 +2591,17 @@ impl ClientNamesystem {
     }
 
     /// `FSDirTruncateOp.truncate`. Supports truncating to current length
-    /// (no-op returning `Ok(None)`) and truncating on a block boundary
-    /// (including 0, returning `Ok(Some(mtime))`). Mid-block truncate requires
-    /// DataNode block recovery and returns `UnsupportedOperationException`.
-    pub fn truncate(
+    /// (no-op returning `Ok(None)`), truncating on a block boundary
+    /// (returning `Ok(Some(TruncateOutcome { ready: true, .. }))`), and
+    /// mid-block truncate (in-place or copy-on-truncate when referenced by a
+    /// snapshot, returning `ready: false` and queuing `DNA_RECOVERBLOCK`).
+    pub(crate) fn truncate(
         &mut self,
         path: &str,
         new_length: u64,
         client: &str,
         machine: &str,
-    ) -> Result<Option<u64>, HdfsError> {
+    ) -> Result<Option<TruncateOutcome>, HdfsError> {
         self.write_allowed(path)?;
         let id = self.namespace.file_id_of(path)?;
         let node = self.namespace.node(id)?;
@@ -2530,18 +2617,23 @@ impl ClientNamesystem {
                 ),
             });
         }
+        let replication = node.replication;
         let blocks = node.blocks.clone();
         let old_length: u64 = blocks.iter().map(|b| b.num_bytes).sum();
         if new_length == old_length {
             return Ok(None);
         }
         if new_length > old_length {
-            return Err(HdfsError::InvalidArgument(format!(
-                "Cannot truncate to a larger file size. Current size: {old_length}, truncate size: {new_length}."
-            )));
+            return Err(HdfsError::Remote {
+                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                message: format!(
+                    "Cannot truncate to a larger file size. Current size: {old_length}, truncate size: {new_length}."
+                ),
+            });
         }
         let mut seen = 0u64;
         let mut kept = 0usize;
+        let mut partial: Option<BlockMeta> = None;
         for block in &blocks {
             if seen == new_length {
                 break;
@@ -2551,21 +2643,102 @@ impl ClientNamesystem {
                 seen = next;
                 kept += 1;
             } else {
-                return Err(HdfsError::Remote {
-                    class: "java.lang.UnsupportedOperationException".into(),
-                    message: format!(
-                        "Mid-block truncate of {path} to {new_length} requires DataNode block recovery, which is not yet supported"
-                    ),
-                });
+                partial = Some(block.clone());
+                break;
             }
         }
-        let dropped: Vec<u64> = blocks[kept..].iter().map(|b| b.id).collect();
         let mtime = self.now;
+        if let Some(old_block) = partial {
+            let target_len = new_length - seen;
+            let copy_on_truncate = self.namespace.is_block_in_snapshot(old_block.id);
+            let new_stamp = self.namespace.next_stamp();
+            let new_block_id = if copy_on_truncate {
+                self.namespace.next_block_id()
+            } else {
+                old_block.id
+            };
+            let truncate_block = BlockMeta {
+                id: new_block_id,
+                num_bytes: target_len,
+                gen_stamp: new_stamp,
+            };
+            let locations = self.blocks.holders(old_block.id);
+            let dropped: Vec<u64> = blocks[kept + 1..].iter().map(|b| b.id).collect();
+            self.namespace.truncate(
+                path,
+                new_length,
+                mtime,
+                client,
+                machine,
+                Some(truncate_block.clone()),
+            )?;
+            self.leases.grant(client, path, self.now)?;
+            let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
+            self.blocks.forget_blocks(&unreferenced);
+            if copy_on_truncate {
+                self.blocks
+                    .expect_under_construction(new_block_id, replication);
+                self.blocks
+                    .remember_block(new_block_id, replication, target_len, new_stamp, true);
+            }
+            if !locations.is_empty() {
+                self.pipeline.insert(old_block.id, locations.clone());
+                if copy_on_truncate {
+                    self.pipeline.insert(new_block_id, locations.clone());
+                }
+            }
+            let command_locations = self.recovery_locations(&locations);
+            let primary = self.rotate_primary(old_block.id, &locations);
+            let timeout_at = self.now.saturating_add(self.recovery_timeout_ms);
+            if let Some(attempt) = self.recovery.get_mut(&old_block.id) {
+                attempt.id = new_stamp;
+                attempt.timeout_at = timeout_at;
+                attempt.truncate_target = Some(TruncateTarget {
+                    path: path.to_string(),
+                    new_block_id,
+                    new_length: target_len,
+                    old_block: old_block.clone(),
+                });
+            }
+            if let Some(primary) = &primary {
+                self.dequeue_block(old_block.id);
+                self.recover_queue
+                    .entry(primary.clone())
+                    .or_default()
+                    .push(BlockRecovery {
+                        block_id: old_block.id,
+                        bytes: old_block.num_bytes,
+                        old_stamp: old_block.gen_stamp,
+                        new_stamp,
+                        locations: command_locations.clone(),
+                        truncate_block: Some(truncate_block.clone()),
+                    });
+                tracing::info!(
+                    block_id = old_block.id,
+                    new_block_id,
+                    target_len,
+                    copy_on_truncate,
+                    %primary,
+                    locations = command_locations.len(),
+                    "DNA_RECOVERBLOCK queued for truncate"
+                );
+            }
+            return Ok(Some(TruncateOutcome {
+                ready: false,
+                mtime,
+                truncate_block: Some(truncate_block),
+            }));
+        }
+        let dropped: Vec<u64> = blocks[kept..].iter().map(|b| b.id).collect();
         self.namespace
             .truncate(path, new_length, mtime, client, machine, None)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
         self.blocks.forget_blocks(&unreferenced);
-        Ok(Some(mtime))
+        Ok(Some(TruncateOutcome {
+            ready: true,
+            mtime,
+            truncate_block: None,
+        }))
     }
 
     /// `FSDirConcatOp.concat`. Appends all blocks of `sources` onto `target`

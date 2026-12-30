@@ -25,8 +25,8 @@ cd "$REPO"
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
   cargo build -p hdfs-namenode --bin hdfs-namenode -p hdfs-datanode --bin hdfs-datanode
 fi
-NN_BIN="$REPO/target/debug/hdfs-namenode"
-DN_BIN="$REPO/target/debug/hdfs-datanode"
+NN_BIN="${NN_BIN:-$REPO/target/debug/hdfs-namenode}"
+DN_BIN="${DN_BIN:-$REPO/target/debug/hdfs-datanode}"
 
 PIDS=()
 stop_all() {
