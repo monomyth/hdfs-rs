@@ -464,7 +464,8 @@ impl ClientNamesystem {
     }
 
     /// Replace the namespace loaded from an fsimage and the edits after it.
-    pub fn install_namespace(&mut self, namespace: crate::namespace::Namespace) {
+    pub fn install_namespace(&mut self, mut namespace: crate::namespace::Namespace) {
+        namespace.rebuild_uc_index();
         self.namespace = namespace;
         self.seed_blocks_from_namespace();
     }
@@ -2337,7 +2338,7 @@ impl ClientNamesystem {
             if current != holder {
                 self.leases.release(path);
                 self.leases.grant(holder, path, self.now)?;
-                self.namespace.node_mut_of(id)?.client_name = Some(holder.to_string());
+                self.namespace.set_client_name(id, holder)?;
             }
             edits.push(LeaseEdit::Reassign {
                 holder: current,
@@ -2431,25 +2432,18 @@ impl ClientNamesystem {
     }
 
     fn path_of_block(&self, block_id: u64) -> Result<Option<String>, HdfsError> {
-        for (path, _) in self.namespace.open_files() {
-            let id = self.namespace.file_id_of(&path)?;
-            if self
-                .namespace
-                .node(id)?
-                .blocks
-                .iter()
-                .any(|block| block.id == block_id)
-            {
-                return Ok(Some(path));
-            }
-        }
-        Ok(None)
+        let Some(id) = self.namespace.uc_block_inode(block_id) else {
+            return Ok(None);
+        };
+        let path = self.namespace.full_path(id)?;
+        Ok(Some(path))
     }
 
     fn remove_block(&mut self, path: &str, block_id: u64) -> Result<(), HdfsError> {
         let id = self.namespace.file_id_of(path)?;
         let node = self.namespace.node_mut_of(id)?;
         node.blocks.retain(|block| block.id != block_id);
+        self.namespace.unindex_uc_block(block_id);
         self.pipeline.remove(&block_id);
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
@@ -2486,9 +2480,7 @@ impl ClientNamesystem {
             }
         }
         self.namespace.clear_pending_truncate(id);
-        let node = self.namespace.node_mut_of(id)?;
-        node.client_name = None;
-        node.client_machine = None;
+        self.namespace.mark_file_closed(id)?;
         Ok(())
     }
 
@@ -5021,6 +5013,114 @@ mod placement_tests {
         assert_eq!(ns.blocks.transfer_target(block.id), Some(others[1].clone()));
         ns.note_storage(&others[1], 100 * B, 100 * B, 0);
         assert_eq!(ns.blocks.transfer_target(block.id), None);
+    }
+
+    #[test]
+    fn uc_block_index_tracks_live_ops() {
+        let mut ns = ClientNamesystem::new(1);
+        ns.register_datanode("dn1", 10_000_000, 0, 10_000_000);
+        ns.create("/live", "c1", "127.0.0.1", 1024, 1).unwrap();
+        let (blk, _) = ns.add_block("/live", "c1", None, &[]).unwrap();
+        assert_eq!(ns.path_of_block(blk.id).unwrap().as_deref(), Some("/live"));
+
+        // updateBlockForPipeline and updatePipeline use path_of_block.
+        let (path, upd, _) = ns.bump_block_generation_stamp(blk.id, "c1").unwrap();
+        assert_eq!(path, "/live");
+        ns.update_pipeline(&path, "c1", upd.gen_stamp, &["dn1".to_string()])
+            .unwrap();
+        ns.block_received("dn1", "DS-1", blk.id, 100, upd.gen_stamp)
+            .unwrap();
+        assert!(ns.complete("/live", "c1", Some(100)).unwrap());
+        assert_eq!(ns.path_of_block(blk.id).unwrap(), None);
+
+        // Re-opening via append re-indexes existing blocks.
+        let _ = ns.append("/live", "c2", "127.0.0.1", false).unwrap();
+        assert_eq!(ns.path_of_block(blk.id).unwrap().as_deref(), Some("/live"));
+        ns.delete("/live").unwrap();
+        assert_eq!(ns.path_of_block(blk.id).unwrap(), None);
+    }
+
+    #[test]
+    fn uc_block_index_tracks_standby_edit_replay_and_fsimage_load() {
+        let mut ns = crate::namespace::Namespace::fresh(1);
+        let blk1 = crate::namespace::BlockMeta {
+            id: 1_073_741_825,
+            num_bytes: 0,
+            gen_stamp: 1001,
+        };
+        let blk2 = crate::namespace::BlockMeta {
+            id: 1_073_741_826,
+            num_bytes: 512,
+            gen_stamp: 1002,
+        };
+        // Replay OP_ADD (under construction) + OP_ADD_BLOCK.
+        ns.add_file(crate::namespace::NewFile {
+            inode_id: 16_386,
+            path: "/replayed".into(),
+            replication: 1,
+            block_size: 1024,
+            mtime: 1,
+            atime: 1,
+            user: "hdfs".into(),
+            group: "supergroup".into(),
+            mode: 0o644,
+            blocks: vec![],
+            client_name: "c1".into(),
+            client_machine: "127.0.0.1".into(),
+            overwrite: false,
+            storage_policy: 0,
+            under_construction: true,
+        })
+        .unwrap();
+        ns.add_block("/replayed", None, blk1.clone()).unwrap();
+        assert_eq!(ns.uc_block_inode(blk1.id), Some(16_386));
+        assert_eq!(ns.open_files().len(), 1);
+
+        // Round-trip through fsimage while open under construction.
+        let img = std::env::temp_dir().join(format!("hdfs-uc-idx-{}.img", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(&ns, &mut f).unwrap();
+        }
+        let mut loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+        assert_eq!(loaded.uc_block_inode(blk1.id), Some(16_386));
+        assert_eq!(loaded.open_files().len(), 1);
+
+        // Replay OP_CLOSE -> unindexed; OP_APPEND -> re-indexed; OP_UPDATE_BLOCKS -> updated.
+        loaded
+            .close_file(crate::namespace::NewFile {
+                inode_id: 16_386,
+                path: "/replayed".into(),
+                replication: 1,
+                block_size: 1024,
+                mtime: 2,
+                atime: 2,
+                user: "hdfs".into(),
+                group: "supergroup".into(),
+                mode: 0o644,
+                blocks: vec![blk1.clone()],
+                client_name: String::new(),
+                client_machine: String::new(),
+                overwrite: false,
+                storage_policy: 0,
+                under_construction: false,
+            })
+            .unwrap();
+        assert_eq!(loaded.uc_block_inode(blk1.id), None);
+        assert!(loaded.open_files().is_empty());
+
+        loaded.append("/replayed", "c2", "127.0.0.1").unwrap();
+        assert_eq!(loaded.uc_block_inode(blk1.id), Some(16_386));
+        loaded
+            .update_blocks("/replayed", vec![blk1.clone(), blk2.clone()])
+            .unwrap();
+        assert_eq!(loaded.uc_block_inode(blk2.id), Some(16_386));
+
+        loaded.delete("/replayed", 3).unwrap();
+        assert_eq!(loaded.uc_block_inode(blk1.id), None);
+        assert_eq!(loaded.uc_block_inode(blk2.id), None);
+        assert!(loaded.open_files().is_empty());
     }
 }
 

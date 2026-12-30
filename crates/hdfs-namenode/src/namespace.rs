@@ -4,7 +4,7 @@
 //! tree only. This process does not delete block files and does not ask a
 //! DataNode to change replication.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto;
 use hdfs_proto::HdfsError;
@@ -123,6 +123,10 @@ pub struct Namespace {
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
     pub(crate) nodes: BTreeMap<u64, Node>,
     pub(crate) children: HashMap<u64, BTreeMap<String, u64>>,
+    /// Inode IDs of currently open (under-construction) files.
+    pub(crate) open_inodes: BTreeSet<u64>,
+    /// block_id -> inode_id for blocks belonging to open (under-construction) files.
+    pub(crate) uc_blocks: HashMap<u64, u64>,
     /// `DelegationTokenSecretManager.currentId`.
     pub(crate) delegation_key_id: u32,
     /// Next delegation sequence number (`delegationTokenSequenceNumber`).
@@ -264,8 +268,11 @@ impl Namespace {
 
     /// Open files and the client that holds each one.
     pub(crate) fn open_files(&self) -> Vec<(String, String)> {
-        let mut out = Vec::new();
-        for node in self.nodes.values() {
+        let mut out = Vec::with_capacity(self.open_inodes.len());
+        for &id in &self.open_inodes {
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
             if node.kind != Kind::File {
                 continue;
             }
@@ -280,6 +287,83 @@ impl Namespace {
             }
         }
         out
+    }
+
+    /// O(1) lookup of the under-construction file inode that owns `block_id`.
+    #[must_use]
+    pub(crate) fn uc_block_inode(&self, block_id: u64) -> Option<u64> {
+        self.uc_blocks.get(&block_id).copied()
+    }
+
+    /// Rebuild `open_inodes` and `uc_blocks` from `nodes` (e.g. after fsimage load).
+    pub(crate) fn rebuild_uc_index(&mut self) {
+        self.open_inodes.clear();
+        self.uc_blocks.clear();
+        for (&id, node) in &self.nodes {
+            if node.kind == Kind::File
+                && node
+                    .client_name
+                    .as_deref()
+                    .is_some_and(|client| !client.is_empty())
+            {
+                self.open_inodes.insert(id);
+                for block in &node.blocks {
+                    self.uc_blocks.insert(block.id, id);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn index_uc_file(&mut self, id: u64) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        if node.kind == Kind::File
+            && node
+                .client_name
+                .as_deref()
+                .is_some_and(|client| !client.is_empty())
+        {
+            self.open_inodes.insert(id);
+            let block_ids: Vec<u64> = node.blocks.iter().map(|b| b.id).collect();
+            for bid in block_ids {
+                self.uc_blocks.insert(bid, id);
+            }
+        } else {
+            self.unindex_uc_file(id);
+        }
+    }
+
+    pub(crate) fn unindex_uc_file(&mut self, id: u64) {
+        if self.open_inodes.remove(&id) {
+            if let Some(node) = self.nodes.get(&id) {
+                for block in &node.blocks {
+                    if self.uc_blocks.get(&block.id) == Some(&id) {
+                        self.uc_blocks.remove(&block.id);
+                    }
+                }
+            } else {
+                self.uc_blocks.retain(|_, &mut owner| owner != id);
+            }
+        }
+    }
+
+    pub(crate) fn unindex_uc_block(&mut self, block_id: u64) {
+        self.uc_blocks.remove(&block_id);
+    }
+
+    pub(crate) fn mark_file_closed(&mut self, id: u64) -> Result<(), HdfsError> {
+        self.unindex_uc_file(id);
+        let node = self.node_mut(id)?;
+        node.client_name = None;
+        node.client_machine = None;
+        Ok(())
+    }
+
+    pub(crate) fn set_client_name(&mut self, id: u64, holder: &str) -> Result<(), HdfsError> {
+        self.node_mut(id)?.client_name = Some(holder.to_string());
+        self.index_uc_file(id);
+        Ok(())
     }
 
     /// Inodes in memory, including the root. Java's `getFilesTotal` starts at 1.
@@ -311,6 +395,8 @@ impl Namespace {
             erasure_policies: Vec::new(),
             nodes,
             children: HashMap::new(),
+            open_inodes: BTreeSet::new(),
+            uc_blocks: HashMap::new(),
             delegation_key_id: 0,
             delegation_sequence: 0,
             delegation_keys: Vec::new(),
@@ -456,6 +542,7 @@ impl Namespace {
                 file.path, file.inode_id
             )));
         }
+        self.unindex_uc_file(id);
         let node = self.node_mut(id)?;
         node.replication = file.replication;
         node.block_size = file.block_size;
@@ -483,6 +570,7 @@ impl Namespace {
         let node = self.node_mut(id)?;
         node.client_name = Some(client.to_string());
         node.client_machine = Some(machine.to_string());
+        self.index_uc_file(id);
         Ok(())
     }
 
@@ -508,11 +596,15 @@ impl Namespace {
                 }
             }
         }
+        let last_id = last.id;
         if node.blocks.last().is_some_and(|block| block.id == last.id) {
             let existing = node.blocks.last_mut().expect("last block");
             *existing = last;
         } else {
             node.blocks.push(last);
+        }
+        if self.open_inodes.contains(&id) {
+            self.uc_blocks.insert(last_id, id);
         }
         Ok(())
     }
@@ -524,7 +616,14 @@ impl Namespace {
     ) -> Result<(), HdfsError> {
         self.note_blocks(&blocks)?;
         let id = self.file_id(path)?;
+        let was_open = self.open_inodes.contains(&id);
+        if was_open {
+            self.unindex_uc_file(id);
+        }
         self.node_mut(id)?.blocks = blocks;
+        if was_open {
+            self.index_uc_file(id);
+        }
         Ok(())
     }
 
@@ -1560,6 +1659,7 @@ impl Namespace {
             node.client_name = None;
             node.client_machine = None;
             self.pending_truncates.remove(&id);
+            self.unindex_uc_file(id);
             return Ok(());
         }
         let Some(recovery) = recovery else {
@@ -1586,10 +1686,12 @@ impl Namespace {
                 truncate_block: recovery,
             },
         );
+        self.unindex_uc_file(id);
         let node = self.node_mut(id)?;
         node.blocks = kept;
         node.client_name = Some(client.to_string());
         node.client_machine = Some(machine.to_string());
+        self.index_uc_file(id);
         Ok(())
     }
 
@@ -1612,6 +1714,7 @@ impl Namespace {
             )));
         }
         self.node_mut(id)?.client_name = Some(new_holder.to_string());
+        self.index_uc_file(id);
         Ok(())
     }
 
@@ -1855,6 +1958,7 @@ impl Namespace {
             self.nodes.remove(&id);
             return Err(err);
         }
+        self.index_uc_file(id);
         Ok(())
     }
 
@@ -1906,6 +2010,13 @@ impl Namespace {
             let Some(node) = self.nodes.remove(&current) else {
                 continue;
             };
+            if self.open_inodes.remove(&current) {
+                for block in &node.blocks {
+                    if self.uc_blocks.get(&block.id) == Some(&current) {
+                        self.uc_blocks.remove(&block.id);
+                    }
+                }
+            }
             self.children.remove(&current);
             self.pending_truncates.remove(&current);
             stack.extend(node.child_ids);
