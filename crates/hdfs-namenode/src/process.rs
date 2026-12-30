@@ -5267,6 +5267,7 @@ mod tests {
             let start = nn.txid() + 1;
             let mut txid = start;
             bytes.extend_from_slice(&(-67i32).to_be_bytes());
+            bytes.extend_from_slice(&0i32.to_be_bytes());
             bytes.extend(hdfs_journalnode::encode_marker(
                 hdfs_journalnode::SegmentMarker::Start,
                 txid,

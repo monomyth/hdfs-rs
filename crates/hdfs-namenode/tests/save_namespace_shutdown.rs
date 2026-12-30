@@ -364,9 +364,9 @@ fn active_and_standby_save_namespace_and_stop_cleanly() {
         journal_ports.push(format!("127.0.0.1:{}", rpc.port()));
     }
     let uri = format!("qjournal://{}/ns1", journal_ports.join(";"));
-    let dirs = vec![root.join("nn0"), root.join("nn1")];
-    for index in 0..2 {
-        hdfs_namenode::write_fresh_name_dir(&dirs[index]).unwrap();
+    let dirs = [root.join("nn0"), root.join("nn1")];
+    for dir in &dirs {
+        hdfs_namenode::write_fresh_name_dir(dir).unwrap();
     }
     // All NameNodes in an HA namespace share its identity.
     fs::copy(
