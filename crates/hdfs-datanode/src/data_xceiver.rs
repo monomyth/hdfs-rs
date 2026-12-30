@@ -24,9 +24,10 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 
 use hdfs_proto::vendor::hadoop::hdfs::{
     BlockChecksumOptionsProto, BlockChecksumTypeProto, BlockOpResponseProto, ChecksumProto,
-    ChecksumTypeProto, DatanodeIdProto, DatanodeInfoProto, OpBlockChecksumProto,
-    OpBlockChecksumResponseProto, OpCopyBlockProto, OpReadBlockProto, OpReplaceBlockProto,
-    OpTransferBlockProto, OpWriteBlockProto, PipelineAckProto, ReadOpChecksumInfoProto, Status,
+    ChecksumTypeProto, ClientReadStatusProto, DatanodeIdProto, DatanodeInfoProto,
+    OpBlockChecksumProto, OpBlockChecksumResponseProto, OpCopyBlockProto, OpReadBlockProto,
+    OpReplaceBlockProto, OpTransferBlockProto, OpWriteBlockProto, PipelineAckProto,
+    ReadOpChecksumInfoProto, Status,
 };
 use hdfs_proto::HdfsError;
 use prost::Message;
@@ -234,15 +235,21 @@ fn dispatch(
     block_size: u64,
     config: XceiverConfig,
 ) -> io::Result<()> {
-    let mut version = [0u8; 2];
-    reader.read_exact(&mut version)?;
-    if u16::from_be_bytes(version) != DATA_TRANSFER_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "data transfer version",
-        ));
-    }
     loop {
+        // Hadoop `Sender.op` writes the transfer version before every op,
+        // including the next op on a PeerCache socket.
+        let mut version = [0u8; 2];
+        match reader.read_exact(&mut version) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        if u16::from_be_bytes(version) != DATA_TRANSFER_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "data transfer version",
+            ));
+        }
         let mut op = [0u8; 1];
         match reader.read_exact(&mut op) {
             Ok(()) => {}
@@ -258,7 +265,16 @@ fn dispatch(
             OP_WRITE_BLOCK => write_block(
                 stream, reader, &body, replicas, metrics, identity, block_size, config,
             )?,
-            OP_READ_BLOCK => read_block(stream, &body, replicas, metrics, config)?,
+            OP_READ_BLOCK => {
+                // Hadoop 3.5.0 DataXceiver.readBlock waits for ClientReadStatusProto
+                // after a complete range so PeerCache can reuse the socket. Clients
+                // that omit the optional status and close the connection still work.
+                if read_block(stream, &body, replicas, metrics, config)?
+                    && !consume_client_read_status(reader)?
+                {
+                    return Ok(());
+                }
+            }
             OP_REPLACE_BLOCK => replace_block(stream, reader, &body, replicas, identity)?,
             OP_COPY_BLOCK => copy_block(stream, &body, replicas, config)?,
             OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas)?,
@@ -2007,19 +2023,21 @@ fn replace_block(
     write_response(client, Status::Success, None, None, None)
 }
 
+/// Returns `true` when the requested range was sent and the client should
+/// follow with `ClientReadStatusProto`.
 fn read_block(
     stream: &mut hdfs_pqe::TransferStream,
     body: &[u8],
     replicas: &ReplicaSet,
     metrics: &DnMetrics,
     config: XceiverConfig,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let op = OpReadBlockProto::decode(body)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     let block_id = op.header.base_header.block.block_id;
     let Some((located, meta)) = locate_readable(replicas, block_id, &op) else {
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
-        return Ok(());
+        return Ok(false);
     };
     let native = located.meta.extension().and_then(|ext| ext.to_str()) != Some("meta");
     if native
@@ -2027,14 +2045,14 @@ fn read_block(
             || located.block_pool_id != op.header.base_header.block.pool_id)
     {
         write_response(stream, Status::Error, None, None, Some("block not found"))?;
-        return Ok(());
+        return Ok(false);
     }
     let path = located.data;
     let mut file = match replica::open_read_nofollow(&path) {
         Ok(file) => file,
         Err(_) => {
             write_response(stream, Status::Error, None, None, Some("block not found"))?;
-            return Ok(());
+            return Ok(false);
         }
     };
     let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
@@ -2050,7 +2068,7 @@ fn read_block(
             None,
             Some("offset or generation"),
         )?;
-        return Ok(());
+        return Ok(false);
     }
     let send_checksums = op.send_checksums.unwrap_or(true);
     let kind = if send_checksums {
@@ -2077,7 +2095,7 @@ fn read_block(
                 file_len,
             );
             write_response(stream, Status::ErrorChecksum, None, None, Some("checksum"))?;
-            return Ok(());
+            return Ok(false);
         }
     }
     let info = ReadOpChecksumInfoProto {
@@ -2107,7 +2125,47 @@ fn read_block(
         },
     )?;
     metrics.add_bytes_read(sent);
-    Ok(())
+    Ok(true)
+}
+
+/// Read the optional Hadoop `ClientReadStatusProto` that follows a finished
+/// `OP_READ_BLOCK`. Returns `false` when the client closed without sending it.
+fn consume_client_read_status(reader: &mut impl Read) -> io::Result<bool> {
+    let mut first = [0u8; 1];
+    match reader.read(&mut first) {
+        Ok(0) => return Ok(false),
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+        Err(err) => return Err(err),
+    }
+    let mut len = u64::from(first[0] & 0x7f);
+    let mut shift = 7;
+    if first[0] & 0x80 != 0 {
+        loop {
+            if shift >= 70 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "varint"));
+            }
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte)?;
+            len |= u64::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+        }
+    }
+    let len = usize::try_from(len).unwrap_or(usize::MAX);
+    if len > 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "client read status is too large",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    ClientReadStatusProto::decode(buf.as_slice())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    Ok(true)
 }
 
 /// Find a replica the reader can open.
@@ -5530,13 +5588,13 @@ mod tests {
     }
 
     fn send_read(stream: &mut TcpStream, block: u64, len: u64) -> Vec<u8> {
-        stream
-            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
-            .unwrap();
         send_read_again(stream, block, len)
     }
 
     fn send_read_again(stream: &mut TcpStream, block: u64, len: u64) -> Vec<u8> {
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
         stream.write_all(&[OP_READ_BLOCK]).unwrap();
         let op = OpReadBlockProto {
             header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {
@@ -6757,7 +6815,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn two_reads_reuse_one_connection_after_client_read_status() {
+        let dir = std::env::temp_dir().join(format!("hdfs-rs-read-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let port = serve_concurrent(&dir);
+        let payload = b"reuse-after-read-status";
+        let mut writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        send_write(&mut writer, 62, payload);
+        drop(writer);
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let first = send_read(&mut client, 62, payload.len() as u64);
+        assert_eq!(first, payload);
+        write_delimited(
+            &mut client,
+            &ClientReadStatusProto {
+                status: Status::ChecksumOk as i32,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let second = send_read_again(&mut client, 62, payload.len() as u64);
+        assert_eq!(second, payload);
+        write_delimited(
+            &mut client,
+            &ClientReadStatusProto {
+                status: Status::ChecksumOk as i32,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     fn send_write_again(stream: &mut TcpStream, block: u64, data: &[u8]) {
+        stream
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
         stream.write_all(&[OP_WRITE_BLOCK]).unwrap();
         let op = OpWriteBlockProto {
             header: hdfs_proto::vendor::hadoop::hdfs::ClientOperationHeaderProto {

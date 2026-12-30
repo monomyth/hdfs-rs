@@ -102,15 +102,20 @@ fn serve_domain_connection_inner(
 ) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(60)));
-    let mut version = [0u8; 2];
-    stream.read_exact(&mut version)?;
-    if u16::from_be_bytes(version) != DATA_TRANSFER_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "data transfer version",
-        ));
-    }
     loop {
+        // Hadoop writes the transfer version before every domain-socket op.
+        let mut version = [0u8; 2];
+        match stream.read_exact(&mut version) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) => return Err(err),
+        }
+        if u16::from_be_bytes(version) != DATA_TRANSFER_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "data transfer version",
+            ));
+        }
         let mut op = [0u8; 1];
         match stream.read_exact(&mut op) {
             Ok(()) => {}
