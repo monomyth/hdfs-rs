@@ -107,7 +107,6 @@ use hdfs_proto::HdfsError;
 use prost::Message;
 use tracing::debug;
 
-use crate::java_layout::ReplicaState;
 use crate::messages::Registration;
 use crate::replica::ReplicaSet;
 use crate::rpc::{
@@ -768,21 +767,20 @@ fn init_recovery(body: &[u8], replicas: &ReplicaSet) -> Result<Vec<u8>, IpcFailu
         }
         .encode_to_vec());
     }
-    if recovering.new_gen_stamp < replica.generation {
+    // Hadoop FsDatasetImpl.initReplicaRecoveryImpl rejects
+    // replica.getGenerationStamp() >= recoveryId.
+    if recovering.new_gen_stamp <= replica.generation {
         return Err(IpcFailure::application(
             "java.io.IOException",
             format!(
-                "replica {} generation {} is newer than recovery id {}",
+                "replica {} generation {} is not older than recovery id {}",
                 replica.block_id, replica.generation, recovering.new_gen_stamp
             ),
         ));
     }
     Ok(InitReplicaRecoveryResponse {
         replica_found: Some(true),
-        state: Some(match replica.state {
-            ReplicaState::Finalized => ReplicaStateProto::Finalized as i32,
-            ReplicaState::Rbw => ReplicaStateProto::Rbw as i32,
-        }),
+        state: Some(replicas.recovery_original_state(&replica)),
         block: Some(BlockProto {
             block_id: replica.block_id,
             gen_stamp: replica.generation,
@@ -996,7 +994,8 @@ struct UpdateReplicaUnderRecoveryResponse {
 pub(crate) struct PeerRecoverySession {
     rpc: crate::rpc::RpcClient<std::net::TcpStream>,
     pub target: crate::commands::RecoveryTarget,
-    pub state: ReplicaState,
+    /// Original replica state reported by the peer: 0 FINALIZED, 1 RBW, 2 RWR.
+    pub state: i32,
     pub length: u64,
 }
 
@@ -1063,8 +1062,11 @@ pub(crate) fn init_peer_replica_recovery(
         .ok_or_else(|| HdfsError::Protocol(format!("inter-dn bad address {addr}")))?;
     let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(10))
         .map_err(|err| HdfsError::Protocol(format!("inter-dn connect {addr}: {err}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    // Hadoop's inter-DataNode proxy uses dfs.client.socket-timeout (60 s).
+    // updateReplicaUnderRecovery rewrites checksums of up to a full block,
+    // which can take well over 15 s on a slow CHIP board.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let client_id = [0x44u8; 16];
     let mut rpc = crate::rpc::RpcClient::handshake(
         stream,
@@ -1116,10 +1118,9 @@ pub(crate) fn init_peer_replica_recovery(
             target.uuid
         )));
     }
-    let state = match init_resp.state {
-        Some(v) if v == ReplicaStateProto::Finalized as i32 => ReplicaState::Finalized,
-        _ => ReplicaState::Rbw,
-    };
+    // Keep RWR distinct from RBW: BlockRecoveryWorker.syncBlock picks the
+    // best state and only replicas in that state set the synced length.
+    let state = init_resp.state.unwrap_or(ReplicaStateProto::Rbw as i32);
     let length = init_resp.block.and_then(|b| b.num_bytes).unwrap_or(0);
     Ok(PeerRecoverySession {
         rpc,
@@ -1297,7 +1298,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(init.replica_found, Some(true));
-        assert_eq!(init.state, Some(ReplicaStateProto::Rbw as i32));
+        // Block 42 was in rbw/ before this ReplicaSet started, so Hadoop
+        // reports it as RWR (BlockPoolSlice loads restart rbw replicas as RWR).
+        assert_eq!(init.state, Some(ReplicaStateProto::Rwr as i32));
         let found = init.block.unwrap();
         assert_eq!(found.gen_stamp, 1001);
         assert_eq!(found.num_bytes, Some(b"rbw-replica".len() as u64));

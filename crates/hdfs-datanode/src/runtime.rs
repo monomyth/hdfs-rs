@@ -482,6 +482,64 @@ fn data_loop(
     }
 }
 
+/// Hadoop BlockRecoveryWorker RecoveryTaskContiguous.syncBlock.
+///
+/// Candidates are (original state, length) with Hadoop ReplicaState values
+/// (0 FINALIZED, 1 RBW, 2 RWR). Replicas of length 0 and states worse than RWR
+/// are ignored, as RecoveryTaskContiguous.recover does. Returns the synced
+/// length and a predicate telling whether a replica participates, or None when
+/// no replica qualifies. For truncate recovery the length is the truncate
+/// target, but the participating set is chosen the same way.
+///
+/// Which replicas syncBlock sends updateReplicaUnderRecovery to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncParticipants {
+    /// Best state FINALIZED: finalized replicas, plus RBW replicas whose
+    /// length equals the finalized length.
+    Finalized { finalized: u64 },
+    /// Best state RBW or RWR: only replicas in that same state.
+    Best(i32),
+}
+
+impl SyncParticipants {
+    fn contains(self, state: i32, len: u64) -> bool {
+        match self {
+            Self::Finalized { finalized } => state == 0 || (state == 1 && len == finalized),
+            Self::Best(best) => state == best,
+        }
+    }
+}
+
+fn sync_recovery(
+    candidates: &[(i32, u64)],
+    truncate_len: Option<u64>,
+) -> Option<(u64, SyncParticipants)> {
+    const FINALIZED: i32 = 0;
+    const RWR: i32 = 2;
+    let sync_list: Vec<(i32, u64)> = candidates
+        .iter()
+        .copied()
+        .filter(|(state, len)| *len > 0 && (FINALIZED..=RWR).contains(state))
+        .collect();
+    let best = sync_list.iter().map(|(state, _)| *state).min()?;
+    let (len, participating) = if best == FINALIZED {
+        let finalized = sync_list
+            .iter()
+            .filter(|(state, _)| *state == FINALIZED)
+            .map(|(_, len)| *len)
+            .min()?;
+        (finalized, SyncParticipants::Finalized { finalized })
+    } else {
+        let min_len = sync_list
+            .iter()
+            .filter(|(state, _)| *state == best)
+            .map(|(_, len)| *len)
+            .min()?;
+        (min_len, SyncParticipants::Best(best))
+    };
+    Some((truncate_len.unwrap_or(len), participating))
+}
+
 fn apply_recovery<C: NamenodeRpc>(
     actor: &mut BpServiceActor<C>,
     replicas: &ReplicaSet,
@@ -539,32 +597,30 @@ fn apply_recovery<C: NamenodeRpc>(
                 }
             }
 
-            let target_len = if let Some(tb) = &block.truncate_block {
-                tb.num_bytes
-            } else {
-                let mut finalized_len: Option<u64> = None;
-                let mut min_rbw_len: Option<u64> = None;
-                let mut note = |state: crate::java_layout::ReplicaState, len: u64| {
-                    if state == crate::java_layout::ReplicaState::Finalized {
-                        finalized_len = Some(finalized_len.map_or(len, |cur| cur.min(len)));
-                    } else {
-                        min_rbw_len = Some(min_rbw_len.map_or(len, |cur| cur.min(len)));
-                    }
-                };
-                if let Some(ref local) = local_replica {
-                    note(local.state, local.length);
-                }
-                for session in &peer_sessions {
-                    note(session.state, session.length);
-                }
-                let Some(sync_len) = finalized_len.or(min_rbw_len) else {
-                    warn!(
-                        block_id = block.block_id,
-                        "lease recovery: no participating replica found"
-                    );
-                    continue;
-                };
-                sync_len
+            let local_state = local_replica
+                .as_ref()
+                .map(|local| replicas.recovery_original_state(local));
+            let mut candidates: Vec<(i32, u64)> = Vec::new();
+            if let (Some(local), Some(state)) = (local_replica.as_ref(), local_state) {
+                candidates.push((state, local.length));
+            }
+            for session in &peer_sessions {
+                candidates.push((session.state, session.length));
+            }
+            let sync = sync_recovery(
+                &candidates,
+                block.truncate_block.as_ref().map(|tb| tb.num_bytes),
+            );
+            let Some((target_len, participating)) = sync else {
+                warn!(
+                    block_id = block.block_id,
+                    "block recovery: no participating replica found"
+                );
+                continue;
+            };
+            let local_participates = match (local_state, local_replica.as_ref()) {
+                (Some(state), Some(local)) => participating.contains(state, local.length),
+                _ => false,
             };
 
             // Phase 2: updateReplicaUnderRecovery on local + participating peers.
@@ -572,7 +628,7 @@ fn apply_recovery<C: NamenodeRpc>(
             let mut storages: Vec<String> = Vec::new();
 
             if let Some(local) = local_replica {
-                if local.length >= target_len {
+                if local_participates && local.length >= target_len {
                     match replicas.storage().recover_or_truncate(
                         block.block_id,
                         block.new_generation,
@@ -615,13 +671,15 @@ fn apply_recovery<C: NamenodeRpc>(
             }
 
             for session in peer_sessions {
-                if session.length < target_len {
+                if !participating.contains(session.state, session.length)
+                    || session.length < target_len
+                {
                     warn!(
                         block_id = block.block_id,
                         peer = %session.target.uuid,
                         have = session.length,
                         want = target_len,
-                        "skipping peer replica shorter than sync length"
+                        "skipping peer replica that does not participate in recovery"
                     );
                     continue;
                 }
@@ -1150,5 +1208,36 @@ mod tests {
         });
         worker.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lease_recovery_sync_length_follows_hadoop_sync_block() {
+        // RBW (1) beats RWR (2): a shorter restarted replica must not shrink
+        // the RBW length, and only RBW replicas participate.
+        let (len, part) = sync_recovery(&[(1, 100), (2, 60)], None).unwrap();
+        assert_eq!(len, 100);
+        assert!(part.contains(1, 100));
+        assert!(!part.contains(2, 60));
+        // Only RWR replicas: minimum RWR length.
+        let (len, part) = sync_recovery(&[(2, 90), (2, 70)], None).unwrap();
+        assert_eq!(len, 70);
+        assert!(part.contains(2, 90));
+        // RBW replicas: minimum RBW length.
+        let (len, _) = sync_recovery(&[(1, 100), (1, 80), (1, 90)], None).unwrap();
+        assert_eq!(len, 80);
+        // FINALIZED wins: RBW participates only at the finalized length.
+        let (len, part) = sync_recovery(&[(0, 100), (1, 120), (1, 100), (2, 100)], None).unwrap();
+        assert_eq!(len, 100);
+        assert!(part.contains(0, 100));
+        assert!(!part.contains(1, 120));
+        assert!(part.contains(1, 100));
+        assert!(!part.contains(2, 100));
+        // Zero-length and RUR/TEMPORARY replicas are ignored.
+        assert!(sync_recovery(&[(1, 0), (3, 50), (4, 50)], None).is_none());
+        // Truncate recovery uses the truncate length with the same participants.
+        let (len, part) = sync_recovery(&[(1, 1000), (2, 300)], Some(400)).unwrap();
+        assert_eq!(len, 400);
+        assert!(part.contains(1, 1000));
+        assert!(!part.contains(2, 300));
     }
 }

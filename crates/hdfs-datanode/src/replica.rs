@@ -86,6 +86,9 @@ struct Queues {
     deferred_invalidates: BTreeSet<u64>,
     /// One adoption worker for this volume, shared across actor reconnects.
     adopting: bool,
+    /// RBW replicas that were already on disk when this process started. Hadoop
+    /// loads those as RWR (BlockPoolSlice restart path), not RBW.
+    restart_rbw: BTreeSet<u64>,
     /// In-flight native RBW replicas whose checksums are still staged in memory.
     /// Each block has its own lock so a packet update does not take the map mutex.
     live_rbw: BTreeMap<u64, Arc<RwLock<LiveRbw>>>,
@@ -161,6 +164,7 @@ impl ReplicaSet {
             let _ = ensure_real_directory(&root.join("rbw"));
         }
         let pending = scan_adoption_ids(&storage.root());
+        let restart_rbw = startup_rbw_ids(&storage);
         Self {
             storage,
             short_circuit: crate::short_circuit::ShortCircuitRegistry::disabled(),
@@ -175,6 +179,7 @@ impl ReplicaSet {
                 deferred_invalidates: BTreeSet::new(),
                 adopting: false,
                 live_rbw: BTreeMap::new(),
+                restart_rbw,
                 bad_blocks_by_actor: BTreeMap::new(),
                 error_reports_by_actor: BTreeMap::new(),
                 triggered_reports: BTreeMap::new(),
@@ -353,6 +358,22 @@ impl ReplicaSet {
         self.storage.locate(block_id)
     }
 
+    /// Original replica state for initReplicaRecovery, as Hadoop reports it:
+    /// FINALIZED (0), RBW (1), or RWR (2) for an RBW replica left by a restart.
+    #[must_use]
+    pub fn recovery_original_state(&self, replica: &StoredReplica) -> i32 {
+        if replica.state == ReplicaState::Finalized {
+            return 0;
+        }
+        if self.live_handle(replica.block_id).is_none()
+            && self.lock().restart_rbw.contains(&replica.block_id)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
     /// Locate a replica for recovery, preferring RBW over a stale finalized
     /// copy on Java layouts after a COW append crash.
     #[must_use]
@@ -411,7 +432,9 @@ impl ReplicaSet {
             synced_completed_len: 0,
         }));
         publish_live_rbw(&live, generation, len, sums);
-        self.lock().live_rbw.insert(block_id, Arc::clone(&live));
+        let mut queues = self.lock();
+        queues.restart_rbw.remove(&block_id);
+        queues.live_rbw.insert(block_id, Arc::clone(&live));
         live
     }
 
@@ -2503,6 +2526,33 @@ fn property_value(path: &Path, key: &str) -> Option<String> {
     None
 }
 
+/// Block ids of RBW replicas present when the DataNode starts.
+fn startup_rbw_ids(storage: &BlockStorage) -> BTreeSet<u64> {
+    let mut ids = BTreeSet::new();
+    if let Some(replicas) = storage.java_replicas() {
+        ids.extend(
+            replicas
+                .into_iter()
+                .filter(|replica| replica.state == ReplicaState::Rbw)
+                .map(|replica| replica.block_id),
+        );
+    }
+    let dir = storage.root().join("rbw");
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let stem = name.strip_suffix(".chk").unwrap_or(name);
+            if let Ok(id) = stem.parse::<u64>() {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
 fn scan_adoption_ids(root: &Path) -> BTreeSet<u64> {
     native_pairs(root)
         .into_iter()
@@ -2981,20 +3031,41 @@ fn consider_pair(
     };
     let verified = if verify_bytes {
         let claimed = file_len.min(side.len);
-        let Some(verified) = matching_prefix(data, &side, claimed) else {
-            return;
-        };
-        if verified < side.len {
-            let Some(octets) = checksum_octets(side.kind, side.bpc, verified) else {
+        if file_len < side.len {
+            // The data file is shorter than the sidecar describes: an in-place
+            // truncate crashed after set_len and before the sidecar rewrite
+            // (older builds wrote the sidecar last). The bytes on disk are the
+            // truncated prefix, so rebuild the sidecar from them, including the
+            // partial final chunk, instead of cutting back to the last chunk
+            // whose stale full-chunk CRC still matches.
+            let Ok(file) = open_read_nofollow(data) else {
                 return;
             };
-            side.len = verified;
-            side.crcs.truncate(octets);
+            let Ok(crcs) = checksum::checksum_reader(file, side.kind, side.bpc) else {
+                return;
+            };
+            side.len = file_len;
+            side.crcs = crcs;
             if write_sidecar(meta, &side).is_err() {
                 return;
             }
+            file_len
+        } else {
+            let Some(verified) = matching_prefix(data, &side, claimed) else {
+                return;
+            };
+            if verified < side.len {
+                let Some(octets) = checksum_octets(side.kind, side.bpc, verified) else {
+                    return;
+                };
+                side.len = verified;
+                side.crcs.truncate(octets);
+                if write_sidecar(meta, &side).is_err() {
+                    return;
+                }
+            }
+            verified
         }
-        verified
     } else {
         if file_len < side.len {
             return;
@@ -4899,6 +4970,91 @@ mod tests {
             super::recover_or_truncate_native(&dir, 7701, 1002, 200, Some(7702), true).is_err()
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_truncate_crash_after_set_len_past_first_chunk_keeps_partial_tail() {
+        // Old crash window: data truncated to 600 (bpc 512), sidecar still 1500.
+        // Loading the replica (as startup or recovery does) must not cut the
+        // sidecar back to 512 and lose bytes 512..600.
+        let dir = scratch("native-trunc-crash-600");
+        let blocks = dir.join("blocks");
+        std::fs::create_dir_all(&blocks).unwrap();
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 199) as u8).collect();
+        let data_path = blocks.join("7703");
+        let meta_path = blocks.join("7703.chk");
+        std::fs::write(&data_path, &payload).unwrap();
+        let orig_crcs =
+            crate::checksum::checksum_reader(payload.as_slice(), ChecksumKind::Crc32c, 512)
+                .unwrap();
+        write_sidecar(
+            &meta_path,
+            &Sidecar {
+                generation: 1001,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 1500,
+                crcs: orig_crcs,
+                block_pool_id: "BP-native".into(),
+            },
+        )
+        .unwrap();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&data_path)
+            .unwrap();
+        f.set_len(600).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        let loaded = super::load_native(&dir, 7703).expect("truncated replica still loads");
+        assert_eq!(loaded.length, 600);
+        let recovered =
+            super::recover_or_truncate_native(&dir, 7703, 1003, 600, None, true).unwrap();
+        assert_eq!(recovered.length, 600);
+        assert_eq!(recovered.generation, 1003);
+        let side = read_sidecar(&recovered.meta).unwrap();
+        let expected =
+            crate::checksum::checksum_reader(&payload[..600], ChecksumKind::Crc32c, 512).unwrap();
+        assert_eq!(side.len, 600);
+        assert_eq!(side.crcs, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_truncate_crash_after_sidecar_before_set_len_keeps_new_length() {
+        // New crash window: sidecar already describes 600 bytes at gen 1003,
+        // data file still 1500 bytes.
+        let dir = scratch("native-trunc-crash-new");
+        let blocks = dir.join("blocks");
+        std::fs::create_dir_all(&blocks).unwrap();
+        let payload: Vec<u8> = (0..1500u32).map(|i| (i % 199) as u8).collect();
+        let data_path = blocks.join("7704");
+        let meta_path = blocks.join("7704.chk");
+        std::fs::write(&data_path, &payload).unwrap();
+        let crcs =
+            crate::checksum::checksum_reader(&payload[..600], ChecksumKind::Crc32c, 512).unwrap();
+        write_sidecar(
+            &meta_path,
+            &Sidecar {
+                generation: 1003,
+                kind: ChecksumKind::Crc32c,
+                bpc: 512,
+                len: 600,
+                crcs: crcs.clone(),
+                block_pool_id: "BP-native".into(),
+            },
+        )
+        .unwrap();
+        let loaded = super::load_native(&dir, 7704).unwrap();
+        assert_eq!(loaded.length, 600);
+        let recovered =
+            super::recover_or_truncate_native(&dir, 7704, 1003, 600, None, true).unwrap();
+        assert_eq!((recovered.length, recovered.generation), (600, 1003));
+        let side = read_sidecar(&recovered.meta).unwrap();
+        assert_eq!(side.len, 600);
+        assert_eq!(side.crcs, crcs);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4517,4 +4517,44 @@ mod tests {
                 .under_construction
         );
     }
+
+    #[test]
+    fn pending_truncate_is_not_in_fsimage_like_java_truncate_block() {
+        let mut active = ClientNamesystem::new(2);
+        active.register_datanode("dn-1", 1_000_000_000, 0, 1_000_000_000);
+        active.create("/f", "c1", "m1", 2, 0o644).unwrap();
+        let (blk, _) = active.add_block("/f", "c1", None, &[]).unwrap();
+        active
+            .blocks
+            .block_received_and_deleted(
+                "dn-1",
+                "DS",
+                blk.id,
+                1000,
+                blk.gen_stamp,
+                crate::blockmap::BlockChange::Received,
+            )
+            .unwrap();
+        active.complete("/f", "c1", Some(1000)).unwrap();
+        let out = active.truncate("/f", 400, "c2", "m2").unwrap().unwrap();
+        assert!(!out.ready);
+        assert_eq!(active.namespace.pending_truncates.len(), 1);
+        let img =
+            std::env::temp_dir().join(format!("hdfs-rs-pending-trunc-{}.img", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(&active.namespace, &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+        // Hadoop 3.5.0 stores only clientName/clientMachine in
+        // FileUnderConstructionFeature; the truncate block lives on the
+        // block's UnderConstructionFeature, which the fsimage does not save.
+        // So a checkpoint taken mid-truncate loses the target in Java too.
+        assert!(loaded.pending_truncates.is_empty());
+        let id = loaded.lookup("/f").unwrap().unwrap();
+        let node = loaded.node(id).unwrap();
+        assert_eq!(node.blocks[0].num_bytes, 1000);
+        assert_eq!(node.client_name.as_deref(), Some("c2"));
+    }
 }
