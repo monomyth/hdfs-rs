@@ -84,6 +84,37 @@ public class DiffBenchFindings {
       return;
     }
 
+    if ("save-standby".equals(mode)) {
+      String[] hp = args[1].split(":");
+      InetSocketAddress addr = new InetSocketAddress(hp[0], Integer.parseInt(hp[1]));
+      asUser("hdfs", () -> {
+        try (DFSClient client = new DFSClient(addr, conf)) {
+          org.apache.hadoop.hdfs.protocol.ClientProtocol nn = client.getNamenode();
+          nn.setSafeMode(HdfsConstants.SafeModeAction.SAFEMODE_LEAVE, false);
+          try {
+            nn.saveNamespace(0, 0);
+            throw new IllegalStateException("standby saved its namespace outside safe mode");
+          } catch (RemoteException e) {
+            if (!"java.io.IOException".equals(e.getClassName())
+                || !e.getMessage().contains("Safe mode should be turned ON")) {
+              throw e;
+            }
+          }
+          nn.setSafeMode(HdfsConstants.SafeModeAction.SAFEMODE_ENTER, false);
+          try {
+            if (!nn.saveNamespace(0, 0)) {
+              throw new IllegalStateException("standby saveNamespace returned false");
+            }
+          } finally {
+            nn.setSafeMode(HdfsConstants.SafeModeAction.SAFEMODE_LEAVE, false);
+          }
+        }
+        return null;
+      });
+      System.out.println("standby saveNamespace ok " + args[1]);
+      return;
+    }
+
     if ("wait-dn".equals(mode)) {
       int minDn = Integer.parseInt(args[1]);
       long deadline = System.currentTimeMillis() + 60_000L;
@@ -168,8 +199,91 @@ public class DiffBenchFindings {
       System.err.println("[stage] misc_rpcs"); out.put("misc_rpcs", testMiscRpcs(dfs, webhdfsBase));
       System.err.println("[stage] mkdir_times"); out.put("mkdir_times", testMkdirTimes(dfs));
       System.err.println("[stage] access_denial_and_tokens"); out.put("access_denial_and_tokens", testAccessDenialAndTokens(conf, dfs));
+      System.err.println("[stage] save_namespace"); out.put("save_namespace", testSaveNamespace(conf, dfs));
       System.err.println("[stage] done");
     }
+    return out;
+  }
+
+  private static String latestImage(java.io.File current) throws IOException {
+    long latest = -1;
+    String name = null;
+    String[] files = current.list();
+    if (files == null) {
+      throw new IOException("cannot list " + current);
+    }
+    for (String f : files) {
+      if (f.matches("fsimage_[0-9]{19}")) {
+        long tx = Long.parseLong(f.substring("fsimage_".length()));
+        if (tx > latest) {
+          latest = tx;
+          name = f;
+        }
+      }
+    }
+    return name;
+  }
+
+  private static Object saveResult(DistributedFileSystem dfs, long window, long gap) {
+    try {
+      return dfs.saveNamespace(window, gap);
+    } catch (RemoteException e) {
+      Map<String, Object> m = errMap(e);
+      m.put("safemode_required", e.getMessage().contains("Safe mode should be turned ON"));
+      return m;
+    } catch (IOException e) {
+      return errMap(e);
+    }
+  }
+
+  private static Map<String, Object> testSaveNamespace(Configuration conf, DistributedFileSystem dfs)
+      throws Exception {
+    Map<String, Object> out = new LinkedHashMap<>();
+    java.io.File current = new java.io.File(
+        new Path(conf.get("dfs.namenode.name.dir")).toUri().getPath(), "current");
+    HdfsConstants.SafeModeAction enter = HdfsConstants.SafeModeAction.SAFEMODE_ENTER;
+    HdfsConstants.SafeModeAction leave = HdfsConstants.SafeModeAction.SAFEMODE_LEAVE;
+    dfs.setSafeMode(leave, false);
+    out.put("outside_safemode", saveResult(dfs, 0, 0));
+    dfs.mkdirs(new Path("/diff/saved-namespace"));
+
+    long[][] steps = {{0, 0}, {3600, 1000}, {0, 1000}, {3600, 0}};
+    String[] labels = {"save", "conditional_recent", "conditional_zero_window",
+        "conditional_zero_gap"};
+    try {
+      for (int i = 0; i < steps.length; i++) {
+        dfs.mkdirs(new Path("/diff/save-step-" + i));
+        dfs.setSafeMode(enter, false);
+        Map<String, Object> step = new LinkedHashMap<>();
+        if (i == 0) {
+          try (DistributedFileSystem other = openDfs(conf, "ordinary-save-user")) {
+            out.put("ordinary_user", saveResult(other, 0, 0));
+          }
+        }
+        String before = latestImage(current);
+        step.put("result", saveResult(dfs, steps[i][0], steps[i][1]));
+        String after = latestImage(current);
+        step.put("wrote_new_image", !java.util.Objects.equals(before, after));
+        boolean checksum = false;
+        if (after != null) {
+          byte[] digest = java.security.MessageDigest.getInstance("MD5").digest(
+              java.nio.file.Files.readAllBytes(new java.io.File(current, after).toPath()));
+          StringBuilder hex = new StringBuilder();
+          for (byte b : digest) {
+            hex.append(String.format("%02x", b & 0xff));
+          }
+          String recorded = new String(java.nio.file.Files.readAllBytes(
+              new java.io.File(current, after + ".md5").toPath()), StandardCharsets.UTF_8);
+          checksum = recorded.startsWith(hex.toString());
+        }
+        step.put("checksum_matches", checksum);
+        out.put(labels[i], step);
+        dfs.setSafeMode(leave, false);
+      }
+    } finally {
+      dfs.setSafeMode(leave, false);
+    }
+    dfs.mkdirs(new Path("/diff/after-all-saves"));
     return out;
   }
 

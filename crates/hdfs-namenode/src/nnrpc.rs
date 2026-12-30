@@ -1860,9 +1860,15 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "saveNamespace" => {
-            let _ = hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceRequestProto::decode(body);
-            process.save_namespace()?;
+            let request = hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceRequestProto::decode(body)
+                .map_err(proto)?;
+            process.save_namespace_conditional(
+                request.time_window.unwrap_or(0) as i64,
+                request.tx_gap.unwrap_or(0) as i64,
+            )?;
             let mut out = Vec::new();
+            // Hadoop 3.5.0 NameNodeRpcServer.saveNamespace discards the
+            // conditional-save result and returns true after any successful call.
             hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceResponseProto { saved: Some(true) }
                 .encode(&mut out)
                 .map_err(proto)?;

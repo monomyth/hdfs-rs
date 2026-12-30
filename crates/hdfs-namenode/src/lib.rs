@@ -73,7 +73,7 @@ pub use editlog::EditLog;
 pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
 pub use fsimage::read_image;
 pub use ha::{
-    ha_roll_targets, ha_upload_targets, serve_ha, serve_ha_qjournal,
+    ha_roll_targets, ha_upload_targets, request_daemon_shutdown, serve_ha, serve_ha_qjournal,
     serve_ha_qjournal_with_supergroup, serve_ha_tail_only, serve_ha_with_supergroup,
     serve_ha_without_resources, set_ha_tail, set_http_address, set_rpc_security,
     set_supergroup_reloader, unix_groups, FailoverLease, HaTailSettings,

@@ -264,6 +264,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|err| hdfs_proto::HdfsError::Protocol(format!("reload config: {err}")))?;
             Ok(Some(configured_supergroup(&reloaded.extra).to_string()))
         });
+        install_ha_shutdown_signals()?;
         let stop = AtomicBool::new(false);
         hdfs_namenode::serve_ha_qjournal_with_supergroup(
             listener,
@@ -316,6 +317,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         );
         warn_standalone_ha();
         tracing::info!(%addr, %journal_id, last_applied, "namenode ha service");
+        install_ha_shutdown_signals()?;
         let stop = AtomicBool::new(false);
         hdfs_namenode::serve_ha_with_supergroup(
             listener,
@@ -330,6 +332,26 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     hdfs_namenode::run(&loaded.settings)?;
+    Ok(())
+}
+
+fn install_ha_shutdown_signals() -> std::io::Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        tracing::info!("namenode received a stop signal");
+        hdfs_namenode::request_daemon_shutdown();
+        thread::spawn(|| {
+            thread::sleep(std::time::Duration::from_secs(10));
+            eprintln!("hdfs-namenode: shutdown did not finish within 10 s");
+            std::process::exit(2);
+        });
+    });
     Ok(())
 }
 
