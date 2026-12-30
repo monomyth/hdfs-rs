@@ -44,6 +44,14 @@ pub struct HandshakeResult {
     pub peer: PqePublicKey,
 }
 
+#[cfg(test)]
+impl ClientHelloState {
+    pub(crate) fn set_nonce_prefix(&mut self, prefix: &[u8]) {
+        self.nonce[..prefix.len()].copy_from_slice(prefix);
+        self.bytes[6..6 + prefix.len()].copy_from_slice(prefix);
+    }
+}
+
 impl<'a> PqeSessionHandshake<'a> {
     #[must_use]
     pub fn new(
@@ -234,6 +242,14 @@ struct ParsedServerHello {
     identity: PqePublicKey,
     kem_ct: Vec<u8>,
     signature: Vec<u8>,
+}
+
+pub(crate) fn is_pqe_client_hello(bytes: &[u8]) -> bool {
+    let expect = 4 + 1 + 1 + NONCE_LEN + MLDSA_PK_LEN + KEM_EK_LEN;
+    bytes.len() == expect
+        && &bytes[..4] == CLIENT_HELLO_MAGIC
+        && bytes[4] == VERSION
+        && PqeCipher::from_wire_id(bytes[5]).is_ok()
 }
 
 fn parse_client_hello(bytes: &[u8]) -> Result<ParsedClientHello, PqeError> {
