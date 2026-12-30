@@ -1275,7 +1275,7 @@ fn scan_pool(
         });
     }
     for (block_id, data) in fin_orphan_data {
-        let Some(choices) = rbw_orphan_metas.get_mut(&block_id) else {
+        let Some(mut choices) = rbw_orphan_metas.remove(&block_id) else {
             continue;
         };
         choices.sort_by_key(|(generation, _)| *generation);
@@ -1303,6 +1303,39 @@ fn scan_pool(
             data,
             meta,
         });
+    }
+    // Reconcile a split-finalize crash after copy-on-write (or unmoved old
+    // .meta) where finalized/ still has the previous generation's .meta while
+    // rbw/ holds the newer .meta matching the finalized data file.
+    for (block_id, mut choices) in rbw_orphan_metas {
+        choices.sort_by_key(|(generation, _)| *generation);
+        let Some((rbw_gen, rbw_meta)) = choices.last() else {
+            continue;
+        };
+        let Some(fin) = replicas.iter_mut().find(|r| {
+            r.block_id == block_id
+                && r.state == ReplicaState::Finalized
+                && r.block_pool_id == pool.block_pool_id
+        }) else {
+            continue;
+        };
+        if *rbw_gen <= fin.generation || verify_block(&fin.data, rbw_meta).is_err() {
+            continue;
+        }
+        let meta = match (fin.data.parent(), rbw_meta.file_name()) {
+            (Some(dir), Some(name)) => {
+                let target = dir.join(name);
+                if fs::rename(rbw_meta, &target).is_ok() {
+                    remove_stale_meta(&fin.meta, &target);
+                    target
+                } else {
+                    rbw_meta.clone()
+                }
+            }
+            _ => rbw_meta.clone(),
+        };
+        fin.generation = *rbw_gen;
+        fin.meta = meta;
     }
     Ok(())
 }
@@ -2021,6 +2054,52 @@ mod tests {
         assert_eq!(got2.state, ReplicaState::Finalized);
         assert_eq!(got2.generation, 1002);
         assert_eq!(fs::read(&got2.data).unwrap(), b"finalize-crash-data");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_pool_recovers_cow_split_finalize_with_stale_finalized_meta() {
+        let dir = scratch("cow-split-finalize");
+        let sample = write_sample_volume(&dir);
+        let volume = JavaVolume::open(&sample.root).unwrap();
+        volume
+            .write_new_block(2003, 1001, b"initial-bytes", ChecksumKind::Crc32c)
+            .unwrap();
+        let r3 = volume.locate(2003).unwrap();
+        let rbw_dir = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("rbw");
+        fs::create_dir_all(&rbw_dir).unwrap();
+        drop(volume);
+
+        // Simulate COW append finalize crash: finalized/blk_2003 has the new
+        // appended bytes, finalized/blk_2003_1001.meta is still there, and
+        // rbw/blk_2003_1002.meta holds the matching new CRCs.
+        let appended = b"initial-bytes-plus-appended";
+        fs::write(&r3.data, appended).unwrap();
+        let new_meta = encode_meta(&MetaHeader {
+            version: 1,
+            kind: ChecksumKind::Crc32c,
+            bytes_per_checksum: 512,
+            crcs: crate::checksum::checksum_bytes(ChecksumKind::Crc32c, 512, appended),
+        })
+        .unwrap();
+        let rbw_meta = rbw_dir.join("blk_2003_1002.meta");
+        fs::write(&rbw_meta, &new_meta).unwrap();
+
+        let reopened = JavaVolume::open(&sample.root).unwrap();
+        let got = reopened
+            .locate(2003)
+            .expect("COW split-finalize block must recover");
+        assert_eq!(got.state, ReplicaState::Finalized);
+        assert_eq!(got.generation, 1002);
+        assert_eq!(got.length, appended.len() as u64);
+        verify_block(&got.data, &got.meta).expect("recovered meta must verify finalized bytes");
+        assert!(!r3.meta.exists(), "stale finalized meta should be removed");
+        assert!(!rbw_meta.exists(), "rbw meta should be moved to finalized/");
         let _ = fs::remove_dir_all(&dir);
     }
 }

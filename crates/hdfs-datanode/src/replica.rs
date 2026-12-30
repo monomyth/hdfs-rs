@@ -1598,9 +1598,6 @@ impl RbwMeta {
         let expected_crc_bytes = completed.len() + usize::from(partial.is_some()) * 4;
         let expected_len = META_HEADER_LEN as u64 + expected_crc_bytes as u64;
         let file_len = self.file.metadata()?.len();
-        if file_len < META_HEADER_LEN as u64 + completed.len() as u64 {
-            return self.rewrite_checksums(sums, len);
-        }
         if file_len != expected_len {
             self.rewrite_checksums(sums, len)?;
             self.file.sync_data()?;
@@ -2226,7 +2223,7 @@ pub fn recover_native(
         restamp_replica(&record, new_generation)?;
     }
     if record.state == ReplicaState::Rbw {
-        promote_native(root, block_id)?;
+        promote_native(root, block_id, &record.meta)?;
     }
     load_native(root, block_id)
         .ok_or_else(|| HdfsError::Protocol(format!("recovered replica {block_id} is missing")))
@@ -3034,7 +3031,7 @@ fn restamp_replica(record: &StoredReplica, new_generation: u64) -> Result<(), Hd
     Ok(())
 }
 
-fn promote_native(root: &Path, block_id: u64) -> Result<(), HdfsError> {
+fn promote_native(root: &Path, block_id: u64, record_meta: &Path) -> Result<(), HdfsError> {
     ensure_real_directory(&root.join("blocks")).map_err(|err| {
         HdfsError::Protocol(format!(
             "cannot create {}: {err}",
@@ -3054,7 +3051,13 @@ fn promote_native(root: &Path, block_id: u64) -> Result<(), HdfsError> {
             ))
         })?;
     }
-    if is_regular(&meta_src) {
+    if record_meta == meta_dst {
+        // Split-reopen recovery already updated blocks/<id>.chk in place; drop
+        // any stale/truncated rbw/<id>.chk rather than overwriting it.
+        if is_regular(&meta_src) {
+            let _ = fs::remove_file(&meta_src);
+        }
+    } else if is_regular(&meta_src) {
         if let Err(err) = fs::rename(&meta_src, &meta_dst) {
             if is_regular(&data_dst) && !is_regular(&data_src) {
                 let _ = fs::rename(&data_dst, &data_src);
@@ -4617,6 +4620,16 @@ mod tests {
             locate_native_sidecar_for_read(&dir, 77).expect("zero-byte rbw.chk must fall back");
         assert_eq!(found2.state, ReplicaState::Rbw);
         assert_eq!(found2.generation, 1001);
+
+        // Lease/block recovery with a 0-byte rbw/77.chk must promote rbw/77
+        // without overwriting blocks/77.chk with the 0-byte file.
+        let recovered = super::recover_native(&dir, 77, 1002, data.len() as u64)
+            .expect("recover_native must preserve blocks/77.chk when rbw/77.chk is 0 bytes");
+        assert_eq!(recovered.state, ReplicaState::Finalized);
+        assert_eq!(recovered.generation, 1002);
+        assert_eq!(recovered.length, data.len() as u64);
+        assert!(!dir.join("rbw").join("77.chk").exists());
+        assert_eq!(fs::read(dir.join("blocks").join("77")).unwrap(), data);
 
         let _ = fs::remove_dir_all(&dir);
     }
