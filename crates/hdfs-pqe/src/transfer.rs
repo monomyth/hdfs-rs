@@ -153,7 +153,10 @@ pub fn server_transfer_handshake<S: Read + Write>(
     stream
         .read_exact(&mut first)
         .map_err(|err| PqeError::io(err.to_string()))?;
-    if looks_like_weak_encryptor(&first) {
+    // Valid PQE ClientHello fields are random binary data and can coincidentally
+    // contain the bytes of a classical cipher name. The parser checks the
+    // cipher ID of those messages; keep the specific error for other frames.
+    if !crate::handshake::is_pqe_client_hello(&first) && looks_like_weak_encryptor(&first) {
         return Err(PqeError::policy(
             "classical DataTransfer encryption handshake is rejected",
         ));
@@ -1051,5 +1054,110 @@ mod tests {
         );
         let _ = release_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn binary_client_hello_may_contain_cipher_name_bytes() {
+        let patterns: [&[u8]; 6] = [
+            b"rc4",
+            b"RC4",
+            b"3DES",
+            b"AES/CTR/NoPadding",
+            b"AES-128",
+            b"AES_CTR_NoPadding",
+        ];
+        for cipher in [PqeCipher::Aes256Gcm, PqeCipher::ChaCha20Poly1305] {
+            let (client_sec, server_sec) = security(cipher);
+            for pattern in patterns {
+                let (client_stream, server_stream) = {
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let client_stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                    let (server_stream, _) = listener.accept().unwrap();
+                    (client_stream, server_stream)
+                };
+                let server_sec = server_sec.clone();
+                let server = thread::spawn(move || {
+                    let mut server_stream = server_stream;
+                    let channel = server_transfer_handshake(&mut server_stream, &server_sec)?;
+                    let mut wrapped = wrap_encrypted_tcp(server_stream, channel).unwrap();
+                    let mut buf = [0u8; 4];
+                    wrapped.read_exact(&mut buf).unwrap();
+                    wrapped.write_all(&buf).unwrap();
+                    Ok::<(), PqeError>(())
+                });
+                let mut client_stream = client_stream;
+                let handshake = client_sec.handshake().unwrap();
+                let mut hello = handshake.client_hello().unwrap();
+                hello.set_nonce_prefix(pattern);
+                write_frame(&mut client_stream, &hello.bytes).unwrap();
+                let server_hello = match read_frame(&mut client_stream) {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        let result = server.join().unwrap();
+                        panic!("server rejected binary ClientHello: {result:?}; {err}");
+                    }
+                };
+                let (finish, result) = handshake.client_finish(hello, &server_hello).unwrap();
+                write_frame(&mut client_stream, &finish).unwrap();
+                let mut wrapped = wrap_encrypted_tcp(client_stream, result.channel).unwrap();
+                wrapped.write_all(b"ping").unwrap();
+                let mut buf = [0u8; 4];
+                wrapped.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"ping");
+                server.join().unwrap().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn classical_and_invalid_cipher_client_hellos_are_rejected() {
+        let (client_sec, server_sec) = security(PqeCipher::Aes256Gcm);
+        let check = |frame: &[u8]| {
+            let mut input = Vec::new();
+            write_frame(&mut input, frame).unwrap();
+            let mut stream = io::Cursor::new(input);
+            match server_transfer_handshake(&mut stream, &server_sec) {
+                Ok(_) => panic!("invalid ClientHello was accepted"),
+                Err(err) => err,
+            }
+        };
+        for classical in [
+            b"AES/CTR/NoPadding".as_slice(),
+            b"AES-128".as_slice(),
+            b"3DES".as_slice(),
+            b"RC4".as_slice(),
+            b"AES_CTR_NoPadding".as_slice(),
+        ] {
+            assert_eq!(
+                check(classical),
+                PqeError::policy("classical DataTransfer encryption handshake is rejected")
+            );
+        }
+        let handshake = client_sec.handshake().unwrap();
+        let mut hello = handshake.client_hello().unwrap().bytes;
+        hello[5] = 0;
+        assert!(matches!(check(&hello), PqeError::Policy(_)));
+
+        let mut wrong_magic = handshake.client_hello().unwrap().bytes;
+        wrong_magic[..4].copy_from_slice(b"XXXX");
+        wrong_magic[6..9].copy_from_slice(b"rc4");
+        assert_eq!(
+            check(&wrong_magic),
+            PqeError::policy("classical DataTransfer encryption handshake is rejected")
+        );
+        let mut trailing = handshake.client_hello().unwrap().bytes;
+        trailing.extend_from_slice(b"RC4");
+        assert_eq!(
+            check(&trailing),
+            PqeError::policy("classical DataTransfer encryption handshake is rejected")
+        );
+
+        let untrusted = PqeIdentityKeypair::generate();
+        let mut trust = PqeTrustStore::new();
+        trust.pin(server_sec.identity.as_ref().unwrap().public_key().clone());
+        let untrusted_hs = PqeSessionHandshake::new(&untrusted, &trust, PqeCipher::Aes256Gcm);
+        let mut hello = untrusted_hs.client_hello().unwrap();
+        hello.set_nonce_prefix(b"rc4");
+        assert!(matches!(check(&hello.bytes), PqeError::Trust(_)));
     }
 }
