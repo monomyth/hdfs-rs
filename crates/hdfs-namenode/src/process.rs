@@ -3130,21 +3130,66 @@ impl NameNodeProcess {
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("createSymlink")?;
         self.touch_clock();
-        let (inode_id, now) = self.ns.create_symlink(target, link, mode, create_parent)?;
+        // Hadoop 3.5.0 FSDirSymlinkOp.addSymlink gives the link itself
+        // FsPermission.getDefault() (0777); dirPerm only applies to parent
+        // directories created when createParent is set.
+        // Ancestors that createParent will create must be logged as OP_MKDIR
+        // before OP_SYMLINK, or replay cannot find the link's parent.
+        let mut missing_parents = Vec::new();
+        if create_parent {
+            if let Some((parent, _)) = link.rsplit_once('/') {
+                let mut built = String::new();
+                for part in parent.split('/').filter(|part| !part.is_empty()) {
+                    built.push('/');
+                    built.push_str(part);
+                    if !self.ns.path_exists(&built)? {
+                        missing_parents.push(built.clone());
+                    }
+                }
+            }
+        }
+        // Hadoop createParent creates every missing ancestor directory; the
+        // namespace helper only creates the immediate parent.
+        for dir in &missing_parents {
+            self.ns.mkdirs(dir, mode)?;
+        }
+        let (inode_id, now) = self.ns.create_symlink(target, link, 0o777, create_parent)?;
+        let mut edits = Vec::new();
+        for dir in &missing_parents {
+            let id = self.ns.inode_id(dir)?;
+            let created = self.ns.node_by_path(dir)?;
+            edits.push(PendingEdit {
+                code: OP_MKDIR,
+                body: mkdir_body_with_acls(
+                    id,
+                    dir,
+                    &created.user,
+                    &created.group,
+                    created.mode,
+                    &[],
+                ),
+            });
+        }
+        let stored = self.ns.node_by_path(link)?;
         let mut body = Vec::new();
         body.extend_from_slice(&inode_id.to_be_bytes());
         put_utf8(&mut body, link);
         put_utf8(&mut body, target);
         body.extend_from_slice(&now.to_be_bytes());
         body.extend_from_slice(&now.to_be_bytes());
-        put_utf8(&mut body, "hdfs");
-        put_utf8(&mut body, "supergroup");
-        body.extend_from_slice(&mode.to_be_bytes());
+        // Log the owner and group the namespace stored, as OP_MKDIR and OP_ADD do,
+        // so replay and standby keep the caller as owner.
+        // PermissionStatus is written with Text.writeString (vint length), not
+        // the u16-length strings used for the path and target.
+        put_text(&mut body, &stored.user);
+        put_text(&mut body, &stored.group);
+        body.extend_from_slice(&stored.mode.to_be_bytes());
         put_absent_rpc_ids(&mut body);
-        Ok(vec![PendingEdit {
+        edits.push(PendingEdit {
             code: OP_SYMLINK,
             body,
-        }])
+        });
+        Ok(edits)
     }
 
     pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {

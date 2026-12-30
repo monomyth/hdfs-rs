@@ -2161,12 +2161,15 @@ fn build_located_blocks_for_node(
                 .map(|uuid| datanode(uuid, process.node(uuid)))
                 .collect(),
             corrupt: process.block_corrupt(block.id),
-            block_token: crate::block_tokens::block_token(
-                process.block_pool(),
-                block.id,
-                hdfs_pqe::AccessMode::READ,
-                "",
-            ),
+            // Hadoop 3.5.0 FSDirStatAndListingOp.createFileStatus builds listing
+            // locations with needBlockToken=false, so listing entries carry no
+            // block tokens (a lister may lack READ on the file itself).
+            block_token: hdfs_proto::vendor::hadoop::common::TokenProto {
+                identifier: Vec::new(),
+                password: Vec::new(),
+                kind: String::new(),
+                service: String::new(),
+            },
             is_cached: Vec::new(),
             storage_types: storage_types(holders.len()),
             storage_i_ds: storage_ids(process, &holders),
@@ -2362,6 +2365,39 @@ fn encode_single_node_listing(
     out
 }
 
+/// Hadoop 3.5.0 dfs.ls.limit default (DFS_LIST_LIMIT_DEFAULT).
+const LS_LIMIT: usize = 1000;
+
+/// Bounds one getListing batch the way Hadoop 3.5.0
+/// FSDirStatAndListingOp.getListing does: at most dfs.ls.limit entries, and
+/// when needLocation is set, stop once the emitted located blocks times the
+/// replication factor reach dfs.ls.limit. Returns the entries to emit.
+fn listing_batch_len<'a>(
+    nodes: impl Iterator<Item = &'a crate::namespace::Node>,
+    total: usize,
+    need_location: bool,
+) -> usize {
+    let mut count = 0usize;
+    let mut location_budget = LS_LIMIT as i64;
+    for node in nodes {
+        if count >= LS_LIMIT || location_budget <= 0 {
+            break;
+        }
+        count += 1;
+        if need_location && node.kind == crate::namespace::Kind::File {
+            location_budget -= (node.blocks.len() as i64) * i64::from(node.replication);
+        }
+    }
+    count.min(total)
+}
+
+fn encode_remaining_entries(remaining: usize, out: &mut Vec<u8>) {
+    use prost::encoding::{encode_key, encode_varint, WireType};
+    // DirectoryListingProto tag 2: remaining_entries
+    encode_key(2, WireType::Varint, out);
+    encode_varint(remaining as u64, out);
+}
+
 fn encode_get_listing_response(
     process: &NameNodeProcess,
     peer_ip: Option<&str>,
@@ -2415,10 +2451,17 @@ fn encode_get_listing_response(
         };
         let mut dir_list_len: usize = 2;
         let mut encoded_items = Vec::new();
-        for (name, node) in &temp_items {
-            if !start_after.is_empty() && name.as_bytes() <= start_after {
-                continue;
-            }
+        let after: Vec<&(String, crate::namespace::Node)> = temp_items
+            .iter()
+            .filter(|(name, _)| start_after.is_empty() || name.as_bytes() > start_after)
+            .collect();
+        let batch = listing_batch_len(
+            after.iter().map(|(_, node)| node),
+            after.len(),
+            need_location,
+        );
+        let remaining = after.len() - batch;
+        for (name, node) in after.into_iter().take(batch) {
             let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
                 .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
             let (slen, flen) = encoded_len_node_status(node, name.as_bytes(), loc_bytes.as_deref());
@@ -2434,7 +2477,7 @@ fn encode_get_listing_response(
             encode_varint(slen as u64, &mut out);
             encode_node_status(node, name_bytes, flen, loc_bytes.as_deref(), &mut out);
         }
-        out.extend_from_slice(&[0x10, 0x00]);
+        encode_remaining_entries(remaining, &mut out);
         return Ok(out);
     }
 
@@ -2489,8 +2532,17 @@ fn encode_get_listing_response(
             .collect()
     };
 
+    let mut selected_nodes = Vec::with_capacity(selected.len());
     for (name_bytes, id) in selected {
-        let node = ns.node(id)?;
+        selected_nodes.push((name_bytes, ns.node(id)?));
+    }
+    let batch = listing_batch_len(
+        selected_nodes.iter().map(|(_, node)| *node),
+        selected_nodes.len(),
+        need_location,
+    );
+    let remaining = selected_nodes.len() - batch;
+    for (name_bytes, node) in selected_nodes.into_iter().take(batch) {
         let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
             .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
         let (status_len, file_len) =
@@ -2522,8 +2574,7 @@ fn encode_get_listing_response(
             &mut out,
         );
     }
-    // DirectoryListingProto tag 2: remaining_entries = 0
-    out.extend_from_slice(&[0x10, 0x00]);
+    encode_remaining_entries(remaining, &mut out);
     Ok(out)
 }
 
@@ -5939,5 +5990,228 @@ mod tests {
         .snapshottable_dir_list
         .unwrap();
         assert_eq!(pqe_resp.snapshottable_dir_listing.len(), 2);
+    }
+
+    fn listing_of(
+        nn: &NameNodeProcess,
+        src: &str,
+        start_after: &[u8],
+        need_location: bool,
+    ) -> hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto {
+        hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(
+            dispatch_readonly(
+                "getListing",
+                &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: src.into(),
+                    start_after: start_after.to_vec(),
+                    need_location,
+                }
+                .encode_to_vec(),
+                nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn review_get_listing_is_bounded_to_ls_limit_batches() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/big", 0o755).unwrap();
+        for i in 0..1005 {
+            nn.mkdirs(&format!("/big/d{i:04}"), 0o755).unwrap();
+        }
+        let first = listing_of(&nn, "/big", &[], false).dir_list.unwrap();
+        assert_eq!(first.partial_listing.len(), 1000);
+        assert_eq!(first.remaining_entries, 5);
+        let last = first.partial_listing.last().unwrap().path.clone();
+        let second = listing_of(&nn, "/big", &last, false).dir_list.unwrap();
+        assert_eq!(second.partial_listing.len(), 5);
+        assert_eq!(second.remaining_entries, 0);
+    }
+
+    #[test]
+    fn review_get_listing_need_location_respects_location_budget_and_omits_tokens() {
+        let _policy = crate::block_tokens::lock_policy_tests();
+        let prev = crate::block_tokens::TokenPolicy {
+            tokens_enabled: true,
+            ..Default::default()
+        };
+        crate::block_tokens::install_policy(prev);
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register_addr("dn-1", "10.0.0.1", "dn1.local", 9866);
+        nn.heartbeat("dn-1", 10_000_000_000, 0, 10_000_000_000);
+        nn.mkdirs("/lb", 0o755).unwrap();
+        // Each file: replication 3, two blocks => 6 locations; budget 1000 => 167 files.
+        for i in 0..200 {
+            let path = format!("/lb/f{i:04}");
+            rpc(
+                "create",
+                &CreateRequestProto {
+                    src: path.clone(),
+                    masked: FsPermissionProto { perm: 0o644 },
+                    client_name: "client-1".into(),
+                    create_flag: CreateFlagProto::Create as u32,
+                    create_parent: false,
+                    replication: 3,
+                    block_size: 1024,
+                    crypto_protocol_version: Vec::new(),
+                    unmasked: None,
+                    ec_policy_name: None,
+                    storage_policy: None,
+                }
+                .encode_to_vec(),
+                &mut nn,
+            )
+            .unwrap();
+            let mut last = None;
+            for _ in 0..2 {
+                let (add_bytes, _) = rpc(
+                    "addBlock",
+                    &AddBlockRequestProto {
+                        src: path.clone(),
+                        client_name: "client-1".into(),
+                        previous: last.clone(),
+                        exclude_nodes: Vec::new(),
+                        file_id: None,
+                        favored_nodes: Vec::new(),
+                        flags: Vec::new(),
+                    }
+                    .encode_to_vec(),
+                    &mut nn,
+                )
+                .unwrap();
+                let added = AddBlockResponseProto::decode(add_bytes.as_slice())
+                    .unwrap()
+                    .block;
+                let mut b = added.b.clone();
+                b.num_bytes = Some(1024);
+                nn.received("dn-1", "DS-1", b.block_id, 1024, b.generation_stamp)
+                    .unwrap();
+                last = Some(b);
+            }
+            rpc(
+                "complete",
+                &CompleteRequestProto {
+                    src: path.clone(),
+                    client_name: "client-1".into(),
+                    last,
+                    file_id: None,
+                }
+                .encode_to_vec(),
+                &mut nn,
+            )
+            .unwrap();
+        }
+        let plain = listing_of(&nn, "/lb", &[], false).dir_list.unwrap();
+        assert_eq!(plain.partial_listing.len(), 200);
+        assert_eq!(plain.remaining_entries, 0);
+        let located = listing_of(&nn, "/lb", &[], true).dir_list.unwrap();
+        assert_eq!(located.partial_listing.len(), 167);
+        assert_eq!(located.remaining_entries, 33);
+        let entry = &located.partial_listing[0];
+        let locs = entry.locations.as_ref().expect("locations");
+        assert_eq!(locs.blocks.len(), 2);
+        for block in &locs.blocks {
+            assert!(
+                block.block_token.identifier.is_empty(),
+                "listing must not carry block tokens"
+            );
+            assert!(block.block_token.password.is_empty());
+        }
+        // getBlockLocations still issues tokens when tokens are enabled.
+        let gbl = GetBlockLocationsResponseProto::decode(
+            dispatch_readonly(
+                "getBlockLocations",
+                &GetBlockLocationsRequestProto {
+                    src: "/lb/f0000".into(),
+                    offset: 0,
+                    length: 2048,
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert!(!gbl.locations.unwrap().blocks[0]
+            .block_token
+            .identifier
+            .is_empty());
+        crate::block_tokens::install_policy(crate::block_tokens::TokenPolicy::default());
+    }
+
+    fn read_utf8(body: &[u8], at: &mut usize) -> String {
+        let len = usize::from(u16::from_be_bytes([body[*at], body[*at + 1]]));
+        *at += 2;
+        let s = String::from_utf8(body[*at..*at + len].to_vec()).unwrap();
+        *at += len;
+        s
+    }
+
+    #[test]
+    fn review_create_symlink_edit_log_keeps_caller_owner_and_parent_mkdirs() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/np", 0o755).unwrap();
+        let guard = crate::client::CreateOwnerGuard::for_caller(Some("alice"));
+        let (_, edits) = rpc(
+            "createSymlink",
+            &CreateSymlinkRequestProto {
+                target: "/x".into(),
+                link: "/np/deep/link".into(),
+                dir_perm: FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        drop(guard);
+        let codes: Vec<u8> = edits.iter().map(|e| e.code).collect();
+        assert_eq!(codes, vec![3, 17], "OP_MKDIR, OP_SYMLINK");
+        let body = &edits[1].body;
+        let mut at = 8;
+        assert_eq!(read_utf8(body, &mut at), "/np/deep/link");
+        assert_eq!(read_utf8(body, &mut at), "/x");
+        at += 16;
+        let n = usize::from(body[at]);
+        at += 1;
+        assert_eq!(&body[at..at + n], b"alice");
+        at += n;
+        let live = nn.namespace().lookup("/np/deep/link").unwrap().unwrap();
+        let live = nn.namespace().node(live).unwrap();
+        assert_eq!(live.user, "alice");
+        assert_eq!(
+            live.mode, 0o777,
+            "Hadoop symlink mode is FsPermission.getDefault()"
+        );
+        let n = usize::from(body[at]);
+        at += 1;
+        assert_eq!(&body[at..at + n], live.group.as_bytes());
+        at += n;
+        let logged_mode = u16::from_be_bytes([body[at], body[at + 1]]);
+        assert_eq!(logged_mode, 0o777);
+        // Replay into a fresh namespace reproduces parents and owner.
+        let mut base = NameNodeProcess::new();
+        base.become_active_logged().unwrap();
+        base.mkdirs("/np", 0o755).unwrap();
+        let mut fresh = base.namespace().clone();
+        for edit in &edits {
+            crate::edits::apply(&mut fresh, edit.code, &edit.body).unwrap_or_else(|e| {
+                panic!("replay code {} len {}: {e:?}", edit.code, edit.body.len())
+            });
+        }
+        let id = fresh
+            .lookup("/np/deep/link")
+            .unwrap()
+            .expect("replayed symlink");
+        assert_eq!(fresh.node(id).unwrap().user, "alice");
     }
 }

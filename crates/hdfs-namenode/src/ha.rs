@@ -2618,6 +2618,7 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
             peer_ip,
             promoting_now,
             caller_name.as_deref(),
+            pqe_binding,
         )
     };
     let result = match result {
@@ -2679,6 +2680,7 @@ fn dispatch<C: FailoverController + Clone>(
     peer_ip: Option<&str>,
     promoting_now: &AtomicBool,
     caller: Option<&str>,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
 ) -> Result<Vec<u8>, HdfsError> {
     let _op = set_lock_op(match method {
         "monitorHealth" => "monitorHealth",
@@ -2935,12 +2937,13 @@ fn dispatch<C: FailoverController + Clone>(
                     if crate::process::published_pending() {
                         guard.namesystem().absorb_published();
                     }
-                    let bytes = crate::nnrpc::dispatch_readonly_with_caller(
+                    let bytes = crate::nnrpc::dispatch_readonly_with_auth(
                         other,
                         body,
                         &guard.namesystem_read(),
                         peer_ip,
                         caller,
+                        pqe_binding,
                     )?;
                     return Ok(bytes);
                 }
@@ -4151,6 +4154,7 @@ pub(crate) fn tail_only_active_is_refused() {
             None,
             &promoting_flag(&service),
             None,
+            None,
         )
         .unwrap()
         .as_slice(),
@@ -4169,6 +4173,7 @@ pub(crate) fn tail_only_active_is_refused() {
         None,
         &promoting_flag(&service),
         None,
+        None,
     )
     .unwrap_err();
     let HdfsError::Remote { class, message } = err else {
@@ -4183,6 +4188,7 @@ pub(crate) fn tail_only_active_is_refused() {
         None,
         &promoting_flag(&service),
         None,
+        None,
     )
     .unwrap();
     dispatch(
@@ -4191,6 +4197,7 @@ pub(crate) fn tail_only_active_is_refused() {
         &service,
         None,
         &promoting_flag(&service),
+        None,
         None,
     )
     .unwrap();
@@ -4631,6 +4638,7 @@ mod tests {
                 None,
                 &promoting_flag(&service),
                 None,
+                None,
             )
             .unwrap()
             .as_slice(),
@@ -4659,6 +4667,7 @@ mod tests {
             None,
             &promoting_flag(&service),
             None,
+            None,
         )
         .unwrap_err();
         assert!(
@@ -4671,6 +4680,7 @@ mod tests {
             &service,
             None,
             &promoting_flag(&service),
+            None,
             None,
         )
         .unwrap_err();
@@ -4691,6 +4701,7 @@ mod tests {
             &service,
             None,
             &promoting_flag(&service),
+            None,
             None,
         )
         .unwrap_err();
