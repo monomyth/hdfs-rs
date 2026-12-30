@@ -826,7 +826,14 @@ fn handle_put<C: FailoverController>(
             let nn_rpc = http_rpc_addr();
             let redirect_res: Result<Option<(String, u32)>, HdfsError> =
                 crate::ha::run_write_op(service, |nn| {
-                    Ok((nn.choose_webhdfs_datanode_for_write(&excluded), Vec::new()))
+                    let size = query_param_ci(query, "blocksize")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .filter(|v| *v > 0)
+                        .unwrap_or_else(|| nn.default_webhdfs_block_size());
+                    Ok((
+                        nn.choose_webhdfs_datanode_for_write_sized(&excluded, size),
+                        Vec::new(),
+                    ))
                 });
             match redirect_res {
                 Ok(Some((host, info_port))) => {
@@ -3014,8 +3021,8 @@ mod tests {
                 .unwrap();
             nn.register_addr_info("dn-2", "127.0.0.2", "dn2.local", 9866, 9865)
                 .unwrap();
-            nn.heartbeat("dn-1", 100_000, 10_000, 90_000);
-            nn.heartbeat("dn-2", 100_000, 20_000, 80_000);
+            nn.heartbeat("dn-1", 1_000_010_000, 10_000, 1_000_000_000);
+            nn.heartbeat("dn-2", 1_000_020_000, 20_000, 1_000_000_000);
         }
 
         // GETHOMEDIRECTORY & GETTRASHROOT
@@ -3516,7 +3523,7 @@ mod tests {
                     9864,
                 )
                 .unwrap();
-                nn.heartbeat(&format!("dn-{i}"), 1_000_000, 0, 1_000_000);
+                nn.heartbeat(&format!("dn-{i}"), 1_000_000_000, 0, 1_000_000_000);
             }
             let mut seen = std::collections::BTreeSet::new();
             for _ in 0..8 {

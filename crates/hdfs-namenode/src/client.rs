@@ -568,6 +568,9 @@ impl ClientNamesystem {
 
     /// Heartbeat storage for one DataNode. Totals are the sum across live nodes.
     pub fn note_storage(&mut self, uuid: &str, capacity: u64, used: u64, remaining: u64) {
+        if self.blocks.placement.note(uuid, vec![remaining], self.now) {
+            self.blocks.recheck_placement();
+        }
         self.storage
             .insert(uuid.to_string(), (capacity, used, remaining));
         self.capacity = 0;
@@ -578,6 +581,30 @@ impl ClientNamesystem {
             self.used = self.used.saturating_add(*used_one);
             self.remaining = self.remaining.saturating_add(*rem);
         }
+    }
+
+    fn record_pipeline_space(&mut self, block: u64, targets: &[String]) {
+        if self.blocks.block_complete(block) == Some(true) {
+            return;
+        }
+        let previous = self.pipeline.get(&block).cloned().unwrap_or_default();
+        let received = self.blocks.holders(block);
+        self.blocks
+            .placement
+            .update(block, &previous, targets, &received);
+    }
+
+    pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
+        self.blocks.placement.set_storages(uuid, remaining);
+    }
+
+    pub(crate) fn set_min_blocks_for_write(&mut self, min: u64) {
+        self.blocks.placement.min_blocks = min;
+        self.blocks.recheck_placement();
+    }
+
+    pub(crate) fn has_placement_space(&self, uuid: &str, block_size: u64) -> bool {
+        self.blocks.placement.fits(uuid, block_size)
     }
 
     pub fn block_deleted(
@@ -1080,7 +1107,10 @@ impl ClientNamesystem {
         self.require_holder(path, client)?;
         let replication = self.file_replication(path)?;
         let writer = self.file_writer(path);
-        let targets = self.choose_targets(replication, writer.as_deref(), excluded)?;
+        let id = self.namespace.file_id_of(path)?;
+        let block_size = self.namespace.node(id)?.block_size;
+        let targets =
+            self.choose_targets_sized(replication, writer.as_deref(), excluded, block_size)?;
         // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
         let penultimate = self.commit_previous(path, previous)?;
@@ -1105,6 +1135,9 @@ impl ClientNamesystem {
             block.gen_stamp,
             false,
         );
+        for target in &targets {
+            self.blocks.placement.schedule(block.id, target);
+        }
         self.pipeline.insert(block.id, targets.clone());
         Ok((block, targets))
     }
@@ -1392,6 +1425,7 @@ impl ClientNamesystem {
         })?;
         last.gen_stamp = stamp;
         let block_id = last.id;
+        self.record_pipeline_space(block_id, targets);
         self.pipeline.insert(block_id, targets.to_vec());
         Ok(())
     }
@@ -1441,6 +1475,7 @@ impl ClientNamesystem {
             stored.gen_stamp = new_stamp;
             stored.num_bytes = new_bytes;
         }
+        self.record_pipeline_space(old_id, targets);
         self.pipeline.insert(old_id, targets.to_vec());
         Ok((path.clone(), self.namespace.node(id)?.blocks.clone()))
     }
@@ -1473,7 +1508,8 @@ impl ClientNamesystem {
         let mut blocked = existings.to_vec();
         blocked.extend(excludes.iter().cloned());
         let mut chosen = existings.to_vec();
-        let live = self.live_places();
+        let mut live = self.live_places();
+        live.retain(|place| self.blocks.placement.fits(&place.uuid, node.block_size));
         let writer = self.file_writer(path);
         let needed = existings.len().saturating_add(num_additional as usize);
         let extra = crate::topology::choose_targets(
@@ -3689,13 +3725,15 @@ impl ClientNamesystem {
         Ok(self.namespace.node(id)?.replication)
     }
 
-    fn choose_targets(
+    fn choose_targets_sized(
         &mut self,
         replication: u32,
         writer: Option<&str>,
         excluded: &[String],
+        block_size: u64,
     ) -> Result<Vec<String>, HdfsError> {
-        let live = self.live_places();
+        let mut live = self.live_places();
+        live.retain(|node| self.blocks.placement.fits(&node.uuid, block_size));
         if live.is_empty() {
             return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
         }
@@ -4809,5 +4847,107 @@ mod tests {
             .unwrap();
         assert!(active.blocks.holders(b.id).is_empty());
         assert_eq!(active.blocks.holders(tb.id), vec!["dn1".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::placement::ROLL_MS;
+
+    const B: u64 = 1024;
+
+    fn system() -> ClientNamesystem {
+        let mut ns = ClientNamesystem::new(1);
+        for uuid in ["dn-a", "dn-b", "dn-c"] {
+            ns.register_datanode(uuid, 100 * B, 0, 100 * B);
+            ns.note_storage(uuid, 100 * B, 0, 100 * B);
+        }
+        ns
+    }
+
+    fn file(ns: &mut ClientNamesystem, path: &str, replication: u32) {
+        ns.create(path, "client", "127.0.0.1", replication, 0o644)
+            .unwrap();
+        ns.set_block_size(path, B).unwrap();
+    }
+
+    #[test]
+    fn add_block_excludes_datanodes_without_room_for_the_file_block() {
+        let mut ns = system();
+        ns.note_storage("dn-a", 100 * B, 99 * B, B - 1);
+        ns.set_placement_storages("dn-b", vec![B - 1, B - 1]);
+        file(&mut ns, "/f", 3);
+        let (_, targets) = ns.add_block("/f", "client", None, &[]).unwrap();
+        assert_eq!(targets, vec!["dn-c"]);
+
+        ns.note_storage("dn-c", 100 * B, 100 * B, 0);
+        file(&mut ns, "/full", 1);
+        let err = ns.add_block("/full", "client", None, &[]).unwrap_err();
+        assert!(err.to_string().contains("no live datanode"), "{err}");
+
+        // A larger individual storage requirement follows the configuration.
+        ns.note_storage("dn-a", 100 * B, 0, 2 * B - 1);
+        ns.set_min_blocks_for_write(2);
+        assert!(!ns.has_placement_space("dn-a", B));
+        ns.note_storage("dn-a", 100 * B, 0, 2 * B);
+        assert!(ns.has_placement_space("dn-a", B));
+    }
+
+    #[test]
+    fn scheduled_blocks_are_released_on_receive_abandon_and_heartbeat_rolls() {
+        let mut ns = system();
+        ns.note_storage("dn-a", 100 * B, 0, 2 * B);
+        ns.note_storage("dn-b", 100 * B, 100 * B, 0);
+        ns.note_storage("dn-c", 100 * B, 100 * B, 0);
+        for path in ["/one", "/two", "/three", "/four"] {
+            file(&mut ns, path, 1);
+        }
+        let (one, _) = ns.add_block("/one", "client", None, &[]).unwrap();
+        let (two, _) = ns.add_block("/two", "client", None, &[]).unwrap();
+        assert_eq!(ns.blocks.placement.count("dn-a"), 2);
+        assert!(ns.add_block("/three", "client", None, &[]).is_err());
+
+        ns.block_received("dn-a", "s", one.id, B, one.gen_stamp)
+            .unwrap();
+        assert_eq!(ns.blocks.placement.count("dn-a"), 1);
+        ns.abandon_block("/two", "client", two.id).unwrap();
+        assert_eq!(ns.blocks.placement.count("dn-a"), 0);
+
+        ns.add_block("/three", "client", None, &[]).unwrap();
+        ns.add_block("/four", "client", None, &[]).unwrap();
+        ns.advance_ms(ROLL_MS + 1);
+        ns.note_storage("dn-a", 100 * B, 0, 2 * B);
+        // The first roll retains the previous window as an approximation.
+        assert_eq!(ns.blocks.placement.count("dn-a"), 2);
+        ns.advance_ms(ROLL_MS + 1);
+        ns.note_storage("dn-a", 100 * B, 0, 2 * B);
+        assert_eq!(ns.blocks.placement.count("dn-a"), 0);
+    }
+
+    #[test]
+    fn additional_pipeline_nodes_and_replication_skip_full_datanodes() {
+        let mut ns = system();
+        file(&mut ns, "/f", 1);
+        let (block, targets) = ns.add_block("/f", "client", None, &[]).unwrap();
+        let first = targets[0].clone();
+        let others: Vec<String> = ["dn-a", "dn-b", "dn-c"]
+            .iter()
+            .filter(|u| **u != first)
+            .map(|u| u.to_string())
+            .collect();
+        ns.note_storage(&others[0], 100 * B, 100 * B, 0);
+
+        let (_, expanded) = ns
+            .get_additional_datanode("/f", "client", block.id, &targets, &[], 2)
+            .unwrap();
+        assert_eq!(expanded, vec![first.clone(), others[1].clone()]);
+
+        ns.block_received(&first, "s", block.id, B, block.gen_stamp)
+            .unwrap();
+        assert!(ns.complete("/f", "client", Some(B)).unwrap());
+        assert_eq!(ns.blocks.transfer_target(block.id), Some(others[1].clone()));
+        ns.note_storage(&others[1], 100 * B, 100 * B, 0);
+        assert_eq!(ns.blocks.transfer_target(block.id), None);
     }
 }

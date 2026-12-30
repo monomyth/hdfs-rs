@@ -208,7 +208,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
             }
         }
-        apply_replication_config(&loaded.extra, loaded.settings.dfs_heartbeat_interval_sec);
+        apply_replication_config(&loaded.extra, loaded.settings.dfs_heartbeat_interval_sec)?;
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
@@ -297,7 +297,7 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
                 hdfs_namenode::set_served_hard_limit_ms(seconds.saturating_mul(1000));
             }
         }
-        apply_replication_config(&loaded.extra, loaded.settings.dfs_heartbeat_interval_sec);
+        apply_replication_config(&loaded.extra, loaded.settings.dfs_heartbeat_interval_sec)?;
         let addr = if loaded.settings.dfs_namenode_rpc_address.is_empty() {
             "0.0.0.0:8020"
         } else {
@@ -435,7 +435,10 @@ fn health_listen(unhealthy: bool) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, heartbeat: u64) {
+fn apply_replication_config(
+    extra: &std::collections::BTreeMap<String, String>,
+    heartbeat: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
     let heartbeat = if heartbeat == 0 { 3 } else { heartbeat };
     let recheck = extra
         .get("dfs.namenode.heartbeat.recheck-interval")
@@ -458,6 +461,19 @@ fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, 
             hdfs_namenode::set_served_hosts_provider(provider.trim().to_string());
         }
     }
+    if let Some(raw) = extra.get("dfs.namenode.block-placement.min-blocks-for.write") {
+        let min = raw
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v <= i32::MAX as u32)
+            .ok_or_else(|| {
+                format!(
+                    "dfs.namenode.block-placement.min-blocks-for.write is not a nonnegative integer: {raw}"
+                )
+            })?;
+        hdfs_namenode::set_served_min_blocks_for_write(u64::from(min));
+    }
     if let Some(min_maint) = extra
         .get("dfs.namenode.maintenance.replication.min")
         .and_then(|value| value.trim().parse::<u32>().ok())
@@ -469,6 +485,7 @@ fn apply_replication_config(extra: &std::collections::BTreeMap<String, String>, 
             hdfs_namenode::set_served_include_file(PathBuf::from(path.trim()));
         }
     }
+    Ok(())
 }
 
 fn install_pqe(loaded: &hdfs_config::LoadedConfig) -> Result<(), Box<dyn std::error::Error>> {

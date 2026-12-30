@@ -266,6 +266,7 @@ pub struct BlockManager {
     /// `now_ms` when the previous safety-net rescan completed.
     last_rescan_done_ms: u64,
     nodes: BTreeMap<String, Node>,
+    pub(crate) placement: crate::placement::Placement,
     errors: Vec<DatanodeError>,
 }
 
@@ -298,6 +299,7 @@ impl BlockManager {
             rescan_cursor: None,
             last_rescan_done_ms: 0,
             nodes: BTreeMap::new(),
+            placement: crate::placement::Placement::default(),
             errors: Vec::new(),
         }
     }
@@ -605,6 +607,7 @@ impl BlockManager {
                 fixed_safemode
             };
             if let Some(tracked) = self.blocks.remove(&id) {
+                self.placement.forget(id);
                 if dynamic {
                     total -= 1;
                     if tracked.live_count() >= self.min_replicas as usize {
@@ -912,6 +915,7 @@ impl BlockManager {
         match change {
             BlockChange::Receiving => Ok(()),
             BlockChange::Received => {
+                self.placement.release(block, uuid);
                 self.clear_pending(uuid, block, stamp);
                 self.add_replica(uuid, storage, block, bytes, stamp, true);
                 self.drop_satisfied_corrupt_for(block);
@@ -1831,6 +1835,10 @@ impl BlockManager {
         }
     }
 
+    pub(crate) fn recheck_placement(&mut self) {
+        self.all_dirty = true;
+    }
+
     fn transfer_source(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(&id)?;
         block
@@ -1847,7 +1855,7 @@ impl BlockManager {
             .map(|(uuid, _)| uuid.clone())
     }
 
-    fn transfer_target(&self, id: u64) -> Option<String> {
+    pub(crate) fn transfer_target(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(&id)?;
         let pending: BTreeSet<&str> = block
             .pending
@@ -1861,6 +1869,7 @@ impl BlockManager {
                     && node.admin == AdminState::Normal
                     && !block.replicas.contains_key(*uuid)
                     && !pending.contains(uuid.as_str())
+                    && self.placement.fits(uuid, block.bytes)
             })
             .map(|(uuid, _)| uuid.clone())
     }
@@ -1984,6 +1993,7 @@ impl BlockManager {
             return;
         }
         tracing::info!(block_id = block, source, target, "DNA_TRANSFER queued");
+        self.placement.schedule(block, target);
         node.transfers.push_back(DatanodeCommand::Transfer {
             block,
             target: target.to_string(),

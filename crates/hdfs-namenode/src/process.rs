@@ -290,6 +290,17 @@ pub fn set_served_hosts_provider(classname: String) {
 }
 
 /// `dfs.namenode.maintenance.replication.min`.
+/// dfs.namenode.block-placement.min-blocks-for.write.
+pub fn set_served_min_blocks_for_write(min: u64) {
+    let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
+        return;
+    };
+    process
+        .write()
+        .unwrap_or_else(|err| err.into_inner())
+        .set_min_blocks_for_write(min);
+}
+
 pub fn set_served_min_maintenance_replication(min_repl: u32) {
     let Some(process) = SERVED.lock().unwrap_or_else(|err| err.into_inner()).clone() else {
         return;
@@ -2193,6 +2204,18 @@ impl NameNodeProcess {
         Ok(path)
     }
 
+    pub(crate) fn set_placement_storages(&mut self, uuid: &str, remaining: Vec<u64>) {
+        self.ns.set_placement_storages(uuid, remaining);
+    }
+
+    pub(crate) fn default_webhdfs_block_size(&self) -> u64 {
+        self.ns.default_block_size()
+    }
+
+    pub(crate) fn set_min_blocks_for_write(&mut self, min: u64) {
+        self.ns.set_min_blocks_for_write(min);
+    }
+
     pub fn set_min_maintenance_replication(&mut self, min_repl: u32) {
         self.ns.set_min_maintenance_replication(min_repl);
     }
@@ -3403,11 +3426,28 @@ impl NameNodeProcess {
     /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND,
     /// spreading redirects round-robin across all live non-excluded DataNodes.
     pub fn choose_webhdfs_datanode_for_write(&self, excluded: &[String]) -> Option<(String, u32)> {
+        self.choose_webhdfs_datanode_for_write_sized(excluded, self.ns.default_block_size())
+    }
+
+    pub(crate) fn choose_webhdfs_datanode_for_write_sized(
+        &self,
+        excluded: &[String],
+        block_size: u64,
+    ) -> Option<(String, u32)> {
+        self.choose_webhdfs_round_robin(excluded, Some(block_size))
+    }
+
+    fn choose_webhdfs_round_robin(
+        &self,
+        excluded: &[String],
+        write_size: Option<u64>,
+    ) -> Option<(String, u32)> {
         static WEBHDFS_WRITE_RR: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         let live = self.ns.in_service_nodes();
         let candidates: Vec<(String, u32)> = live
             .iter()
+            .filter(|uuid| write_size.is_none_or(|size| self.ns.has_placement_space(uuid, size)))
             .filter_map(|uuid| self.nodes.get(uuid))
             .filter(|addr| !is_excluded_dn(addr, excluded))
             .map(|addr| (addr.host.clone(), addr.info))
@@ -3460,7 +3500,7 @@ impl NameNodeProcess {
                 }
             }
         }
-        self.choose_webhdfs_datanode_for_write(excluded)
+        self.choose_webhdfs_round_robin(excluded, None)
     }
 
     #[must_use]
@@ -5522,5 +5562,41 @@ mod tests {
         assert!(nn.check_access("/acc", 0o4, Some("bob")).is_err());
         // Superuser always allowed.
         assert!(nn.check_access("/acc", 0o7, Some("hdfs")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod placement_webhdfs_tests {
+    use super::*;
+
+    #[test]
+    fn webhdfs_write_redirect_skips_full_datanodes_but_read_fallback_remains() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        for i in 1..=2 {
+            let uuid = format!("dn-{i}");
+            nn.register_addr_info(
+                &uuid,
+                &format!("127.0.0.{i}"),
+                &format!("dn{i}.local"),
+                9866,
+                9864 + i as u32,
+            )
+            .unwrap();
+        }
+        nn.heartbeat("dn-1", 1024, 0, 1024);
+        nn.heartbeat("dn-2", 1_000_000_000, 0, 1_000_000_000);
+        for _ in 0..4 {
+            assert_eq!(
+                nn.choose_webhdfs_datanode_for_write(&[]).unwrap().0,
+                "dn2.local"
+            );
+        }
+        assert!(nn
+            .choose_webhdfs_datanode_for_write_sized(&[], 2_000_000_000)
+            .is_none());
+        nn.heartbeat("dn-2", 1024, 0, 1024);
+        assert!(nn.choose_webhdfs_datanode_for_write(&[]).is_none());
+        assert!(nn.choose_webhdfs_datanode("/missing", None, &[]).is_some());
     }
 }
