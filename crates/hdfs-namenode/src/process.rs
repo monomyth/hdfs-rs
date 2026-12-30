@@ -731,7 +731,7 @@ impl NameNodeProcess {
 
     pub fn finish_upload(&mut self, txid: u64, now_ms: u64, ok: bool) {
         self.upload_txid = None;
-        if ok {
+        if ok && txid >= self.checkpoint_txid {
             self.checkpoint_txid = txid;
             self.checkpoint_ms = now_ms;
         }
@@ -801,28 +801,146 @@ impl NameNodeProcess {
         Ok(Some((txid, image)))
     }
 
+    /// Administrative save. Hadoop 3.5.0 FSNamesystem.saveNamespace uses
+    /// OperationCategory.UNCHECKED, so active, standby and observer can save.
     pub fn save_namespace(&mut self) -> Result<(), HdfsError> {
-        self.require_active("saveNamespace")?;
+        self.save_namespace_conditional(0, 0).map(|_| ())
+    }
+
+    pub(crate) fn require_save_safemode(&self) -> Result<(), HdfsError> {
+        if self.in_safemode() {
+            Ok(())
+        } else {
+            Err(HdfsError::Remote {
+                class: "java.io.IOException".into(),
+                message: "Safe mode should be turned ON in order to create namespace image.".into(),
+            })
+        }
+    }
+
+    /// FSImage.saveNamespace(timeWindow, txGap, source). Skip only when both
+    /// the age and the transaction gap are within their limits.
+    fn skip_conditional_save(&self, time_window: i64, tx_gap: i64) -> Result<bool, HdfsError> {
+        if time_window <= 0 && tx_gap <= 0 {
+            return Ok(false);
+        }
+        let Some(dir) = self.name_dir.as_ref() else {
+            return Err(HdfsError::Protocol("name directory is not set".into()));
+        };
+        let latest = image_checkpoint(dir);
+        let Some((checkpoint_txid, checkpoint_ms)) = latest else {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: "No valid image files found".into(),
+            });
+        };
+        let checkpoint_age = (wall_ms() as i64).wrapping_sub(checkpoint_ms as i64);
+        Ok(checkpoint_age <= time_window.wrapping_mul(1000)
+            && (checkpoint_txid as i64) >= (self.ns.txid() as i64).wrapping_sub(tx_gap))
+    }
+
+    /// Check preconditions before the active NameNode rolls its edit log.
+    pub(crate) fn prepare_save_namespace(
+        &self,
+        time_window: i64,
+        tx_gap: i64,
+    ) -> Result<bool, HdfsError> {
+        self.require_save_safemode()?;
+        if self.name_dir.is_none() {
+            return Err(HdfsError::Protocol("name directory is not set".into()));
+        }
+        Ok(!self.skip_conditional_save(time_window, tx_gap)?)
+    }
+
+    pub fn save_namespace_conditional(
+        &mut self,
+        time_window: i64,
+        tx_gap: i64,
+    ) -> Result<bool, HdfsError> {
+        if !self.prepare_save_namespace(time_window, tx_gap)? {
+            return Ok(false);
+        }
+        self.write_saved_namespace()?;
+        Ok(true)
+    }
+
+    /// Write the image for the current applied transaction. The process lock
+    /// serializes this with tailing and periodic standby checkpoints.
+    pub(crate) fn write_saved_namespace(&mut self) -> Result<(), HdfsError> {
         let Some(dir) = self.name_dir.clone() else {
             return Err(HdfsError::Protocol("name directory is not set".into()));
         };
         let txid = self.ns.txid();
+        if self.upload_txid == Some(txid) {
+            return Err(HdfsError::Remote {
+                class: "java.io.IOException".into(),
+                message: format!("FS image is being downloaded from another NN at txid {txid}"),
+            });
+        }
         let current = dir.join("current");
         let name = format!("fsimage_{txid:019}");
         let image = current.join(&name);
-        let mut file = std::fs::File::create(&image)
-            .map_err(|err| HdfsError::Protocol(format!("fsimage: {err}")))?;
-        crate::fsimage::write_image(self.ns.namespace(), &mut file)?;
-        drop(file);
-        let bytes = std::fs::read(&image).map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        let mut digest = crate::md5::Md5::new();
-        digest.update(&bytes);
-        std::fs::write(
-            current.join(format!("{name}.md5")),
-            format!("{} *{name}\n", crate::md5::hex(&digest.finish())),
-        )
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-        self.checkpoint_txid = txid;
+        // Separate from the periodic checkpoint and upload temporary files.
+        let tmp = current.join(format!("{name}.save.tmp"));
+        let md5 = current.join(format!("{name}.md5"));
+        let md5_tmp = current.join(format!("{name}.save.md5.tmp"));
+        // A retry must not overwrite the only checksum that makes the
+        // currently published image loadable. If the old image is corrupt,
+        // this save can still replace it with the current namespace.
+        if image.is_file() && md5_tmp.is_file() {
+            let _ = crate::standby::recover_saved_namespace_checksum(&image);
+        }
+        let mut image_published = false;
+        let mut checksum_published = false;
+        let result = (|| {
+            let io = |err: std::io::Error| HdfsError::Protocol(format!("fsimage: {err}"));
+            let mut file = std::fs::File::create(&tmp).map_err(io)?;
+            crate::fsimage::write_image(self.ns.namespace(), &mut file)?;
+            file.sync_all().map_err(io)?;
+            drop(file);
+            let mut reader = std::fs::File::open(&tmp).map_err(io)?;
+            let mut digest = crate::md5::Md5::new();
+            let mut buf = [0u8; 16384];
+            loop {
+                let n = std::io::Read::read(&mut reader, &mut buf).map_err(io)?;
+                if n == 0 {
+                    break;
+                }
+                digest.update(&buf[..n]);
+            }
+            let mut digest_file = std::fs::File::create(&md5_tmp).map_err(io)?;
+            std::io::Write::write_all(
+                &mut digest_file,
+                format!("{} *{name}\n", crate::md5::hex(&digest.finish())).as_bytes(),
+            )
+            .map_err(io)?;
+            digest_file.sync_all().map_err(io)?;
+            drop(digest_file);
+            // Persist the temporary names before publishing, so the pending
+            // checksum remains available to recover an interrupted save.
+            std::fs::File::open(&current)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io)?;
+            // Publish the image before its checksum. If a crash happens
+            // between the renames, the loader restores the pending checksum.
+            std::fs::rename(&tmp, &image).map_err(io)?;
+            image_published = true;
+            std::fs::rename(&md5_tmp, &md5).map_err(io)?;
+            checksum_published = true;
+            std::fs::File::open(&current)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if !image_published || checksum_published {
+                let _ = std::fs::remove_file(&md5_tmp);
+            }
+        }
+        result?;
+        self.checkpoint_txid = self.checkpoint_txid.max(txid);
+        self.checkpoint_ms = wall_ms();
         Ok(())
     }
 
@@ -4320,7 +4438,9 @@ mod tests {
         assert_eq!(explicit.replication, 1);
         assert_eq!(explicit.block_size, 32 * 1024 * 1024);
 
+        nn.set_safe_mode("enter").unwrap();
         nn.save_namespace().unwrap();
+        nn.set_safe_mode("leave").unwrap();
         let mut loaded = NameNodeProcess::load(&scratch, &[]).unwrap();
         loaded.apply_settings(&settings);
         let defaults = loaded.get_file_info("/data/defaults").unwrap().unwrap();
@@ -5144,5 +5264,216 @@ mod tests {
             nn.block_replication(block.id).is_none(),
             "deleteSnapshot must release a block held only by the deleted snapshot"
         );
+    }
+
+    #[test]
+    fn standby_save_namespace_interacts_with_checkpoints_and_uploads() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-save-namespace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        crate::standby::write_fresh_name_dir(&scratch).unwrap();
+        let mut nn = NameNodeProcess::load(&scratch, &[]).unwrap();
+        let mut active = NameNodeProcess::new();
+        active.become_active_logged().unwrap();
+        let apply = |nn: &mut NameNodeProcess, edits: Vec<crate::process::PendingEdit>| {
+            let mut bytes = Vec::new();
+            let start = nn.txid() + 1;
+            let mut txid = start;
+            bytes.extend_from_slice(&(-67i32).to_be_bytes());
+            bytes.extend_from_slice(&0i32.to_be_bytes());
+            bytes.extend(hdfs_journalnode::encode_marker(
+                hdfs_journalnode::SegmentMarker::Start,
+                txid,
+            ));
+            txid += 1;
+            for edit in edits {
+                bytes.extend(hdfs_journalnode::encode_edit(edit.code, txid, &edit.body).unwrap());
+                txid += 1;
+            }
+            bytes.extend(hdfs_journalnode::encode_marker(
+                hdfs_journalnode::SegmentMarker::End,
+                txid,
+            ));
+            let tail = crate::qtail::Tail {
+                segments: vec![crate::qtail::SegmentBytes {
+                    start,
+                    end: txid,
+                    bytes,
+                }],
+                limit: txid,
+            };
+            nn.apply_remote_tail(&tail).unwrap();
+        };
+        apply(&mut nn, active.mkdirs("/saved", 0o755).unwrap());
+        assert_eq!(nn.role(), ProcessRole::Standby);
+        let current = scratch.join("current");
+        let txid = nn.txid();
+        let image = current.join(format!("fsimage_{txid:019}"));
+
+        let err = nn.save_namespace().unwrap_err().to_string();
+        assert!(err.contains("Safe mode should be turned ON"), "{err}");
+        assert!(!image.exists());
+
+        nn.set_safe_mode("enter").unwrap();
+        assert!(nn.save_namespace_conditional(0, 0).unwrap());
+        assert!(image.is_file());
+        assert_eq!(nn.checkpoint_txid(), txid);
+        assert!(nn.checkpoint_ms() > 0);
+        assert!(nn.save_standby_checkpoint().unwrap().is_none());
+
+        for role in [ProcessRole::Standby, ProcessRole::Observer] {
+            nn.role = role;
+            assert!(!nn.save_namespace_conditional(3600, 10).unwrap());
+        }
+        nn.role = ProcessRole::Standby;
+
+        // Age the latest image beyond the requested time window.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(100))
+            .unwrap();
+        assert!(nn.save_namespace_conditional(10, 10).unwrap());
+        assert!(!nn.save_namespace_conditional(10, 10).unwrap());
+
+        apply(&mut nn, active.mkdirs("/later", 0o755).unwrap());
+        let later = nn.txid();
+        assert!(!nn.save_namespace_conditional(3600, 10).unwrap());
+        assert!(nn.save_namespace_conditional(3600, 0).unwrap());
+        assert_eq!(nn.checkpoint_txid(), later);
+
+        // After new transactions the periodic checkpointer resumes.
+        apply(&mut nn, active.mkdirs("/periodic", 0o755).unwrap());
+        assert!(nn.save_standby_checkpoint().unwrap().is_some());
+        let periodic = nn.txid();
+
+        // An upload for another transaction that finishes late must not
+        // replace the newer checkpoint recorded by a manual save.
+        nn.role = ProcessRole::Active;
+        apply(&mut nn, active.mkdirs("/upload", 0o755).unwrap());
+        let upload = nn.txid();
+        assert!(upload > periodic);
+        for entry in std::fs::read_dir(&current).unwrap().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("fsimage_") && !name.ends_with(".md5") {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(entry.path())
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(4000),
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(nn.admit_upload(upload, wall_ms()), 200);
+        let err = nn.save_namespace().unwrap_err().to_string();
+        assert!(err.contains("FS image is being downloaded"), "{err}");
+        nn.finish_upload(upload, wall_ms(), false);
+
+        assert_eq!(nn.admit_upload(upload, wall_ms()), 200);
+        apply(
+            &mut nn,
+            active.mkdirs("/after-upload-started", 0o755).unwrap(),
+        );
+        nn.save_namespace().unwrap();
+        let newest = nn.txid();
+        nn.finish_upload(upload, wall_ms(), true);
+        assert_eq!(nn.checkpoint_txid(), newest);
+        assert_eq!(nn.admit_upload(newest, wall_ms()), 409);
+
+        let loaded = NameNodeProcess::load(&scratch, &[]).unwrap();
+        assert_eq!(loaded.checkpoint_txid(), newest);
+        assert!(loaded.get_file_info("/saved").unwrap().is_some());
+        assert!(loaded
+            .get_file_info("/after-upload-started")
+            .unwrap()
+            .is_some());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    #[test]
+    fn interrupted_save_namespace_recovers_its_matching_checksum() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-save-checksum-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        crate::standby::write_fresh_name_dir(&scratch).unwrap();
+        let mut nn = NameNodeProcess::load(&scratch, &[]).unwrap();
+        nn.ns.set_txid(5);
+        nn.write_saved_namespace().unwrap();
+        let current = scratch.join("current");
+        let image = current.join("fsimage_0000000000000000005");
+        let md5 = current.join("fsimage_0000000000000000005.md5");
+        let pending = current.join("fsimage_0000000000000000005.save.md5.tmp");
+        let saved = std::fs::read(&image).unwrap();
+        let checksum = std::fs::read_to_string(&md5).unwrap();
+        let stale = "00000000000000000000000000000000 *fsimage_0000000000000000005\n";
+
+        // Crash after publishing the image, with either no sidecar or an old one.
+        for old in [None, Some(stale), Some("partial")] {
+            std::fs::write(&pending, &checksum).unwrap();
+            match old {
+                Some(old) => std::fs::write(&md5, old).unwrap(),
+                None => std::fs::remove_file(&md5).unwrap(),
+            }
+            let loaded = NameNodeProcess::load(&scratch, &[]).unwrap();
+            assert_eq!(loaded.txid(), 5);
+            assert_eq!(std::fs::read_to_string(&md5).unwrap(), checksum);
+            assert!(!pending.exists());
+        }
+
+        // The pending checksum does not make a corrupted image valid.
+        let mut corrupt = saved.clone();
+        corrupt.push(0);
+        std::fs::write(&image, &corrupt).unwrap();
+        std::fs::write(&pending, &checksum).unwrap();
+        std::fs::write(&md5, stale).unwrap();
+        assert!(NameNodeProcess::load(&scratch, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&md5).unwrap(), stale);
+
+        // A partial pending checksum is not enough to load either.
+        std::fs::write(&image, &saved).unwrap();
+        std::fs::write(&pending, &checksum[..10]).unwrap();
+        std::fs::remove_file(&md5).unwrap();
+        assert!(NameNodeProcess::load(&scratch, &[]).is_err());
+
+        // Crash before publishing: the existing valid pair still loads.
+        std::fs::write(&md5, &checksum).unwrap();
+        std::fs::write(&pending, stale).unwrap();
+        assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
+        assert_eq!(std::fs::read_to_string(&md5).unwrap(), checksum);
+
+        // A new transaction interrupted before its image was published leaves
+        // only a pending checksum, which is ignored.
+        std::fs::write(
+            current.join("fsimage_0000000000000000006.save.md5.tmp"),
+            stale,
+        )
+        .unwrap();
+        assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
+
+        // If publishing the checksum returns an error after the image rename,
+        // retain the pending checksum for the next load.
+        std::fs::remove_file(&md5).unwrap();
+        std::fs::create_dir(&md5).unwrap();
+        assert!(nn.write_saved_namespace().is_err());
+        assert!(pending.is_file());
+        std::fs::remove_dir(&md5).unwrap();
+        assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

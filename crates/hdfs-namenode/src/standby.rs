@@ -785,7 +785,7 @@ fn newest_image(current: &Path, namespace_id: i32) -> Result<StoredImage, HdfsEr
             current.display()
         )));
     };
-    verify_md5(&path)?;
+    recover_saved_namespace_checksum(&path)?;
     let namespace = read_image(&path)?;
     if namespace.txid != txid {
         return Err(HdfsError::Protocol(format!(
@@ -838,6 +838,46 @@ fn verify_md5(image: &Path) -> Result<(), HdfsError> {
             image.display()
         )));
     }
+    Ok(())
+}
+
+/// Finish publishing a manual save interrupted between its image and checksum
+/// renames. Only restore a pending checksum that matches the published image;
+/// otherwise preserve the original error and refuse to load.
+pub(crate) fn recover_saved_namespace_checksum(image: &Path) -> Result<(), HdfsError> {
+    let original = match verify_md5(image) {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    let Some(name) = image.file_name().and_then(|name| name.to_str()) else {
+        return Err(original);
+    };
+    let pending = image.with_file_name(format!("{name}.save.md5.tmp"));
+    let Ok(text) = fs::read_to_string(&pending) else {
+        return Err(original);
+    };
+    let line = text.lines().next().unwrap_or("");
+    let Ok(stored) = hadoop_md5_line(line, name) else {
+        return Err(original);
+    };
+    if stored != hash_file(image)? {
+        return Err(original);
+    }
+    let io = |err: std::io::Error| {
+        HdfsError::Protocol(format!(
+            "recover fsimage md5 for {}: {err}",
+            image.display()
+        ))
+    };
+    // The temporary checksum was synced before the image was published.
+    File::open(&pending)
+        .and_then(|file| file.sync_all())
+        .map_err(io)?;
+    fs::rename(&pending, image.with_file_name(format!("{name}.md5"))).map_err(io)?;
+    if let Some(parent) = image.parent() {
+        sync_dir(parent)?;
+    }
+    tracing::warn!(image = %image.display(), "recovered checksum of an interrupted namespace save");
     Ok(())
 }
 

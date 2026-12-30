@@ -159,6 +159,7 @@ HADOOP_LOG_DIR="$ROOT/rust-logs" "$NN_BIN" --allow-xml --no-drop-in   --core-sit
 RUST_NN_PID=$!
 PIDS+=($RUST_NN_PID)
 wait_port 127.0.0.1 24220
+java "${JOPTS[@]}" -cp "$ROOT/rust-conf:$ROOT/classes:$CP"   DiffBenchFindings save-standby 127.0.0.1:24220
 java "${JOPTS[@]}" -cp "$ROOT/rust-conf:$ROOT/classes:$CP"   DiffBenchFindings activate 127.0.0.1:24220
 wait_port 127.0.0.1 24270
 

@@ -280,6 +280,24 @@ impl<C: FailoverController> ActiveWriter<C> {
         Ok(start)
     }
 
+    /// Start the segment after a finalized one, after saving the namespace.
+    pub(crate) fn start_next_segment(&mut self) -> Result<u64, HdfsError> {
+        let start = self.next_txid();
+        let epoch = self.inner().epoch;
+        {
+            let quorum = self.quorum();
+            let Some(quorum) = quorum.as_ref() else {
+                return Err(HdfsError::Protocol("failover lock is not held".into()));
+            };
+            if let Err(err) = quorum.start_segment(epoch, start) {
+                abort_quorum_write(err);
+            }
+        }
+        self.inner().segment_txid = start;
+        self.log(SegmentMarker::Start)?;
+        Ok(start)
+    }
+
     /// Finalize the open segment without opening the next one.
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
         delay_journal_io_for_test();

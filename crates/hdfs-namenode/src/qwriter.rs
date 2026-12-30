@@ -1075,6 +1075,23 @@ impl<C: FailoverController> RemoteActiveWriter<C> {
         quorum.purge_logs_older_than(min_tx_id_to_keep)
     }
 
+    /// Start the segment after a finalized one, after saving the namespace.
+    pub(crate) fn start_next_segment(&mut self) -> Result<u64, HdfsError> {
+        let start = self.next_txid();
+        {
+            let mut quorum = self.quorum();
+            let Some(quorum) = quorum.as_mut() else {
+                return Err(HdfsError::Protocol("failover lock is not held".into()));
+            };
+            if let Err(err) = quorum.start_segment(start) {
+                abort_quorum_write(err);
+            }
+        }
+        self.inner().segment_txid = start;
+        self.log(hdfs_journalnode::SegmentMarker::Start)?;
+        Ok(start)
+    }
+
     pub fn finalize_open(&mut self) -> Result<u64, HdfsError> {
         crate::active::delay_journal_io_for_test();
         let end = self.log(hdfs_journalnode::SegmentMarker::End)?;

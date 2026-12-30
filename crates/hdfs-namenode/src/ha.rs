@@ -1168,6 +1168,13 @@ impl<C: FailoverController> SyncHandle<C> {
             SyncHandle::Remote(writer) => writer.finalize_open(),
         }
     }
+
+    fn start_next_segment(&mut self) -> Result<u64, HdfsError> {
+        match self {
+            SyncHandle::Local(writer) => writer.start_next_segment(),
+            SyncHandle::Remote(writer) => writer.start_next_segment(),
+        }
+    }
 }
 
 fn clone_writer_opt<C: FailoverController>(guard: &Service<C>) -> Option<SyncHandle<C>> {
@@ -1752,6 +1759,78 @@ fn sleep_until_halt(halt: &AtomicBool, total: Duration) {
     }
 }
 
+static DAEMON_STOP: AtomicBool = AtomicBool::new(false);
+
+/// Request a graceful stop of the HA daemon. Only the binary uses this flag.
+pub fn request_daemon_shutdown() {
+    DAEMON_STOP.store(true, Ordering::SeqCst);
+}
+
+fn daemon_stopping() -> bool {
+    DAEMON_STOP.load(Ordering::SeqCst)
+}
+
+fn wait_threads(handles: Vec<thread::JoinHandle<()>>, deadline: Instant) -> bool {
+    let mut complete = true;
+    for handle in handles {
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            complete = false;
+        }
+    }
+    complete
+}
+
+fn close_daemon_journal<C: FailoverController>(
+    service: &RwLock<Service<C>>,
+) -> Result<(), HdfsError> {
+    let promoting = {
+        let guard = service.read().unwrap_or_else(|err| err.into_inner());
+        Arc::clone(&guard.promoting_now)
+    };
+    wait_while_promoting(&promoting);
+    let coord = clone_journal_coord(service);
+    let _journal = coord.lock().unwrap_or_else(|err| err.into_inner());
+    let writer = {
+        let mut guard = write_service(service, "shutdown");
+        let writer = if guard.role == Role::Active {
+            clone_writer_opt(&guard)
+        } else {
+            None
+        };
+        // Prevent HTTP requests and background monitors from appending more
+        // edits while the final segment is being closed.
+        guard.writer = None;
+        guard.remote = None;
+        if guard.role == Role::Active {
+            guard.role = Role::Standby;
+            guard.namesystem().become_standby();
+        }
+        writer
+    };
+    let result = if let Some(mut writer) = writer {
+        writer
+            .drain()
+            .and_then(|()| writer.finalize_open())
+            .map(|end| {
+                tracing::info!(
+                    txid = end,
+                    "namenode shutdown: edits synced and journal finalized"
+                );
+            })
+    } else {
+        tracing::info!("namenode shutdown: no active journal to close");
+        Ok(())
+    };
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
+    guard.controller.release_lock();
+    result
+}
+
 fn serve_loop<C: FailoverController + Clone + 'static>(
     listener: TcpListener,
     service: Service<C>,
@@ -1780,11 +1859,15 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     let mut connections = Vec::new();
     let lease_service = Arc::clone(&service);
     let lease_fatal = Arc::clone(&fatal);
+    let lease_halt = Arc::clone(&halt);
     thread::spawn(move || loop {
-        if lease_fatal.load(Ordering::SeqCst) {
+        if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
             break;
         }
         thread::sleep(Duration::from_secs(1));
+        if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
+            break;
+        }
         let _op = set_lock_op("lease_monitor");
         let coord = clone_journal_coord(&lease_service);
         let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
@@ -1831,7 +1914,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     listener
         .set_nonblocking(true)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
-    while !stop.load(Ordering::SeqCst) && !fatal.load(Ordering::SeqCst) {
+    while !stop.load(Ordering::SeqCst) && !fatal.load(Ordering::SeqCst) && !daemon_stopping() {
         match listener.accept() {
             Ok((stream, _)) => {
                 let tracked = live.track(&stream);
@@ -1866,6 +1949,22 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         }
     }
     halt.store(true, Ordering::SeqCst);
+    if daemon_stopping() {
+        drop(listener);
+        live.shutdown_all();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut complete = wait_threads(connections, deadline);
+        complete &= rpc_pool.shutdown_until(deadline);
+        if !complete {
+            tracing::warn!("namenode shutdown: stopping wait for remaining RPC threads");
+        }
+        if fatal.load(Ordering::SeqCst) {
+            return Err(HdfsError::Protocol(
+                "promotion failed after the journals were fenced".into(),
+            ));
+        }
+        return close_daemon_journal(&service);
+    }
     live.shutdown_all();
     join_rpc_connections(connections);
     rpc_pool.shutdown();
@@ -2135,6 +2234,15 @@ impl<C: FailoverController + Clone + 'static> RpcPool<C> {
         for worker in workers {
             let _ = worker.join();
         }
+    }
+
+    fn shutdown_until(&self, deadline: Instant) -> bool {
+        self.stop.store(true, Ordering::SeqCst);
+        self.not_empty.notify_all();
+        self.not_full.notify_all();
+        let workers =
+            std::mem::take(&mut *self.workers.lock().unwrap_or_else(|err| err.into_inner()));
+        wait_threads(workers, deadline)
     }
 }
 
@@ -2695,6 +2803,14 @@ fn dispatch<C: FailoverController + Clone>(
         "saveNamespace" => "saveNamespace",
         _ => "rpc",
     });
+    if daemon_stopping()
+        && matches!(
+            method,
+            "transitionToActive" | "transitionToStandby" | "transitionToObserver"
+        )
+    {
+        return Err(HdfsError::Protocol("namenode is shutting down".into()));
+    }
     match method {
         "getServiceStatus" => {
             let _ = GetServiceStatusRequestProto::decode(body);
@@ -2978,6 +3094,50 @@ fn dispatch<C: FailoverController + Clone>(
                 if guard.promoting {
                     drop(guard);
                     continue;
+                }
+                if other == "saveNamespace" {
+                    let process = Arc::clone(&guard.process);
+                    let mut nn = write_process(&process);
+                    if crate::process::published_pending() {
+                        nn.absorb_published();
+                    }
+                    let mut writer = if guard.role == Role::Active {
+                        clone_writer_opt(&guard)
+                    } else {
+                        None
+                    };
+                    if let Some(writer) = writer.as_mut() {
+                        let request =
+                            hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceRequestProto::decode(
+                                body,
+                            )
+                            .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+                        let save = nn.prepare_save_namespace(
+                            request.time_window.unwrap_or(0) as i64,
+                            request.tx_gap.unwrap_or(0) as i64,
+                        )?;
+                        if save {
+                            // Hadoop FSImage.saveNamespace: only the active
+                            // node closes its segment, saves at that end txid,
+                            // and starts the next segment. Return errors only
+                            // after trying to reopen the journal.
+                            let end = writer.finalize_open()?;
+                            let mut saved = nn.note_applied(end);
+                            if saved.is_ok() {
+                                saved = nn.write_saved_namespace();
+                            }
+                            let started = writer.start_next_segment();
+                            let start = started?;
+                            nn.note_applied(start)?;
+                            guard.last_applied = start;
+                            saved?;
+                        }
+                        let out = hdfs_proto::vendor::hadoop::hdfs::SaveNamespaceResponseProto {
+                            saved: Some(true),
+                        }
+                        .encode_to_vec();
+                        return Ok(out);
+                    }
                 }
                 let (bytes, last) = {
                     let process = Arc::clone(&guard.process);
