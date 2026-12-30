@@ -84,30 +84,45 @@ pub fn release_on_tcp(
     write_delimited(stream, &msg.encode_to_vec())
 }
 
-/// Serve one domain-socket client. Used by tests.
+/// Serve one domain-socket client. Successful shared-memory sessions are handed
+/// to the shared watcher, and this function returns.
 #[cfg(unix)]
 pub fn serve_domain_connection(
-    mut stream: std::os::unix::net::UnixStream,
+    stream: std::os::unix::net::UnixStream,
     replicas: &ReplicaSet,
 ) -> io::Result<()> {
-    let mut owned = OwnedShm::new(replicas.short_circuit().clone());
-    serve_domain_connection_inner(&mut stream, replicas, &mut owned)
+    serve_domain_connection_with_timeout(stream, replicas, std::time::Duration::from_secs(60))
 }
 
 #[cfg(unix)]
-fn serve_domain_connection_inner(
+fn serve_domain_connection_with_timeout(
+    mut stream: std::os::unix::net::UnixStream,
+    replicas: &ReplicaSet,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let mut owned = OwnedShm::new(replicas.short_circuit().clone());
+    let handoff = serve_requests(&mut stream, replicas, &mut owned, timeout)?;
+    if handoff {
+        crate::domain_watcher::watch(stream, owned)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn serve_requests(
     stream: &mut std::os::unix::net::UnixStream,
     replicas: &ReplicaSet,
     owned: &mut OwnedShm,
-) -> io::Result<()> {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+    timeout: std::time::Duration,
+) -> io::Result<bool> {
+    let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(60)));
     loop {
         // Hadoop writes the transfer version before every domain-socket op.
         let mut version = [0u8; 2];
         match stream.read_exact(&mut version) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(err) => return Err(err),
         }
         if u16::from_be_bytes(version) != DATA_TRANSFER_VERSION {
@@ -119,7 +134,7 @@ fn serve_domain_connection_inner(
         let mut op = [0u8; 1];
         match stream.read_exact(&mut op) {
             Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
             Err(err) => return Err(err),
         }
         let body = read_delimited(stream)?;
@@ -133,8 +148,11 @@ fn serve_domain_connection_inner(
             OP_REQUEST_SHORT_CIRCUIT_SHM => {
                 request_shm(stream, &body, replicas.short_circuit(), owned)?;
                 // Hadoop hands this socket to the watcher after SHM setup.
+                if !owned.ids.is_empty() {
+                    return Ok(true);
+                }
                 wait_until_closed(stream);
-                return Ok(());
+                return Ok(false);
             }
             _ => {
                 write_block_response(
@@ -150,9 +168,9 @@ fn serve_domain_connection_inner(
 
 /// Shared-memory segments allocated for one domain-socket connection.
 #[cfg(unix)]
-struct OwnedShm {
-    registry: ShortCircuitRegistry,
-    ids: Vec<ShmId>,
+pub(crate) struct OwnedShm {
+    pub(crate) registry: ShortCircuitRegistry,
+    pub(crate) ids: Vec<ShmId>,
 }
 
 #[cfg(unix)]
@@ -183,6 +201,7 @@ fn wait_until_closed(stream: &mut std::os::unix::net::UnixStream) {
     let mut buf = [0u8; 1];
     loop {
         match stream.read(&mut buf) {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
@@ -801,5 +820,310 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(&sample.root);
+    }
+
+    fn serve_pair(
+        replicas: &ReplicaSet,
+        timeout: std::time::Duration,
+    ) -> (UnixStream, thread::JoinHandle<io::Result<()>>) {
+        let (server, client) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let replicas = replicas.clone();
+        let handle =
+            thread::spawn(move || serve_domain_connection_with_timeout(server, &replicas, timeout));
+        (client, handle)
+    }
+
+    #[test]
+    fn shared_memory_lives_until_client_closes_without_disabling_idle_timeouts() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-domain-lifetime-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let mut replicas = ReplicaSet::new(storage);
+        replicas.set_short_circuit(ShortCircuitRegistry::enabled());
+        let timeout = std::time::Duration::from_millis(100);
+
+        let (mut shm, shm_thread) = serve_pair(&replicas, timeout);
+        shm.write_all(&DATA_TRANSFER_VERSION.to_be_bytes()).unwrap();
+        shm.write_all(&[OP_REQUEST_SHORT_CIRCUIT_SHM]).unwrap();
+        write_delimited(
+            &mut shm,
+            &ShortCircuitShmRequestProto {
+                client_name: "lifetime-test".into(),
+                trace_info: None,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let response =
+            ShortCircuitShmResponseProto::decode(read_delimited(&mut shm).unwrap().as_slice())
+                .unwrap();
+        assert_eq!(response.status, Status::Success as i32);
+        let id = response.id.unwrap();
+        let mut payload = [0u8; 1];
+        let mut files = recv_fds(&shm, 1, &mut payload).unwrap();
+        let shm_file = fs::File::from(files.remove(0));
+
+        // Multiple requests on one socket, with a version before every op,
+        // still work after the shared-memory socket has outlived the timeout.
+        let (mut requests, request_thread) =
+            serve_pair(&replicas, std::time::Duration::from_secs(5));
+        for slot_idx in 0..3 {
+            mark_slot_valid(&shm_file, slot_idx).unwrap();
+            let slot = ShortCircuitShmSlotProto {
+                shm_id: ShortCircuitShmIdProto {
+                    hi: id.hi,
+                    lo: id.lo,
+                },
+                slot_idx,
+            };
+            thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(replicas.short_circuit().segment_count(), 1);
+
+            requests
+                .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+                .unwrap();
+            requests.write_all(&[OP_REQUEST_SHORT_CIRCUIT_FDS]).unwrap();
+            write_delimited(
+                &mut requests,
+                &OpRequestShortCircuitAccessProto {
+                    header: BaseHeaderProto {
+                        block: ExtendedBlockProto {
+                            pool_id: sample.pool_id.clone(),
+                            block_id: sample.existing_id,
+                            generation_stamp: sample.existing_generation,
+                            num_bytes: Some(sample.existing_bytes.len() as u64),
+                        },
+                        token: None,
+                        trace_info: None,
+                    },
+                    max_version: 1,
+                    slot_id: Some(slot),
+                    supports_receipt_verification: Some(false),
+                }
+                .encode_to_vec(),
+            )
+            .unwrap();
+            let response =
+                BlockOpResponseProto::decode(read_delimited(&mut requests).unwrap().as_slice())
+                    .unwrap();
+            assert_eq!(response.status, Status::Success as i32);
+            let fds = recv_fds(&requests, 2, &mut payload).unwrap();
+            assert_eq!(fds.len(), 2);
+
+            requests
+                .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+                .unwrap();
+            requests.write_all(&[OP_RELEASE_SHORT_CIRCUIT_FDS]).unwrap();
+            write_delimited(
+                &mut requests,
+                &ReleaseShortCircuitAccessRequestProto {
+                    slot_id: slot,
+                    trace_info: None,
+                }
+                .encode_to_vec(),
+            )
+            .unwrap();
+            let released = ReleaseShortCircuitAccessResponseProto::decode(
+                read_delimited(&mut requests).unwrap().as_slice(),
+            )
+            .unwrap();
+            assert_eq!(released.status, Status::Success as i32);
+        }
+        drop(requests);
+        request_thread.join().unwrap().unwrap();
+
+        // Ordinary idle request sockets still time out.
+        let (mut idle, idle_thread) = serve_pair(&replicas, timeout);
+        assert_eq!(idle.read(&mut [0u8; 1]).unwrap(), 0);
+        assert!(idle_thread.join().unwrap().is_err());
+
+        // Closing the client removes the shared-memory segment.
+        shm_thread.join().unwrap().unwrap();
+        drop(shm);
+        wait_for_segment_count(replicas.short_circuit(), 0);
+        drop(replicas);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn idle_shared_memory_connections_release_handler_threads_and_free_slots() {
+        let dir = std::env::temp_dir().join(format!(
+            "hdfs-rs-domain-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sample = crate::java_layout::write_sample_volume(&dir);
+        let storage = BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+            .prepare()
+            .unwrap();
+        let mut replicas = ReplicaSet::new(storage);
+        replicas.set_short_circuit(ShortCircuitRegistry::enabled());
+        let timeout = std::time::Duration::from_millis(100);
+
+        let mut clients = Vec::new();
+        for _ in 0..16 {
+            let (mut client, handler) = serve_pair(&replicas, timeout);
+            client
+                .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+                .unwrap();
+            client.write_all(&[OP_REQUEST_SHORT_CIRCUIT_SHM]).unwrap();
+            write_delimited(
+                &mut client,
+                &ShortCircuitShmRequestProto {
+                    client_name: "watcher-test".into(),
+                    trace_info: None,
+                }
+                .encode_to_vec(),
+            )
+            .unwrap();
+            let response = ShortCircuitShmResponseProto::decode(
+                read_delimited(&mut client).unwrap().as_slice(),
+            )
+            .unwrap();
+            assert_eq!(response.status, Status::Success as i32);
+            let id = response.id.unwrap();
+            let mut fds = recv_fds(&client, 1, &mut [0u8; 1]).unwrap();
+            let file = fs::File::from(fds.remove(0));
+            mark_slot_valid(&file, 0).unwrap();
+            let slot = crate::short_circuit::SlotId {
+                shm: ShmId {
+                    hi: id.hi,
+                    lo: id.lo,
+                },
+                slot_idx: 0,
+            };
+            replicas.short_circuit().register_slot(slot).unwrap();
+
+            // The connection handler must exit while the idle client stays open.
+            let start = std::time::Instant::now();
+            while !handler.is_finished() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(5),
+                    "idle shared-memory connection still holds its handler thread"
+                );
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            handler.join().unwrap().unwrap();
+            clients.push((client, file, slot));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let watchers = fs::read_dir("/proc/self/task")
+                .unwrap()
+                .filter_map(|task| fs::read_to_string(task.ok()?.path().join("comm")).ok())
+                .filter(|name| name.trim_end() == crate::domain_watcher::WATCHER_THREAD)
+                .count();
+            assert_eq!(watchers, 1);
+        }
+
+        // An FD-request socket that has already served a request still times out.
+        let (mut request, request_handler) = serve_pair(&replicas, timeout);
+        let first_slot = clients[0].2;
+        replicas
+            .short_circuit()
+            .unregister_slot(first_slot)
+            .unwrap();
+        mark_slot_valid(&clients[0].1, 0).unwrap();
+        request
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        request.write_all(&[OP_REQUEST_SHORT_CIRCUIT_FDS]).unwrap();
+        write_delimited(
+            &mut request,
+            &OpRequestShortCircuitAccessProto {
+                header: BaseHeaderProto {
+                    block: ExtendedBlockProto {
+                        pool_id: sample.pool_id.clone(),
+                        block_id: sample.existing_id,
+                        generation_stamp: sample.existing_generation,
+                        num_bytes: Some(sample.existing_bytes.len() as u64),
+                    },
+                    token: None,
+                    trace_info: None,
+                },
+                max_version: 1,
+                slot_id: Some(ShortCircuitShmSlotProto {
+                    shm_id: ShortCircuitShmIdProto {
+                        hi: first_slot.shm.hi,
+                        lo: first_slot.shm.lo,
+                    },
+                    slot_idx: 0,
+                }),
+                supports_receipt_verification: Some(false),
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let response =
+            BlockOpResponseProto::decode(read_delimited(&mut request).unwrap().as_slice()).unwrap();
+        assert_eq!(response.status, Status::Success as i32);
+        assert_eq!(recv_fds(&request, 2, &mut [0u8; 1]).unwrap().len(), 2);
+        assert_eq!(request.read(&mut [0u8; 1]).unwrap(), 0);
+        assert!(request_handler.join().unwrap().is_err());
+
+        thread::sleep(timeout * 3);
+        assert_eq!(replicas.short_circuit().segment_count(), 16);
+
+        // Half-closing the client's write side is also a disconnect.
+        clients[0].0.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_for_segment_count(replicas.short_circuit(), 15);
+
+        // Hadoop also closes a segment if the client writes unexpected data.
+        clients[1].0.write_all(&[1]).unwrap();
+        wait_for_segment_count(replicas.short_circuit(), 14);
+
+        let mut remaining = 16;
+        for (index, (client, _, slot)) in clients.drain(..).enumerate() {
+            drop(client);
+            remaining -= 1;
+            let expected = if index == 0 { 14 } else { remaining.min(14) };
+            wait_for_segment_count(replicas.short_circuit(), expected);
+            assert!(replicas.short_circuit().unregister_slot(slot).is_err());
+            assert!(replicas.short_circuit().register_slot(slot).is_err());
+        }
+
+        // A rejected shared-memory request keeps the ordinary timeout.
+        let mut disabled = replicas.clone();
+        disabled.set_short_circuit(ShortCircuitRegistry::disabled());
+        let (mut rejected, rejected_handler) = serve_pair(&disabled, timeout);
+        rejected
+            .write_all(&DATA_TRANSFER_VERSION.to_be_bytes())
+            .unwrap();
+        rejected.write_all(&[OP_REQUEST_SHORT_CIRCUIT_SHM]).unwrap();
+        write_delimited(
+            &mut rejected,
+            &ShortCircuitShmRequestProto {
+                client_name: "disabled".into(),
+                trace_info: None,
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+        let response =
+            ShortCircuitShmResponseProto::decode(read_delimited(&mut rejected).unwrap().as_slice())
+                .unwrap();
+        assert_eq!(response.status, Status::ErrorUnsupported as i32);
+        assert_eq!(rejected.read(&mut [0u8; 1]).unwrap(), 0);
+        rejected_handler.join().unwrap().unwrap();
+
+        drop(disabled);
+        drop(replicas);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
