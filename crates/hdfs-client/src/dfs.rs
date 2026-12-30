@@ -387,9 +387,11 @@ pub(crate) fn server_defaults<R: Rpc>(names: &mut Names<'_, R>) -> Result<Defaul
         &GetServerDefaultsRequestProto {},
     )?;
     let defaults = response.server_defaults;
-    if defaults.encrypt_data_transfer.unwrap_or(false) {
+    if defaults.encrypt_data_transfer.unwrap_or(false)
+        && !hdfs_pqe::current_transfer_security().encrypt
+    {
         return Err(HdfsError::InvalidArgument(
-            "encrypted data transfer is not supported".into(),
+            "encrypted data transfer requires PQE transfer security on the client".into(),
         ));
     }
     let checksum = defaults
@@ -1339,5 +1341,50 @@ mod tests {
         .unwrap();
         assert_eq!(*adds.lock().unwrap(), 4);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn server_defaults_allows_encrypted_transfer_when_pqe_enabled() {
+        let mut rpc = Seq::new(|method, _| match method {
+            "getServerDefaults" => Ok(GetServerDefaultsResponseProto {
+                server_defaults: FsServerDefaultsProto {
+                    block_size: 1_048_576,
+                    bytes_per_checksum: 512,
+                    write_packet_size: 65536,
+                    replication: 3,
+                    file_buffer_size: 4096,
+                    encrypt_data_transfer: Some(true),
+                    trash_interval: None,
+                    checksum_type: Some(ChecksumTypeProto::ChecksumCrc32c as i32),
+                    key_provider_uri: None,
+                    policy_id: None,
+                    snapshot_trash_root_enabled: None,
+                },
+            }
+            .encode_to_vec()),
+            other => Err(HdfsError::Protocol(other.into())),
+        });
+        let mut peers = [Peer {
+            id: "nn1".into(),
+            nameservice: String::new(),
+            rpc: &mut rpc,
+        }];
+        let mut ns = names(&mut peers, "alice", None);
+        let prev = hdfs_pqe::current_transfer_security();
+        hdfs_pqe::install_transfer_security(hdfs_pqe::TransferSecurity::default());
+        assert!(matches!(
+            server_defaults(&mut ns),
+            Err(HdfsError::InvalidArgument(_))
+        ));
+
+        let enabled = hdfs_pqe::TransferSecurity {
+            encrypt: true,
+            ..Default::default()
+        };
+        hdfs_pqe::install_transfer_security(enabled);
+        let defaults = server_defaults(&mut ns).unwrap();
+        assert_eq!(defaults.block_size, 1_048_576);
+        assert_eq!(defaults.replication, 3);
+        hdfs_pqe::install_transfer_security(prev);
     }
 }

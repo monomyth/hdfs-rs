@@ -2405,12 +2405,13 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
                                 )
                             })
                             .and_then(|()| {
-                                crate::nnrpc::dispatch_readonly_with_caller(
+                                crate::nnrpc::dispatch_readonly_with_auth(
                                     &request.method_name,
                                     body,
                                     &proc_guard,
                                     peer_ip.as_deref(),
                                     caller_name.as_deref(),
+                                    pqe_binding.as_deref(),
                                 )
                             });
                             drop(proc_guard);
@@ -2591,18 +2592,22 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         && !promoting_now.load(Ordering::Acquire)
         && !crate::process::published_pending()
     {
-        let caller_name = if request.method_name == "checkAccess" {
+        let caller_name = if matches!(
+            request.method_name.as_str(),
+            "checkAccess" | "getSnapshottableDirListing"
+        ) {
             caller.lock().unwrap_or_else(|err| err.into_inner()).clone()
         } else {
             None
         };
         let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
-        crate::nnrpc::dispatch_readonly_with_caller(
+        crate::nnrpc::dispatch_readonly_with_auth(
             &request.method_name,
             body,
             &proc_guard,
             peer_ip,
             caller_name.as_deref(),
+            pqe_binding,
         )
     } else {
         let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();

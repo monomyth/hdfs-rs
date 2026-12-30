@@ -2176,6 +2176,45 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub(crate) fn block_holders(&self, block: u64) -> Vec<String> {
+        self.ns.holders(block)
+    }
+
+    pub fn is_file_closed(&self, src: &str) -> Result<bool, HdfsError> {
+        self.require_readable("isFileClosed")?;
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(self.ns.namespace(), src)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::Node(snap)
+                    if snap.kind == crate::namespace::Kind::File =>
+                {
+                    Ok(true)
+                }
+                _ => Err(HdfsError::Remote {
+                    class: "java.io.FileNotFoundException".into(),
+                    message: format!("Path is not a file: {src}"),
+                }),
+            };
+        }
+        let Some(id) = self.ns.namespace().lookup(src)? else {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("File does not exist: {src}"),
+            });
+        };
+        let node = self.ns.namespace().node(id)?;
+        if node.kind != crate::namespace::Kind::File {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("Path is not a file: {src}"),
+            });
+        }
+        Ok(!node
+            .client_name
+            .as_deref()
+            .is_some_and(|holder| !holder.is_empty()))
+    }
+
+    #[must_use]
     pub fn block_corrupt(&self, block: u64) -> bool {
         self.ns.block_corrupt(block)
     }

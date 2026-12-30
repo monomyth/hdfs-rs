@@ -1121,7 +1121,12 @@ fn handle_put<C: FailoverController>(
                 );
             };
             match crate::ha::run_write_op(service, |nn| {
-                let edits = nn.set_quota(&fs_path, -1, ss_quota, Some(st_id))?;
+                let edits = nn.set_quota(
+                    &fs_path,
+                    crate::quota::QUOTA_DONT_SET,
+                    ss_quota,
+                    Some(st_id),
+                )?;
                 Ok(((), edits))
             }) {
                 Ok(()) => {
@@ -3524,6 +3529,34 @@ mod tests {
                 seen.len(),
                 4,
                 "expected all 4 DNs to receive redirects, got {seen:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webhdfs_set_quota_by_storage_type_succeeds() {
+        let dir = std::env::temp_dir().join(format!("hdfs-nn-quota-st-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let service = crate::ha::test_active_service(&dir);
+        let (h, b) = send_req(&service, "PUT", "/webhdfs/v1/qdir?op=MKDIRS");
+        assert!(h.contains("200 OK"), "{h} {b}");
+        let (h, b) = send_req(
+            &service,
+            "PUT",
+            "/webhdfs/v1/qdir?op=SETQUOTABYSTORAGETYPE&storagetype=DISK&storagespacequota=536870912",
+        );
+        assert!(h.contains("200 OK"), "expected 200 OK, got {h} {b}");
+        {
+            let guard = service.read().unwrap();
+            let nn = guard.namesystem_read();
+            let id = nn.namespace().lookup("/qdir").unwrap().unwrap();
+            let node = nn.namespace().node(id).unwrap();
+            assert!(
+                node.type_quotas.iter().any(|&(_, q)| q == 536_870_912),
+                "expected DISK quota 536870912 on /qdir, got {:?}",
+                node.type_quotas
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

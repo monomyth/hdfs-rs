@@ -17,25 +17,29 @@ use hdfs_proto::vendor::hadoop::hdfs::datanode::{
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto,
     AllowSnapshotRequestProto, AllowSnapshotResponseProto, AppendRequestProto, AppendResponseProto,
-    BlockProto, CheckAccessRequestProto, CheckAccessResponseProto, ChecksumTypeProto,
-    CompleteRequestProto, CompleteResponseProto, ConcatRequestProto, ConcatResponseProto,
-    ContentSummaryProto, CorruptFileBlocksProto, CreateFlagProto, CreateRequestProto,
-    CreateResponseProto, CreateSnapshotRequestProto, CreateSnapshotResponseProto, DatanodeIdProto,
-    DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto, DeleteSnapshotRequestProto,
-    DeleteSnapshotResponseProto, DisallowSnapshotRequestProto, DisallowSnapshotResponseProto,
-    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto,
-    FsyncResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
+    BlockProto, BlockStoragePolicyProto, CheckAccessRequestProto, CheckAccessResponseProto,
+    ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto, ConcatRequestProto,
+    ConcatResponseProto, ContentSummaryProto, CorruptFileBlocksProto, CreateFlagProto,
+    CreateRequestProto, CreateResponseProto, CreateSnapshotRequestProto,
+    CreateSnapshotResponseProto, CreateSymlinkRequestProto, CreateSymlinkResponseProto,
+    DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto,
+    DeleteSnapshotRequestProto, DeleteSnapshotResponseProto, DisallowSnapshotRequestProto,
+    DisallowSnapshotResponseProto, ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
+    FsyncRequestProto, FsyncResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
     GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
     GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
-    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFsStatsResponseProto,
-    GetFsStatusRequestProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
+    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFileLinkInfoRequestProto,
+    GetFsStatsResponseProto, GetFsStatusRequestProto, GetLinkTargetRequestProto,
+    GetLinkTargetResponseProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
     GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
     GetSnapshotDiffReportListingRequestProto, GetSnapshotDiffReportListingResponseProto,
     GetSnapshotDiffReportRequestProto, GetSnapshotDiffReportResponseProto,
     GetSnapshotListingRequestProto, GetSnapshotListingResponseProto,
     GetSnapshottableDirListingRequestProto, GetSnapshottableDirListingResponseProto,
-    GetXAttrsRequestProto, GetXAttrsResponseProto, HaServiceStateRequestProto,
-    HaServiceStateResponseProto, HdfsFileStatusProto, ListCorruptFileBlocksRequestProto,
+    GetStoragePoliciesRequestProto, GetStoragePoliciesResponseProto, GetStoragePolicyRequestProto,
+    GetStoragePolicyResponseProto, GetXAttrsRequestProto, GetXAttrsResponseProto,
+    HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
+    IsFileClosedRequestProto, IsFileClosedResponseProto, ListCorruptFileBlocksRequestProto,
     ListCorruptFileBlocksResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
     LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
     ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, NnhaStatusHeartbeatProto,
@@ -48,8 +52,9 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
     SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
     SetReplicationRequestProto, SetReplicationResponseProto, SetTimesRequestProto,
-    SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto, TruncateRequestProto,
-    TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto, StorageTypeProto,
+    StorageTypesProto, TruncateRequestProto, TruncateResponseProto,
+    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -66,6 +71,12 @@ pub fn is_namesystem_method(method: &str) -> bool {
         method,
         "getServerDefaults"
             | "getFileInfo"
+            | "getFileLinkInfo"
+            | "getStoragePolicies"
+            | "getStoragePolicy"
+            | "isFileClosed"
+            | "getLinkTarget"
+            | "createSymlink"
             | "getListing"
             | "getBlockLocations"
             | "getFsStats"
@@ -161,6 +172,11 @@ pub fn is_readonly_method(method: &str) -> bool {
         method,
         "getServerDefaults"
             | "getFileInfo"
+            | "getFileLinkInfo"
+            | "getStoragePolicies"
+            | "getStoragePolicy"
+            | "isFileClosed"
+            | "getLinkTarget"
             | "getListing"
             | "getBlockLocations"
             | "getFsStats"
@@ -207,6 +223,18 @@ pub fn dispatch_readonly_with_caller(
     peer_ip: Option<&str>,
     caller: Option<&str>,
 ) -> Result<Vec<u8>, HdfsError> {
+    dispatch_readonly_with_auth(method, body, process, peer_ip, caller, None)
+}
+
+/// Handle one read-only namesystem RPC with authenticated caller and optional PQE binding.
+pub fn dispatch_readonly_with_auth(
+    method: &str,
+    body: &[u8],
+    process: &NameNodeProcess,
+    peer_ip: Option<&str>,
+    caller: Option<&str>,
+    pqe_binding: Option<&hdfs_pqe::PeerBinding>,
+) -> Result<Vec<u8>, HdfsError> {
     match method {
         "getAclStatus" => {
             let request = GetAclStatusRequestProto::decode(body).map_err(proto)?;
@@ -239,9 +267,12 @@ pub fn dispatch_readonly_with_caller(
             let _ = GetSnapshottableDirListingRequestProto::decode(body).map_err(proto)?;
             let mut list = process.get_snapshottable_dir_listing()?;
             if crate::security::permissions_enabled()
-                && !crate::security::is_caller_superuser(caller, None, process.supergroup())
+                && !crate::security::is_caller_superuser(caller, pqe_binding, process.supergroup())
             {
-                let user = caller.unwrap_or("");
+                let user = pqe_binding
+                    .map(|b| b.principal.as_str())
+                    .or(caller)
+                    .unwrap_or("");
                 list.snapshottable_dir_listing
                     .retain(|entry| entry.dir_status.owner == user);
             }
@@ -389,12 +420,71 @@ pub fn dispatch_readonly_with_caller(
             process.require_readable("getListing")?;
             let request = hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto::decode(body)
                 .map_err(proto)?;
-            encode_get_listing_response(process.namespace(), &request.src, &request.start_after)
+            encode_get_listing_response(
+                process,
+                peer_ip,
+                &request.src,
+                &request.start_after,
+                request.need_location,
+            )
         }
         "getFileInfo" => {
             process.require_readable("getFileInfo")?;
             let request = GetFileInfoRequestProto::decode(body).map_err(proto)?;
             encode_get_file_info_response(process.namespace(), &request.src)
+        }
+        "getFileLinkInfo" => {
+            process.require_readable("getFileLinkInfo")?;
+            let request = GetFileLinkInfoRequestProto::decode(body).map_err(proto)?;
+            encode_get_file_info_response(process.namespace(), &request.src)
+        }
+        "getStoragePolicies" => {
+            process.require_readable("getStoragePolicies")?;
+            let _ = GetStoragePoliciesRequestProto::decode(body).map_err(proto)?;
+            let mut out = Vec::new();
+            GetStoragePoliciesResponseProto {
+                policies: all_storage_policies_proto(),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "getStoragePolicy" => {
+            process.require_readable("getStoragePolicy")?;
+            let request = GetStoragePolicyRequestProto::decode(body).map_err(proto)?;
+            let policy_id = process
+                .storage_policy_of(&request.path)
+                .map_err(map_file_not_found)?;
+            let mut out = Vec::new();
+            GetStoragePolicyResponseProto {
+                storage_policy: storage_policy_proto(policy_id),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
+        }
+        "isFileClosed" => {
+            let request = IsFileClosedRequestProto::decode(body).map_err(proto)?;
+            let result = process.is_file_closed(&request.src)?;
+            let mut out = Vec::new();
+            IsFileClosedResponseProto { result }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "getLinkTarget" => {
+            process.require_readable("getLinkTarget")?;
+            let request = GetLinkTargetRequestProto::decode(body).map_err(proto)?;
+            let target = process
+                .get_link_target(&request.path)
+                .map_err(map_file_not_found)?;
+            let mut out = Vec::new();
+            GetLinkTargetResponseProto {
+                target_path: Some(target),
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
         }
         "getFsStats" => {
             process.require_readable("getFsStats")?;
@@ -960,6 +1050,21 @@ pub fn dispatch(
             let edits = process.remove_xattr(&request.src, xattr)?;
             let mut out = Vec::new();
             RemoveXAttrResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "createSymlink" => {
+            let request = CreateSymlinkRequestProto::decode(body).map_err(proto)?;
+            let mode = request.dir_perm.perm as u16;
+            let edits = process.create_symlink(
+                &request.target,
+                &request.link,
+                mode,
+                request.create_parent,
+            )?;
+            let mut out = Vec::new();
+            CreateSymlinkResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, edits))
@@ -1941,13 +2046,166 @@ fn checksum_type_proto(name: &str) -> i32 {
     }
 }
 
-fn encoded_len_node_status(node: &crate::namespace::Node, local_name: &[u8]) -> (usize, u64) {
-    use prost::encoding::encoded_len_varint;
-    let file_type = if node.kind == crate::namespace::Kind::Directory {
-        hdfs_file_status_proto::FileType::IsDir as i32
-    } else {
-        hdfs_file_status_proto::FileType::IsFile as i32
+fn map_file_not_found(err: HdfsError) -> HdfsError {
+    match err {
+        HdfsError::NotFound(message) => HdfsError::Remote {
+            class: "java.io.FileNotFoundException".into(),
+            message,
+        },
+        other => other,
+    }
+}
+
+fn storage_policy_proto(id: u8) -> BlockStoragePolicyProto {
+    let st = |types: &[StorageTypeProto]| StorageTypesProto {
+        storage_types: types.iter().map(|t| *t as i32).collect(),
     };
+    let (policy_id, name, creation, create_fb, repl_fb) = match id {
+        1 => (
+            1,
+            "PROVIDED",
+            st(&[StorageTypeProto::Provided, StorageTypeProto::Disk]),
+            Some(st(&[StorageTypeProto::Provided, StorageTypeProto::Disk])),
+            Some(st(&[StorageTypeProto::Provided, StorageTypeProto::Disk])),
+        ),
+        2 => (
+            2,
+            "COLD",
+            st(&[StorageTypeProto::Archive]),
+            Some(st(&[])),
+            Some(st(&[])),
+        ),
+        5 => (
+            5,
+            "WARM",
+            st(&[StorageTypeProto::Disk, StorageTypeProto::Archive]),
+            Some(st(&[StorageTypeProto::Disk, StorageTypeProto::Archive])),
+            Some(st(&[StorageTypeProto::Disk, StorageTypeProto::Archive])),
+        ),
+        10 => (
+            10,
+            "ONE_SSD",
+            st(&[StorageTypeProto::Ssd, StorageTypeProto::Disk]),
+            Some(st(&[StorageTypeProto::Ssd, StorageTypeProto::Disk])),
+            Some(st(&[StorageTypeProto::Ssd, StorageTypeProto::Disk])),
+        ),
+        12 => (
+            12,
+            "ALL_SSD",
+            st(&[StorageTypeProto::Ssd]),
+            Some(st(&[StorageTypeProto::Disk])),
+            Some(st(&[StorageTypeProto::Disk])),
+        ),
+        14 => (
+            14,
+            "ALL_NVDIMM",
+            st(&[StorageTypeProto::Nvdimm]),
+            Some(st(&[StorageTypeProto::Disk])),
+            Some(st(&[StorageTypeProto::Disk])),
+        ),
+        15 => (
+            15,
+            "LAZY_PERSIST",
+            st(&[StorageTypeProto::RamDisk, StorageTypeProto::Disk]),
+            Some(st(&[StorageTypeProto::Disk])),
+            Some(st(&[StorageTypeProto::Disk])),
+        ),
+        _ => (
+            7,
+            "HOT",
+            st(&[StorageTypeProto::Disk]),
+            Some(st(&[])),
+            Some(st(&[StorageTypeProto::Archive])),
+        ),
+    };
+    BlockStoragePolicyProto {
+        policy_id,
+        name: name.to_string(),
+        creation_policy: creation,
+        creation_fallback_policy: create_fb,
+        replication_fallback_policy: repl_fb,
+    }
+}
+
+fn all_storage_policies_proto() -> Vec<BlockStoragePolicyProto> {
+    [1u8, 2, 5, 7, 10, 12, 14, 15]
+        .into_iter()
+        .map(storage_policy_proto)
+        .collect()
+}
+
+fn build_located_blocks_for_node(
+    process: &NameNodeProcess,
+    node: &crate::namespace::Node,
+    peer_ip: Option<&str>,
+) -> LocatedBlocksProto {
+    let under_construction = node
+        .client_name
+        .as_deref()
+        .is_some_and(|holder| !holder.is_empty());
+    let mut offset = 0u64;
+    let mut located = Vec::with_capacity(node.blocks.len());
+    for block in &node.blocks {
+        let mut holders = process.block_holders(block.id);
+        process.sort_holders_for_reader(&mut holders, peer_ip, block.id);
+        located.push(LocatedBlockProto {
+            b: ExtendedBlockProto {
+                pool_id: process.block_pool().to_string(),
+                block_id: block.id,
+                generation_stamp: block.gen_stamp,
+                num_bytes: Some(block.num_bytes),
+            },
+            offset,
+            locs: holders
+                .iter()
+                .map(|uuid| datanode(uuid, process.node(uuid)))
+                .collect(),
+            corrupt: process.block_corrupt(block.id),
+            block_token: crate::block_tokens::block_token(
+                process.block_pool(),
+                block.id,
+                hdfs_pqe::AccessMode::READ,
+                "",
+            ),
+            is_cached: Vec::new(),
+            storage_types: storage_types(holders.len()),
+            storage_i_ds: storage_ids(process, &holders),
+            block_indices: None,
+            block_tokens: Vec::new(),
+        });
+        offset = offset.saturating_add(block.num_bytes);
+    }
+    let last_block = if under_construction {
+        located.last().cloned()
+    } else {
+        None
+    };
+    LocatedBlocksProto {
+        file_length: offset,
+        blocks: located,
+        under_construction,
+        last_block,
+        is_last_block_complete: !under_construction,
+        file_encryption_info: None,
+        ec_policy: None,
+    }
+}
+
+fn node_file_type(kind: crate::namespace::Kind) -> i32 {
+    match kind {
+        crate::namespace::Kind::Directory => hdfs_file_status_proto::FileType::IsDir as i32,
+        crate::namespace::Kind::Symlink => hdfs_file_status_proto::FileType::IsSymlink as i32,
+        crate::namespace::Kind::File => hdfs_file_status_proto::FileType::IsFile as i32,
+    }
+}
+
+fn encoded_len_node_status(
+    node: &crate::namespace::Node,
+    local_name: &[u8],
+    locations_bytes: Option<&[u8]>,
+) -> (usize, u64) {
+    use prost::encoding::encoded_len_varint;
+    let file_type = node_file_type(node.kind);
     let len: u64 = node.blocks.iter().map(|block| block.num_bytes).sum();
     let perm_val = u64::from(node.mode);
     let perm_inner_len = 1 + encoded_len_varint(perm_val);
@@ -1959,11 +2217,17 @@ fn encoded_len_node_status(node: &crate::namespace::Node, local_name: &[u8]) -> 
         + (1 + encoded_len_varint(node.group.len() as u64) + node.group.len())
         + (1 + encoded_len_varint(node.mtime))
         + (1 + encoded_len_varint(node.atime));
+    if node.kind == crate::namespace::Kind::Symlink {
+        total += 1 + encoded_len_varint(node.target.len() as u64) + node.target.len();
+    }
     if node.replication != 0 {
         total += 1 + encoded_len_varint(u64::from(node.replication));
     }
     if node.block_size != 0 {
         total += 1 + encoded_len_varint(node.block_size);
+    }
+    if let Some(loc) = locations_bytes {
+        total += 1 + encoded_len_varint(loc.len() as u64) + loc.len();
     }
     let flags = node_status_flags(node);
     if flags != 0 {
@@ -1976,14 +2240,11 @@ fn encode_node_status(
     node: &crate::namespace::Node,
     local_name: &[u8],
     len: u64,
+    locations_bytes: Option<&[u8]>,
     out: &mut Vec<u8>,
 ) {
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
-    let file_type = if node.kind == crate::namespace::Kind::Directory {
-        hdfs_file_status_proto::FileType::IsDir as i32
-    } else {
-        hdfs_file_status_proto::FileType::IsFile as i32
-    };
+    let file_type = node_file_type(node.kind);
     // tag 1: file_type (required)
     encode_key(1, WireType::Varint, out);
     encode_varint(file_type as u64, out);
@@ -2015,6 +2276,12 @@ fn encode_node_status(
     // tag 8: access_time (required)
     encode_key(8, WireType::Varint, out);
     encode_varint(node.atime, out);
+    // tag 9: symlink (optional, present for symlinks)
+    if node.kind == crate::namespace::Kind::Symlink {
+        encode_key(9, WireType::LengthDelimited, out);
+        encode_varint(node.target.len() as u64, out);
+        out.extend_from_slice(node.target.as_bytes());
+    }
     // tag 10: block_replication (optional, default 0)
     if node.replication != 0 {
         encode_key(10, WireType::Varint, out);
@@ -2024,6 +2291,12 @@ fn encode_node_status(
     if node.block_size != 0 {
         encode_key(11, WireType::Varint, out);
         encode_varint(node.block_size, out);
+    }
+    // tag 12: locations (optional LocatedBlocksProto, present when needLocation=true for files)
+    if let Some(loc) = locations_bytes {
+        encode_key(12, WireType::LengthDelimited, out);
+        encode_varint(loc.len() as u64, out);
+        out.extend_from_slice(loc);
     }
     // tag 18: flags (HAS_ACL = 0x01, SNAPSHOT_ENABLED = 0x08)
     let flags = node_status_flags(node);
@@ -2046,34 +2319,60 @@ fn encode_get_file_info_response(
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
             crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
         };
-        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[]);
+        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[], None);
         let total = 1 + encoded_len_varint(status_len as u64) + status_len;
         let mut out = Vec::with_capacity(total);
         encode_key(1, WireType::LengthDelimited, &mut out);
         encode_varint(status_len as u64, &mut out);
-        encode_node_status(&temp_node, &[], file_len, &mut out);
+        encode_node_status(&temp_node, &[], file_len, None, &mut out);
         return Ok(out);
     }
     let Some(id) = ns.lookup(src)? else {
         return Ok(Vec::new());
     };
     let node = ns.node(id)?;
-    let (status_len, file_len) = encoded_len_node_status(node, &[]);
+    let (status_len, file_len) = encoded_len_node_status(node, &[], None);
     let total = 1 + encoded_len_varint(status_len as u64) + status_len;
     let mut out = Vec::with_capacity(total);
     encode_key(1, WireType::LengthDelimited, &mut out);
     encode_varint(status_len as u64, &mut out);
-    encode_node_status(node, &[], file_len, &mut out);
+    encode_node_status(node, &[], file_len, None, &mut out);
     Ok(out)
 }
 
+fn encode_single_node_listing(
+    process: &NameNodeProcess,
+    peer_ip: Option<&str>,
+    node: &crate::namespace::Node,
+    need_location: bool,
+) -> Vec<u8> {
+    use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
+    let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
+        .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
+    let (status_len, file_len) = encoded_len_node_status(node, &[], loc_bytes.as_deref());
+    let dir_list_len = 1 + encoded_len_varint(status_len as u64) + status_len + 2;
+    let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
+    let mut out = Vec::with_capacity(total);
+    encode_key(1, WireType::LengthDelimited, &mut out);
+    encode_varint(dir_list_len as u64, &mut out);
+    encode_key(1, WireType::LengthDelimited, &mut out);
+    encode_varint(status_len as u64, &mut out);
+    encode_node_status(node, &[], file_len, loc_bytes.as_deref(), &mut out);
+    out.extend_from_slice(&[0x10, 0x00]);
+    out
+}
+
 fn encode_get_listing_response(
-    ns: &crate::namespace::Namespace,
+    process: &NameNodeProcess,
+    peer_ip: Option<&str>,
     src: &str,
     start_after: &[u8],
+    need_location: bool,
 ) -> Result<Vec<u8>, HdfsError> {
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
     use std::ops::Bound;
+
+    let ns = process.namespace();
 
     if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, src)? {
         let temp_items: Vec<(String, crate::namespace::Node)> = match resolved {
@@ -2094,7 +2393,13 @@ fn encode_get_listing_response(
                 .collect(),
             crate::snapshot::ResolvedSnapshot::Node(snap) => {
                 if snap.kind != crate::namespace::Kind::Directory {
-                    return Ok(vec![0x0a, 0x02, 0x10, 0x00]);
+                    let temp = snap.to_temp_node();
+                    return Ok(encode_single_node_listing(
+                        process,
+                        peer_ip,
+                        &temp,
+                        need_location,
+                    ));
                 }
                 let mut rows = Vec::new();
                 for child_name in &snap.children {
@@ -2114,21 +2419,40 @@ fn encode_get_listing_response(
             if !start_after.is_empty() && name.as_bytes() <= start_after {
                 continue;
             }
-            let (slen, flen) = encoded_len_node_status(node, name.as_bytes());
+            let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
+                .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
+            let (slen, flen) = encoded_len_node_status(node, name.as_bytes(), loc_bytes.as_deref());
             dir_list_len += 1 + encoded_len_varint(slen as u64) + slen;
-            encoded_items.push((name.as_bytes(), node, slen, flen));
+            encoded_items.push((name.as_bytes(), node, slen, flen, loc_bytes));
         }
         let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
         let mut out = Vec::with_capacity(total);
         encode_key(1, WireType::LengthDelimited, &mut out);
         encode_varint(dir_list_len as u64, &mut out);
-        for (name_bytes, node, slen, flen) in encoded_items {
+        for (name_bytes, node, slen, flen, loc_bytes) in encoded_items {
             encode_key(1, WireType::LengthDelimited, &mut out);
             encode_varint(slen as u64, &mut out);
-            encode_node_status(node, name_bytes, flen, &mut out);
+            encode_node_status(node, name_bytes, flen, loc_bytes.as_deref(), &mut out);
         }
         out.extend_from_slice(&[0x10, 0x00]);
         return Ok(out);
+    }
+
+    // Hadoop 3.5.0 FSDirStatAndListingOp.getListingInt returns null (dir_list = None)
+    // when src does not exist, and a 1-entry listing with empty local name when src is
+    // a file or symlink. DistributedFileSystem.listStatus converts null into
+    // FileNotFoundException, which disallowSnapshot relies on when checking <root>/.Trash.
+    let Some(id) = ns.lookup(src)? else {
+        return Ok(Vec::new());
+    };
+    let target = ns.node(id)?;
+    if target.kind != crate::namespace::Kind::Directory {
+        return Ok(encode_single_node_listing(
+            process,
+            peer_ip,
+            target,
+            need_location,
+        ));
     }
 
     let Some(entries) = ns.list_dir_entries(src)? else {
@@ -2137,37 +2461,48 @@ fn encode_get_listing_response(
         return Ok(vec![0x0a, 0x02, 0x10, 0x00]);
     };
 
-    let mut items: Vec<(&[u8], &crate::namespace::Node, usize, u64)> =
-        Vec::with_capacity(entries.len());
+    struct ListingEntry<'a> {
+        name: &'a [u8],
+        node: &'a crate::namespace::Node,
+        status_len: usize,
+        file_len: u64,
+        loc_bytes: Option<Vec<u8>>,
+    }
+    let mut items: Vec<ListingEntry<'_>> = Vec::with_capacity(entries.len());
     let mut dir_list_len: usize = 2; // tag 2: remaining_entries = 0 ([0x10, 0x00])
 
-    if start_after.is_empty() {
-        for (name, &id) in entries {
-            let node = ns.node(id)?;
-            let name_bytes = name.as_bytes();
-            let (status_len, file_len) = encoded_len_node_status(node, name_bytes);
-            dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
-            items.push((name_bytes, node, status_len, file_len));
-        }
+    let selected: Vec<(&[u8], u64)> = if start_after.is_empty() {
+        entries
+            .iter()
+            .map(|(name, &id)| (name.as_bytes(), id))
+            .collect()
     } else if let Ok(after_str) = std::str::from_utf8(start_after) {
-        for (name, &id) in entries.range::<str, _>((Bound::Excluded(after_str), Bound::Unbounded)) {
-            let node = ns.node(id)?;
-            let name_bytes = name.as_bytes();
-            let (status_len, file_len) = encoded_len_node_status(node, name_bytes);
-            dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
-            items.push((name_bytes, node, status_len, file_len));
-        }
+        entries
+            .range::<str, _>((Bound::Excluded(after_str), Bound::Unbounded))
+            .map(|(name, &id)| (name.as_bytes(), id))
+            .collect()
     } else {
-        for (name, &id) in entries {
-            if name.as_bytes() <= start_after {
-                continue;
-            }
-            let node = ns.node(id)?;
-            let name_bytes = name.as_bytes();
-            let (status_len, file_len) = encoded_len_node_status(node, name_bytes);
-            dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
-            items.push((name_bytes, node, status_len, file_len));
-        }
+        entries
+            .iter()
+            .filter(|(name, _)| name.as_bytes() > start_after)
+            .map(|(name, &id)| (name.as_bytes(), id))
+            .collect()
+    };
+
+    for (name_bytes, id) in selected {
+        let node = ns.node(id)?;
+        let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
+            .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
+        let (status_len, file_len) =
+            encoded_len_node_status(node, name_bytes, loc_bytes.as_deref());
+        dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
+        items.push(ListingEntry {
+            name: name_bytes,
+            node,
+            status_len,
+            file_len,
+            loc_bytes,
+        });
     }
 
     let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
@@ -2176,10 +2511,16 @@ fn encode_get_listing_response(
     encode_key(1, WireType::LengthDelimited, &mut out);
     encode_varint(dir_list_len as u64, &mut out);
     // DirectoryListingProto tag 1: repeated partial_listing
-    for (name_bytes, node, status_len, file_len) in items {
+    for item in items {
         encode_key(1, WireType::LengthDelimited, &mut out);
-        encode_varint(status_len as u64, &mut out);
-        encode_node_status(node, name_bytes, file_len, &mut out);
+        encode_varint(item.status_len as u64, &mut out);
+        encode_node_status(
+            item.node,
+            item.name,
+            item.file_len,
+            item.loc_bytes.as_deref(),
+            &mut out,
+        );
     }
     // DirectoryListingProto tag 2: remaining_entries = 0
     out.extend_from_slice(&[0x10, 0x00]);
@@ -5223,5 +5564,380 @@ mod tests {
         assert!(saved.contains("/open/file.bin"), "{saved}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_findings_new_rpcs_and_get_listing_fixes() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.register_addr("dn-1", "10.0.0.1", "dn1.local", 9866);
+        nn.heartbeat("dn-1", 10_000_000, 0, 10_000_000);
+        nn.mkdirs("/dir", 0o755).unwrap();
+        nn.mkdirs("/dir/sub", 0o755).unwrap();
+
+        // Create a file, check isFileClosed=false before complete and true after complete.
+        rpc(
+            "create",
+            &CreateRequestProto {
+                src: "/dir/file.bin".into(),
+                masked: FsPermissionProto { perm: 0o644 },
+                client_name: "client-1".into(),
+                create_flag: CreateFlagProto::Create as u32,
+                create_parent: false,
+                replication: 1,
+                block_size: 1_048_576,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+
+        let closed_before = IsFileClosedResponseProto::decode(
+            dispatch_readonly(
+                "isFileClosed",
+                &IsFileClosedRequestProto {
+                    src: "/dir/file.bin".into(),
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert!(!closed_before.result);
+
+        let (add_bytes, _) = rpc(
+            "addBlock",
+            &AddBlockRequestProto {
+                src: "/dir/file.bin".into(),
+                client_name: "client-1".into(),
+                previous: None,
+                exclude_nodes: Vec::new(),
+                file_id: None,
+                favored_nodes: Vec::new(),
+                flags: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+        let added = AddBlockResponseProto::decode(add_bytes.as_slice())
+            .unwrap()
+            .block;
+        let mut last = added.b.clone();
+        last.num_bytes = Some(4096);
+        nn.received("dn-1", "DS-1", last.block_id, 4096, last.generation_stamp)
+            .unwrap();
+        rpc(
+            "complete",
+            &CompleteRequestProto {
+                src: "/dir/file.bin".into(),
+                client_name: "client-1".into(),
+                last: Some(last.clone()),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+
+        let closed_after = IsFileClosedResponseProto::decode(
+            dispatch_readonly(
+                "isFileClosed",
+                &IsFileClosedRequestProto {
+                    src: "/dir/file.bin".into(),
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert!(closed_after.result);
+
+        // Missing file -> FileNotFoundException
+        let missing_err = dispatch_readonly(
+            "isFileClosed",
+            &IsFileClosedRequestProto {
+                src: "/dir/nope".into(),
+            }
+            .encode_to_vec(),
+            &nn,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(missing_err, HdfsError::Remote { ref class, .. } if class == "java.io.FileNotFoundException"),
+            "unexpected error: {missing_err:?}"
+        );
+
+        // createSymlink, getFileLinkInfo, getLinkTarget
+        rpc(
+            "createSymlink",
+            &CreateSymlinkRequestProto {
+                target: "/dir/file.bin".into(),
+                link: "/dir/link.bin".into(),
+                dir_perm: FsPermissionProto { perm: 0o777 },
+                create_parent: false,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .unwrap();
+
+        let link_info = hdfs_proto::vendor::hadoop::hdfs::GetFileLinkInfoResponseProto::decode(
+            dispatch_readonly(
+                "getFileLinkInfo",
+                &GetFileLinkInfoRequestProto {
+                    src: "/dir/link.bin".into(),
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .fs
+        .expect("symlink status");
+        assert_eq!(
+            link_info.file_type,
+            hdfs_file_status_proto::FileType::IsSymlink as i32
+        );
+        assert_eq!(
+            link_info.symlink.as_deref(),
+            Some(b"/dir/file.bin".as_slice())
+        );
+
+        let target_resp = GetLinkTargetResponseProto::decode(
+            dispatch_readonly(
+                "getLinkTarget",
+                &GetLinkTargetRequestProto {
+                    path: "/dir/link.bin".into(),
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert_eq!(target_resp.target_path.as_deref(), Some("/dir/file.bin"));
+
+        // getStoragePolicies & getStoragePolicy
+        let policies = GetStoragePoliciesResponseProto::decode(
+            dispatch_readonly(
+                "getStoragePolicies",
+                &GetStoragePoliciesRequestProto {}.encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .policies;
+        assert_eq!(policies.len(), 8);
+        assert!(policies.iter().any(|p| p.policy_id == 7 && p.name == "HOT"));
+
+        let sp = GetStoragePolicyResponseProto::decode(
+            dispatch_readonly(
+                "getStoragePolicy",
+                &GetStoragePolicyRequestProto {
+                    path: "/dir/file.bin".into(),
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .storage_policy;
+        assert_eq!(sp.policy_id, 7);
+        assert_eq!(sp.name, "HOT");
+
+        // getListing on missing path returns dir_list: None (Hadoop 3.5.0 semantics for disallowSnapshot .Trash check)
+        let missing_list = hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(
+            dispatch_readonly(
+                "getListing",
+                &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: "/dir/.Trash".into(),
+                    start_after: Vec::new(),
+                    need_location: false,
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+        assert!(missing_list.dir_list.is_none());
+
+        // getListing need_location=false omits locations; need_location=true attaches LocatedBlocksProto to files only.
+        let list_no_loc = hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(
+            dispatch_readonly(
+                "getListing",
+                &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: "/dir".into(),
+                    start_after: Vec::new(),
+                    need_location: false,
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .dir_list
+        .unwrap();
+        for entry in &list_no_loc.partial_listing {
+            assert!(entry.locations.is_none());
+        }
+
+        let list_with_loc = hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(
+            dispatch_readonly(
+                "getListing",
+                &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: "/dir".into(),
+                    start_after: Vec::new(),
+                    need_location: true,
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .dir_list
+        .unwrap();
+        let file_entry = list_with_loc
+            .partial_listing
+            .iter()
+            .find(|e| e.path == b"file.bin")
+            .expect("file.bin entry");
+        let locs = file_entry.locations.as_ref().expect("file.bin locations");
+        assert_eq!(locs.file_length, 4096);
+        assert_eq!(locs.blocks.len(), 1);
+        assert_eq!(locs.blocks[0].b.block_id, last.block_id);
+        assert_eq!(locs.blocks[0].locs.len(), 1);
+        assert_eq!(locs.blocks[0].locs[0].id.datanode_uuid, "dn-1");
+        let sub_entry = list_with_loc
+            .partial_listing
+            .iter()
+            .find(|e| e.path == b"sub")
+            .expect("sub entry");
+        assert!(sub_entry.locations.is_none());
+
+        // getListing on a single regular file with need_location=true returns 1 entry with empty path and locations.
+        let single_file_list = hdfs_proto::vendor::hadoop::hdfs::GetListingResponseProto::decode(
+            dispatch_readonly(
+                "getListing",
+                &hdfs_proto::vendor::hadoop::hdfs::GetListingRequestProto {
+                    src: "/dir/file.bin".into(),
+                    start_after: Vec::new(),
+                    need_location: true,
+                }
+                .encode_to_vec(),
+                &nn,
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .dir_list
+        .unwrap();
+        assert_eq!(single_file_list.partial_listing.len(), 1);
+        assert!(single_file_list.partial_listing[0].path.is_empty());
+        assert!(single_file_list.partial_listing[0].locations.is_some());
+
+        // getSnapshottableDirListing: superuser (SIMPLE & PQE Admin) sees all; owner sees own.
+        nn.mkdirs("/snap_a", 0o755).unwrap();
+        nn.set_owner("/snap_a", Some("alice"), Some("staff"))
+            .unwrap();
+        nn.allow_snapshot("/snap_a").unwrap();
+        nn.mkdirs("/snap_b", 0o755).unwrap();
+        nn.set_owner("/snap_b", Some("bob"), Some("staff")).unwrap();
+        nn.allow_snapshot("/snap_b").unwrap();
+
+        let owner_resp = GetSnapshottableDirListingResponseProto::decode(
+            dispatch_readonly_with_auth(
+                "getSnapshottableDirListing",
+                &GetSnapshottableDirListingRequestProto {}.encode_to_vec(),
+                &nn,
+                None,
+                Some("alice"),
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .snapshottable_dir_list
+        .unwrap();
+        assert_eq!(owner_resp.snapshottable_dir_listing.len(), 1);
+        assert_eq!(
+            owner_resp.snapshottable_dir_listing[0].dir_status.path,
+            b"snap_a"
+        );
+
+        let su_user = crate::security::process_user();
+        let su_resp = GetSnapshottableDirListingResponseProto::decode(
+            dispatch_readonly_with_auth(
+                "getSnapshottableDirListing",
+                &GetSnapshottableDirListingRequestProto {}.encode_to_vec(),
+                &nn,
+                None,
+                Some(&su_user),
+                None,
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .snapshottable_dir_list
+        .unwrap();
+        assert_eq!(su_resp.snapshottable_dir_listing.len(), 2);
+
+        let pqe_admin = hdfs_pqe::PeerBinding::new(
+            "admin",
+            hdfs_pqe::TrustDomain::Client,
+            [hdfs_pqe::PeerRole::Admin],
+        )
+        .unwrap();
+        let pqe_resp = GetSnapshottableDirListingResponseProto::decode(
+            dispatch_readonly_with_auth(
+                "getSnapshottableDirListing",
+                &GetSnapshottableDirListingRequestProto {}.encode_to_vec(),
+                &nn,
+                None,
+                None,
+                Some(&pqe_admin),
+            )
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap()
+        .snapshottable_dir_list
+        .unwrap();
+        assert_eq!(pqe_resp.snapshottable_dir_listing.len(), 2);
     }
 }
