@@ -389,18 +389,33 @@ pub fn dispatch_non_edit(
                 used = used.saturating_add(report.dfs_used.unwrap_or(0));
                 remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
             }
-            let writable: Vec<u64> = request
-                .reports
-                .iter()
-                .filter(|report| {
-                    !report.failed.unwrap_or(false)
-                        && report
-                            .storage
-                            .as_ref()
-                            .is_none_or(|storage| storage.state.unwrap_or(0) == 0)
-                })
-                .map(|report| report.remaining.unwrap_or(0))
-                .collect();
+            let mut writable = Vec::new();
+            let mut by_storage = std::collections::BTreeMap::new();
+            for report in &request.reports {
+                let rem = report.remaining.unwrap_or(0);
+                let sid = report
+                    .storage
+                    .as_ref()
+                    .filter(|storage| !storage.storage_uuid.is_empty())
+                    .map(|storage| storage.storage_uuid.clone())
+                    .unwrap_or_else(|| {
+                        #[allow(deprecated)]
+                        {
+                            report.storage_uuid.clone()
+                        }
+                    });
+                if !sid.is_empty() {
+                    by_storage.insert(sid, rem);
+                }
+                if !report.failed.unwrap_or(false)
+                    && report
+                        .storage
+                        .as_ref()
+                        .is_none_or(|storage| storage.state.unwrap_or(0) == 0)
+                {
+                    writable.push(rem);
+                }
+            }
             let failed_volumes = request.failed_volumes.unwrap_or(0);
             let vol_report = match &request.volume_failure_summary {
                 Some(summary) => crate::blockmap::VolumeFailureReport {
@@ -452,7 +467,7 @@ pub fn dispatch_non_edit(
                         )?;
                     }
                     process.try_heartbeat(&uuid, capacity, used, remaining)?;
-                    process.set_placement_storages(&uuid, writable);
+                    process.set_placement_storages(&uuid, writable, by_storage);
                     process.note_volume_failures(&uuid, vol_report);
                     process.note_storages(&uuid, &storages);
                     let recoveries = process.take_block_recoveries(&uuid);
