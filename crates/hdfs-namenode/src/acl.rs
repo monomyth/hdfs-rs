@@ -860,7 +860,7 @@ mod tests {
             ns_quota: -1,
             ds_quota: -1,
             target: String::new(),
-            child_ids: vec![],
+            child_ids: std::collections::BTreeSet::new(),
             acls: vec![
                 rec(SCOPE_ACCESS, TYPE_USER, 6, "alice"), // rw-, masked to r--
                 rec(SCOPE_ACCESS, TYPE_GROUP, 4, ""),

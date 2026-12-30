@@ -1212,7 +1212,7 @@ impl ClientNamesystem {
         let id = self.namespace.file_id_of(path)?;
         let blocks = self.namespace.node(id)?.blocks.clone();
         if blocks.is_empty() {
-            self.close_uc(path)?;
+            self.close_uc_by_id(id, path)?;
             return Ok(true);
         }
         if blocks.len() >= 2 {
@@ -1263,7 +1263,7 @@ impl ClientNamesystem {
         if !replicated {
             return Ok(false);
         }
-        self.close_uc(path)?;
+        self.close_uc_by_id(id, path)?;
         Ok(true)
     }
 
@@ -1627,9 +1627,8 @@ impl ClientNamesystem {
 
     pub fn delete(&mut self, path: &str) -> Result<(), HdfsError> {
         self.write_allowed(path)?;
-        let gone = self.namespace.collect_block_ids(path)?;
+        let gone = self.namespace.delete_returning_blocks(path, self.now)?;
         self.leases.release(path);
-        self.namespace.delete(path, self.now)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
         self.forget_blocks(&unreferenced);
         Ok(())
@@ -2473,8 +2472,12 @@ impl ClientNamesystem {
     }
 
     fn close_uc(&mut self, path: &str) -> Result<(), HdfsError> {
-        self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
+        self.close_uc_by_id(id, path)
+    }
+
+    fn close_uc_by_id(&mut self, id: u64, path: &str) -> Result<(), HdfsError> {
+        self.leases.release(path);
         let blocks = self.namespace.node(id)?.blocks.clone();
         let last_id = blocks.last().map(|block| block.id);
         for block in &blocks {

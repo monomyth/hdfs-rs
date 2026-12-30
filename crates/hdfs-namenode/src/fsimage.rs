@@ -326,7 +326,7 @@ fn save_directories(
         if node.kind != Kind::Directory || node.child_ids.is_empty() {
             continue;
         }
-        let mut children = node.child_ids.clone();
+        let mut children: Vec<u64> = node.child_ids.iter().copied().collect();
         // `INode.compareTo` uses Guava's signed-byte lexicographic order.
         // UTF-8 bytes at or above 0x80 sort before ASCII.
         children.sort_by(|left, right| cmp_signed_bytes(lookup_name(left), lookup_name(right)));
@@ -439,7 +439,7 @@ fn build_snapshot_image_plan(
                                 format!("{cur_rel}/{child_name}")
                             };
                             if let Some(child_sn) = tree.get(&child_rel) {
-                                temp.child_ids.push(child_sn.id);
+                                temp.child_ids.insert(child_sn.id);
                                 stack.push(child_rel);
                             }
                         }
@@ -2126,7 +2126,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
         ns_quota: extra.ns_quota,
         ds_quota: extra.ds_quota,
         target: extra.target,
-        child_ids: Vec::new(),
+        child_ids: std::collections::BTreeSet::new(),
         acls: extra.acls,
         xattrs: extra.xattrs,
         snapshottable: false,
@@ -2392,7 +2392,7 @@ fn link_child(namespace: &mut Namespace, parent: u64, child: u64) -> Result<(), 
         node.parent = Some(parent);
     }
     if let Some(node) = namespace.nodes.get_mut(&parent) {
-        node.child_ids.push(child);
+        node.child_ids.insert(child);
     }
     if namespace.adopt(parent, name.clone(), child).is_some() {
         return Err(HdfsError::Protocol(format!(
@@ -2667,11 +2667,12 @@ mod tests {
         drop(file);
         let loaded = read_image(&path).unwrap();
         let root = loaded.nodes.get(&ROOT_INODE_ID).unwrap();
-        let names: Vec<_> = root
+        let mut names: Vec<_> = root
             .child_ids
             .iter()
             .map(|id| loaded.nodes.get(id).unwrap().name.as_str())
             .collect();
+        names.sort_by(|left, right| cmp_signed_bytes(left.as_bytes(), right.as_bytes()));
         assert_eq!(names, ["é", "a", "z"]);
         assert_eq!(loaded.erasure_policies.len(), 1);
         assert_eq!(loaded.erasure_policies[0].id, 1);

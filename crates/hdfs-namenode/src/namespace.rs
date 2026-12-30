@@ -79,7 +79,7 @@ pub(crate) struct Node {
     pub ns_quota: i64,
     pub ds_quota: i64,
     pub target: String,
-    pub child_ids: Vec<u64>,
+    pub child_ids: BTreeSet<u64>,
     /// Access and default ACL entries from `OP_SET_ACL`. Empty means no ACL feature.
     pub acls: Vec<AclRecord>,
     /// XAttrs other than the directory storage-policy xattr, which stays on `storage_policy`.
@@ -460,7 +460,7 @@ impl Namespace {
                 ns_quota: -1,
                 ds_quota: -1,
                 target: String::new(),
-                child_ids: Vec::new(),
+                child_ids: BTreeSet::new(),
                 acls: Vec::new(),
                 xattrs: Vec::new(),
                 snapshottable: false,
@@ -523,7 +523,7 @@ impl Namespace {
                 ns_quota: -1,
                 ds_quota: -1,
                 target: String::new(),
-                child_ids: Vec::new(),
+                child_ids: BTreeSet::new(),
                 acls: Vec::new(),
                 xattrs: Vec::new(),
                 snapshottable: false,
@@ -650,6 +650,14 @@ impl Namespace {
     }
 
     pub(crate) fn delete(&mut self, path: &str, timestamp: u64) -> Result<(), HdfsError> {
+        self.delete_returning_blocks(path, timestamp).map(|_| ())
+    }
+
+    pub(crate) fn delete_returning_blocks(
+        &mut self,
+        path: &str,
+        timestamp: u64,
+    ) -> Result<Vec<u64>, HdfsError> {
         if path == "/" {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
         }
@@ -658,11 +666,11 @@ impl Namespace {
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
         self.check_not_snapshottable_subtree(id, path)?;
         let parent = self.node(id)?.parent;
-        self.unlink(id)?;
+        let gone = self.unlink(id)?;
         if let Some(parent) = parent {
             self.touch(parent, timestamp)?;
         }
-        Ok(())
+        Ok(gone)
     }
 
     pub(crate) fn rename(
@@ -1562,7 +1570,7 @@ impl Namespace {
                 ns_quota: -1,
                 ds_quota: -1,
                 target: link.target,
-                child_ids: Vec::new(),
+                child_ids: BTreeSet::new(),
                 acls: Vec::new(),
                 xattrs: Vec::new(),
                 snapshottable: false,
@@ -1972,7 +1980,7 @@ impl Namespace {
             return Err(HdfsError::AlreadyExists(name));
         }
         self.children.entry(parent).or_default().insert(name, id);
-        self.node_mut(parent)?.child_ids.push(id);
+        self.node_mut(parent)?.child_ids.insert(id);
         Ok(())
     }
 
@@ -1988,17 +1996,16 @@ impl Namespace {
                 self.children.remove(&parent);
             }
         }
-        self.node_mut(parent)?
-            .child_ids
-            .retain(|child| *child != id);
+        self.node_mut(parent)?.child_ids.remove(&id);
         Ok(())
     }
 
-    fn unlink(&mut self, id: u64) -> Result<(), HdfsError> {
+    fn unlink(&mut self, id: u64) -> Result<Vec<u64>, HdfsError> {
         if id == ROOT_INODE_ID {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
         }
         self.detach(id)?;
+        let mut gone = Vec::new();
         let mut stack = vec![id];
         let mut guard = 0usize;
         let limit = self.nodes.len().saturating_add(1);
@@ -2017,11 +2024,12 @@ impl Namespace {
                     }
                 }
             }
+            gone.extend(node.blocks.iter().map(|b| b.id));
             self.children.remove(&current);
             self.pending_truncates.remove(&current);
             stack.extend(node.child_ids);
         }
-        Ok(())
+        Ok(gone)
     }
 
     fn note_inode(&mut self, id: u64) -> Result<(), HdfsError> {
@@ -2168,7 +2176,7 @@ fn root_node() -> Node {
         ns_quota: -1,
         ds_quota: -1,
         target: String::new(),
-        child_ids: Vec::new(),
+        child_ids: BTreeSet::new(),
         acls: Vec::new(),
         xattrs: Vec::new(),
         snapshottable: false,
