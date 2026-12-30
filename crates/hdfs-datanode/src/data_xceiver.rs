@@ -6907,6 +6907,20 @@ mod tests {
                 let mut writer = review_connect(port);
                 send_write(&mut writer, 71, &payload);
                 drop(writer);
+                // The multi-packet write sends more acknowledgements than
+                // send_write reads. Wait until the replica is finalized.
+                let mut finalized = false;
+                for _ in 0..500 {
+                    let loc = replicas.locate(71);
+                    if loc.is_some_and(|r| {
+                        r.state == ReplicaState::Finalized && r.length == payload.len() as u64
+                    }) {
+                        finalized = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(finalized, "replica was not finalized");
 
                 let n = payload.len() as u64;
                 let mut reader = review_connect(port);
@@ -6936,6 +6950,26 @@ mod tests {
                 assert!(got.ends_with(&payload[13..713]));
                 review_status(&mut reader);
                 drop(reader);
+
+                // A block ending on a chunk boundary: reads stopping inside its
+                // last chunk must still carry checksums for the bytes sent.
+                let mut writer = review_connect(port);
+                send_write(&mut writer, 74, &payload[..2048]);
+                drop(writer);
+                let mut client = review_connect(port);
+                for (block, offset, len) in [
+                    (74, 1536usize, 1usize),
+                    (74, 1500, 100),
+                    (74, 2047, 1),
+                    (74, 1536, 512),
+                    (71, 70_000, 10),
+                ] {
+                    let (_, got) =
+                        read_raw_packets(&mut client, block, offset as u64, len as u64, true);
+                    assert_eq!(&got[got.len() - len..], &payload[offset..offset + len]);
+                    review_status(&mut client);
+                }
+                drop(client);
 
                 // Read a replica while its writer is still open.
                 let mut open = review_connect(port);

@@ -49,6 +49,7 @@ pub struct PacketWriter<W> {
     checksum_buf: Vec<u8>,
     stored_crcs: Vec<u8>,
     stored_at: usize,
+    partial_read: bool,
 }
 
 impl<W: Write> PacketWriter<W> {
@@ -86,6 +87,7 @@ impl<W: Write> PacketWriter<W> {
             checksum_buf: Vec::new(),
             stored_crcs: Vec::new(),
             stored_at: 0,
+            partial_read: false,
         })
     }
 
@@ -223,8 +225,8 @@ impl<W: Write> PacketWriter<W> {
                 let stored = self.stored_crcs.get(self.stored_at..self.stored_at + 4);
                 // A stored CRC covers a full chunk, or the short last chunk of
                 // the replica. A read that stops mid-chunk still hashes that tail.
-                let use_stored =
-                    piece.len() == chunk || self.stored_at + 4 == self.stored_crcs.len();
+                let use_stored = piece.len() == chunk
+                    || (!self.partial_read && self.stored_at + 4 == self.stored_crcs.len());
                 if use_stored {
                     let Some(crc) = stored else {
                         return Err(io::Error::new(
@@ -345,6 +347,7 @@ fn write_block_packets_buffered_sized<W: Write>(
         packet_data,
     )?;
     writer.set_offset(request.start);
+    writer.partial_read = read_ends_inside_chunk(file, &request)?;
     if let Some(crcs) = request.stored_crcs {
         writer.set_stored_checksums(crcs.to_vec());
     }
@@ -491,6 +494,7 @@ fn write_block_packets_sendfile(
         submit_readahead(ra_file, offset, first);
         readahead_to = offset.saturating_add(first);
     }
+    let partial_read = read_ends_inside_chunk(file, &request)?;
     // Cork so the packet prefix and sendfile payload leave as one segment.
     // Drop clears TCP_CORK on every return path, including errors, so a
     // reused connection with TCP_NODELAY stays usable.
@@ -512,6 +516,7 @@ fn write_block_packets_sendfile(
                 data_len,
                 chunk,
                 stored_crcs: request.stored_crcs,
+                partial_read,
             },
             &mut stored_at,
             PacketChecksumBufs {
@@ -576,7 +581,17 @@ struct PacketChecksumBufs<'a> {
     hash: &'a mut Vec<u8>,
 }
 
+fn read_ends_inside_chunk(file: &File, request: &BlockPacketRead<'_>) -> io::Result<bool> {
+    let chunk = u64::from(request.bytes_per_checksum.max(1));
+    let end = request.start.saturating_add(request.len);
+    if request.kind == ChecksumKind::Null || request.len == 0 || end.is_multiple_of(chunk) {
+        return Ok(false);
+    }
+    Ok(end < file.metadata()?.len())
+}
+
 struct PacketChecksumSpan<'a> {
+    partial_read: bool,
     offset: u64,
     data_len: u64,
     chunk: u64,
@@ -605,7 +620,9 @@ fn fill_packet_checksums(
         let chunks = data_len_usize.div_ceil(chunk_usize);
         let need = chunks.saturating_mul(4);
         let end_pos = stored_at.saturating_add(need);
-        if (data_len_usize % chunk_usize == 0 || end_pos == crcs.len()) && end_pos <= crcs.len() {
+        if (data_len_usize % chunk_usize == 0 || (!span.partial_read && end_pos == crcs.len()))
+            && end_pos <= crcs.len()
+        {
             checksum_buf.extend_from_slice(&crcs[*stored_at..end_pos]);
             *stored_at = end_pos;
             return Ok(());
@@ -623,9 +640,10 @@ fn fill_packet_checksums(
         // stops mid-chunk still hashes that tail.
         let use_stored = span.stored_crcs.is_some()
             && (piece_len == chunk_usize
-                || span
-                    .stored_crcs
-                    .is_some_and(|crcs| stored_at.saturating_add(4) == crcs.len()));
+                || (!span.partial_read
+                    && span
+                        .stored_crcs
+                        .is_some_and(|crcs| stored_at.saturating_add(4) == crcs.len())));
         if use_stored {
             let Some(crc) = stored else {
                 return Err(io::Error::new(
