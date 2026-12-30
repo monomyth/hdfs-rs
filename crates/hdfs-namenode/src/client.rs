@@ -330,13 +330,15 @@ impl ClientNamesystem {
 
     /// Record a DataNode's address and resolved rack path.
     pub fn note_place(&mut self, uuid: &str, ip: &str, host: &str, rack: &str) {
+        let rack = crate::topology::normalize_rack(rack);
+        self.blocks.set_node_rack(uuid, &rack);
         self.places.insert(
             uuid.to_string(),
             crate::topology::NodePlace {
                 uuid: uuid.to_string(),
                 ip: ip.to_string(),
                 host: host.to_string(),
-                rack: crate::topology::normalize_rack(rack),
+                rack,
             },
         );
     }
@@ -2466,11 +2468,14 @@ impl ClientNamesystem {
         self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
         let blocks = self.namespace.node(id)?.blocks.clone();
+        let last_id = blocks.last().map(|block| block.id);
         for block in blocks {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
-            if let Some(expected) = self.pipeline.get(&block.id) {
-                self.blocks.add_expected_pending(block.id, expected);
+        }
+        if let Some(last_id) = last_id {
+            if let Some(expected) = self.pipeline.get(&last_id) {
+                self.blocks.add_expected_pending(last_id, expected);
             }
         }
         self.namespace.clear_pending_truncate(id);

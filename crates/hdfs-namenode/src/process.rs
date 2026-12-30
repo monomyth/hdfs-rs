@@ -5683,4 +5683,76 @@ mod placement_webhdfs_tests {
             "full block report omitting block must prune stale replica on dn3"
         );
     }
+
+    #[test]
+    fn standby_first_report_with_queued_future_block_does_not_drop_replica() {
+        let mut active = NameNodeProcess::new();
+        active.become_active_logged().unwrap();
+        let mut standby = NameNodeProcess::new();
+        for uuid in ["dn1", "dn2", "dn3"] {
+            active.register(uuid);
+            active.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+            standby.register(uuid);
+            standby.heartbeat(uuid, 1_000_000, 0, 1_000_000);
+        }
+        let mut edits = Vec::new();
+        edits.extend(active.mkdirs("/r", 0o755).unwrap());
+        edits.extend(active.create("/r/f1", "cli", 3, 0o644, true, 1024).unwrap());
+        let (b1, _, add1) = active.add_block("/r/f1", "cli", None, &[]).unwrap();
+        edits.extend(add1);
+        active
+            .received("dn3", "stor-dn3", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        let (closed1, comp1) = active.complete("/r/f1", "cli", Some(100)).unwrap();
+        assert!(closed1);
+        edits.extend(comp1);
+
+        edits.extend(active.create("/r/f2", "cli", 3, 0o644, true, 1024).unwrap());
+        let (b2, _, add2) = active.add_block("/r/f2", "cli", None, &[]).unwrap();
+        edits.extend(add2);
+        active
+            .received("dn3", "stor-dn3", b2.id, 100, b2.gen_stamp)
+            .unwrap();
+        let (closed2, comp2) = active.complete("/r/f2", "cli", Some(100)).unwrap();
+        assert!(closed2);
+        edits.extend(comp2);
+
+        // Standby catches up and already knows dn3 holds completed b1 via IBR.
+        let (bytes, end_txid) = super::tests::journal_segment(&edits);
+        let tail = crate::qtail::Tail {
+            segments: vec![crate::qtail::SegmentBytes {
+                start: 1,
+                end: end_txid,
+                bytes,
+            }],
+            limit: end_txid,
+        };
+        standby.apply_remote_tail(&tail).unwrap();
+        standby
+            .received("dn3", "stor-dn3", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        assert_eq!(standby.holders(b1.id), vec!["dn3".to_string()]);
+
+        // dn3's first full report lists b1 with a future stamp (+50) and b2 with current stamp.
+        let future_stamp = b1.gen_stamp + 50;
+        standby
+            .full_report(
+                "dn3",
+                "stor-dn3",
+                &[(b1.id, 100, future_stamp), (b2.id, 100, b2.gen_stamp)],
+            )
+            .unwrap();
+        assert_eq!(standby.pending_count(), 1);
+        assert!(
+            standby.holders(b1.id).contains(&"dn3".to_string()),
+            "first full report on standby must not drop replica queued as future"
+        );
+
+        // After promotion (which drops unmatched future pending reports), dn3 still holds b1.
+        standby.become_active_logged().unwrap();
+        assert!(
+            standby.holders(b1.id).contains(&"dn3".to_string()),
+            "dn3 holder of b1 must survive promotion"
+        );
+    }
 }

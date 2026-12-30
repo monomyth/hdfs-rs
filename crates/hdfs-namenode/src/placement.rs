@@ -62,6 +62,14 @@ impl Placement {
         self.nodes.entry(uuid.to_string()).or_default().remaining = Some(remaining);
     }
 
+    pub(crate) fn remaining_bytes(&self, uuid: &str) -> u64 {
+        self.nodes
+            .get(uuid)
+            .and_then(|node| node.remaining.as_ref())
+            .map(|storages| storages.iter().copied().fold(0u64, u64::saturating_add))
+            .unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn fits(&self, uuid: &str, block_size: u64) -> bool {
         let Some(node) = self.nodes.get(uuid) else {
             return true;

@@ -208,6 +208,7 @@ pub struct VolumeFailureReport {
 #[derive(Debug)]
 struct Node {
     alive: bool,
+    rack: String,
     last: u64,
     admin: AdminState,
     /// Unix epoch ms when maintenance mode expires (`u64::MAX` = never).
@@ -718,6 +719,7 @@ impl BlockManager {
             uuid.to_string(),
             Node {
                 alive: true,
+                rack: crate::topology::DEFAULT_RACK.to_string(),
                 last: self.now_ms,
                 admin: AdminState::Normal,
                 maintenance_expire_ms: None,
@@ -899,25 +901,6 @@ impl BlockManager {
             node.open_reports.remove(storage);
         }
         if first {
-            let reported: BTreeSet<u64> = blocks.iter().map(|item| item.0).collect();
-            let known: Vec<u64> = self.blocks.keys().copied().collect();
-            for id in known {
-                let Some(block) = self.blocks.get_mut(&id) else {
-                    continue;
-                };
-                if !block.complete {
-                    continue;
-                }
-                let on_storage = block
-                    .replicas
-                    .get(uuid)
-                    .is_some_and(|replica| replica.storage == storage);
-                if on_storage && !reported.contains(&id) {
-                    block.replicas.remove(uuid);
-                    block.excess.remove(uuid);
-                    self.dirty_blocks.insert(id);
-                }
-            }
             for &(id, bytes, stamp) in blocks {
                 self.add_replica(uuid, storage, id, bytes, stamp, false);
             }
@@ -1932,20 +1915,39 @@ impl BlockManager {
             .map(|(uuid, _)| uuid.clone())
     }
 
+    /// Hadoop 3.5.0 `BlockPlacementPolicyDefault.chooseReplicasToDelete`:
+    /// prefer a replica on a rack holding more than one copy, then the node
+    /// with the least remaining space.
     fn excess_victim(&self, id: u64) -> Option<String> {
         let block = self.blocks.get(&id)?;
-        block
+        let eligible: Vec<(&String, &str)> = block
             .replicas
             .iter()
-            .find(|(uuid, replica)| {
-                !replica.corrupt
-                    && !block.excess.contains(*uuid)
-                    && self.is_alive(uuid)
-                    && self
-                        .nodes
-                        .get(*uuid)
-                        .is_some_and(|node| node.admin == AdminState::Normal)
+            .filter_map(|(uuid, replica)| {
+                let node = self.nodes.get(uuid)?;
+                if !replica.corrupt
+                    && !block.excess.contains(uuid)
+                    && node.alive
+                    && node.admin == AdminState::Normal
+                {
+                    Some((uuid, node.rack.as_str()))
+                } else {
+                    None
+                }
             })
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        let mut rack_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for &(_, rack) in &eligible {
+            *rack_counts.entry(rack).or_insert(0) += 1;
+        }
+        let has_multi_rack = rack_counts.values().any(|&count| count > 1);
+        eligible
+            .into_iter()
+            .filter(|&(_, rack)| !has_multi_rack || rack_counts[rack] > 1)
+            .min_by_key(|&(uuid, _)| (self.placement.remaining_bytes(uuid), uuid.as_str()))
             .map(|(uuid, _)| uuid.clone())
     }
 
@@ -2092,8 +2094,10 @@ impl BlockManager {
         }
     }
 
-    fn is_alive(&self, uuid: &str) -> bool {
-        self.nodes.get(uuid).is_some_and(|node| node.alive)
+    pub(crate) fn set_node_rack(&mut self, uuid: &str, rack: &str) {
+        if let Some(node) = self.nodes.get_mut(uuid) {
+            node.rack = rack.to_string();
+        }
     }
 }
 
@@ -3598,5 +3602,43 @@ mod tests {
                 .any(|c| matches!(c, DatanodeCommand::Transfer { block: 77, .. })),
             "after pending timeout, missing replica must schedule DNA_TRANSFER: {cmds:?}"
         );
+    }
+
+    #[test]
+    fn excess_victim_prefers_multi_replica_rack_then_least_remaining_space() {
+        let mut blocks = BlockMap::new(1);
+        for (uuid, rack, remaining) in [
+            ("dn1", "/r1", 1_000),
+            ("dn2", "/r2", 5_000),
+            ("dn3", "/r2", 2_000),
+            ("dn4", "/r3", 500),
+        ] {
+            blocks.register_datanode(uuid);
+            blocks.set_node_rack(uuid, rack);
+            blocks.placement.set_storages(uuid, vec![remaining]);
+            blocks.send_heartbeat(uuid).unwrap();
+        }
+        blocks.initialize_repl_queues();
+        blocks.remember_block(99, 3, 1024, 1001, true);
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            blocks
+                .block_received_and_deleted(
+                    uuid,
+                    &format!("stor-{uuid}"),
+                    99,
+                    1024,
+                    1001,
+                    BlockChange::Received,
+                )
+                .unwrap();
+        }
+        blocks.schedule();
+        // /r2 has two copies (dn2: 5000, dn3: 2000), while /r1 and /r3 have one each.
+        // Even though dn4 has less space (500), dn3 is on the multi-replica rack /r2
+        // and has less remaining space than dn2.
+        assert!(blocks.replica_excess(99, "dn3"));
+        assert!(!blocks.replica_excess(99, "dn1"));
+        assert!(!blocks.replica_excess(99, "dn2"));
+        assert!(!blocks.replica_excess(99, "dn4"));
     }
 }
