@@ -332,6 +332,12 @@ pub fn publish_namespace(namespace: Namespace, txid: u64) {
     PUBLISHED_PENDING.store(true, Ordering::Release);
 }
 
+/// Test hook: route read-only RPCs through the published-standby path.
+#[cfg(test)]
+pub(crate) fn set_published_pending_for_test(pending: bool) {
+    PUBLISHED_PENDING.store(pending, Ordering::Release);
+}
+
 /// True when a standby tailer has published a namespace the served process
 /// has not absorbed yet. Read-only RPCs take the namesystem write lock only
 /// in that case.
@@ -1194,6 +1200,13 @@ impl NameNodeProcess {
     pub fn get_quota_usage(&self, path: &str) -> Result<crate::client::QuotaUsage, HdfsError> {
         self.require_readable("getQuotaUsage")?;
         self.ns.get_quota_usage(path)
+    }
+
+    pub fn type_quotas_of(&self, path: &str) -> Vec<(u32, i64)> {
+        self.ns
+            .node_by_path(path)
+            .map(|n| n.type_quotas.clone())
+            .unwrap_or_default()
     }
 
     /// Hadoop 3.5.0 `FSNamesystem.setQuota`. Logs `OP_SET_QUOTA` with the
@@ -2176,6 +2189,45 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub(crate) fn block_holders(&self, block: u64) -> Vec<String> {
+        self.ns.holders(block)
+    }
+
+    pub fn is_file_closed(&self, src: &str) -> Result<bool, HdfsError> {
+        self.require_readable("isFileClosed")?;
+        if let Some(resolved) = crate::snapshot::resolve_snapshot_path(self.ns.namespace(), src)? {
+            return match resolved {
+                crate::snapshot::ResolvedSnapshot::Node(snap)
+                    if snap.kind == crate::namespace::Kind::File =>
+                {
+                    Ok(true)
+                }
+                _ => Err(HdfsError::Remote {
+                    class: "java.io.FileNotFoundException".into(),
+                    message: format!("Path is not a file: {src}"),
+                }),
+            };
+        }
+        let Some(id) = self.ns.namespace().lookup(src)? else {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("File does not exist: {src}"),
+            });
+        };
+        let node = self.ns.namespace().node(id)?;
+        if node.kind != crate::namespace::Kind::File {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("Path is not a file: {src}"),
+            });
+        }
+        Ok(!node
+            .client_name
+            .as_deref()
+            .is_some_and(|holder| !holder.is_empty()))
+    }
+
+    #[must_use]
     pub fn block_corrupt(&self, block: u64) -> bool {
         self.ns.block_corrupt(block)
     }
@@ -2630,6 +2682,7 @@ impl NameNodeProcess {
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("mkdirs")?;
+        self.touch_clock();
         let mut edits = Vec::new();
         let mut built = String::new();
         for part in path.split('/').filter(|part| !part.is_empty()) {
@@ -2669,6 +2722,8 @@ impl NameNodeProcess {
                 body: mkdir_body_with_acls(
                     id,
                     &built,
+                    created.mtime,
+                    created.atime,
                     &created.user,
                     &created.group,
                     eff_mode,
@@ -3086,26 +3141,109 @@ impl NameNodeProcess {
         &mut self,
         target: &str,
         link: &str,
-        mode: u16,
+        _mode: u16,
         create_parent: bool,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("createSymlink")?;
         self.touch_clock();
-        let (inode_id, now) = self.ns.create_symlink(target, link, mode, create_parent)?;
+        // Hadoop 3.5.0 FSDirSymlinkOp.addSymlink gives the link itself
+        // FsPermission.getDefault() (0777); dirPerm only applies to parent
+        // directories created when createParent is set.
+        // Ancestors that createParent will create must be logged as OP_MKDIR
+        // before OP_SYMLINK, or replay cannot find the link's parent.
+        let mut missing_parents = Vec::new();
+        if create_parent {
+            if let Some((parent, _)) = link.rsplit_once('/') {
+                let mut built = String::new();
+                for part in parent.split('/').filter(|part| !part.is_empty()) {
+                    built.push('/');
+                    built.push_str(part);
+                    if !self.ns.path_exists(&built)? {
+                        missing_parents.push(built.clone());
+                    }
+                }
+            }
+        }
+        // Hadoop createParent creates every missing ancestor directory; the
+        // namespace helper only creates the immediate parent.
+        // Hadoop FSDirMkdirOp.createAncestorDirectories inherits permissions:
+        // each created ancestor gets the existing ancestor's permission bits
+        // with u+wx added, not dirPerm.
+        let mut created_acls: Vec<(String, Vec<crate::namespace::AclRecord>)> = Vec::new();
+        if let Some(first) = missing_parents.first() {
+            let existing = first
+                .rsplit_once('/')
+                .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                .unwrap_or("/");
+            let base = self.ns.node_by_path(existing)?;
+            let ancestor_mode = base.mode | 0o300;
+            for dir in &missing_parents {
+                let parent_path = dir
+                    .rsplit_once('/')
+                    .map(|(p, _)| if p.is_empty() { "/" } else { p })
+                    .unwrap_or("/");
+                let (eff_mode, inherited) = if self.acls_enabled {
+                    let parent_acls = self.ns.node_by_path(parent_path)?.acls.clone();
+                    crate::acl::inherit_default_acl(
+                        &parent_acls,
+                        ancestor_mode,
+                        true,
+                        self.posix_acl_inheritance,
+                    )
+                } else {
+                    (ancestor_mode, Vec::new())
+                };
+                self.ns.mkdirs(dir, eff_mode)?;
+                if !inherited.is_empty() {
+                    self.ns.set_node_acls(dir, inherited.clone())?;
+                }
+                created_acls.push((dir.clone(), inherited));
+            }
+        }
+        let (inode_id, now) = self.ns.create_symlink(target, link, 0o777, create_parent)?;
+        let mut edits = Vec::new();
+        for dir in &missing_parents {
+            let id = self.ns.inode_id(dir)?;
+            let created = self.ns.node_by_path(dir)?;
+            let acls = created_acls
+                .iter()
+                .find(|(d, _)| d == dir)
+                .map(|(_, a)| a.as_slice())
+                .unwrap_or(&[]);
+            edits.push(PendingEdit {
+                code: OP_MKDIR,
+                body: mkdir_body_with_acls(
+                    id,
+                    dir,
+                    created.mtime,
+                    created.atime,
+                    &created.user,
+                    &created.group,
+                    created.mode,
+                    acls,
+                ),
+            });
+        }
+        let stored = self.ns.node_by_path(link)?;
         let mut body = Vec::new();
         body.extend_from_slice(&inode_id.to_be_bytes());
         put_utf8(&mut body, link);
         put_utf8(&mut body, target);
         body.extend_from_slice(&now.to_be_bytes());
         body.extend_from_slice(&now.to_be_bytes());
-        put_utf8(&mut body, "hdfs");
-        put_utf8(&mut body, "supergroup");
-        body.extend_from_slice(&mode.to_be_bytes());
+        // Log the owner and group the namespace stored, as OP_MKDIR and OP_ADD do,
+        // so replay and standby keep the caller as owner.
+        // PermissionStatus is written with Text.writeString (vint length), not
+        // the u16-length strings used for the path and target.
+        put_text(&mut body, &stored.user);
+        put_text(&mut body, &stored.group);
+        body.extend_from_slice(&stored.mode.to_be_bytes());
         put_absent_rpc_ids(&mut body);
-        Ok(vec![PendingEdit {
+        edits.push(PendingEdit {
             code: OP_SYMLINK,
             body,
-        }])
+        });
+        Ok(edits)
     }
 
     pub fn get_link_target(&self, path: &str) -> Result<String, HdfsError> {
@@ -3318,9 +3456,12 @@ fn put_acl_edit_entries(body: &mut Vec<u8>, acls: &[crate::namespace::AclRecord]
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mkdir_body_with_acls(
     id: u64,
     path: &str,
+    mtime: u64,
+    atime: u64,
     owner: &str,
     group: &str,
     mode: u16,
@@ -3329,8 +3470,8 @@ fn mkdir_body_with_acls(
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
     put_utf8(&mut body, path);
-    body.extend_from_slice(&0u64.to_be_bytes());
-    body.extend_from_slice(&0u64.to_be_bytes());
+    body.extend_from_slice(&mtime.to_be_bytes());
+    body.extend_from_slice(&atime.to_be_bytes());
     put_perm(&mut body, owner, group, mode);
     put_acl_edit_entries(&mut body, acls);
     body.push(0);
@@ -3680,9 +3821,9 @@ pub fn process_walk() -> String {
 }
 
 fn monotonic_ms() -> u64 {
-    static START: OnceLock<Instant> = OnceLock::new();
-    let start = START.get_or_init(Instant::now);
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    static START: OnceLock<(u64, Instant)> = OnceLock::new();
+    let (origin_ms, start) = START.get_or_init(|| (wall_ms(), Instant::now()));
+    origin_ms.saturating_add(u64::try_from(start.elapsed().as_millis()).unwrap_or(0))
 }
 
 fn image_checkpoint(name_dir: &Path) -> Option<(u64, u64)> {

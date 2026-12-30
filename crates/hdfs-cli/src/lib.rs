@@ -1190,6 +1190,7 @@ fn roll_edits_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
         allow_xml: false,
     })?;
     report_warnings(&loaded.warnings);
+    install_client_security(&loaded.settings)?;
     let targets = roll_edits_targets(
         &loaded.settings.fs_default_fs,
         &loaded.settings.dfs_namenode_rpc_address,
@@ -1214,6 +1215,14 @@ fn roll_edits_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
     Ok((nameservice, endpoints))
 }
 
+fn install_client_security(settings: &hdfs_config::HdfsSettings) -> Result<(), CliError> {
+    let security = hdfs_config::rpc_security(settings)?;
+    hdfs_datanode::install_rpc_security(security);
+    let transfer = hdfs_config::transfer_security(settings)?;
+    hdfs_pqe::install_transfer_security(transfer);
+    Ok(())
+}
+
 fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
     let loaded = load_from_flags(&ConfigFlags {
         config: None,
@@ -1224,10 +1233,7 @@ fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
         allow_xml: false,
     })?;
     report_warnings(&loaded.warnings);
-    let security = hdfs_config::rpc_security(&loaded.settings)?;
-    hdfs_datanode::install_rpc_security(security);
-    let transfer = hdfs_config::transfer_security(&loaded.settings)?;
-    hdfs_pqe::install_transfer_security(transfer);
+    install_client_security(&loaded.settings)?;
     let endpoints = namenode_endpoints(&loaded.settings, &loaded.extra);
     if endpoints.is_empty() {
         return Err(CliError::Usage("no namenode address".into()));
@@ -1477,8 +1483,7 @@ fn run_haadmin(args: &[String]) -> Result<(), CliError> {
         allow_xml: false,
     })?;
     report_warnings(&loaded.warnings);
-    let security = hdfs_config::rpc_security(&loaded.settings)?;
-    hdfs_datanode::install_rpc_security(security);
+    install_client_security(&loaded.settings)?;
     let mut endpoints = namenode_endpoints(&loaded.settings, &loaded.extra);
     if let Some(ns) = parsed.nameservice.as_deref() {
         endpoints.retain(|endpoint| endpoint.nameservice == ns);
@@ -1667,5 +1672,12 @@ mod secret_file_tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(write_secret_file_0600(&link, b"overwrite").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_client_security_loads_default_simple_settings() {
+        let settings = hdfs_config::HdfsSettings::default();
+        super::install_client_security(&settings).unwrap();
+        assert!(!hdfs_pqe::current_transfer_security().encrypt);
     }
 }

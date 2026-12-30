@@ -129,6 +129,11 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "getBlockLocations"
         | "getListing"
         | "getFileInfo"
+        | "getFileLinkInfo"
+        | "getStoragePolicies"
+        | "getStoragePolicy"
+        | "isFileClosed"
+        | "getLinkTarget"
         | "getFsStats"
         | "getContentSummary"
         | "getQuotaUsage"
@@ -182,6 +187,7 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "setAcl"
         | "setXAttr"
         | "removeXAttr"
+        | "createSymlink"
         | "createSnapshot"
         | "deleteSnapshot"
         | "renameSnapshot" => MethodClass::ClientWrite,
@@ -443,6 +449,49 @@ pub(crate) fn check_client_rpc_permissions(
         "getFileInfo" => {
             if let Ok(req) = GetFileInfoRequestProto::decode(body) {
                 check_path_access(nn, &req.src, FsAccess::Traverse, user, &groups)?;
+            }
+        }
+        "getFileLinkInfo" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetFileLinkInfoRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.src, FsAccess::Traverse, user, &groups)?;
+            }
+        }
+        "isFileClosed" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::IsFileClosedRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.src, FsAccess::Traverse, user, &groups)?;
+            }
+        }
+        "getLinkTarget" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetLinkTargetRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.path, FsAccess::Traverse, user, &groups)?;
+            }
+        }
+        "getStoragePolicy" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::GetStoragePolicyRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.path, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "createSymlink" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::CreateSymlinkRequestProto::decode(body)
+            {
+                check_path_access(
+                    nn,
+                    &req.link,
+                    FsAccess::ParentWrite {
+                        check_sticky: false,
+                    },
+                    user,
+                    &groups,
+                )?;
             }
         }
         "getListing" => {
@@ -1096,5 +1145,178 @@ mod tests {
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn bench_findings_rpc_policy_and_inode_permissions() {
+        for method in [
+            "getFileLinkInfo",
+            "getStoragePolicies",
+            "getStoragePolicy",
+            "isFileClosed",
+            "getLinkTarget",
+        ] {
+            assert_eq!(classify_method(method), MethodClass::ClientRead, "{method}");
+            assert!(
+                check_method_policy(method, &[], Some("alice"), None, "supergroup", true).is_ok(),
+                "{method} should be allowed for authenticated client"
+            );
+            assert!(
+                check_method_policy(method, &[], Some("alice"), None, "supergroup", false).is_err(),
+                "{method} must still require connection context"
+            );
+        }
+        assert_eq!(classify_method("createSymlink"), MethodClass::ClientWrite);
+        assert!(check_method_policy(
+            "createSymlink",
+            &[],
+            Some("alice"),
+            None,
+            "supergroup",
+            true
+        )
+        .is_ok());
+
+        let mut nn = crate::process::NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/secret", 0o700).unwrap();
+        nn.set_owner("/secret", Some("bob"), Some("bobgroup"))
+            .unwrap();
+        nn.create_with_options(
+            "/secret/f",
+            "c1",
+            1,
+            0o600,
+            false,
+            1_048_576,
+            "127.0.0.1",
+            false,
+        )
+        .unwrap();
+        nn.set_owner("/secret/f", Some("bob"), Some("bobgroup"))
+            .unwrap();
+        nn.mkdirs("/open", 0o755).unwrap();
+        nn.set_owner("/open", Some("bob"), Some("bobgroup"))
+            .unwrap();
+        nn.create_with_options(
+            "/open/f",
+            "c1",
+            1,
+            0o640,
+            false,
+            1_048_576,
+            "127.0.0.1",
+            false,
+        )
+        .unwrap();
+        nn.set_owner("/open/f", Some("bob"), Some("bobgroup"))
+            .unwrap();
+
+        let fli_secret = hdfs_proto::vendor::hadoop::hdfs::GetFileLinkInfoRequestProto {
+            src: "/secret/f".into(),
+        }
+        .encode_to_vec();
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "getFileLinkInfo",
+            &fli_secret,
+            Some("alice"),
+            None,
+            "supergroup"
+        )
+        .is_err());
+
+        let fli_open = hdfs_proto::vendor::hadoop::hdfs::GetFileLinkInfoRequestProto {
+            src: "/open/f".into(),
+        }
+        .encode_to_vec();
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "getFileLinkInfo",
+            &fli_open,
+            Some("alice"),
+            None,
+            "supergroup"
+        )
+        .is_ok());
+
+        let closed_secret = hdfs_proto::vendor::hadoop::hdfs::IsFileClosedRequestProto {
+            src: "/secret/f".into(),
+        }
+        .encode_to_vec();
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "isFileClosed",
+            &closed_secret,
+            Some("alice"),
+            None,
+            "supergroup"
+        )
+        .is_err());
+
+        let link_secret = hdfs_proto::vendor::hadoop::hdfs::GetLinkTargetRequestProto {
+            path: "/secret/f".into(),
+        }
+        .encode_to_vec();
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "getLinkTarget",
+            &link_secret,
+            Some("alice"),
+            None,
+            "supergroup"
+        )
+        .is_err());
+
+        // getStoragePolicy requires Read on target; /open/f is 0o640 owned by bob so alice is denied.
+        let sp_open_denied = hdfs_proto::vendor::hadoop::hdfs::GetStoragePolicyRequestProto {
+            path: "/open/f".into(),
+        }
+        .encode_to_vec();
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "getStoragePolicy",
+            &sp_open_denied,
+            Some("alice"),
+            None,
+            "supergroup"
+        )
+        .is_err());
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "getStoragePolicy",
+            &sp_open_denied,
+            Some("bob"),
+            None,
+            "supergroup"
+        )
+        .is_ok());
+
+        // createSymlink requires ParentWrite on link's parent (/open is 0o755 owned by bob -> alice denied, bob allowed).
+        let sym_req = hdfs_proto::vendor::hadoop::hdfs::CreateSymlinkRequestProto {
+            target: "/open/f".into(),
+            link: "/open/link".into(),
+            dir_perm: hdfs_proto::vendor::hadoop::hdfs::FsPermissionProto { perm: 0o755 },
+            create_parent: false,
+        }
+        .encode_to_vec();
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "createSymlink",
+            &sym_req,
+            Some("alice"),
+            None,
+            "supergroup"
+        )
+        .is_err());
+        assert!(check_client_rpc_permissions(
+            &nn,
+            "createSymlink",
+            &sym_req,
+            Some("bob"),
+            None,
+            "supergroup"
+        )
+        .is_ok());
     }
 }
