@@ -1108,7 +1108,7 @@ impl ClientNamesystem {
             under_construction: true,
         })?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         self.leases.grant(client, path, self.now)
     }
 
@@ -1621,7 +1621,7 @@ impl ClientNamesystem {
         };
         node.blocks.remove(pos);
         self.pipeline.remove(&block);
-        self.blocks.forget_blocks(&[block]);
+        self.forget_blocks(&[block]);
         Ok(())
     }
 
@@ -1631,7 +1631,7 @@ impl ClientNamesystem {
         self.leases.release(path);
         self.namespace.delete(path, self.now)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         Ok(())
     }
 
@@ -1647,7 +1647,7 @@ impl ClientNamesystem {
         self.verify_rename_quota(src, dst, overwrite)?;
         self.namespace.rename(src, dst, self.now, overwrite)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         if let Some(holder) = holder {
             self.leases.release(src);
             self.leases.grant(&holder, dst, self.now)?;
@@ -1860,7 +1860,7 @@ impl ClientNamesystem {
             let unreferenced = self
                 .namespace
                 .filter_blocks_not_in_live_or_snapshots(&snap_blocks);
-            self.blocks.forget_blocks(&unreferenced);
+            self.forget_blocks(&unreferenced);
         }
         Ok(())
     }
@@ -2083,7 +2083,7 @@ impl ClientNamesystem {
             self.close_uc(&path)?;
             if live_block_id != block_id {
                 let unreferenced = self.namespace.filter_unreferenced_blocks(&[block_id]);
-                self.blocks.forget_blocks(&unreferenced);
+                self.forget_blocks(&unreferenced);
             }
         }
         Ok(edits)
@@ -2447,7 +2447,7 @@ impl ClientNamesystem {
         self.pipeline.remove(&block_id);
         self.recovery.remove(&block_id);
         self.dequeue_block(block_id);
-        self.blocks.forget_blocks(&[block_id]);
+        self.forget_blocks(&[block_id]);
         Ok(())
     }
 
@@ -2465,12 +2465,19 @@ impl ClientNamesystem {
         })
     }
 
+    fn forget_blocks(&mut self, ids: &[u64]) {
+        for id in ids {
+            self.pipeline.remove(id);
+        }
+        self.blocks.forget_blocks(ids);
+    }
+
     fn close_uc(&mut self, path: &str) -> Result<(), HdfsError> {
         self.leases.release(path);
         let id = self.namespace.file_id_of(path)?;
         let blocks = self.namespace.node(id)?.blocks.clone();
         let last_id = blocks.last().map(|block| block.id);
-        for block in blocks {
+        for block in &blocks {
             self.blocks
                 .mark_complete(block.id, block.num_bytes, block.gen_stamp);
         }
@@ -2478,6 +2485,9 @@ impl ClientNamesystem {
             if let Some(expected) = self.pipeline.get(&last_id) {
                 self.blocks.add_expected_pending(last_id, expected);
             }
+        }
+        for block in &blocks {
+            self.pipeline.remove(&block.id);
         }
         self.namespace.clear_pending_truncate(id);
         self.namespace.mark_file_closed(id)?;
@@ -2892,7 +2902,7 @@ impl ClientNamesystem {
             )?;
             self.leases.grant(client, path, self.now)?;
             let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
-            self.blocks.forget_blocks(&unreferenced);
+            self.forget_blocks(&unreferenced);
             if copy_on_truncate {
                 self.blocks
                     .expect_under_construction(new_block_id, replication);
@@ -2958,7 +2968,7 @@ impl ClientNamesystem {
         self.namespace
             .truncate(path, new_length, mtime, client, machine, None)?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&dropped);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         Ok(TruncateAction::Apply(TruncateOutcome {
             ready: true,
             mtime,
@@ -3313,6 +3323,12 @@ impl ClientNamesystem {
         self.blocks.live_heartbeat_count()
     }
 
+    /// Read-only live DataNode count using the last clock tick (for `/jmx`).
+    #[must_use]
+    pub fn live_datanode_count_read(&self) -> usize {
+        self.blocks.live_heartbeat_count()
+    }
+
     pub fn set_heartbeat_timing(&mut self, recheck_ms: u64, heartbeat_sec: u64) {
         self.blocks.set_heartbeat(recheck_ms, heartbeat_sec);
     }
@@ -3458,7 +3474,7 @@ impl ClientNamesystem {
             stamp,
             crate::blockmap::BlockChange::Received,
         );
-        if result.is_ok() {
+        if result.is_ok() && self.blocks.block_complete(block) == Some(false) {
             let locations = self.pipeline.entry(block).or_default();
             if !locations.iter().any(|known| known == uuid) {
                 locations.push(uuid.to_string());
@@ -3539,7 +3555,7 @@ impl ClientNamesystem {
         }
         let gone: Vec<u64> = before.into_iter().filter(|id| !keep.contains(id)).collect();
         let unreferenced = self.namespace.filter_unreferenced_blocks(&gone);
-        self.blocks.forget_blocks(&unreferenced);
+        self.forget_blocks(&unreferenced);
         self.sync_pending_truncates();
         Ok(())
     }
@@ -5121,6 +5137,42 @@ mod placement_tests {
         assert_eq!(loaded.uc_block_inode(blk1.id), None);
         assert_eq!(loaded.uc_block_inode(blk2.id), None);
         assert!(loaded.open_files().is_empty());
+    }
+
+    #[test]
+    fn pipeline_map_pruned_on_close_post_close_ibr_and_delete() {
+        let mut ns = ClientNamesystem::new(2);
+        ns.register_datanode("dn-1", 10_000, 0, 10_000);
+        ns.register_datanode("dn-2", 10_000, 0, 10_000);
+        ns.create("/p1", "c1", "127.0.0.1", 1024, 2).unwrap();
+        let (b1, _) = ns.add_block("/p1", "c1", None, &[]).unwrap();
+        assert!(ns.pipeline.contains_key(&b1.id));
+        ns.block_received("dn-1", "DS-1", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        ns.block_received("dn-2", "DS-2", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        assert!(ns.complete("/p1", "c1", Some(b1.id)).unwrap());
+        assert!(
+            !ns.pipeline.contains_key(&b1.id),
+            "pipeline must be pruned on close"
+        );
+        // Late/post-close IBR must NOT re-insert completed block into pipeline.
+        ns.block_received("dn-1", "DS-1", b1.id, 100, b1.gen_stamp)
+            .unwrap();
+        assert!(
+            !ns.pipeline.contains_key(&b1.id),
+            "post-close IBR must not leak into pipeline"
+        );
+
+        // Unclosed file deleted directly must also prune pipeline.
+        ns.create("/p2", "c1", "127.0.0.1", 1024, 2).unwrap();
+        let (b2, _) = ns.add_block("/p2", "c1", None, &[]).unwrap();
+        assert!(ns.pipeline.contains_key(&b2.id));
+        ns.delete("/p2").unwrap();
+        assert!(
+            !ns.pipeline.contains_key(&b2.id),
+            "pipeline must be pruned on delete"
+        );
     }
 }
 

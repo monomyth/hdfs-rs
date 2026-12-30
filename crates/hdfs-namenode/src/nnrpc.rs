@@ -227,6 +227,365 @@ pub fn dispatch_readonly_with_caller(
 }
 
 /// Handle one read-only namesystem RPC with authenticated caller and optional PQE binding.
+/// Dispatch non-edit write RPCs (`blockReceivedAndDeleted`, `sendHeartbeat`,
+/// `renewLease`, `blockReport`) with protobuf decode/encode outside
+/// `process.write()` and without holding `journal_coord` or `service.write()`.
+pub fn dispatch_non_edit(
+    method: &str,
+    body: &[u8],
+    process_lock: &std::sync::RwLock<NameNodeProcess>,
+    peer_ip: Option<&str>,
+) -> Result<Vec<u8>, HdfsError> {
+    let op = crate::lockstats::LockOp::from_rpc_method(method);
+    match method {
+        "renewLease" => {
+            let request = RenewLeaseRequestProto::decode(body).map_err(proto)?;
+            // Hadoop 3.5.0 `NameNodeRpcServer.renewLease` (1182-1192).
+            if !request.namespaces.is_empty() {
+                return Err(HdfsError::Protocol(format!(
+                    "namespaces({}) should be null or empty",
+                    request.namespaces.join(", ")
+                )));
+            }
+            {
+                let t_wait = std::time::Instant::now();
+                let mut process = process_lock.write().unwrap_or_else(|err| err.into_inner());
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let t_hold = std::time::Instant::now();
+                if crate::process::published_pending() {
+                    process.absorb_published();
+                }
+                let res = process.renew_lease(&request.client_name);
+                let hold_us = t_hold.elapsed().as_micros() as u64;
+                drop(process);
+                crate::lockstats::record(op, wait_us, hold_us);
+                res?;
+            }
+            let mut out = Vec::new();
+            RenewLeaseResponseProto {}.encode(&mut out).map_err(proto)?;
+            Ok(out)
+        }
+        "blockReceivedAndDeleted" => {
+            let request = BlockReceivedAndDeletedRequestProto::decode(body).map_err(proto)?;
+            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            {
+                let t_wait = std::time::Instant::now();
+                let mut process = process_lock.write().unwrap_or_else(|err| err.into_inner());
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let t_hold = std::time::Instant::now();
+                if crate::process::published_pending() {
+                    process.absorb_published();
+                }
+                let mut res = Ok(());
+                'outer: for storage in &request.blocks {
+                    let storage_id = storage
+                        .storage
+                        .as_ref()
+                        .map(|item| item.storage_uuid.as_str())
+                        .unwrap_or_else(|| {
+                            #[allow(deprecated)]
+                            {
+                                storage.storage_uuid.as_str()
+                            }
+                        });
+                    for block in &storage.blocks {
+                        let bytes = block.block.num_bytes.unwrap_or(0);
+                        if block.status
+                            == received_deleted_block_info_proto::BlockStatus::Received as i32
+                        {
+                            if let Err(err) = process.received(
+                                &uuid,
+                                storage_id,
+                                block.block.block_id,
+                                bytes,
+                                block.block.gen_stamp,
+                            ) {
+                                res = Err(err);
+                                break 'outer;
+                            }
+                        } else if block.status
+                            == received_deleted_block_info_proto::BlockStatus::Deleted as i32
+                        {
+                            if let Err(err) = process.deleted(
+                                &uuid,
+                                storage_id,
+                                block.block.block_id,
+                                bytes,
+                                block.block.gen_stamp,
+                            ) {
+                                res = Err(err);
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                let hold_us = t_hold.elapsed().as_micros() as u64;
+                drop(process);
+                crate::lockstats::record(op, wait_us, hold_us);
+                res?;
+            }
+            let mut out = Vec::new();
+            BlockReceivedAndDeletedResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "blockReport" => {
+            let br_started = std::time::Instant::now();
+            let request = BlockReportRequestProto::decode(body).map_err(proto)?;
+            let uuid = request.registration.datanode_id.datanode_uuid.clone();
+            // Decode all storage block lists outside the namesystem write lock.
+            let mut decoded = Vec::with_capacity(request.reports.len());
+            for report in &request.reports {
+                let storage = report.storage.storage_uuid.clone();
+                let blocks = if !report.blocks_buffers.is_empty() {
+                    decode_buffers(&report.blocks_buffers)?
+                } else {
+                    decode_legacy(&report.blocks)?
+                };
+                decoded.push((storage, blocks));
+            }
+            {
+                let t_wait = std::time::Instant::now();
+                let mut process = process_lock.write().unwrap_or_else(|err| err.into_inner());
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let t_hold = std::time::Instant::now();
+                if crate::process::published_pending() {
+                    process.absorb_published();
+                }
+                let mut res = Ok(());
+                for (storage, blocks) in &decoded {
+                    let storage_started = std::time::Instant::now();
+                    if let Err(err) = process.full_report(&uuid, storage, blocks) {
+                        res = Err(err);
+                        break;
+                    }
+                    process.noted_block_report(&uuid, storage);
+                    crate::metrics::nn_metrics()
+                        .record_storage_block_report(storage_started.elapsed());
+                }
+                let hold_us = t_hold.elapsed().as_micros() as u64;
+                drop(process);
+                crate::lockstats::record(op, wait_us, hold_us);
+                res?;
+            }
+            crate::metrics::nn_metrics().record_block_report(br_started.elapsed());
+            let mut out = Vec::new();
+            BlockReportResponseProto { cmd: None }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "sendHeartbeat" => {
+            let mut request = HeartbeatRequestProto::decode(body).map_err(proto)?;
+            rewrite_unspecified_registration(&mut request.registration.datanode_id, peer_ip);
+            let id = request.registration.datanode_id.clone();
+            let uuid = id.datanode_uuid.clone();
+            let mut capacity = 0u64;
+            let mut used = 0u64;
+            let mut remaining = 0u64;
+            for report in &request.reports {
+                capacity = capacity.saturating_add(report.capacity.unwrap_or(0));
+                used = used.saturating_add(report.dfs_used.unwrap_or(0));
+                remaining = remaining.saturating_add(report.remaining.unwrap_or(0));
+            }
+            let writable: Vec<u64> = request
+                .reports
+                .iter()
+                .filter(|report| {
+                    !report.failed.unwrap_or(false)
+                        && report
+                            .storage
+                            .as_ref()
+                            .is_none_or(|storage| storage.state.unwrap_or(0) == 0)
+                })
+                .map(|report| report.remaining.unwrap_or(0))
+                .collect();
+            let failed_volumes = request.failed_volumes.unwrap_or(0);
+            let vol_report = match &request.volume_failure_summary {
+                Some(summary) => crate::blockmap::VolumeFailureReport {
+                    failed_volumes: failed_volumes.max(
+                        u32::try_from(summary.failed_storage_locations.len()).unwrap_or(u32::MAX),
+                    ),
+                    last_volume_failure_date: summary.last_volume_failure_date,
+                    estimated_capacity_lost_total: summary.estimated_capacity_lost_total,
+                    failed_storage_locations: summary.failed_storage_locations.clone(),
+                },
+                None => crate::blockmap::VolumeFailureReport {
+                    failed_volumes,
+                    ..crate::blockmap::VolumeFailureReport::default()
+                },
+            };
+            let storages: Vec<String> = request
+                .reports
+                .iter()
+                .map(|report| {
+                    if let Some(storage) = &report.storage {
+                        if !storage.storage_uuid.is_empty() {
+                            return storage.storage_uuid.clone();
+                        }
+                    }
+                    #[allow(deprecated)]
+                    {
+                        report.storage_uuid.clone()
+                    }
+                })
+                .filter(|storage| !storage.is_empty())
+                .collect();
+            let resp = {
+                let t_wait = std::time::Instant::now();
+                let mut process = process_lock.write().unwrap_or_else(|err| err.into_inner());
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let t_hold = std::time::Instant::now();
+                if crate::process::published_pending() {
+                    process.absorb_published();
+                }
+                let built = (|| -> Result<HeartbeatResponseProto, HdfsError> {
+                    if process.node(&uuid).is_none() {
+                        process.register_addr_ports(
+                            &uuid,
+                            &id.ip_addr,
+                            &id.host_name,
+                            id.xfer_port,
+                            id.info_port,
+                            id.ipc_port,
+                        )?;
+                    }
+                    process.try_heartbeat(&uuid, capacity, used, remaining)?;
+                    process.set_placement_storages(&uuid, writable);
+                    process.note_volume_failures(&uuid, vol_report);
+                    process.note_storages(&uuid, &storages);
+                    let recoveries = process.take_block_recoveries(&uuid);
+                    let work = process.take_datanode_commands(&uuid);
+                    let mut cmds = if recoveries.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![DatanodeCommandProto {
+                            cmd_type: datanode_command_proto::Type::BlockRecoveryCommand as i32,
+                            balancer_cmd: None,
+                            blk_cmd: None,
+                            recovery_cmd: Some(BlockRecoveryCommandProto {
+                                blocks: recoveries
+                                    .iter()
+                                    .map(|recovery| RecoveringBlockProto {
+                                        new_gen_stamp: recovery.new_stamp,
+                                        block: LocatedBlockProto {
+                                            b: ExtendedBlockProto {
+                                                pool_id: process.block_pool().to_string(),
+                                                block_id: recovery.block_id,
+                                                generation_stamp: recovery.old_stamp,
+                                                num_bytes: Some(recovery.bytes),
+                                            },
+                                            offset: 0,
+                                            locs: recovery
+                                                .locations
+                                                .iter()
+                                                .map(|location| {
+                                                    datanode(location, process.node(location))
+                                                })
+                                                .collect(),
+                                            corrupt: false,
+                                            block_token: crate::block_tokens::block_token(
+                                                process.block_pool(),
+                                                recovery.block_id,
+                                                hdfs_pqe::AccessMode::ALL,
+                                                "",
+                                            ),
+                                            is_cached: Vec::new(),
+                                            storage_types: storage_types(recovery.locations.len()),
+                                            storage_i_ds: storage_ids(
+                                                &process,
+                                                &recovery.locations,
+                                            ),
+                                            block_indices: None,
+                                            block_tokens: Vec::new(),
+                                        },
+                                        truncate_block: recovery.truncate_block.as_ref().map(
+                                            |tb| BlockProto {
+                                                block_id: tb.id,
+                                                gen_stamp: tb.gen_stamp,
+                                                num_bytes: Some(tb.num_bytes),
+                                            },
+                                        ),
+                                        ec_policy: None,
+                                        block_indices: None,
+                                    })
+                                    .collect(),
+                            }),
+                            finalize_cmd: None,
+                            key_update_cmd: None,
+                            register_cmd: None,
+                            blk_id_cmd: None,
+                            blk_ec_reconstruction_cmd: None,
+                        }]
+                    };
+                    cmds.extend(block_commands(&process, &work));
+                    if crate::block_tokens::tokens_enabled() {
+                        cmds.push(DatanodeCommandProto {
+                            cmd_type: datanode_command_proto::Type::KeyUpdateCommand as i32,
+                            balancer_cmd: None,
+                            blk_cmd: None,
+                            recovery_cmd: None,
+                            finalize_cmd: None,
+                            key_update_cmd: Some(
+                                hdfs_proto::vendor::hadoop::hdfs::datanode::KeyUpdateCommandProto {
+                                    keys: crate::block_tokens::exported_keys(),
+                                },
+                            ),
+                            register_cmd: None,
+                            blk_id_cmd: None,
+                            blk_ec_reconstruction_cmd: None,
+                        });
+                    }
+                    if let Some(bandwidth) = process.take_balancer_bandwidth(&uuid) {
+                        cmds.push(DatanodeCommandProto {
+                            cmd_type: datanode_command_proto::Type::BalancerBandwidthCommand as i32,
+                            balancer_cmd: Some(
+                                hdfs_proto::vendor::hadoop::hdfs::datanode::BalancerBandwidthCommandProto {
+                                    bandwidth,
+                                },
+                            ),
+                            blk_cmd: None,
+                            recovery_cmd: None,
+                            finalize_cmd: None,
+                            key_update_cmd: None,
+                            register_cmd: None,
+                            blk_id_cmd: None,
+                            blk_ec_reconstruction_cmd: None,
+                        });
+                    }
+                    let state = match process.role() {
+                        ProcessRole::Active => 0,
+                        ProcessRole::Standby => 1,
+                        ProcessRole::Observer => 2,
+                    };
+                    Ok(HeartbeatResponseProto {
+                        cmds,
+                        ha_status: NnhaStatusHeartbeatProto {
+                            state,
+                            txid: process.last_txid(),
+                        },
+                        rolling_upgrade_status: None,
+                        rolling_upgrade_status_v2: None,
+                        full_block_report_lease_id: Some(0),
+                        is_slownode: Some(false),
+                    })
+                })();
+                let hold_us = t_hold.elapsed().as_micros() as u64;
+                drop(process);
+                crate::lockstats::record(op, wait_us, hold_us);
+                built?
+            };
+            let mut out = Vec::new();
+            resp.encode(&mut out).map_err(proto)?;
+            Ok(out)
+        }
+        other => Err(HdfsError::Protocol(format!(
+            "unexpected non-edit method: {other}"
+        ))),
+    }
+}
+
 pub fn dispatch_readonly_with_auth(
     method: &str,
     body: &[u8],

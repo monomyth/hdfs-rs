@@ -1874,8 +1874,11 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
         let pending = {
             let mut guard = write_service(&lease_service, "lease_monitor");
             let process = Arc::clone(&guard.process);
+            let t_wait = std::time::Instant::now();
             let mut nn = write_process(&process);
-            if nn.lease_monitor_running() {
+            let wait_us = t_wait.elapsed().as_micros() as u64;
+            let t_hold = std::time::Instant::now();
+            let pending = if nn.lease_monitor_running() {
                 let edits = nn.tick_leases();
                 let pending = match journal_lease_edits(&mut guard, &mut nn, &edits) {
                     Ok(pending) => pending,
@@ -1890,7 +1893,11 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                 // Hadoop `HeartbeatManager` is started from `startCommonServices`.
                 nn.heartbeat_tick();
                 None
-            }
+            };
+            let hold_us = t_hold.elapsed().as_micros() as u64;
+            drop(nn);
+            crate::lockstats::record(crate::lockstats::LockOp::LeaseMonitor, wait_us, hold_us);
+            pending
         };
         drop(journal);
         if let Some((txid, writer)) = pending {
@@ -3053,15 +3060,36 @@ fn dispatch<C: FailoverController + Clone>(
                     if crate::process::published_pending() {
                         guard.namesystem().absorb_published();
                     }
-                    let bytes = crate::nnrpc::dispatch_readonly_with_auth(
+                    let t_wait = std::time::Instant::now();
+                    let nn = guard.namesystem_read();
+                    let wait_us = t_wait.elapsed().as_micros() as u64;
+                    let t_hold = std::time::Instant::now();
+                    let res = crate::nnrpc::dispatch_readonly_with_auth(
                         other,
                         body,
-                        &guard.namesystem_read(),
+                        &nn,
                         peer_ip,
                         caller,
                         pqe_binding,
-                    )?;
-                    return Ok(bytes);
+                    );
+                    let hold_us = t_hold.elapsed().as_micros() as u64;
+                    drop(nn);
+                    crate::lockstats::record(crate::lockstats::LockOp::Readonly, wait_us, hold_us);
+                    return res;
+                }
+            }
+            if matches!(
+                other,
+                "blockReceivedAndDeleted" | "sendHeartbeat" | "renewLease" | "blockReport"
+            ) {
+                loop {
+                    wait_while_promoting(promoting_now);
+                    let guard = service.read().unwrap_or_else(|err| err.into_inner());
+                    if guard.promoting {
+                        drop(guard);
+                        continue;
+                    }
+                    return crate::nnrpc::dispatch_non_edit(other, body, &guard.process, peer_ip);
                 }
             }
             let coord = clone_journal_coord(service);
@@ -3141,20 +3169,33 @@ fn dispatch<C: FailoverController + Clone>(
                 }
                 let (bytes, last) = {
                     let process = Arc::clone(&guard.process);
+                    let t_wait = std::time::Instant::now();
                     let mut nn = write_process(&process);
-                    if crate::process::published_pending() {
-                        nn.absorb_published();
-                    }
-                    nn.set_rpc_caller(caller.map(str::to_string), None);
-                    let _owner_guard = crate::client::CreateOwnerGuard::for_caller(caller);
-                    let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut nn, peer_ip)?;
-                    if other == "refreshSuperUserGroupsConfiguration" {
-                        if let Some(new_sg) = reload_configured_supergroup()? {
-                            guard.supergroup = new_sg;
+                    let wait_us = t_wait.elapsed().as_micros() as u64;
+                    let t_hold = std::time::Instant::now();
+                    let res = (|| -> Result<(Vec<u8>, Option<u64>), HdfsError> {
+                        if crate::process::published_pending() {
+                            nn.absorb_published();
                         }
-                    }
-                    let last = append_service_edits_with_nn(&mut guard, &mut nn, &edits)?;
-                    (bytes, last)
+                        nn.set_rpc_caller(caller.map(str::to_string), None);
+                        let _owner_guard = crate::client::CreateOwnerGuard::for_caller(caller);
+                        let (bytes, edits) = crate::nnrpc::dispatch(other, body, &mut nn, peer_ip)?;
+                        if other == "refreshSuperUserGroupsConfiguration" {
+                            if let Some(new_sg) = reload_configured_supergroup()? {
+                                guard.supergroup = new_sg;
+                            }
+                        }
+                        let last = append_service_edits_with_nn(&mut guard, &mut nn, &edits)?;
+                        Ok((bytes, last))
+                    })();
+                    let hold_us = t_hold.elapsed().as_micros() as u64;
+                    drop(nn);
+                    crate::lockstats::record(
+                        crate::lockstats::LockOp::from_rpc_method(other),
+                        wait_us,
+                        hold_us,
+                    );
+                    res?
                 };
                 if other == "rollEditLog" || other == "rollEdits" {
                     let mut writer = clone_writer(&guard)?;

@@ -985,7 +985,6 @@ impl BlockManager {
                 self.clear_pending(uuid, block, stamp);
                 self.add_replica(uuid, storage, block, bytes, stamp, true);
                 self.drop_satisfied_corrupt_for(block);
-                self.tick();
                 Ok(())
             }
             BlockChange::Deleted => {

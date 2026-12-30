@@ -703,6 +703,20 @@ impl NameNodeProcess {
         )
     }
 
+    /// Read-only stats snapshot for `/jmx` without taking a write lock.
+    #[must_use]
+    pub fn stats_read(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let (cap, used, rem) = self.ns.stats();
+        (
+            self.ns.inode_count(),
+            self.ns.block_count(),
+            cap,
+            used,
+            rem,
+            self.ns.live_datanode_count_read() as u64,
+        )
+    }
+
     /// Admission result without taking the upload slot. Used by the walk.
     #[must_use]
     pub fn image_status(&self, txid: u64) -> u16 {
@@ -1184,6 +1198,12 @@ impl NameNodeProcess {
 
     pub fn stale_storages(&mut self) -> usize {
         self.touch_clock();
+        self.ns.stale_storage_count()
+    }
+
+    /// Read-only stale storage count for `/jmx` without taking a write lock.
+    #[must_use]
+    pub fn stale_storages_read(&self) -> usize {
         self.ns.stale_storage_count()
     }
 

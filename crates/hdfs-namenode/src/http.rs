@@ -184,6 +184,13 @@ fn route<C: FailoverController>(
             let body = jmx_document(service, query_param(query, "qry").as_deref());
             write_text(stream, "application/json", &body, head_only)
         }
+        "/lockstats" => {
+            if query_param(query, "reset").as_deref() == Some("1") {
+                crate::lockstats::reset();
+            }
+            let body = crate::lockstats::to_json();
+            write_text(stream, "application/json", &body, head_only)
+        }
         "/prom" | "/metrics" => {
             let body = prometheus(service);
             write_text(stream, "text/plain; version=0.0.4", &body, head_only)
@@ -606,10 +613,15 @@ struct Snap {
 
 fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
     let guard = service.read().unwrap_or_else(|err| err.into_inner());
-    let mut nn = guard.namesystem();
-    nn.absorb_published();
-    let (files, blocks, cap, used, rem, live) = nn.stats();
-    let stale = u64::try_from(nn.stale_storages()).unwrap_or(u64::MAX);
+    if crate::process::published_pending() {
+        guard.namesystem().absorb_published();
+    }
+    let t_wait = std::time::Instant::now();
+    let nn = guard.namesystem_read();
+    let wait_us = t_wait.elapsed().as_micros() as u64;
+    let t_hold = std::time::Instant::now();
+    let (files, blocks, cap, used, rem, live) = nn.stats_read();
+    let stale = u64::try_from(nn.stale_storages_read()).unwrap_or(u64::MAX);
     let (snapshottable_dirs_count, snapshots_count) = nn.snapshot_summary_counts();
     let (snap_dirs, snap_items) = nn.snapshot_jmx_entries();
     let snapshottable_dirs_json = format!(
@@ -664,7 +676,7 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
     let (vol_failures_total, est_cap_lost_total) = nn.volume_failures_total();
     let metrics = crate::metrics::nn_metrics().snapshot();
     let (live_json, dead_json) = node_maps(&nn);
-    Snap {
+    let snap = Snap {
         state: nn.jmx_state(),
         files,
         blocks,
@@ -701,7 +713,11 @@ fn snapshot<C: FailoverController>(service: &RwLock<Service<C>>) -> Snap {
         snapshots_json,
         acls_enabled,
         metrics,
-    }
+    };
+    let hold_us = t_hold.elapsed().as_micros() as u64;
+    drop(nn);
+    crate::lockstats::record(crate::lockstats::LockOp::Jmx, wait_us, hold_us);
+    snap
 }
 
 fn node_maps(nn: &crate::process::NameNodeProcess) -> (String, String) {

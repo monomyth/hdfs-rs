@@ -28,6 +28,7 @@ mod hosts_gate;
 mod http;
 mod lease;
 mod liveness;
+pub(crate) mod lockstats;
 mod longnn;
 mod md5;
 pub mod metrics;
