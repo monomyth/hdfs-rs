@@ -884,6 +884,14 @@ impl NameNodeProcess {
         let tmp = current.join(format!("{name}.save.tmp"));
         let md5 = current.join(format!("{name}.md5"));
         let md5_tmp = current.join(format!("{name}.save.md5.tmp"));
+        // A retry must not overwrite the only checksum that makes the
+        // currently published image loadable. If the old image is corrupt,
+        // this save can still replace it with the current namespace.
+        if image.is_file() && md5_tmp.is_file() {
+            let _ = crate::standby::recover_saved_namespace_checksum(&image);
+        }
+        let mut image_published = false;
+        let mut checksum_published = false;
         let result = (|| {
             let io = |err: std::io::Error| HdfsError::Protocol(format!("fsimage: {err}"));
             let mut file = std::fs::File::create(&tmp).map_err(io)?;
@@ -908,11 +916,17 @@ impl NameNodeProcess {
             .map_err(io)?;
             digest_file.sync_all().map_err(io)?;
             drop(digest_file);
-            // Publish the image before its checksum. A crash between the two
-            // renames then leaves a new image without a matching md5, rather
-            // than a new md5 beside the previous image.
+            // Persist the temporary names before publishing, so the pending
+            // checksum remains available to recover an interrupted save.
+            std::fs::File::open(&current)
+                .and_then(|dir| dir.sync_all())
+                .map_err(io)?;
+            // Publish the image before its checksum. If a crash happens
+            // between the renames, the loader restores the pending checksum.
             std::fs::rename(&tmp, &image).map_err(io)?;
+            image_published = true;
             std::fs::rename(&md5_tmp, &md5).map_err(io)?;
+            checksum_published = true;
             std::fs::File::open(&current)
                 .and_then(|dir| dir.sync_all())
                 .map_err(io)?;
@@ -920,7 +934,9 @@ impl NameNodeProcess {
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::remove_file(&md5_tmp);
+            if !image_published || checksum_published {
+                let _ = std::fs::remove_file(&md5_tmp);
+            }
         }
         result?;
         self.checkpoint_txid = self.checkpoint_txid.max(txid);
@@ -5381,6 +5397,83 @@ mod tests {
             .get_file_info("/after-upload-started")
             .unwrap()
             .is_some());
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+    #[test]
+    fn interrupted_save_namespace_recovers_its_matching_checksum() {
+        let scratch = std::env::temp_dir().join(format!(
+            "hdfs-save-checksum-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        crate::standby::write_fresh_name_dir(&scratch).unwrap();
+        let mut nn = NameNodeProcess::load(&scratch, &[]).unwrap();
+        nn.ns.set_txid(5);
+        nn.write_saved_namespace().unwrap();
+        let current = scratch.join("current");
+        let image = current.join("fsimage_0000000000000000005");
+        let md5 = current.join("fsimage_0000000000000000005.md5");
+        let pending = current.join("fsimage_0000000000000000005.save.md5.tmp");
+        let saved = std::fs::read(&image).unwrap();
+        let checksum = std::fs::read_to_string(&md5).unwrap();
+        let stale = "00000000000000000000000000000000 *fsimage_0000000000000000005\n";
+
+        // Crash after publishing the image, with either no sidecar or an old one.
+        for old in [None, Some(stale), Some("partial")] {
+            std::fs::write(&pending, &checksum).unwrap();
+            match old {
+                Some(old) => std::fs::write(&md5, old).unwrap(),
+                None => std::fs::remove_file(&md5).unwrap(),
+            }
+            let loaded = NameNodeProcess::load(&scratch, &[]).unwrap();
+            assert_eq!(loaded.txid(), 5);
+            assert_eq!(std::fs::read_to_string(&md5).unwrap(), checksum);
+            assert!(!pending.exists());
+        }
+
+        // The pending checksum does not make a corrupted image valid.
+        let mut corrupt = saved.clone();
+        corrupt.push(0);
+        std::fs::write(&image, &corrupt).unwrap();
+        std::fs::write(&pending, &checksum).unwrap();
+        std::fs::write(&md5, stale).unwrap();
+        assert!(NameNodeProcess::load(&scratch, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&md5).unwrap(), stale);
+
+        // A partial pending checksum is not enough to load either.
+        std::fs::write(&image, &saved).unwrap();
+        std::fs::write(&pending, &checksum[..10]).unwrap();
+        std::fs::remove_file(&md5).unwrap();
+        assert!(NameNodeProcess::load(&scratch, &[]).is_err());
+
+        // Crash before publishing: the existing valid pair still loads.
+        std::fs::write(&md5, &checksum).unwrap();
+        std::fs::write(&pending, stale).unwrap();
+        assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
+        assert_eq!(std::fs::read_to_string(&md5).unwrap(), checksum);
+
+        // A new transaction interrupted before its image was published leaves
+        // only a pending checksum, which is ignored.
+        std::fs::write(
+            current.join("fsimage_0000000000000000006.save.md5.tmp"),
+            stale,
+        )
+        .unwrap();
+        assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
+
+        // If publishing the checksum returns an error after the image rename,
+        // retain the pending checksum for the next load.
+        std::fs::remove_file(&md5).unwrap();
+        std::fs::create_dir(&md5).unwrap();
+        assert!(nn.write_saved_namespace().is_err());
+        assert!(pending.is_file());
+        std::fs::remove_dir(&md5).unwrap();
+        assert_eq!(NameNodeProcess::load(&scratch, &[]).unwrap().txid(), 5);
+
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
