@@ -640,7 +640,11 @@ fn refresh_dataset(state: &HttpState) {
         .map(|raw| parse_bytes(raw))
         .unwrap_or(0);
     let snapshot = state.replicas.report_dfs_snapshot();
-    let dfs_used = snapshot.dfs.bytes();
+    let dfs_used = state
+        .replicas
+        .storage()
+        .disk_space()
+        .dfs_bytes_for_report(snapshot.dfs);
     let (capacity, remaining) = match state
         .replicas
         .storage()

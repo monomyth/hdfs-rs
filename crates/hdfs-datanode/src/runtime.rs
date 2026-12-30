@@ -1241,7 +1241,10 @@ fn refresh_dataset(replicas: &ReplicaSet, reserved: u64, metrics: &DnMetrics) {
         }
     };
     let snapshot = replicas.report_dfs_snapshot();
-    let dfs_used = snapshot.dfs.bytes();
+    let dfs_used = replicas
+        .storage()
+        .disk_space()
+        .dfs_bytes_for_report(snapshot.dfs);
     let (capacity, remaining) = match replicas
         .storage()
         .disk_space()

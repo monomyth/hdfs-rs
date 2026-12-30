@@ -2150,7 +2150,15 @@ mod tests {
         let scratch = Scratch::new("stall-history");
         let quorum = Arc::new(three(&scratch));
         quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
-        quorum.set_phase_timeout(Duration::from_millis(40));
+        // The phase budget also bounds the epoch promises, which write to
+        // disk. A 40 ms budget expired before any journal promised when the
+        // machine was busy, and the call failed with 0 of 3 journals. The
+        // budget only has to be shorter than the wait below: C's history read
+        // stays stalled until that wait ends, so a call that waited on it
+        // would still miss the deadline.
+        let budget = Duration::from_millis(1_000);
+        let wait = Duration::from_secs(4);
+        quorum.set_phase_timeout(budget);
         quorum.set_history_stalled(2, true);
         let started = Instant::now();
         let (tx, rx) = mpsc::channel();
@@ -2159,13 +2167,13 @@ mod tests {
             let result = background.new_epoch_settled(Epoch::new(2), "ns1");
             let _ = tx.send((started.elapsed(), result));
         });
-        let message = rx.recv_timeout(Duration::from_secs(2));
+        let message = rx.recv_timeout(wait);
         quorum.set_history_stalled(2, false);
         quorum.with_journal(2, |_| ());
         let (elapsed, result) = message.expect("a stalled history read blocked the epoch");
         result.expect("epoch");
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < wait,
             "history read held the epoch for {elapsed:?}"
         );
         assert_eq!(

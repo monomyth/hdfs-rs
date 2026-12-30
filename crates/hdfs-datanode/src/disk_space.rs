@@ -534,6 +534,28 @@ impl DiskSpace {
         }
     }
 
+    /// DFS bytes for a periodic usage report built from `snapshot`.
+    ///
+    /// The snapshot may be a cached scan up to the report reuse window old.
+    /// Add the bytes written since that scan and subtract the bytes deleted
+    /// since it, so heartbeats report current usage without rescanning the
+    /// volume. The balancer plans moves from this figure.
+    pub(crate) fn dfs_bytes_for_report(&self, snapshot: DfsSnapshot) -> u64 {
+        let deleted = match snapshot.deleted {
+            Some(mark) if snapshot.report_deletions => self.deletions().bytes.saturating_sub(mark),
+            _ => 0,
+        };
+        let written = self
+            .inner
+            .cumulative
+            .load(Ordering::Acquire)
+            .saturating_sub(snapshot.mark);
+        snapshot
+            .bytes
+            .saturating_add(written)
+            .saturating_sub(deleted)
+    }
+
     pub(crate) fn progress_mark(&self) -> u64 {
         self.inner.cumulative.load(Ordering::Acquire)
     }
