@@ -581,12 +581,39 @@ impl BlockManager {
 
     /// Drop the named blocks and queue replica invalidations.
     pub fn forget_blocks(&mut self, ids: &[u64]) {
-        let in_safemode = self.in_safemode();
+        // Before startup leaves safe mode, removing blocks can change whether
+        // the threshold is met. Track the counts in one pass and update them as
+        // blocks are removed, evaluating each block before it is removed.
+        let dynamic = matches!(self.mode, Mode::Pending | Mode::Unset);
+        let mut total = self.blocks.len() as u64;
+        let mut safe = if dynamic {
+            self.blocks
+                .values()
+                .filter(|block| block.live_count() >= self.min_replicas as usize)
+                .count() as u64
+        } else {
+            0
+        };
+        let datanodes_ok = !dynamic
+            || self.min_datanodes == 0
+            || self.nodes.values().filter(|node| node.alive).count() >= self.min_datanodes as usize;
+        let fixed_safemode = matches!(self.mode, Mode::Extension(_));
         for &id in ids {
+            let in_safemode = if dynamic {
+                safe < Self::blocks_needed(total, self.threshold) || !datanodes_ok
+            } else {
+                fixed_safemode
+            };
             if let Some(tracked) = self.blocks.remove(&id) {
+                if dynamic {
+                    total -= 1;
+                    if tracked.live_count() >= self.min_replicas as usize {
+                        safe -= 1;
+                    }
+                }
                 if !in_safemode {
                     for uuid in tracked.replicas.keys() {
-                        self.queue_invalidate(uuid, id);
+                        self.enqueue_invalidate(uuid, id);
                     }
                 }
             }
@@ -742,8 +769,7 @@ impl BlockManager {
     pub fn clear_command_queues(&mut self) {
         for node in self.nodes.values_mut() {
             node.transfers.clear();
-            node.invalidates.clear();
-            node.invalidates_set.clear();
+            node.clear_invalidates();
         }
         for block in self.blocks.values_mut() {
             block.pending.clear();
@@ -792,6 +818,9 @@ impl BlockManager {
             if let Some(block) = node.invalidates.pop_front() {
                 node.invalidates_set.remove(&block);
                 commands.push(DatanodeCommand::Invalidate { block });
+                if node.invalidates.is_empty() {
+                    node.clear_invalidates();
+                }
             }
         }
         Ok(commands)
@@ -1712,8 +1741,7 @@ impl BlockManager {
         if let Some(node) = self.nodes.get_mut(uuid) {
             node.alive = false;
             node.transfers.clear();
-            node.invalidates.clear();
-            node.invalidates_set.clear();
+            node.clear_invalidates();
         }
         self.all_dirty = true;
     }
@@ -1973,6 +2001,11 @@ impl BlockManager {
         if self.in_safemode() {
             return;
         }
+        self.enqueue_invalidate(uuid, block);
+    }
+
+    /// Queue an invalidation after the caller has checked safe mode.
+    fn enqueue_invalidate(&mut self, uuid: &str, block: u64) {
         let Some(node) = self.nodes.get_mut(uuid) else {
             return;
         };
@@ -1997,6 +2030,20 @@ impl BlockManager {
 }
 
 impl Node {
+    /// Empty the invalidation queue. Return large allocations to the allocator
+    /// so a burst of deletions does not permanently occupy memory on small
+    /// NameNodes; keep small queues to avoid reallocating every heartbeat.
+    fn clear_invalidates(&mut self) {
+        self.invalidates.clear();
+        self.invalidates_set.clear();
+        if self.invalidates.capacity() > INVALIDATE_LIMIT {
+            self.invalidates = VecDeque::new();
+        }
+        if self.invalidates_set.capacity() > INVALIDATE_LIMIT {
+            self.invalidates_set = HashSet::new();
+        }
+    }
+
     fn check_reported(&self) -> bool {
         !self.reported.is_empty()
     }
@@ -3323,5 +3370,96 @@ mod tests {
         assert!(blocks.nodes["dn3"].invalidates_set.contains(&42));
         blocks.mark_dead("dn3");
         assert!(blocks.nodes["dn3"].invalidates_set.is_empty());
+    }
+
+    #[test]
+    fn forget_blocks_evaluates_safemode_before_removing_each_block() {
+        // Start outside safe mode: 1 of 3 blocks is safe, threshold 0.5.
+        let mut blocks = BlockManager::new(1).with_safemode(0.5, 1);
+        blocks.register_datanode("dn1");
+        blocks.expect_meta(1, 1, 1024, 1001);
+        blocks.expect_meta(2, 1, 1024, 1002);
+        blocks.expect_meta(3, 1, 1024, 1003);
+        blocks.add_replica("dn1", "s1", 1, 1024, 1001, false);
+        blocks.mode = Mode::Pending;
+        assert!(!blocks.in_safemode());
+        blocks.forget_blocks(&[1, 2]);
+        assert_eq!(blocks.nodes["dn1"].invalidates, VecDeque::from([1]));
+
+        // Start in safe mode, then leave it after removing an unsafe block.
+        let mut blocks = BlockManager::new(1).with_safemode(1.0, 1);
+        blocks.register_datanode("dn1");
+        blocks.expect_meta(1, 1, 1024, 1001);
+        blocks.expect_meta(2, 1, 1024, 1002);
+        blocks.expect_meta(3, 1, 1024, 1003);
+        blocks.add_replica("dn1", "s1", 2, 1024, 1002, false);
+        blocks.add_replica("dn1", "s1", 3, 1024, 1003, false);
+        blocks.mode = Mode::Pending;
+        assert!(blocks.in_safemode());
+        blocks.forget_blocks(&[2, 1, 3]);
+        // Removing safe block 2 in safe mode does not invalidate it.
+        assert_eq!(blocks.nodes["dn1"].invalidates, VecDeque::from([3]));
+        assert_eq!(blocks.nodes["dn1"].invalidates_set, HashSet::from([3]));
+    }
+
+    #[test]
+    fn invalidation_dedup_survives_datanode_restart_and_releases_memory() {
+        let mut blocks = BlockManager::new(1).with_safemode(0.0, 0);
+        blocks.register_datanode("dn1");
+        blocks.initialize_repl_queues();
+        let check = |blocks: &BlockManager| {
+            let node = &blocks.nodes["dn1"];
+            let queued: HashSet<u64> = node.invalidates.iter().copied().collect();
+            assert_eq!(queued.len(), node.invalidates.len());
+            assert_eq!(queued, node.invalidates_set);
+        };
+
+        for id in 0..5_000 {
+            blocks.queue_invalidate("dn1", id);
+            blocks.queue_invalidate("dn1", id);
+        }
+        check(&blocks);
+        assert_eq!(blocks.nodes["dn1"].invalidates.len(), 5_000);
+
+        // Re-registering a live node keeps its pending invalidations.
+        blocks.register_datanode("dn1");
+        check(&blocks);
+        assert_eq!(blocks.nodes["dn1"].invalidates.len(), 5_000);
+        blocks.send_heartbeat("dn1").unwrap();
+        check(&blocks);
+        assert_eq!(blocks.nodes["dn1"].invalidates.len(), 4_000);
+
+        blocks.mark_dead("dn1");
+        check(&blocks);
+        assert!(blocks.nodes["dn1"].invalidates.is_empty());
+        assert_eq!(blocks.nodes["dn1"].invalidates_set.capacity(), 0);
+
+        blocks.register_datanode("dn1");
+        blocks.initialize_repl_queues();
+        for id in 0..2_000 {
+            blocks.queue_invalidate("dn1", id);
+        }
+        check(&blocks);
+        let mut delivered = 0;
+        while !blocks.nodes["dn1"].invalidates.is_empty() {
+            delivered += blocks
+                .send_heartbeat("dn1")
+                .unwrap()
+                .into_iter()
+                .filter(|cmd| matches!(cmd, DatanodeCommand::Invalidate { .. }))
+                .count();
+            check(&blocks);
+        }
+        assert_eq!(delivered, 2_000);
+        assert_eq!(blocks.nodes["dn1"].invalidates_set.capacity(), 0);
+
+        for id in 0..2_000 {
+            blocks.queue_invalidate("dn1", id);
+        }
+        blocks.clear_command_queues();
+        check(&blocks);
+        assert_eq!(blocks.nodes["dn1"].invalidates_set.capacity(), 0);
+        blocks.queue_invalidate("dn1", 0);
+        assert!(blocks.nodes["dn1"].invalidates_set.contains(&0));
     }
 }
