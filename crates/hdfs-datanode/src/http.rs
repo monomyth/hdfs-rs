@@ -639,17 +639,18 @@ fn refresh_dataset(state: &HttpState) {
         .get("dfs.datanode.du.reserved")
         .map(|raw| parse_bytes(raw))
         .unwrap_or(0);
-    let dfs_used = state.replicas.dataset_stats_for_report().0;
+    let snapshot = state.replicas.report_dfs_snapshot();
+    let dfs_used = snapshot.dfs.bytes();
     let (capacity, remaining) = match state
         .replicas
         .storage()
         .disk_space()
-        .report(state.replicas.storage().root_path(), || dfs_used)
+        .report(state.replicas.storage().root_path(), || snapshot.dfs)
     {
         Ok(report) => (report.capacity, report.available),
         Err(_) => (capacity, avail.saturating_sub(reserved)),
     };
-    let blocks = state.replicas.dataset_stats_for_report().1;
+    let blocks = snapshot.blocks;
     state
         .metrics
         .set_dataset(capacity, dfs_used, remaining, blocks);

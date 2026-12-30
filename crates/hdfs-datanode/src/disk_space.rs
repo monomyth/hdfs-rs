@@ -106,10 +106,107 @@ struct FakeDisk {
 #[derive(Debug, Default)]
 struct Inner {
     state: Mutex<State>,
-    /// All bytes writers have placed on disk, including completed writers.
+    /// All bytes writers have placed on disk, including completed writers and copies.
     cumulative: AtomicU64,
-    /// Cumulative bytes when the cached DFS usage was last scanned.
-    cached_at: AtomicU64,
+    deletions: Mutex<Deletions>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Deletions {
+    bytes: u64,
+    version: u64,
+    active: u64,
+}
+
+/// Keeps a deletion in progress until both files and index entries are removed.
+pub(crate) struct DeletionGuard {
+    space: DiskSpace,
+    freed: u64,
+    credit: bool,
+}
+
+impl DeletionGuard {
+    pub(crate) fn remove(&mut self, path: &Path) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok();
+        if std::fs::remove_file(path).is_ok() {
+            if let Some(meta) = meta {
+                if meta.is_file() && meta.nlink() == 1 {
+                    // Writers record logical lengths. Credit no more than that
+                    // or the allocated size, whichever is smaller.
+                    let bytes = meta.blocks().saturating_mul(512).min(meta.len());
+                    self.freed = self.freed.saturating_add(bytes);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DeletionGuard {
+    fn drop(&mut self) {
+        let mut state = self.space.deletions();
+        if self.credit {
+            state.bytes = state.bytes.saturating_add(self.freed);
+        }
+        state.active -= 1;
+        state.version = state.version.wrapping_add(1);
+    }
+}
+
+/// DFS usage together with the write counter from when that usage was scanned.
+/// The pair belongs to one caller, so concurrent scans cannot mix their values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DfsSnapshot {
+    bytes: u64,
+    mark: u64,
+    deleted: Option<u64>,
+    report_deletions: bool,
+}
+
+impl DfsSnapshot {
+    pub(crate) fn new(bytes: u64, mark: u64) -> Self {
+        Self {
+            bytes,
+            mark,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn with_deletions(mut self, before: Deletions, after: Deletions) -> Self {
+        // If a deletion overlapped the scan, the scan may already exclude it.
+        // Wait for a clean scan before crediting later deletions.
+        if before.active == 0 && after.active == 0 && before.version == after.version {
+            self.deleted = Some(after.bytes);
+        }
+        self
+    }
+
+    pub(crate) fn for_periodic_report(mut self) -> Self {
+        self.report_deletions = true;
+        self
+    }
+
+    pub(crate) fn bytes(self) -> u64 {
+        self.bytes
+    }
+}
+
+pub(crate) trait DfsInput {
+    fn into_snapshot(self, space: &DiskSpace) -> DfsSnapshot;
+}
+
+impl DfsInput for DfsSnapshot {
+    fn into_snapshot(self, _space: &DiskSpace) -> DfsSnapshot {
+        self
+    }
+}
+
+/// Tests that pass a literal value describe the current disk usage.
+#[cfg(test)]
+impl DfsInput for u64 {
+    fn into_snapshot(self, space: &DiskSpace) -> DfsSnapshot {
+        DfsSnapshot::new(self, space.progress_mark())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -327,20 +424,25 @@ impl DiskSpace {
     }
 
     /// Collect DFS usage before taking the reservation lock.
-    fn usage_and_dfs(
+    fn usage_and_dfs<R: DfsInput>(
         &self,
         root: &Path,
-        dfs_used: impl FnOnce() -> u64,
-    ) -> (Usage, u64, io::Result<()>) {
+        dfs_used: impl FnOnce() -> R,
+    ) -> (Usage, DfsSnapshot, io::Result<()>) {
         let needs = Self::needs_dfs_usage(&self.lock());
-        let dfs = if needs { dfs_used() } else { 0 };
+        let dfs = if needs {
+            dfs_used().into_snapshot(self)
+        } else {
+            DfsSnapshot::default()
+        };
         match disk_usage(root) {
             Ok(usage) => (usage, dfs, Ok(())),
             Err(err) => (Usage::default(), dfs, Err(err)),
         }
     }
 
-    fn report_locked(&self, state: &State, usage: Usage, dfs: u64) -> SpaceReport {
+    fn report_locked(&self, state: &State, usage: Usage, snapshot: DfsSnapshot) -> SpaceReport {
+        let dfs = snapshot.bytes;
         #[cfg(test)]
         let mut usage = usage;
         #[cfg(test)]
@@ -361,13 +463,19 @@ impl DiskSpace {
                 reserved_for_replicas: state.total(),
             };
         }
+        // Read deletions before writes so every credited deletion's earlier
+        // writes are included in the write counter.
+        let deleted = match snapshot.deleted {
+            Some(mark) if snapshot.report_deletions => self.deletions().bytes.saturating_sub(mark),
+            _ => 0,
+        };
         // Only add writes made after the DFS usage snapshot was taken.
         let active = self
             .inner
             .cumulative
             .load(Ordering::Acquire)
-            .saturating_sub(self.inner.cached_at.load(Ordering::Acquire));
-        let dfs = dfs.saturating_add(active);
+            .saturating_sub(snapshot.mark);
+        let dfs = dfs.saturating_add(active).saturating_sub(deleted);
         let non_dfs = usage.used.saturating_sub(dfs);
         let remaining_reserved = reserved.saturating_sub(non_dfs);
         let capacity = usage.capacity.saturating_sub(reserved);
@@ -384,10 +492,10 @@ impl DiskSpace {
         }
     }
 
-    pub(crate) fn report(
+    pub(crate) fn report<R: DfsInput>(
         &self,
         root: &Path,
-        dfs_used: impl FnOnce() -> u64,
+        dfs_used: impl FnOnce() -> R,
     ) -> io::Result<SpaceReport> {
         let (usage, dfs, result) = self.usage_and_dfs(root, dfs_used);
         let state = self.lock();
@@ -399,12 +507,35 @@ impl DiskSpace {
         Ok(self.report_locked(&state, usage, dfs))
     }
 
-    pub(crate) fn progress_mark(&self) -> u64 {
-        self.inner.cumulative.load(Ordering::Acquire)
+    fn deletions(&self) -> MutexGuard<'_, Deletions> {
+        self.inner
+            .deletions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
     }
 
-    pub(crate) fn note_dfs_snapshot(&self, mark: u64) {
-        self.inner.cached_at.store(mark, Ordering::Release);
+    pub(crate) fn deletion_state(&self) -> Deletions {
+        *self.deletions()
+    }
+
+    pub(crate) fn begin_deletion(&self, block_id: u64) -> DeletionGuard {
+        let reservations = self.lock();
+        let credit = !reservations
+            .entries
+            .values()
+            .any(|entry| entry.block_id == block_id);
+        let mut state = self.deletions();
+        state.active += 1;
+        state.version = state.version.wrapping_add(1);
+        DeletionGuard {
+            space: self.clone(),
+            freed: 0,
+            credit,
+        }
+    }
+
+    pub(crate) fn progress_mark(&self) -> u64 {
+        self.inner.cumulative.load(Ordering::Acquire)
     }
 
     pub(crate) fn reserved_for_replicas(&self) -> u64 {
@@ -414,7 +545,7 @@ impl DiskSpace {
     /// Reserve space for a replica. `start` is the existing length and
     /// `end` the estimated final length.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn reserve(
+    pub(crate) fn reserve<R: DfsInput>(
         &self,
         root: &Path,
         block_id: u64,
@@ -422,7 +553,7 @@ impl DiskSpace {
         end: u64,
         copy_bytes: u64,
         admission: Admission,
-        dfs_used: impl FnOnce() -> u64,
+        dfs_used: impl FnOnce() -> R,
     ) -> io::Result<Reservation> {
         let (usage, dfs, result) = self.usage_and_dfs(root, dfs_used);
         let mut state = self.lock();
@@ -516,12 +647,12 @@ impl Reservation {
 
     /// Make sure the replica can grow to `end`. Extends the reservation when
     /// the client writes past the estimated block length.
-    pub(crate) fn ensure(
+    pub(crate) fn ensure<R: DfsInput>(
         &mut self,
         root: &Path,
         end: u64,
         overhead: u64,
-        dfs_used: impl FnOnce() -> u64,
+        dfs_used: impl FnOnce() -> R,
     ) -> io::Result<()> {
         {
             let state = self.space.lock();
@@ -601,12 +732,12 @@ impl Reservation {
     /// Reserve disk space for checksum metadata before accepting a packet.
     /// Reserve up to 16 KiB ahead to avoid querying the filesystem for every
     /// packet. Metadata already flushed to disk is counted by the filesystem.
-    pub(crate) fn reserve_metadata(
+    pub(crate) fn reserve_metadata<R: DfsInput>(
         &mut self,
         root: &Path,
         bytes: u64,
         previous_flushed: bool,
-        dfs_used: impl FnOnce() -> u64,
+        dfs_used: impl FnOnce() -> R,
     ) -> io::Result<()> {
         const BATCH: u64 = 16 * 1024;
         if self.progress.deleted.load(Ordering::Acquire) {
@@ -692,8 +823,51 @@ pub(crate) fn with_copy_context<T>(
     run()
 }
 
+/// A copy-on-truncate reservation. On drop it records the completed copy
+/// before releasing the reservation, so reports always count one or the other.
+#[derive(Debug)]
+pub(crate) struct CopyReservation {
+    reservation: Reservation,
+    copied: u64,
+}
+
+impl CopyReservation {
+    /// Remember the allocated size of a copy that reached its destination.
+    pub(crate) fn copied(&mut self, path: &Path, logical_len: u64) {
+        use std::os::unix::fs::MetadataExt;
+        self.copied = std::fs::metadata(path)
+            .map(|meta| meta.blocks().saturating_mul(512))
+            .unwrap_or(logical_len);
+    }
+}
+
+impl Drop for CopyReservation {
+    fn drop(&mut self) {
+        if self.copied > 0 {
+            self.reservation
+                .space
+                .inner
+                .cumulative
+                .fetch_add(self.copied, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Reserve a temporary copy and its checksum metadata before creating it.
 pub(crate) fn reserve_copy(
+    block_id: u64,
+    len: u64,
+    fallback_root: &Path,
+    native: bool,
+) -> io::Result<CopyReservation> {
+    let reservation = reserve_copy_inner(block_id, len, fallback_root, native)?;
+    Ok(CopyReservation {
+        reservation,
+        copied: 0,
+    })
+}
+
+fn reserve_copy_inner(
     block_id: u64,
     len: u64,
     fallback_root: &Path,
@@ -720,7 +894,7 @@ pub(crate) fn reserve_copy(
             bytes,
             0,
             Admission::Append,
-            || 0,
+            || DfsSnapshot::new(0, 0),
         ),
     }
 }

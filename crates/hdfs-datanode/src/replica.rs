@@ -71,19 +71,42 @@ impl ActorProbe {
 /// How long heartbeat and metrics usage reports reuse the last dataset scan.
 const DATASET_REPORT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// One dataset scan. The byte count, write counter, and start time always
+/// travel together.
+#[derive(Clone, Copy, Debug)]
+struct DatasetSnapshot {
+    at: std::time::Instant,
+    dfs: crate::disk_space::DfsSnapshot,
+    blocks: u64,
+}
+
+/// Values for one periodic usage report.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DatasetReport {
+    pub(crate) dfs: crate::disk_space::DfsSnapshot,
+    pub(crate) blocks: u64,
+}
+
+fn dataset_scan_error(err: &io::Error, complete: &mut bool) {
+    if err.kind() != io::ErrorKind::NotFound {
+        *complete = false;
+    }
+}
+
 struct Queues {
     by_actor: BTreeMap<String, Vec<BlockEvent>>,
     wake: Vec<Sender<()>>,
     /// Checksum scan plus the storage epoch it was built from.
     native_cache: Option<(u64, Vec<StoredReplica>)>,
-    /// Allocated bytes, heartbeat block count, and the epoch they were built from.
-    dataset_cache: Option<(u64, u64, u64)>,
-    dataset_cache_mark: u64,
-    /// Last dataset scan result and when it finished. Kept when `dataset_cache`
-    /// is dropped so usage reports can reuse a recent scan.
-    dataset_last: Option<(std::time::Instant, u64, u64, u64)>,
+    /// Dataset snapshot and the epoch it was built from.
+    dataset_cache: Option<(u64, DatasetSnapshot)>,
+    /// Last complete dataset scan. Kept when the exact cache is dropped so
+    /// usage reports can reuse a recent scan.
+    dataset_last: Option<DatasetSnapshot>,
     /// Serializes dataset scans so concurrent reporters share one scan.
     dataset_scan: Arc<Mutex<()>>,
+    dataset_scan_sequence: u64,
+    dataset_published_sequence: u64,
     /// Startup-existing pairs that still need native-to-Java adoption.
     /// Fresh writes that already carry a pool id are not added here.
     adoption_pending: BTreeSet<u64>,
@@ -211,8 +234,9 @@ impl ReplicaSet {
                 wake: Vec::new(),
                 native_cache: None,
                 dataset_cache: None,
-                dataset_cache_mark: 0,
                 dataset_last: None,
+                dataset_scan_sequence: 0,
+                dataset_published_sequence: 0,
                 dataset_scan: Arc::new(Mutex::new(())),
                 adoption_pending: pending,
                 fresh_adopted: BTreeMap::new(),
@@ -916,7 +940,7 @@ impl ReplicaSet {
     /// Block count for a heartbeat. Does not read block bytes, even when the
     /// checksum cache is stale. Cached until `storage.epoch()` changes.
     pub fn heartbeat_block_count(&self) -> u64 {
-        self.dataset_stats().1
+        self.dataset_stats().blocks
     }
 
     fn report(&self, include_rbw: bool) -> Vec<ReportedBlock> {
@@ -961,37 +985,76 @@ impl ReplicaSet {
     /// Cached until `storage.epoch()` changes.
     #[must_use]
     pub fn allocated_bytes(&self) -> u64 {
-        self.dataset_stats().0
+        self.dataset_stats().dfs.bytes()
     }
 
-    fn dataset_stats(&self) -> (u64, u64) {
+    /// Exact allocated bytes and the write counter belonging to that scan.
+    pub(crate) fn exact_dfs_snapshot(&self) -> crate::disk_space::DfsSnapshot {
+        self.dataset_stats().dfs
+    }
+
+    fn dataset_stats(&self) -> DatasetSnapshot {
         let epoch = self.storage.epoch();
-        let space = self.storage.disk_space();
         {
             let queues = self.lock();
-            if let Some((cached_epoch, bytes, blocks)) = queues.dataset_cache {
+            if let Some((cached_epoch, snapshot)) = queues.dataset_cache {
                 if cached_epoch == epoch {
-                    space.note_dfs_snapshot(queues.dataset_cache_mark);
-                    return (bytes, blocks);
+                    return snapshot;
                 }
             }
         }
-        self.scan_dataset(epoch)
+        self.scan_dataset()
     }
 
-    fn scan_dataset(&self, epoch: u64) -> (u64, u64) {
+    fn scan_dataset(&self) -> DatasetSnapshot {
         let space = self.storage.disk_space();
-        let mark = space.progress_mark();
-        let bytes = self.scan_allocated_bytes();
+        let at = std::time::Instant::now();
+        let deletions_before = space.deletion_state();
+        let (epoch, sequence, mark) = {
+            let mut queues = self.lock();
+            queues.dataset_scan_sequence += 1;
+            (
+                self.storage.epoch(),
+                queues.dataset_scan_sequence,
+                space.progress_mark(),
+            )
+        };
+        let mut complete = fs::read_dir(self.storage.root_path()).is_ok();
+        let bytes = self.scan_allocated_bytes(&mut complete);
         let blocks = self.scan_block_count();
-        space.note_dfs_snapshot(mark);
+        complete &= fs::read_dir(self.storage.root_path()).is_ok();
+        let snapshot = DatasetSnapshot {
+            at,
+            dfs: crate::disk_space::DfsSnapshot::new(bytes, mark)
+                .with_deletions(deletions_before, space.deletion_state()),
+            blocks,
+        };
+        self.publish_dataset_scan(epoch, sequence, snapshot, complete);
+        snapshot
+    }
+
+    fn publish_dataset_scan(
+        &self,
+        epoch: u64,
+        sequence: u64,
+        snapshot: DatasetSnapshot,
+        complete: bool,
+    ) {
         let mut queues = self.lock();
-        queues.dataset_last = Some((std::time::Instant::now(), bytes, blocks, mark));
-        if self.storage.epoch() == epoch {
-            queues.dataset_cache = Some((epoch, bytes, blocks));
-            queues.dataset_cache_mark = mark;
+        // An older scan finishing late must not replace a newer scan.
+        if sequence <= queues.dataset_published_sequence {
+            return;
         }
-        (bytes, blocks)
+        queues.dataset_published_sequence = sequence;
+        if !complete {
+            queues.dataset_last = None;
+            queues.dataset_cache = None;
+            return;
+        }
+        queues.dataset_last = Some(snapshot);
+        if self.storage.epoch() == epoch {
+            queues.dataset_cache = Some((epoch, snapshot));
+        }
     }
 
     /// Allocated bytes and block count for periodic usage reports (heartbeats,
@@ -1005,57 +1068,88 @@ impl ReplicaSet {
     /// [`DATASET_REPORT_MAX_AGE`], as Hadoop reports cached volume usage.
     #[must_use]
     pub fn dataset_stats_for_report(&self) -> (u64, u64) {
-        let recent = |queues: &Queues| {
-            queues.dataset_last.and_then(|(at, bytes, blocks, mark)| {
-                (at.elapsed() < DATASET_REPORT_MAX_AGE).then_some((bytes, blocks, mark))
-            })
-        };
-        if let Some((bytes, blocks, mark)) = recent(&self.lock()) {
-            self.storage.disk_space().note_dfs_snapshot(mark);
-            return (bytes, blocks);
-        }
-        let scan_lock = self.lock().dataset_scan.clone();
-        let _scanning = scan_lock.lock().unwrap_or_else(|err| err.into_inner());
-        // Another reporter may have scanned while this one waited.
-        if let Some((bytes, blocks, mark)) = recent(&self.lock()) {
-            self.storage.disk_space().note_dfs_snapshot(mark);
-            return (bytes, blocks);
-        }
-        let epoch = self.storage.epoch();
-        let cached = {
-            let queues = self.lock();
-            queues
-                .dataset_cache
-                .filter(|(cached_epoch, _, _)| *cached_epoch == epoch)
-                .map(|(_, bytes, blocks)| (bytes, blocks, queues.dataset_cache_mark))
-        };
-        if let Some((bytes, blocks, mark)) = cached {
-            self.storage.disk_space().note_dfs_snapshot(mark);
-            return (bytes, blocks);
-        }
-        self.scan_dataset(epoch)
+        let report = self.report_dfs_snapshot();
+        (report.dfs.bytes(), report.blocks)
     }
 
-    fn scan_allocated_bytes(&self) -> u64 {
+    pub(crate) fn report_dfs_snapshot(&self) -> DatasetReport {
+        // A missing volume must not keep reporting the previous scan.
+        let root_present = self.storage.root_path().is_dir();
+        let recent = |queues: &Queues| {
+            queues
+                .dataset_last
+                .filter(|snapshot| root_present && snapshot.at.elapsed() < DATASET_REPORT_MAX_AGE)
+        };
+        let found = recent(&self.lock());
+        let snapshot = if let Some(snapshot) = found {
+            snapshot
+        } else {
+            let scan_lock = self.lock().dataset_scan.clone();
+            let _scanning = scan_lock.lock().unwrap_or_else(|err| err.into_inner());
+            // Another reporter may have scanned while this one waited.
+            let found = recent(&self.lock());
+            if let Some(snapshot) = found {
+                snapshot
+            } else {
+                let epoch = self.storage.epoch();
+                let cached = {
+                    let queues = self.lock();
+                    queues
+                        .dataset_cache
+                        .filter(|(cached_epoch, _)| *cached_epoch == epoch)
+                        .map(|(_, snapshot)| snapshot)
+                };
+                match cached {
+                    Some(snapshot) if root_present => snapshot,
+                    _ => self.scan_dataset(),
+                }
+            }
+        };
+        DatasetReport {
+            dfs: snapshot.dfs.for_periodic_report(),
+            blocks: snapshot.blocks,
+        }
+    }
+
+    fn scan_allocated_bytes(&self, complete: &mut bool) -> u64 {
         if let Some(files) = self.storage.java_data_files() {
-            return files
-                .iter()
-                .filter_map(|path| fs::metadata(path).ok())
-                .map(|meta| meta.blocks().saturating_mul(512))
-                .fold(0u64, u64::saturating_add);
+            let mut total = 0u64;
+            for path in files {
+                match fs::metadata(path) {
+                    Ok(meta) => {
+                        total = total.saturating_add(meta.blocks().saturating_mul(512));
+                    }
+                    Err(err) => dataset_scan_error(&err, complete),
+                }
+            }
+            return total;
         }
         let mut total = 0u64;
         for sub in ["blocks", "rbw"] {
             let dir = self.storage.root().join(sub);
-            let Ok(entries) = fs::read_dir(dir) else {
-                continue;
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    dataset_scan_error(&err, complete);
+                    continue;
+                }
             };
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        dataset_scan_error(&err, complete);
+                        continue;
+                    }
+                };
                 if entry.path().extension().and_then(|ext| ext.to_str()) == Some("chk") {
                     continue;
                 }
-                if let Ok(meta) = entry.metadata() {
-                    total = total.saturating_add(meta.blocks().saturating_mul(512));
+                match entry.metadata() {
+                    Ok(meta) => {
+                        total = total.saturating_add(meta.blocks().saturating_mul(512));
+                    }
+                    Err(err) => dataset_scan_error(&err, complete),
                 }
             }
         }
@@ -1314,9 +1408,12 @@ impl ReplicaSet {
         let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
         let meta = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side));
         let existed = data.exists() || side.exists() || rbw.exists() || rbw_side.exists();
-        let _ = fs::remove_file(&data);
+        let mut deletion = self.storage.disk_space().begin_deletion(block_id);
+        deletion.remove(&data);
         let _ = fs::remove_file(&side);
-        let _ = fs::remove_file(&rbw);
+        if rbw != data {
+            deletion.remove(&rbw);
+        }
         let _ = fs::remove_file(&rbw_side);
         self.storage.bump_epoch();
         if existed {
@@ -1325,6 +1422,7 @@ impl ReplicaSet {
         self.clear_native_cache();
         self.forget_adoption(block_id);
         self.storage.forget(block_id);
+        drop(deletion);
         if existed {
             self.publish(BlockEvent {
                 block_id,
@@ -2903,7 +3001,7 @@ fn copy_on_truncate_native(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
-    let _reservation = crate::disk_space::reserve_copy(new_block_id, new_length, root, true)
+    let mut reservation = crate::disk_space::reserve_copy(new_block_id, new_length, root, true)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let blocks_dir = root.join("blocks");
     ensure_real_directory(&blocks_dir).map_err(|err| {
@@ -2935,6 +3033,7 @@ fn copy_on_truncate_native(
         let _ = fs::remove_file(&tmp_data);
         HdfsError::Protocol(format!("{}: {err}", dst_data.display()))
     })?;
+    reservation.copied(&dst_data, new_length);
     native_crash_point("native_cot_after_data_rename")?;
     let reread = open_read_nofollow(&dst_data)
         .map_err(|err| HdfsError::Protocol(format!("{}: {err}", dst_data.display())))?;
@@ -3781,7 +3880,7 @@ fn shrink_replica(
     let side = read_sidecar(&record.meta).ok_or_else(|| {
         HdfsError::Protocol(format!("replica {} meta is missing", record.block_id))
     })?;
-    let _reservation = if native_hard_link_count(&record.data) > 1 {
+    let mut reservation = if native_hard_link_count(&record.data) > 1 {
         let root = record
             .data
             .parent()
@@ -3838,6 +3937,9 @@ fn shrink_replica(
             let _ = fs::remove_file(&tmp);
             HdfsError::Protocol(format!("{}: {err}", record.data.display()))
         })?;
+        if let Some(reservation) = reservation.as_mut() {
+            reservation.copied(&record.data, new_length);
+        }
         native_crash_point("native_inplace_hardlink_after_rename")?;
     } else {
         let file = open_write_nofollow(&record.data, false, false)
@@ -3944,6 +4046,9 @@ fn promote_native(root: &Path, block_id: u64, record_meta: &Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    mod usage_tests {
+        include!("replica_usage_tests.rs");
+    }
     use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::os::unix::fs::MetadataExt;

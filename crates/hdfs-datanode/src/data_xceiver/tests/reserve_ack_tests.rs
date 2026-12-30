@@ -209,7 +209,7 @@ fn small_volume_reserves_and_releases_on_finalize_abort_and_restart() {
     assert_data_and_metadata(&server.replicas, 2 * MIB - 512);
     let report = space
         .report(server.replicas.storage().root_path(), || {
-            server.replicas.allocated_bytes()
+            server.replicas.exact_dfs_snapshot()
         })
         .unwrap();
     assert_eq!(report.reserved_for_replicas, server.reserved());
@@ -826,7 +826,7 @@ fn cached_dfs_usage_does_not_count_active_writes_twice() {
             2 * MIB,
             MIB,
             crate::disk_space::Admission::Append,
-            || server.replicas.allocated_bytes(),
+            || server.replicas.exact_dfs_snapshot(),
         )
         .unwrap();
     assert_eq!(space.reserved_for_replicas(), 3 * MIB);
@@ -848,7 +848,7 @@ fn cached_dfs_usage_does_not_count_active_writes_twice() {
     // Model the same filesystem usage as HDFS usage plus no external data.
     space.set_fake(8 * MIB, 0);
     let report = space
-        .report(storage.root_path(), || server.replicas.allocated_bytes())
+        .report(storage.root_path(), || server.replicas.exact_dfs_snapshot())
         .unwrap();
     // Fake usage equals the cached DFS bytes. With no non-DFS data, the full
     // configured reserve remains unavailable.
