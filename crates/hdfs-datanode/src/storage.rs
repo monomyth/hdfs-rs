@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use hdfs_proto::vendor::hadoop::hdfs::StorageTypeProto;
 use hdfs_proto::HdfsError;
 
 use crate::checksum::ChecksumKind;
@@ -31,6 +32,7 @@ pub struct BlockStorage {
     data_dir: String,
     checksum: String,
     root: PathBuf,
+    storage_type: StorageTypeProto,
     layout: Layout,
     disk: Arc<Mutex<()>>,
     epoch: Arc<AtomicU64>,
@@ -42,10 +44,12 @@ impl BlockStorage {
     pub fn open(data_dir: impl Into<String>, checksum: impl Into<String>) -> Self {
         let data_dir = data_dir.into();
         let root = lexical_data_path(&data_dir);
+        let storage_type = parse_storage_type(&data_dir);
         Self {
             data_dir,
             checksum: checksum.into(),
             root,
+            storage_type,
             layout: Layout::Native,
             disk: Arc::new(Mutex::new(())),
             epoch: Arc::new(AtomicU64::new(0)),
@@ -75,6 +79,7 @@ impl BlockStorage {
             data_dir: root.display().to_string(),
             checksum: self.checksum.clone(),
             root,
+            storage_type: self.storage_type,
             layout,
             disk: self.disk.clone(),
             epoch: self.epoch.clone(),
@@ -91,6 +96,7 @@ impl BlockStorage {
             data_dir: root.display().to_string(),
             checksum: self.checksum.clone(),
             root,
+            storage_type: self.storage_type,
             layout: Layout::Native,
             disk: self.disk.clone(),
             epoch: self.epoch.clone(),
@@ -485,18 +491,47 @@ fn storage_entries(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// Parse the Hadoop `StorageLocation` storage-type prefix (`[DISK]`, `[SSD]`,
+/// `[ARCHIVE]`, `[RAM_DISK]`, `[PROVIDED]`, `[NVDIMM]`, case-insensitive)
+/// from the first `dfs.datanode.data.dir` entry. Defaults to `DISK`.
+#[must_use]
+pub fn parse_storage_type(raw: &str) -> StorageTypeProto {
+    let first = raw
+        .split(',')
+        .map(|s| {
+            s.trim()
+                .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+        })
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    split_storage_type_prefix(first).0
+}
+
+fn split_storage_type_prefix(trimmed: &str) -> (StorageTypeProto, &str) {
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((tag, after)) = rest.split_once(']') {
+            let st = match tag.trim().to_ascii_uppercase().as_str() {
+                "DISK" => Some(StorageTypeProto::Disk),
+                "SSD" => Some(StorageTypeProto::Ssd),
+                "ARCHIVE" => Some(StorageTypeProto::Archive),
+                "RAM_DISK" => Some(StorageTypeProto::RamDisk),
+                "PROVIDED" => Some(StorageTypeProto::Provided),
+                "NVDIMM" => Some(StorageTypeProto::Nvdimm),
+                _ => None,
+            };
+            if let Some(st) = st {
+                return (st, after.trim());
+            }
+        }
+    }
+    (StorageTypeProto::Disk, trimmed)
+}
+
 fn clean_entry(entry: &str) -> String {
     let trimmed = entry
         .trim()
         .trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
-    let without_type = trimmed
-        .strip_prefix("[DISK]")
-        .or_else(|| trimmed.strip_prefix("[SSD]"))
-        .or_else(|| trimmed.strip_prefix("[ARCHIVE]"))
-        .or_else(|| trimmed.strip_prefix("[RAM_DISK]"))
-        .unwrap_or(trimmed)
-        .trim();
-    without_type.to_string()
+    split_storage_type_prefix(trimmed).1.to_string()
 }
 
 fn lexical_data_path(raw: &str) -> PathBuf {
@@ -542,6 +577,41 @@ mod tests {
         assert!(!conflicts_with_java(&lexical_data_path(
             "/var/lib/hadoop-hdfs/hdfs-rs"
         )));
+    }
+
+    #[test]
+    fn parse_storage_type_handles_all_prefixes_and_default() {
+        assert_eq!(parse_storage_type("/data/dn"), StorageTypeProto::Disk);
+        assert_eq!(parse_storage_type("[DISK]/data/dn"), StorageTypeProto::Disk);
+        assert_eq!(
+            parse_storage_type("[ARCHIVE]file:///data/dn"),
+            StorageTypeProto::Archive
+        );
+        assert_eq!(
+            parse_storage_type("[archive]/data/dn"),
+            StorageTypeProto::Archive
+        );
+        assert_eq!(parse_storage_type("[SSD]/data/dn"), StorageTypeProto::Ssd);
+        assert_eq!(
+            parse_storage_type("[RAM_DISK]/data/dn"),
+            StorageTypeProto::RamDisk
+        );
+        assert_eq!(
+            parse_storage_type("[PROVIDED]/data/dn"),
+            StorageTypeProto::Provided
+        );
+        assert_eq!(
+            parse_storage_type("[NVDIMM]/data/dn"),
+            StorageTypeProto::Nvdimm
+        );
+        assert_eq!(
+            lexical_data_path("[ARCHIVE]file:///data/dn"),
+            PathBuf::from("/data/dn")
+        );
+        assert_eq!(
+            lexical_data_path("[NVDIMM]/data/dn"),
+            PathBuf::from("/data/dn")
+        );
     }
 
     #[test]

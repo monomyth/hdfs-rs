@@ -839,6 +839,114 @@ pub fn write_local(path: &str, data: &[u8]) -> Result<(), HdfsError> {
     Ok(())
 }
 
+/// List all configured block storage policies (`getStoragePolicies`).
+pub fn get_storage_policies<R: Rpc>(
+    names: &mut Names<'_, R>,
+) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::BlockStoragePolicyProto>, HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        GetStoragePoliciesRequestProto, GetStoragePoliciesResponseProto,
+    };
+    let resp: GetStoragePoliciesResponseProto = request(
+        names,
+        "getStoragePolicies",
+        &GetStoragePoliciesRequestProto {},
+    )?;
+    Ok(resp.policies)
+}
+
+/// Get the effective storage policy of a path (`getStoragePolicy`).
+pub fn get_storage_policy<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+) -> Result<hdfs_proto::vendor::hadoop::hdfs::BlockStoragePolicyProto, HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        GetStoragePolicyRequestProto, GetStoragePolicyResponseProto,
+    };
+    let resp: GetStoragePolicyResponseProto = request(
+        names,
+        "getStoragePolicy",
+        &GetStoragePolicyRequestProto {
+            path: path.to_string(),
+        },
+    )?;
+    Ok(resp.storage_policy)
+}
+
+/// Get the raw (possibly 0 / unspecified) inherited storage policy ID via `getFileInfo`.
+/// Matches `StoragePolicyAdmin.GetStoragePolicyCommand` which inspects `HdfsFileStatus.getStoragePolicy()`.
+pub fn get_file_storage_policy_id<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+) -> Result<u8, HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{GetFileInfoRequestProto, GetFileInfoResponseProto};
+    let resp: GetFileInfoResponseProto = request(
+        names,
+        "getFileInfo",
+        &GetFileInfoRequestProto {
+            src: path.to_string(),
+        },
+    )?;
+    let Some(fs) = resp.fs else {
+        return Err(HdfsError::NotFound(format!(
+            "File/Directory does not exist: {path}"
+        )));
+    };
+    Ok(fs.storage_policy.unwrap_or(0) as u8)
+}
+
+/// Set the storage policy on a file or directory (`setStoragePolicy`).
+pub fn set_storage_policy<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+    policy_name: &str,
+) -> Result<(), HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        SetStoragePolicyRequestProto, SetStoragePolicyResponseProto,
+    };
+    let _: SetStoragePolicyResponseProto = request(
+        names,
+        "setStoragePolicy",
+        &SetStoragePolicyRequestProto {
+            src: path.to_string(),
+            policy_name: policy_name.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+/// Unset the storage policy on a file or directory (`unsetStoragePolicy`).
+pub fn unset_storage_policy<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<(), HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        UnsetStoragePolicyRequestProto, UnsetStoragePolicyResponseProto,
+    };
+    let _: UnsetStoragePolicyResponseProto = request(
+        names,
+        "unsetStoragePolicy",
+        &UnsetStoragePolicyRequestProto {
+            src: path.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
+/// Request the Storage Policy Satisfier to move blocks (`satisfyStoragePolicy`).
+pub fn satisfy_storage_policy<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: &str,
+) -> Result<(), HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        SatisfyStoragePolicyRequestProto, SatisfyStoragePolicyResponseProto,
+    };
+    let _: SatisfyStoragePolicyResponseProto = request(
+        names,
+        "satisfyStoragePolicy",
+        &SatisfyStoragePolicyRequestProto {
+            src: path.to_string(),
+        },
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

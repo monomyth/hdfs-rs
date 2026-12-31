@@ -120,6 +120,7 @@ pub fn registration_from_settings(
         ctime: 0,
         block_pool_id: String::new(),
         storage_uuid: storage_uuid.to_string(),
+        storage_type: crate::storage::parse_storage_type(&settings.dfs_datanode_data_dir) as i32,
     })
 }
 

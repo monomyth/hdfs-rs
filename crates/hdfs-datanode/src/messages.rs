@@ -40,6 +40,8 @@ pub struct Registration {
     pub ctime: u64,
     pub block_pool_id: String,
     pub storage_uuid: String,
+    /// StorageTypeProto value (default Disk = 1).
+    pub storage_type: i32,
 }
 
 /// Byte counts and volume failure state on a heartbeat.
@@ -550,10 +552,15 @@ fn write_varint(out: &mut Vec<u8>, mut value: u64) {
 }
 
 fn volume(reg: &Registration) -> DatanodeStorageProto {
+    let st = if reg.storage_type == 0 {
+        hdfs_proto::vendor::hadoop::hdfs::StorageTypeProto::Disk as i32
+    } else {
+        reg.storage_type
+    };
     DatanodeStorageProto {
         storage_uuid: reg.storage_uuid.clone(),
         state: None,
-        storage_type: None,
+        storage_type: Some(st),
     }
 }
 
@@ -587,6 +594,7 @@ mod tests {
             ctime: 1,
             block_pool_id: "BP-1".into(),
             storage_uuid: "DS-1".into(),
+            storage_type: 1,
         }
     }
 

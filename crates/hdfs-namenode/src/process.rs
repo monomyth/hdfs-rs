@@ -45,6 +45,7 @@ const OP_TRUNCATE: u8 = 46;
 const OP_APPEND: u8 = 47;
 const OP_SET_QUOTA: u8 = 14;
 const OP_SYMLINK: u8 = 17;
+const OP_SET_STORAGE_POLICY: u8 = 45;
 const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
 
 /// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
@@ -225,6 +226,10 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
 
 /// Install Hadoop topology mapping on the served process.
 pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
+    if let Err(err) = crate::storage_policy::configure(extra) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
     if let Err(err) = crate::trash::configure(extra) {
         eprintln!("{err}");
         std::process::exit(1);
@@ -2498,6 +2503,19 @@ impl NameNodeProcess {
         self.ns.storage_id(uuid)
     }
 
+    pub fn set_datanode_storage_types(
+        &mut self,
+        uuid: &str,
+        storages: Vec<(String, crate::storage_policy::StorageType)>,
+    ) {
+        self.ns.set_datanode_storage_types(uuid, storages);
+    }
+
+    #[must_use]
+    pub fn storage_type(&self, uuid: &str) -> crate::storage_policy::StorageType {
+        self.ns.storage_type_of(uuid)
+    }
+
     #[must_use]
     pub fn block_replication(&self, block: u64) -> Option<u32> {
         self.ns.block_replication(block)
@@ -3122,6 +3140,7 @@ impl NameNodeProcess {
                 client,
                 stored.block_size,
                 &inherited_acls,
+                created_node.storage_policy as u8,
             ),
         });
         Ok(edits)
@@ -3508,6 +3527,52 @@ impl NameNodeProcess {
         self.ns.storage_policy_of(path)
     }
 
+    /// Port of `FSNamesystem.setStoragePolicy` + `FSDirAttrOp.setStoragePolicy`.
+    pub fn set_storage_policy(
+        &mut self,
+        path: &str,
+        policy_name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setStoragePolicy")?;
+        crate::storage_policy::check_enabled("set storage policy")?;
+        let policy = crate::storage_policy::policy_by_name(policy_name).ok_or_else(|| {
+            HdfsError::Remote {
+                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                message: format!("Cannot find a block policy with the name {policy_name}"),
+            }
+        })?;
+        self.ns.set_storage_policy(path, policy.id)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        body.push(policy.id);
+        Ok(vec![PendingEdit {
+            code: OP_SET_STORAGE_POLICY,
+            body,
+        }])
+    }
+
+    /// Port of `FSNamesystem.unsetStoragePolicy` + `FSDirAttrOp.unsetStoragePolicy`.
+    pub fn unset_storage_policy(&mut self, path: &str) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("unsetStoragePolicy")?;
+        crate::storage_policy::check_enabled("unset storage policy")?;
+        self.ns
+            .set_storage_policy(path, crate::storage_policy::POLICY_ID_UNSPECIFIED)?;
+        let mut body = Vec::new();
+        put_utf8(&mut body, path);
+        body.push(crate::storage_policy::POLICY_ID_UNSPECIFIED);
+        Ok(vec![PendingEdit {
+            code: OP_SET_STORAGE_POLICY,
+            body,
+        }])
+    }
+
+    /// Port of `FSNamesystem.satisfyStoragePolicy` when SPS is disabled (the Hadoop 3.5.0 default).
+    pub fn satisfy_storage_policy(&mut self, _path: &str) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("satisfyStoragePolicy")?;
+        crate::storage_policy::check_enabled("satisfy storage policy")?;
+        Err(crate::storage_policy::sps_disabled_error())
+    }
+
     /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND,
     /// spreading redirects round-robin across all live non-excluded DataNodes.
     pub fn choose_webhdfs_datanode_for_write(&self, excluded: &[String]) -> Option<(String, u32)> {
@@ -3766,6 +3831,7 @@ fn add_body_with_acls(
     client: &str,
     block_size: u64,
     acls: &[crate::namespace::AclRecord],
+    storage_policy: u8,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
@@ -3781,7 +3847,7 @@ fn add_body_with_acls(
     put_utf8(&mut body, client);
     put_utf8(&mut body, "127.0.0.1");
     body.push(0);
-    body.push(0);
+    body.push(storage_policy);
     body.push(0);
     put_absent_rpc_ids(&mut body);
     body
