@@ -74,7 +74,6 @@ pub use block_tokens::{
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
 pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
-pub use trash::configure as configure_trash;
 pub use fsimage::read_image;
 pub use ha::{
     ha_roll_targets, ha_upload_targets, request_daemon_shutdown, serve_ha, serve_ha_qjournal,
@@ -105,6 +104,7 @@ pub use standby::{
     load_namespace_for_serve, local_name_dir, local_name_dirs, write_fresh_name_dir, Checkpoint,
     CheckpointOptions, FormatOptions, FormatReport, ServedIdentity,
 };
+pub use trash::configure as configure_trash;
 
 /// Load-time check only. Does not open a socket.
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {
