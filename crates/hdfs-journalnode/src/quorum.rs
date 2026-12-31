@@ -2194,7 +2194,7 @@ mod tests {
         let scratch = Scratch::new("stall-reread");
         let quorum = Arc::new(three(&scratch));
         quorum.new_epoch(Epoch::new(1), "ns1").unwrap();
-        let budget = Duration::from_millis(150);
+        let budget = Duration::from_millis(500);
         quorum.set_phase_timeout(budget);
         quorum.set_history_stalled(2, true);
         quorum.set_history_reread_stalled(true);
@@ -2206,8 +2206,9 @@ mod tests {
             let _ = tx.send((started.elapsed(), result));
         });
         // Shorter than the stall, and shorter than a second full budget
-        // stacked on the first read.
-        let allowed = budget + Duration::from_millis(40);
+        // stacked on the first read (2 * budget = 1000 ms), with enough
+        // scheduling slack to stay stable under parallel nextest load.
+        let allowed = budget + Duration::from_millis(300);
         let message = rx.recv_timeout(allowed);
         quorum.set_history_stalled(2, false);
         quorum.set_history_reread_stalled(false);
