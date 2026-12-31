@@ -3757,7 +3757,7 @@ impl ClientNamesystem {
             )));
         }
         if crate::snapshot::parse_snapshot_path(path).is_some() {
-            return Err(crate::snapshot::snapshot_exception(format!(
+            return Err(crate::snapshot::snapshot_access_control_exception(format!(
                 "Modification on a read-only snapshot is disallowed: {path}"
             )));
         }

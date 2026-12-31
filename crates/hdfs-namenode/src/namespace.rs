@@ -38,6 +38,9 @@ pub const INITIAL_STRIPED_BLOCK_ID: u64 = 1 << 63;
 /// `GenerationStamp.LAST_RESERVED_STAMP`.
 pub const LAST_RESERVED_STAMP: u64 = 1000;
 
+/// `Snapshot.CURRENT_STATE_ID` (`Integer.MAX_VALUE - 1`).
+pub const SNAPSHOT_CURRENT_STATE_ID: u32 = i32::MAX as u32 - 1;
+
 const MAX_COMPONENT: usize = 255;
 const MAX_PATH: usize = 8 * 1024;
 const MAX_DEPTH: usize = 1_024;
@@ -141,6 +144,9 @@ pub struct Namespace {
     /// A count of 0 is a directory that has the snapshot feature and no diffs.
     pub(crate) snapshot_diff_headers: Vec<(u64, i32, u32)>,
     pub(crate) snapshot_diff_loaded: bool,
+    /// Live `INodeReference.DstReference` entries: inode_id -> dstSnapshotId.
+    /// Populated when a snapshotted inode is renamed or loaded from `INODE_REFERENCE`.
+    pub(crate) dst_references: BTreeMap<u64, u32>,
 }
 
 /// One ACL entry. Ordinals match `AclEntryType`, `AclEntryScope`, and `FsAction`.
@@ -404,6 +410,7 @@ impl Namespace {
             string_table: Vec::new(),
             snapshot_diff_headers: Vec::new(),
             snapshot_diff_loaded: false,
+            dst_references: BTreeMap::new(),
         }
     }
 
@@ -673,6 +680,7 @@ impl Namespace {
         Ok(gone)
     }
 
+    /// Port of Hadoop 3.5.0 `FSDirRenameOp.unprotectedRenameTo` and `RenameOperation`.
     pub(crate) fn rename(
         &mut self,
         src: &str,
@@ -680,13 +688,27 @@ impl Namespace {
         timestamp: u64,
         overwrite: bool,
     ) -> Result<(), HdfsError> {
+        if crate::snapshot::parse_snapshot_path(src).is_some() {
+            return Err(crate::snapshot::snapshot_access_control_exception(format!(
+                "Modification on a read-only snapshot is disallowed: {src}"
+            )));
+        }
+        if crate::snapshot::parse_snapshot_path(dst).is_some() {
+            return Err(crate::snapshot::snapshot_access_control_exception(format!(
+                "Modification on a read-only snapshot is disallowed: {dst}"
+            )));
+        }
         if src == "/" || dst == "/" {
             return Err(HdfsError::Protocol("refusing to rename /".into()));
         }
         let id = self
             .find(src)?
             .ok_or_else(|| HdfsError::NotFound(src.to_string()))?;
-        self.check_not_in_any_snapshot_subtree(id, src)?;
+        // FSDirRenameOp.validateRenameSource -> FSDirSnapshotOp.checkSnapshot
+        let src_snapshottable_dirs = self.validate_rename_source(id)?;
+        let (parent, name) = self.parent_of(dst)?;
+        // FSDirRenameOp.validateNestSnapshot
+        self.validate_nest_snapshot(src, parent, &src_snapshottable_dirs)?;
         if let Some(dest) = self.find(dst)? {
             if !overwrite {
                 return Err(HdfsError::AlreadyExists(dst.to_string()));
@@ -694,16 +716,30 @@ impl Namespace {
             if dest == id {
                 return Err(HdfsError::Protocol(format!("rename {src} onto itself")));
             }
-            self.check_not_snapshottable_subtree(dest, dst)?;
+            // Overwriting a directory with snapshots is forbidden; snapshottable dirs
+            // without snapshots are allowed and dropped on unlink (FSDirRenameOp.java:416,477).
+            self.check_no_snapshots_in_subtree(dest)?;
             self.unlink(dest)?;
         }
         let src_parent = self.node(id)?.parent;
-        let (parent, name) = self.parent_of(dst)?;
+        // FSDirRenameOp.RenameOperation: wrap in WithCount/WithName/DstReference when
+        // src is in the latest snapshot of its snapshottable root or already a reference.
+        let is_src_in_latest_snap = src_parent
+            .and_then(|sp| self.latest_snapshot_of(sp))
+            .is_some_and(|(_, snap)| snap.tree.values().any(|sn| sn.id == id));
+        let needs_ref = is_src_in_latest_snap || self.dst_references.contains_key(&id);
         self.detach(id)?;
         let node = self.node_mut(id)?;
         node.parent = Some(parent);
         node.name = name;
         self.attach(parent, id)?;
+        if needs_ref {
+            let dst_snap_id = self
+                .latest_snapshot_of(parent)
+                .map(|(sid, _)| sid)
+                .unwrap_or(SNAPSHOT_CURRENT_STATE_ID);
+            self.dst_references.insert(id, dst_snap_id);
+        }
         if let Some(src_parent) = src_parent {
             self.touch(src_parent, timestamp)?;
         }
@@ -857,36 +893,88 @@ impl Namespace {
         })
     }
 
-    pub(crate) fn check_not_in_any_snapshot_subtree(
-        &self,
-        root_id: u64,
-        path: &str,
-    ) -> Result<(), HdfsError> {
-        if !self.has_snapshots() {
-            return Ok(());
-        }
-        let mut snap_inodes = std::collections::HashSet::new();
-        for node in self.nodes.values() {
-            for snap in &node.snapshots {
-                for sn in snap.tree.values() {
-                    snap_inodes.insert(sn.id);
-                }
-            }
-        }
+    /// Port of Hadoop 3.5.0 `FSDirSnapshotOp.checkSnapshot`:
+    /// rejects if `root_id` or any descendant has snapshots, and returns
+    /// snapshottable directories in the subtree that have no snapshots yet.
+    fn validate_rename_source(&self, root_id: u64) -> Result<Vec<u64>, HdfsError> {
+        let mut snapshottable_no_snaps = Vec::new();
         let mut stack = vec![root_id];
         while let Some(id) = stack.pop() {
-            if snap_inodes.contains(&id) {
-                return Err(crate::snapshot::snapshot_exception(format!(
-                    "Cannot rename {path}: inode {id} is referenced by a snapshot (INodeReference renames are not supported)"
-                )));
-            }
             if let Some(node) = self.nodes.get(&id) {
+                if !node.snapshots.is_empty() {
+                    let full_path = self.path_of(id).unwrap_or_else(|_| node.name.clone());
+                    return Err(crate::snapshot::snapshot_exception(format!(
+                        "The directory {full_path} cannot be deleted since {full_path} is snapshottable and already has snapshots"
+                    )));
+                }
+                if node.snapshottable {
+                    snapshottable_no_snaps.push(id);
+                }
                 if node.kind == Kind::Directory {
                     stack.extend(node.child_ids.iter().copied());
                 }
             }
         }
+        Ok(snapshottable_no_snaps)
+    }
+
+    /// Reject if `root_id` or any descendant has snapshots (used for rename overwrite dst).
+    fn check_no_snapshots_in_subtree(&self, root_id: u64) -> Result<(), HdfsError> {
+        let _ = self.validate_rename_source(root_id)?;
         Ok(())
+    }
+
+    /// Port of Hadoop 3.5.0 `FSDirRenameOp.validateNestSnapshot` and
+    /// `SnapshotManager.isDescendantOfSnapshotRoot`.
+    fn validate_nest_snapshot(
+        &self,
+        src_path: &str,
+        dst_parent: u64,
+        src_snapshottable_dirs: &[u64],
+    ) -> Result<(), HdfsError> {
+        if src_snapshottable_dirs.is_empty() {
+            return Ok(());
+        }
+        // In Hadoop 3.5.0, root (`/`) carries a DirectorySnapshottableFeature by default
+        // (`root.isSnapshottable() == true`), so `isDescendantOfSnapshotRoot(root)` is true
+        // when `dst_parent == ROOT_INODE_ID`, while non-root dirs check `node.snapshottable`
+        // up to (but not including) root unless root was explicitly allowed.
+        let mut is_descendant = dst_parent == ROOT_INODE_ID;
+        if !is_descendant {
+            let mut cur = Some(dst_parent);
+            while let Some(cid) = cur {
+                if let Some(node) = self.nodes.get(&cid) {
+                    if node.snapshottable {
+                        is_descendant = true;
+                        break;
+                    }
+                    cur = node.parent;
+                } else {
+                    break;
+                }
+            }
+        }
+        if is_descendant {
+            let dst_parent_path = self.path_of(dst_parent).unwrap_or_else(|_| "/".to_string());
+            return Err(crate::snapshot::snapshot_exception(format!(
+                "Unable to rename because {src_path} has snapshottable descendant directories and {dst_parent_path} is a descent of a snapshottable directory, and HDFS does not support nested snapshottable directory."
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return the latest snapshot `(snapshot_id, &TakenSnapshot)` of the nearest
+    /// snapshottable ancestor (including `dir_id` itself), if it has any snapshots.
+    pub(crate) fn latest_snapshot_of(&self, dir_id: u64) -> Option<(u32, &TakenSnapshot)> {
+        let mut cur = Some(dir_id);
+        while let Some(cid) = cur {
+            let node = self.nodes.get(&cid)?;
+            if let Some(last) = node.snapshots.last() {
+                return Some((last.id, last));
+            }
+            cur = node.parent;
+        }
+        None
     }
 
     #[must_use]
@@ -1122,6 +1210,17 @@ impl Namespace {
             )));
         };
         node.snapshots.remove(pos);
+        if !self.dst_references.is_empty() {
+            let stale: Vec<u64> = self
+                .dst_references
+                .keys()
+                .copied()
+                .filter(|&ref_id| !self.is_inode_in_snapshot(ref_id))
+                .collect();
+            for ref_id in stale {
+                self.dst_references.remove(&ref_id);
+            }
+        }
         Ok(())
     }
 
@@ -2014,6 +2113,7 @@ impl Namespace {
             if guard > limit {
                 return Err(HdfsError::Protocol("inode tree has a cycle".into()));
             }
+            self.dst_references.remove(&current);
             let Some(node) = self.nodes.remove(&current) else {
                 continue;
             };

@@ -100,6 +100,13 @@ pub fn snapshot_exception(message: impl Into<String>) -> HdfsError {
     }
 }
 
+pub fn snapshot_access_control_exception(message: impl Into<String>) -> HdfsError {
+    HdfsError::Remote {
+        class: "org.apache.hadoop.hdfs.protocol.SnapshotAccessControlException".into(),
+        message: message.into(),
+    }
+}
+
 /// Parsed `.snapshot` path:
 /// - `/dir/.snapshot` -> `DotSnapshotDir { root: "/dir" }`
 /// - `/dir/.snapshot/s1` -> `SnapshotPath { root: "/dir", snap_name: "s1", rel: "" }`
@@ -368,6 +375,13 @@ fn dir_status_proto(node: &Node, local_name: Vec<u8>) -> HdfsFileStatusProto {
 
 /// Compute `SnapshotDiffReportProto` between `from_snapshot` and `to_snapshot`.
 /// Empty string means the current live tree under `snapshot_root`.
+///
+/// Port of Hadoop 3.5.0 `SnapshotDiffInfo.java` and
+/// `DirectoryWithSnapshotFeature.computeDiffBetweenSnapshots`:
+/// - Compares `earlier` vs `later` tree (reversing labels when `from > to`).
+/// - Detects renames by matching inode IDs whose `(parent_id, local_name)` changed.
+/// - Emits `M <dir>` followed by `+` (non-renamed creates) then `-`/`R` (deletes/renames)
+///   per modified directory, recursing only into directories present in both trees.
 pub(crate) fn diff_report(
     ns: &Namespace,
     snapshot_root: &str,
@@ -383,52 +397,51 @@ pub(crate) fn diff_report(
             "Directory is not a snapshottable directory: {snapshot_root}"
         )));
     }
+    let from_ord = snapshot_order(root_node, from_snapshot)?;
+    let to_ord = snapshot_order(root_node, to_snapshot)?;
+    if from_ord == to_ord {
+        return Ok(SnapshotDiffReportProto {
+            snapshot_root: snapshot_root.to_string(),
+            from_snapshot: from_snapshot.to_string(),
+            to_snapshot: to_snapshot.to_string(),
+            diff_report_entries: Vec::new(),
+        });
+    }
+    let from_earlier = from_ord < to_ord;
     let from_tree = tree_for_snapshot(ns, id, root_node, from_snapshot)?;
     let to_tree = tree_for_snapshot(ns, id, root_node, to_snapshot)?;
+    let (earlier, later) = if from_earlier {
+        (&from_tree, &to_tree)
+    } else {
+        (&to_tree, &from_tree)
+    };
 
-    let mut from_by_id: BTreeMap<u64, (&str, &SnapshotNode)> = BTreeMap::new();
-    for (p, n) in &from_tree {
-        from_by_id.insert(n.id, (p.as_str(), n));
-    }
-    let mut to_by_id: BTreeMap<u64, (&str, &SnapshotNode)> = BTreeMap::new();
-    for (p, n) in &to_tree {
-        to_by_id.insert(n.id, (p.as_str(), n));
+    // Map inode_id -> (parent_id, local_name, rel_path) in earlier and later trees.
+    let earlier_loc = index_tree_locations(earlier);
+    let later_loc = index_tree_locations(later);
+
+    // An inode is a rename iff it appears in both trees and its (parent_id, local_name) changed.
+    let mut rename_map: BTreeMap<u64, (&str, &str)> = BTreeMap::new();
+    for (&inode_id, &(e_parent, e_name, e_path)) in &earlier_loc {
+        if let Some(&(l_parent, l_name, l_path)) = later_loc.get(&inode_id) {
+            if (e_parent, e_name) != (l_parent, l_name) {
+                rename_map.insert(inode_id, (e_path, l_path));
+            }
+        }
     }
 
     let mut entries = Vec::new();
-    // Renamed / Modified / Deleted from `from_tree`
-    for (path, from_node) in &from_tree {
-        if let Some((to_path, to_node)) = to_by_id.get(&from_node.id) {
-            if *to_path != path.as_str() {
-                entries.push(SnapshotDiffReportEntryProto {
-                    fullpath: path.as_bytes().to_vec(),
-                    modification_label: "R".to_string(),
-                    target_path: Some(to_path.as_bytes().to_vec()),
-                });
-            } else if node_modified(from_node, to_node) {
-                entries.push(SnapshotDiffReportEntryProto {
-                    fullpath: path.as_bytes().to_vec(),
-                    modification_label: "M".to_string(),
-                    target_path: None,
-                });
-            }
-        } else {
-            entries.push(SnapshotDiffReportEntryProto {
-                fullpath: path.as_bytes().to_vec(),
-                modification_label: "-".to_string(),
-                target_path: None,
-            });
-        }
-    }
-    // Created in `to_tree`
-    for (path, to_node) in &to_tree {
-        if !from_by_id.contains_key(&to_node.id) {
-            entries.push(SnapshotDiffReportEntryProto {
-                fullpath: path.as_bytes().to_vec(),
-                modification_label: "+".to_string(),
-                target_path: None,
-            });
-        }
+    if let Some(e_root) = earlier.get("") {
+        emit_dir_diff_entries(
+            earlier,
+            later,
+            &later_loc,
+            &rename_map,
+            "",
+            e_root,
+            from_earlier,
+            &mut entries,
+        );
     }
 
     Ok(SnapshotDiffReportProto {
@@ -439,7 +452,191 @@ pub(crate) fn diff_report(
     })
 }
 
+fn snapshot_order(root_node: &Node, snap_name: &str) -> Result<usize, HdfsError> {
+    if snap_name.is_empty() {
+        return Ok(usize::MAX);
+    }
+    root_node
+        .snapshots
+        .iter()
+        .position(|s| s.name == snap_name)
+        .ok_or_else(|| {
+            snapshot_exception(format!(
+                "Cannot find the snapshot of directory with name {snap_name}"
+            ))
+        })
+}
+
+fn index_tree_locations(
+    tree: &BTreeMap<String, SnapshotNode>,
+) -> BTreeMap<u64, (Option<u64>, &str, &str)> {
+    let mut out = BTreeMap::new();
+    if let Some(root) = tree.get("") {
+        out.insert(root.id, (None, "", ""));
+    }
+    for (dir_rel, dir_sn) in tree {
+        if dir_sn.kind != Kind::Directory {
+            continue;
+        }
+        for cname in &dir_sn.children {
+            let child_rel = if dir_rel.is_empty() {
+                cname.clone()
+            } else {
+                format!("{dir_rel}/{cname}")
+            };
+            if let Some((k, child_sn)) = tree.get_key_value(&child_rel) {
+                out.insert(child_sn.id, (Some(dir_sn.id), cname.as_str(), k.as_str()));
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dir_diff_entries(
+    earlier: &BTreeMap<String, SnapshotNode>,
+    later: &BTreeMap<String, SnapshotNode>,
+    later_loc: &BTreeMap<u64, (Option<u64>, &str, &str)>,
+    rename_map: &BTreeMap<u64, (&str, &str)>,
+    e_path: &str,
+    e_dir: &SnapshotNode,
+    from_earlier: bool,
+    entries: &mut Vec<SnapshotDiffReportEntryProto>,
+) {
+    let Some(&(_, _, l_path)) = later_loc.get(&e_dir.id) else {
+        return;
+    };
+    let Some(l_dir) = later.get(l_path) else {
+        return;
+    };
+
+    let mut e_children: BTreeMap<&str, u64> = BTreeMap::new();
+    for cname in &e_dir.children {
+        let crel = join_rel(e_path, cname);
+        if let Some(csn) = earlier.get(&crel) {
+            e_children.insert(cname.as_str(), csn.id);
+        }
+    }
+    let mut l_children: BTreeMap<&str, u64> = BTreeMap::new();
+    for cname in &l_dir.children {
+        let crel = join_rel(l_path, cname);
+        if let Some(csn) = later.get(&crel) {
+            l_children.insert(cname.as_str(), csn.id);
+        }
+    }
+
+    let created: Vec<(&str, u64)> = l_children
+        .iter()
+        .filter(|&(name, cid)| e_children.get(name) != Some(cid))
+        .map(|(&name, &cid)| (name, cid))
+        .collect();
+    let deleted: Vec<(&str, u64)> = e_children
+        .iter()
+        .filter(|&(name, cid)| l_children.get(name) != Some(cid))
+        .map(|(&name, &cid)| (name, cid))
+        .collect();
+
+    let dir_meta_changed = dir_metadata_modified(e_dir, l_dir);
+    if !created.is_empty() || !deleted.is_empty() || dir_meta_changed {
+        entries.push(SnapshotDiffReportEntryProto {
+            fullpath: e_path.as_bytes().to_vec(),
+            modification_label: "M".to_string(),
+            target_path: None,
+        });
+        for (cname, cid) in &created {
+            if !rename_map.contains_key(cid) {
+                let cpath = join_rel(e_path, cname);
+                entries.push(SnapshotDiffReportEntryProto {
+                    fullpath: cpath.into_bytes(),
+                    modification_label: if from_earlier { "+" } else { "-" }.to_string(),
+                    target_path: None,
+                });
+            }
+        }
+        for (cname, cid) in &deleted {
+            if let Some(&(src_p, dst_p)) = rename_map.get(cid) {
+                let (from_p, to_p) = if from_earlier {
+                    (src_p, dst_p)
+                } else {
+                    (dst_p, src_p)
+                };
+                entries.push(SnapshotDiffReportEntryProto {
+                    fullpath: from_p.as_bytes().to_vec(),
+                    modification_label: "R".to_string(),
+                    target_path: Some(to_p.as_bytes().to_vec()),
+                });
+            } else {
+                let cpath = join_rel(e_path, cname);
+                entries.push(SnapshotDiffReportEntryProto {
+                    fullpath: cpath.into_bytes(),
+                    modification_label: if from_earlier { "-" } else { "+" }.to_string(),
+                    target_path: None,
+                });
+            }
+        }
+    }
+
+    // Recurse into children present in both trees (in sorted order of earlier names).
+    for (cname, cid) in &e_children {
+        let Some(&(_, _, child_l_path)) = later_loc.get(cid) else {
+            continue;
+        };
+        let child_e_path = join_rel(e_path, cname);
+        let Some(child_e) = earlier.get(&child_e_path) else {
+            continue;
+        };
+        let Some(child_l) = later.get(child_l_path) else {
+            continue;
+        };
+        if child_e.kind == Kind::Directory {
+            emit_dir_diff_entries(
+                earlier,
+                later,
+                later_loc,
+                rename_map,
+                &child_e_path,
+                child_e,
+                from_earlier,
+                entries,
+            );
+        } else if file_modified(child_e, child_l) {
+            entries.push(SnapshotDiffReportEntryProto {
+                fullpath: child_e_path.into_bytes(),
+                modification_label: "M".to_string(),
+                target_path: None,
+            });
+        }
+    }
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn dir_metadata_modified(a: &SnapshotNode, b: &SnapshotNode) -> bool {
+    a.mode != b.mode
+        || a.user != b.user
+        || a.group != b.group
+        || a.acls != b.acls
+        || a.xattrs != b.xattrs
+}
+
+fn file_modified(a: &SnapshotNode, b: &SnapshotNode) -> bool {
+    a.mode != b.mode
+        || a.user != b.user
+        || a.group != b.group
+        || a.mtime != b.mtime
+        || a.blocks != b.blocks
+        || a.acls != b.acls
+        || a.xattrs != b.xattrs
+}
+
 /// Compute `SnapshotDiffReportListingProto` for `getSnapshotDiffReportListing`.
+/// Port of Hadoop 3.5.0 `SnapshotDiffListingInfo.addDirDiff` / `addFileDiff`.
 pub(crate) fn diff_report_listing(
     ns: &Namespace,
     snapshot_root: &str,
@@ -447,34 +644,196 @@ pub(crate) fn diff_report_listing(
     to_snapshot: &str,
     _cursor: Option<&SnapshotDiffReportCursorProto>,
 ) -> Result<SnapshotDiffReportListingProto, HdfsError> {
-    let report = diff_report(ns, snapshot_root, from_snapshot, to_snapshot)?;
+    let id = ns
+        .lookup(snapshot_root)?
+        .ok_or_else(|| HdfsError::NotFound(snapshot_root.to_string()))?;
+    let root_node = ns.node(id)?;
+    if !root_node.snapshottable {
+        return Err(snapshot_exception(format!(
+            "Directory is not a snapshottable directory: {snapshot_root}"
+        )));
+    }
+    let from_ord = snapshot_order(root_node, from_snapshot)?;
+    let to_ord = snapshot_order(root_node, to_snapshot)?;
+    if from_ord == to_ord {
+        return Ok(SnapshotDiffReportListingProto {
+            modified_entries: Vec::new(),
+            created_entries: Vec::new(),
+            deleted_entries: Vec::new(),
+            is_from_earlier: true,
+            cursor: Some(SnapshotDiffReportCursorProto {
+                start_path: Vec::new(),
+                index: -1,
+            }),
+        });
+    }
+    let from_earlier = from_ord < to_ord;
+    let from_tree = tree_for_snapshot(ns, id, root_node, from_snapshot)?;
+    let to_tree = tree_for_snapshot(ns, id, root_node, to_snapshot)?;
+    let (earlier, later) = if from_earlier {
+        (&from_tree, &to_tree)
+    } else {
+        (&to_tree, &from_tree)
+    };
+
+    let earlier_loc = index_tree_locations(earlier);
+    let later_loc = index_tree_locations(later);
+    let mut rename_map: BTreeMap<u64, (&str, &str)> = BTreeMap::new();
+    for (&inode_id, &(e_parent, e_name, e_path)) in &earlier_loc {
+        if let Some(&(l_parent, l_name, l_path)) = later_loc.get(&inode_id) {
+            if (e_parent, e_name) != (l_parent, l_name) {
+                rename_map.insert(inode_id, (e_path, l_path));
+            }
+        }
+    }
+
     let mut modified_entries = Vec::new();
     let mut created_entries = Vec::new();
     let mut deleted_entries = Vec::new();
-    for e in report.diff_report_entries {
-        let item = SnapshotDiffReportListingEntryProto {
-            fullpath: e.fullpath,
-            dir_id: 0,
-            is_reference: false,
-            target_path: e.target_path,
-            file_id: None,
-        };
-        match e.modification_label.as_str() {
-            "+" => created_entries.push(item),
-            "-" => deleted_entries.push(item),
-            _ => modified_entries.push(item),
-        }
+    if let Some(e_root) = earlier.get("") {
+        emit_dir_listing_entries(
+            earlier,
+            later,
+            &later_loc,
+            &rename_map,
+            "",
+            e_root,
+            &mut modified_entries,
+            &mut created_entries,
+            &mut deleted_entries,
+        );
     }
+
     Ok(SnapshotDiffReportListingProto {
         modified_entries,
         created_entries,
         deleted_entries,
-        is_from_earlier: true,
+        is_from_earlier: from_earlier,
         cursor: Some(SnapshotDiffReportCursorProto {
             start_path: Vec::new(),
             index: -1,
         }),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_dir_listing_entries(
+    earlier: &BTreeMap<String, SnapshotNode>,
+    later: &BTreeMap<String, SnapshotNode>,
+    later_loc: &BTreeMap<u64, (Option<u64>, &str, &str)>,
+    rename_map: &BTreeMap<u64, (&str, &str)>,
+    e_path: &str,
+    e_dir: &SnapshotNode,
+    modified_entries: &mut Vec<SnapshotDiffReportListingEntryProto>,
+    created_entries: &mut Vec<SnapshotDiffReportListingEntryProto>,
+    deleted_entries: &mut Vec<SnapshotDiffReportListingEntryProto>,
+) {
+    let Some(&(_, _, l_path)) = later_loc.get(&e_dir.id) else {
+        return;
+    };
+    let Some(l_dir) = later.get(l_path) else {
+        return;
+    };
+
+    let mut e_children: BTreeMap<&str, u64> = BTreeMap::new();
+    for cname in &e_dir.children {
+        let crel = join_rel(e_path, cname);
+        if let Some(csn) = earlier.get(&crel) {
+            e_children.insert(cname.as_str(), csn.id);
+        }
+    }
+    let mut l_children: BTreeMap<&str, u64> = BTreeMap::new();
+    for cname in &l_dir.children {
+        let crel = join_rel(l_path, cname);
+        if let Some(csn) = later.get(&crel) {
+            l_children.insert(cname.as_str(), csn.id);
+        }
+    }
+
+    let created: Vec<(&str, u64)> = l_children
+        .iter()
+        .filter(|&(name, cid)| e_children.get(name) != Some(cid))
+        .map(|(&name, &cid)| (name, cid))
+        .collect();
+    let deleted: Vec<(&str, u64)> = e_children
+        .iter()
+        .filter(|&(name, cid)| l_children.get(name) != Some(cid))
+        .map(|(&name, &cid)| (name, cid))
+        .collect();
+
+    if !created.is_empty() || !deleted.is_empty() || dir_metadata_modified(e_dir, l_dir) {
+        modified_entries.push(SnapshotDiffReportListingEntryProto {
+            fullpath: e_path.as_bytes().to_vec(),
+            dir_id: e_dir.id,
+            is_reference: true,
+            target_path: None,
+            file_id: Some(e_dir.id),
+        });
+        for (cname, cid) in &created {
+            let cpath = join_rel(e_path, cname);
+            created_entries.push(SnapshotDiffReportListingEntryProto {
+                fullpath: cpath.into_bytes(),
+                dir_id: e_dir.id,
+                is_reference: rename_map.contains_key(cid),
+                target_path: None,
+                file_id: Some(*cid),
+            });
+        }
+        for (cname, cid) in &deleted {
+            let cpath = join_rel(e_path, cname);
+            if let Some(&(_, dst_p)) = rename_map.get(cid) {
+                deleted_entries.push(SnapshotDiffReportListingEntryProto {
+                    fullpath: cpath.into_bytes(),
+                    dir_id: e_dir.id,
+                    is_reference: true,
+                    target_path: Some(dst_p.as_bytes().to_vec()),
+                    file_id: Some(*cid),
+                });
+            } else {
+                deleted_entries.push(SnapshotDiffReportListingEntryProto {
+                    fullpath: cpath.into_bytes(),
+                    dir_id: e_dir.id,
+                    is_reference: false,
+                    target_path: None,
+                    file_id: Some(*cid),
+                });
+            }
+        }
+    }
+
+    for (cname, cid) in &e_children {
+        let Some(&(_, _, child_l_path)) = later_loc.get(cid) else {
+            continue;
+        };
+        let child_e_path = join_rel(e_path, cname);
+        let Some(child_e) = earlier.get(&child_e_path) else {
+            continue;
+        };
+        let Some(child_l) = later.get(child_l_path) else {
+            continue;
+        };
+        if child_e.kind == Kind::Directory {
+            emit_dir_listing_entries(
+                earlier,
+                later,
+                later_loc,
+                rename_map,
+                &child_e_path,
+                child_e,
+                modified_entries,
+                created_entries,
+                deleted_entries,
+            );
+        } else if file_modified(child_e, child_l) {
+            modified_entries.push(SnapshotDiffReportListingEntryProto {
+                fullpath: child_e_path.into_bytes(),
+                dir_id: e_dir.id,
+                is_reference: false,
+                target_path: None,
+                file_id: Some(child_e.id),
+            });
+        }
+    }
 }
 
 fn tree_for_snapshot(
@@ -500,17 +859,6 @@ fn tree_for_snapshot(
     } else {
         capture_subtree(ns, root_id)
     }
-}
-
-fn node_modified(a: &SnapshotNode, b: &SnapshotNode) -> bool {
-    a.mode != b.mode
-        || a.user != b.user
-        || a.group != b.group
-        || a.mtime != b.mtime
-        || a.blocks != b.blocks
-        || a.acls != b.acls
-        || a.xattrs != b.xattrs
-        || a.children != b.children
 }
 
 // --- Edit-log encoders (verified against Hadoop 3.5.0 FSEditLogOp) ---
@@ -832,7 +1180,7 @@ mod tests {
             .iter()
             .any(|x| x.name == "tag" && x.value.as_deref() == Some(b"v1".as_slice())));
 
-        // .snapshot paths are strictly read-only (SnapshotException)
+        // .snapshot paths are strictly read-only (SnapshotAccessControlException)
         let err = proc
             .delete("/data/.snapshot/s1/pre.txt", false)
             .unwrap_err();
@@ -849,12 +1197,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(
-            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotAccessControlException")),
             "{err:?}"
         );
         let err = proc.mkdirs("/data/.snapshot/s1/sub", 0o755).unwrap_err();
         assert!(
-            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotAccessControlException")),
             "{err:?}"
         );
 
@@ -915,61 +1263,151 @@ mod tests {
     }
 
     #[test]
-    fn rename_of_snapshotted_file_or_dir_is_refused_while_unsnapshotted_succeeds() {
+    fn rename_of_snapshotted_file_and_dir_preserves_snapshots_and_roundtrips_fsimage() {
         use crate::process::NameNodeProcess;
 
         let mut proc = NameNodeProcess::new();
         proc.become_active(1).unwrap();
-        let _ = proc.mkdirs("/data/sub", 0o755).unwrap();
-        let _ = proc.mkdirs("/outside", 0o755).unwrap();
-        let _ = proc.allow_snapshot("/data").unwrap();
-        let _ = proc
-            .create("/data/sub/a.txt", "c1", 1, 0o644, false, 134_217_728)
-            .unwrap();
-        let _ = proc.complete("/data/sub/a.txt", "c1", Some(0)).unwrap();
-        let _ = proc.create_snapshot("/data", Some("s1")).unwrap();
+        let mut all_edits = Vec::new();
+        all_edits.extend(proc.mkdirs("/data/sub", 0o755).unwrap());
+        all_edits.extend(proc.mkdirs("/outside", 0o755).unwrap());
+        all_edits.extend(proc.allow_snapshot("/data").unwrap());
+        all_edits.extend(
+            proc.create("/data/sub/a.txt", "c1", 1, 0o644, false, 134_217_728)
+                .unwrap(),
+        );
+        all_edits.extend(proc.complete("/data/sub/a.txt", "c1", Some(0)).unwrap().1);
+        let (_, e) = proc.create_snapshot("/data", Some("s1")).unwrap();
+        all_edits.extend(e);
 
-        // Rename snapshotted file inside same snapshottable tree -> SnapshotException
+        // Rename snapshotted file inside same snapshottable tree -> succeeds
+        all_edits.extend(
+            proc.rename("/data/sub/a.txt", "/data/a2.txt", false, false)
+                .unwrap(),
+        );
+        assert!(proc.get_file_info("/data/a2.txt").unwrap().is_some());
+        assert!(proc
+            .get_file_info("/data/.snapshot/s1/sub/a.txt")
+            .unwrap()
+            .is_some());
+
+        // Snapshot diff reports M, R
+        let diff = proc.get_snapshot_diff_report("/data", "s1", "").unwrap();
+        assert!(diff.diff_report_entries.iter().any(|e| {
+            e.modification_label == "R"
+                && e.fullpath == b"sub/a.txt"
+                && e.target_path.as_deref() == Some(b"a2.txt".as_slice())
+        }));
+
+        // Rename snapshotted directory -> succeeds
+        all_edits.extend(
+            proc.rename("/data/sub", "/data/sub2", false, false)
+                .unwrap(),
+        );
+        // Rename snapshotted file out of snapshottable tree -> succeeds, then delete
+        all_edits.extend(
+            proc.rename("/data/a2.txt", "/outside/a_out.txt", false, false)
+                .unwrap(),
+        );
+        let (_, del_e) = proc.delete("/outside/a_out.txt", false).unwrap();
+        all_edits.extend(del_e);
+        assert!(proc
+            .get_file_info("/data/.snapshot/s1/sub/a.txt")
+            .unwrap()
+            .is_some());
+
+        // Renaming a snapshottable dir WITH snapshots is still refused
         let err = proc
-            .rename("/data/sub/a.txt", "/data/sub/a2.txt", false, false)
+            .rename("/data", "/data_moved", false, false)
             .unwrap_err();
         assert!(
             matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
             "{err:?}"
         );
-        // Rename snapshotted file out of snapshottable tree -> SnapshotException
+        // Renaming from/to .snapshot is refused with SnapshotAccessControlException
         let err = proc
-            .rename("/data/sub/a.txt", "/outside/a.txt", false, false)
+            .rename(
+                "/data/.snapshot/s1/sub/a.txt",
+                "/outside/bad.txt",
+                false,
+                false,
+            )
             .unwrap_err();
         assert!(
-            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
-            "{err:?}"
-        );
-        // Rename snapshotted directory -> SnapshotException
-        let err = proc
-            .rename("/data/sub", "/data/sub2", false, false)
-            .unwrap_err();
-        assert!(
-            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotException")),
+            matches!(err, HdfsError::Remote { ref class, .. } if class.contains("SnapshotAccessControlException")),
             "{err:?}"
         );
 
-        // Unsnapshotted file created after s1 can be renamed inside or moved into /data
-        let _ = proc
-            .create("/data/fresh.txt", "c1", 1, 0o644, false, 134_217_728)
-            .unwrap();
-        let _ = proc.complete("/data/fresh.txt", "c1", Some(0)).unwrap();
-        let _ = proc
-            .rename("/data/fresh.txt", "/data/fresh2.txt", false, false)
-            .unwrap();
+        // Replay edits + fsimage round-trip
+        let mut replayed = Namespace::new();
+        for edit in &all_edits {
+            crate::edits::apply(&mut replayed, edit.code, &edit.body).unwrap();
+        }
+        let img = std::env::temp_dir().join(format!(
+            "hdfs-rs-snap-rename-{}-fsimage",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(&replayed, &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+        assert!(matches!(
+            resolve_snapshot_path(&loaded, "/data/.snapshot/s1/sub/a.txt").unwrap(),
+            Some(ResolvedSnapshot::Node(sn)) if sn.name == "a.txt"
+        ));
+    }
 
-        let _ = proc
-            .create("/outside/in.txt", "c1", 1, 0o644, false, 134_217_728)
-            .unwrap();
-        let _ = proc.complete("/outside/in.txt", "c1", Some(0)).unwrap();
-        let _ = proc
-            .rename("/outside/in.txt", "/data/in.txt", false, false)
-            .unwrap();
+    #[test]
+    fn renamed_out_child_of_deleted_snapshotted_dir_roundtrips_fsimage() {
+        use crate::process::NameNodeProcess;
+
+        let mut proc = NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        let mut edits = Vec::new();
+        edits.extend(proc.mkdirs("/snap/dir", 0o755).unwrap());
+        edits.extend(proc.mkdirs("/outside", 0o755).unwrap());
+        edits.extend(proc.allow_snapshot("/snap").unwrap());
+        edits.extend(
+            proc.create("/snap/dir/keep.txt", "c1", 1, 0o644, false, 65536)
+                .unwrap(),
+        );
+        edits.extend(
+            proc.complete("/snap/dir/keep.txt", "c1", Some(0))
+                .unwrap()
+                .1,
+        );
+        let (_, e) = proc.create_snapshot("/snap", Some("s1")).unwrap();
+        edits.extend(e);
+
+        edits.extend(
+            proc.rename("/snap/dir/keep.txt", "/outside/kept.txt", false, false)
+                .unwrap(),
+        );
+        let (_, de) = proc.delete("/snap/dir", true).unwrap();
+        edits.extend(de);
+
+        let mut replayed = Namespace::new();
+        for edit in &edits {
+            crate::edits::apply(&mut replayed, edit.code, &edit.body).unwrap();
+        }
+        let img = std::env::temp_dir().join(format!(
+            "hdfs-rs-snap-moved-child-{}.img",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(&replayed, &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+        assert!(loaded.lookup("/outside/kept.txt").unwrap().is_some());
+        assert!(loaded.lookup("/snap/dir").unwrap().is_none());
+        assert!(matches!(
+            resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/dir/keep.txt").unwrap(),
+            Some(ResolvedSnapshot::Node(sn)) if sn.name == "keep.txt"
+        ));
     }
 
     #[test]
