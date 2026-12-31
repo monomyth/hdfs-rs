@@ -114,7 +114,7 @@ PIDS+=($!)
 wait_http 19170 /jmx
 
 python3 - "$ROOT" <<'PY'
-import json, sys, urllib.error, urllib.request
+import json, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 root = Path(sys.argv[1])
@@ -232,7 +232,19 @@ for port, label in ((19070, "java"), (19170, "rust")):
     summary = json.loads(raw)["ContentSummary"]
     for field in ("directoryCount", "fileCount", "length", "spaceConsumed"):
         ok(field in summary, f"{label} GETCONTENTSUMMARY missing {field}")
-    status, _, body = fetch(port, "/prom")
+    # Hadoop 3.5.0 serves /prom from its Prometheus sink, whose queue holds one
+    # snapshot. If the periodic metrics publish (every 10 s) has queued a
+    # snapshot that the sink thread has not consumed yet, the immediate publish
+    # behind /prom is dropped ("prometheus has a full queue") and the reply is
+    # 200 with an empty body until that snapshot is consumed. Ask again for up
+    # to 10 s; the same metric must still be present, and a /prom that stays
+    # empty still fails.
+    deadline = time.monotonic() + 10
+    while True:
+        status, _, body = fetch(port, "/prom")
+        if (status == 200 and b"fs_namesystem_files_total" in body) or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
     ok(status == 200 and b"fs_namesystem_files_total" in body, f"{label} /prom")
     status, _, body = fetch(port, "/dfshealth.html")
     ok(b"Datanode" in body and b"Overview" in body, f"{label} overview html")
