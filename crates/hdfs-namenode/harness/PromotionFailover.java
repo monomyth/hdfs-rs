@@ -322,7 +322,13 @@ public final class PromotionFailover {
             + prop("dfs.ha.zkfc.port.promo.nn1", Integer.toString(ZKFC1))
             + prop("dfs.ha.zkfc.port.promo.nn2", Integer.toString(ZKFC2))
             + prop("dfs.ha.zkfc.port", Integer.toString(zkfc))
-            + prop("ha.health-monitor.check-interval.ms", "1000")
+            // Poll faster than a failover round so HealthMonitor observes the
+            // steady state between back-to-back failovers and resets
+            // ZKFailoverController.serviceStateMismatchCount (Hadoop 3.5.0
+            // ZKFailoverController.java:887-925). At 1000 ms, three ~335 ms
+            // rounds phase-lock with the sleep and two pre-RPC samples in a
+            // row trigger a spurious election quit.
+            + prop("ha.health-monitor.check-interval.ms", "50")
             + prop("ha.health-monitor.rpc-timeout.ms", "2000")
             + prop("ha.health-monitor.sleep-after-disconnect.ms", "500")
             + "</configuration>";
