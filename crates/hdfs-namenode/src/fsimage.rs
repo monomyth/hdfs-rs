@@ -23,6 +23,7 @@ use hdfs_journalnode::LAYOUT_VERSION;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::file_summary::Section;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::files_under_construction_section::FileUnderConstructionEntry;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_directory_section::DirEntry;
+use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_reference_section::INodeReference as PbInodeReference;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::i_node::Type;
 use hdfs_proto::vendor::hadoop::hdfs::fsimage::i_node_section::{
     AclFeatureProto, FileUnderConstructionFeature, INode, INodeDirectory, INodeFile, INodeSymlink,
@@ -74,6 +75,7 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
     save_erasure_coding(namespace, file, &mut sections)?;
     let strings = StringIds::from_namespace(namespace)?;
     let snap_plan = build_snapshot_image_plan(namespace, &strings)?;
+    let mut ref_list: Vec<PbInodeReference> = Vec::new();
     save_inodes(
         namespace,
         &snap_plan.extra_inodes,
@@ -81,10 +83,17 @@ pub(crate) fn write_image(namespace: &Namespace, file: &mut File) -> Result<(), 
         file,
         &mut sections,
     )?;
-    save_directories(namespace, &snap_plan.extra_inodes, file, &mut sections)?;
+    save_directories(namespace, &snap_plan, &mut ref_list, file, &mut sections)?;
     save_under_construction(namespace, file, &mut sections)?;
-    save_snapshot(namespace, &snap_plan, &strings, file, &mut sections)?;
-    save_empty(file, &mut sections, "INODE_REFERENCE")?;
+    save_snapshot(
+        namespace,
+        &snap_plan,
+        &strings,
+        &mut ref_list,
+        file,
+        &mut sections,
+    )?;
+    save_inode_references(&ref_list, file, &mut sections)?;
     save_secret_manager(namespace, file, &mut sections)?;
     save_cache_manager(namespace, file, &mut sections)?;
     save_strings(&strings, file, &mut sections)?;
@@ -174,20 +183,8 @@ pub fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
             }
             "INODE_DIR" => {}
             "FILES_UNDERCONSTRUCTION" => {}
-            "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "SECRET_MANAGER" => {}
-            "INODE_REFERENCE" => {
-                if section_len > 0 {
-                    tracing::error!(
-                        section = name,
-                        bytes = section_len,
-                        "refusing to load fsimage with non-empty INODE_REFERENCE section"
-                    );
-                    return Err(HdfsError::Protocol(format!(
-                        "{} has a non-empty INODE_REFERENCE section ({section_len} bytes) which is not supported; refusing to load",
-                        path.display()
-                    )));
-                }
-            }
+            "SNAPSHOT" | "SNAPSHOT_DIFF" | "SNAPSHOT_DIFF_SUB" | "SECRET_MANAGER"
+            | "INODE_REFERENCE" => {}
             "CACHE_MANAGER" => load_cache(&mut file, &mut namespace, offset, section_len)?,
             "INODE_SUB" | "INODE_DIR_SUB" | "INODE_REFERENCE_SUB" | "EXTENDED_ACL" => {
                 tracing::error!(
@@ -220,8 +217,9 @@ pub fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
     let loaded_strings = load_strings(&mut file, &summary)?;
     let strings = &loaded_strings.by_id;
     load_inodes(&mut file, &mut namespace, &summary, strings)?;
-    load_directories(&mut file, &mut namespace, &summary)?;
-    load_snapshots(&mut file, &mut namespace, &summary, strings)?;
+    let ref_list = load_inode_references(&mut file, &namespace, &summary)?;
+    load_directories(&mut file, &mut namespace, &summary, &ref_list)?;
+    load_snapshots(&mut file, &mut namespace, &summary, strings, &ref_list)?;
     load_secret(&mut file, &mut namespace, &summary)?;
     load_leases(&mut file, &mut namespace, &summary)?;
     namespace.string_table = loaded_strings.order;
@@ -309,33 +307,62 @@ fn save_inodes(
 
 fn save_directories(
     namespace: &Namespace,
-    extra_inodes: &BTreeMap<u64, Node>,
+    plan: &SnapshotImagePlan,
+    ref_list: &mut Vec<PbInodeReference>,
     file: &mut File,
     sections: &mut Vec<Section>,
 ) -> Result<(), HdfsError> {
     let start = position(file)?;
+    let extra_inodes = &plan.extra_inodes;
     let lookup_name = |id: &u64| -> &[u8] {
         namespace
             .nodes
             .get(id)
             .or_else(|| extra_inodes.get(id))
-            .map(|child| child.name.as_bytes())
+            .map(|n| n.name.as_bytes())
             .unwrap_or(b"")
     };
-    for node in namespace.nodes.values().chain(extra_inodes.values()) {
+    for (is_live, node) in namespace
+        .nodes
+        .values()
+        .map(|n| (true, n))
+        .chain(extra_inodes.values().map(|n| (false, n)))
+    {
         if node.kind != Kind::Directory || node.child_ids.is_empty() {
             continue;
         }
-        let mut children: Vec<u64> = node.child_ids.iter().copied().collect();
+        let mut sorted: Vec<u64> = node.child_ids.iter().copied().collect();
         // `INode.compareTo` uses Guava's signed-byte lexicographic order.
         // UTF-8 bytes at or above 0x80 sort before ASCII.
-        children.sort_by(|left, right| cmp_signed_bytes(lookup_name(left), lookup_name(right)));
+        sorted.sort_by(|left, right| cmp_signed_bytes(lookup_name(left), lookup_name(right)));
+        let mut children = Vec::with_capacity(sorted.len());
+        let mut ref_children = Vec::new();
+        for child_id in sorted {
+            if is_live && plan.ref_inodes.contains(&child_id) {
+                let dst_snap_id = namespace
+                    .dst_references
+                    .get(&child_id)
+                    .copied()
+                    .unwrap_or(crate::namespace::SNAPSHOT_CURRENT_STATE_ID);
+                let ref_idx = u32::try_from(ref_list.len())
+                    .map_err(|_| HdfsError::Protocol("INodeReference index exceeds u32".into()))?;
+                ref_list.push(PbInodeReference {
+                    referred_id: Some(child_id),
+                    name: None,
+                    dst_snapshot_id: Some(dst_snap_id),
+                    last_snapshot_id: None,
+                });
+                ref_children.push(ref_idx);
+            } else {
+                children.push(child_id);
+            }
+        }
         write_message(
             file,
             &DirEntry {
                 parent: Some(node.id),
                 children,
-                ref_children: Vec::new(),
+                ref_children,
             },
         )?;
     }
@@ -363,10 +390,23 @@ fn save_under_construction(
     commit(file, sections, "FILES_UNDERCONSTRUCTION", start)
 }
 
-type PlannedDirDiff = (DirectoryDiff, Vec<Vec<u8>>);
+enum PlannedDeletedRef {
+    WithName {
+        referred_id: u64,
+        name: Vec<u8>,
+        last_snapshot_id: u32,
+    },
+}
+
+struct PlannedDirDiff {
+    diff: DirectoryDiff,
+    created: Vec<Vec<u8>>,
+    deleted_refs: Vec<PlannedDeletedRef>,
+}
 
 struct SnapshotImagePlan {
     extra_inodes: BTreeMap<u64, Node>,
+    ref_inodes: std::collections::BTreeSet<u64>,
     dir_diffs: Vec<(u64, Vec<PlannedDirDiff>)>,
     file_diffs: Vec<(u64, Vec<FileDiff>)>,
     has_rich_diffs: bool,
@@ -378,6 +418,7 @@ fn build_snapshot_image_plan(
 ) -> Result<SnapshotImagePlan, HdfsError> {
     let mut plan = SnapshotImagePlan {
         extra_inodes: BTreeMap::new(),
+        ref_inodes: std::collections::BTreeSet::new(),
         dir_diffs: Vec::new(),
         file_diffs: Vec::new(),
         has_rich_diffs: false,
@@ -394,8 +435,88 @@ fn build_snapshot_image_plan(
         .collect();
     dirs.sort_unstable();
 
+    // Determine which inodes need INodeReference (WithName / DstReference):
+    // any inode in dst_references, or any inode that appears under >1 distinct
+    // (parent_id, local_name) across snapshots and the live namespace.
+    let mut occurrences: BTreeMap<u64, std::collections::BTreeSet<(Option<u64>, String)>> =
+        BTreeMap::new();
+    for (&id, node) in &namespace.nodes {
+        occurrences
+            .entry(id)
+            .or_default()
+            .insert((node.parent, node.name.clone()));
+    }
+    for &root_id in &dirs {
+        let node = &namespace.nodes[&root_id];
+        for snap in &node.snapshots {
+            for (rel, sn) in &snap.tree {
+                if sn.kind != Kind::Directory {
+                    continue;
+                }
+                for cname in &sn.children {
+                    let crel = if rel.is_empty() {
+                        cname.clone()
+                    } else {
+                        format!("{rel}/{cname}")
+                    };
+                    if let Some(csn) = snap.tree.get(&crel) {
+                        occurrences
+                            .entry(csn.id)
+                            .or_default()
+                            .insert((Some(sn.id), cname.clone()));
+                    }
+                }
+            }
+        }
+    }
+    for &ref_id in namespace.dst_references.keys() {
+        plan.ref_inodes.insert(ref_id);
+    }
+    for (id, locs) in &occurrences {
+        if locs.len() > 1 {
+            plan.ref_inodes.insert(*id);
+        }
+    }
+
     let mut dir_diff_map: BTreeMap<u64, Vec<PlannedDirDiff>> = BTreeMap::new();
     let mut file_diff_map: BTreeMap<u64, Vec<FileDiff>> = BTreeMap::new();
+
+    // Helper to insert a deleted snapshot node and its subtree into extra_inodes.
+    // Because snapshots are walked newest-to-oldest, the first insertion captures
+    // the inode's latest state before deletion.
+    let insert_deleted_subtree =
+        |tree: &BTreeMap<String, crate::snapshot::SnapshotNode>,
+         rel_path: &str,
+         extra: &mut BTreeMap<u64, Node>| {
+            let mut stack = vec![rel_path.to_string()];
+            while let Some(cur_rel) = stack.pop() {
+                let Some(sn) = tree.get(&cur_rel) else {
+                    continue;
+                };
+                if namespace.nodes.contains_key(&sn.id) || extra.contains_key(&sn.id) {
+                    continue;
+                }
+                let mut temp = sn.to_temp_node();
+                if sn.kind == Kind::Directory {
+                    for child_name in &sn.children {
+                        let child_rel = if cur_rel.is_empty() {
+                            child_name.clone()
+                        } else {
+                            format!("{cur_rel}/{child_name}")
+                        };
+                        if let Some(child_sn) = tree.get(&child_rel) {
+                            if !namespace.nodes.contains_key(&child_sn.id)
+                                && !extra.contains_key(&child_sn.id)
+                            {
+                                temp.child_ids.insert(child_sn.id);
+                                stack.push(child_rel);
+                            }
+                        }
+                    }
+                }
+                extra.insert(temp.id, temp);
+            }
+        };
 
     for root_id in dirs {
         let node = &namespace.nodes[&root_id];
@@ -406,70 +527,25 @@ fn build_snapshot_image_plan(
         let current_tree = crate::snapshot::capture_subtree(namespace, root_id)?;
         let num_snaps = node.snapshots.len();
 
-        // Collect every directory relative path that exists in any snapshot.
-        let mut dir_rels: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        dir_rels.insert(String::new());
-        for snap in &node.snapshots {
-            for (rel, sn) in &snap.tree {
-                if sn.kind == Kind::Directory {
-                    dir_rels.insert(rel.clone());
-                }
-            }
-        }
-
-        // Helper to insert a deleted snapshot node and its subtree into extra_inodes.
-        let insert_deleted_subtree =
-            |tree: &BTreeMap<String, crate::snapshot::SnapshotNode>,
-             rel_path: &str,
-             extra: &mut BTreeMap<u64, Node>| {
-                let mut stack = vec![rel_path.to_string()];
-                while let Some(cur_rel) = stack.pop() {
-                    let Some(sn) = tree.get(&cur_rel) else {
-                        continue;
-                    };
-                    if namespace.nodes.contains_key(&sn.id) || extra.contains_key(&sn.id) {
-                        continue;
-                    }
-                    let mut temp = sn.to_temp_node();
-                    if sn.kind == Kind::Directory {
-                        for child_name in &sn.children {
-                            let child_rel = if cur_rel.is_empty() {
-                                child_name.clone()
-                            } else {
-                                format!("{cur_rel}/{child_name}")
-                            };
-                            if let Some(child_sn) = tree.get(&child_rel) {
-                                temp.child_ids.insert(child_sn.id);
-                                stack.push(child_rel);
-                            }
-                        }
-                    }
-                    extra.insert(temp.id, temp);
-                }
+        // Walk snapshots newest-to-oldest (Hadoop DirectoryDiffList serialization order).
+        for i in (0..num_snaps).rev() {
+            let snap = &node.snapshots[i];
+            let next_tree = if i + 1 < num_snaps {
+                &node.snapshots[i + 1].tree
+            } else {
+                &current_tree
             };
+            let next_by_id: BTreeMap<u64, (&str, &crate::snapshot::SnapshotNode)> = next_tree
+                .iter()
+                .map(|(r, s)| (s.id, (r.as_str(), s)))
+                .collect();
 
-        for rel in &dir_rels {
-            let is_root = rel.is_empty();
-            // Walk snapshots newest-to-oldest (Hadoop DirectoryDiffList serialization order).
-            for i in (0..num_snaps).rev() {
-                let snap = &node.snapshots[i];
-                let Some(before_dir) = snap.tree.get(rel) else {
-                    continue;
-                };
+            // DirectoryDiffs for every directory present in snap.tree.
+            for (rel, before_dir) in &snap.tree {
                 if before_dir.kind != Kind::Directory {
                     continue;
                 }
-                let next_tree = if i + 1 < num_snaps {
-                    &node.snapshots[i + 1].tree
-                } else {
-                    &current_tree
-                };
-                let after_dir = next_tree.get(rel).filter(|d| d.id == before_dir.id);
-                // If this non-root directory itself was deleted in next_tree, its parent's
-                // deleted_i_node already captures it and its subtree.
-                if !is_root && after_dir.is_none() {
-                    continue;
-                }
+                let is_root = rel.is_empty();
                 let mut before_children: BTreeMap<&str, u64> = BTreeMap::new();
                 for cname in &before_dir.children {
                     let crel = if rel.is_empty() {
@@ -481,19 +557,84 @@ fn build_snapshot_image_plan(
                         before_children.insert(cname.as_str(), csn.id);
                     }
                 }
-                let mut after_children: BTreeMap<&str, u64> = BTreeMap::new();
-                if let Some(ad) = after_dir {
-                    for cname in &ad.children {
-                        let crel = if rel.is_empty() {
-                            cname.clone()
-                        } else {
-                            format!("{rel}/{cname}")
-                        };
-                        if let Some(csn) = next_tree.get(&crel) {
-                            after_children.insert(cname.as_str(), csn.id);
+
+                // Find after_children by directory inode ID (handles renamed directories,
+                // including directories renamed outside root_id that are still live).
+                let after_children_opt: Option<BTreeMap<&str, u64>> =
+                    if let Some(&(next_rel, ad)) = next_by_id.get(&before_dir.id) {
+                        let mut map = BTreeMap::new();
+                        for cname in &ad.children {
+                            let crel = if next_rel.is_empty() {
+                                cname.clone()
+                            } else {
+                                format!("{next_rel}/{cname}")
+                            };
+                            if let Some(csn) = next_tree.get(&crel) {
+                                map.insert(cname.as_str(), csn.id);
+                            }
                         }
+                        Some(map)
+                    } else if i + 1 == num_snaps {
+                        if let Some(live_dir) = namespace.nodes.get(&before_dir.id) {
+                            let mut map = BTreeMap::new();
+                            for &cid in &live_dir.child_ids {
+                                if let Some(cn) = namespace.nodes.get(&cid) {
+                                    map.insert(cn.name.as_str(), cid);
+                                }
+                            }
+                            Some(map)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                // If this non-root directory itself was deleted in next state, its parent's
+                // deleted list captures it into extra_inodes. Any child renamed out before
+                // deletion (still live in namespace.nodes) is excluded from extra_inodes.child_ids
+                // to avoid two parents, so emit a DirectoryDiff with WithName for those children.
+                if !is_root && after_children_opt.is_none() {
+                    let mut live_moved_refs: Vec<PlannedDeletedRef> = before_children
+                        .iter()
+                        .filter(|(_, bid)| namespace.nodes.contains_key(bid))
+                        .map(|(cname, bid)| PlannedDeletedRef::WithName {
+                            referred_id: *bid,
+                            name: cname.as_bytes().to_vec(),
+                            last_snapshot_id: snap.id,
+                        })
+                        .collect();
+                    if !live_moved_refs.is_empty() {
+                        live_moved_refs.sort_by(|a, b| {
+                            let PlannedDeletedRef::WithName { name: an, .. } = a;
+                            let PlannedDeletedRef::WithName { name: bn, .. } = b;
+                            cmp_signed_bytes(an, bn)
+                        });
+                        let diff = DirectoryDiff {
+                            snapshot_id: Some(snap.id),
+                            children_size: Some(
+                                u32::try_from(before_dir.children.len()).unwrap_or(0),
+                            ),
+                            is_snapshot_root: Some(false),
+                            name: None,
+                            snapshot_copy: None,
+                            created_list_size: Some(0),
+                            deleted_i_node: Vec::new(),
+                            deleted_i_node_ref: Vec::new(),
+                        };
+                        dir_diff_map
+                            .entry(before_dir.id)
+                            .or_default()
+                            .push(PlannedDirDiff {
+                                diff,
+                                created: Vec::new(),
+                                deleted_refs: live_moved_refs,
+                            });
                     }
+                    continue;
                 }
+                let after_children = after_children_opt.unwrap_or_default();
+
                 let mut created: Vec<Vec<u8>> = after_children
                     .iter()
                     .filter(|(name, aid)| before_children.get(*name) != Some(*aid))
@@ -501,21 +642,43 @@ fn build_snapshot_image_plan(
                     .collect();
                 created.sort_by(|a, b| cmp_signed_bytes(a, b));
 
-                let mut deleted_ids: Vec<u64> = Vec::new();
+                let mut deleted_plain: Vec<(&str, u64)> = Vec::new();
+                let mut deleted_refs: Vec<PlannedDeletedRef> = Vec::new();
                 for (cname, bid) in &before_children {
                     if after_children.get(cname) != Some(bid) {
-                        deleted_ids.push(*bid);
                         let crel = if rel.is_empty() {
                             (*cname).to_string()
                         } else {
                             format!("{rel}/{cname}")
                         };
-                        insert_deleted_subtree(&snap.tree, &crel, &mut plan.extra_inodes);
+                        if plan.ref_inodes.contains(bid) {
+                            deleted_refs.push(PlannedDeletedRef::WithName {
+                                referred_id: *bid,
+                                name: cname.as_bytes().to_vec(),
+                                last_snapshot_id: snap.id,
+                            });
+                            if !namespace.nodes.contains_key(bid) {
+                                insert_deleted_subtree(&snap.tree, &crel, &mut plan.extra_inodes);
+                            }
+                        } else {
+                            deleted_plain.push((*cname, *bid));
+                            insert_deleted_subtree(&snap.tree, &crel, &mut plan.extra_inodes);
+                        }
                     }
                 }
-                deleted_ids.sort_unstable();
+                deleted_plain.sort_by(|a, b| cmp_signed_bytes(a.0.as_bytes(), b.0.as_bytes()));
+                deleted_refs.sort_by(|a, b| {
+                    let PlannedDeletedRef::WithName { name: an, .. } = a;
+                    let PlannedDeletedRef::WithName { name: bn, .. } = b;
+                    cmp_signed_bytes(an, bn)
+                });
+                let deleted_ids: Vec<u64> = deleted_plain.into_iter().map(|(_, id)| id).collect();
 
-                if is_root || !created.is_empty() || !deleted_ids.is_empty() {
+                if is_root
+                    || !created.is_empty()
+                    || !deleted_ids.is_empty()
+                    || !deleted_refs.is_empty()
+                {
                     let diff = DirectoryDiff {
                         snapshot_id: Some(snap.id),
                         children_size: Some(u32::try_from(before_dir.children.len()).unwrap_or(0)),
@@ -529,30 +692,40 @@ fn build_snapshot_image_plan(
                     dir_diff_map
                         .entry(before_dir.id)
                         .or_default()
-                        .push((diff, created));
+                        .push(PlannedDirDiff {
+                            diff,
+                            created,
+                            deleted_refs,
+                        });
                 }
             }
-        }
 
-        // FileDiffs for files that existed in both snapshot i and next state with same ID
-        // but different blocks, length, or metadata.
-        for i in (0..num_snaps).rev() {
-            let snap = &node.snapshots[i];
-            let next_tree = if i + 1 < num_snaps {
-                &node.snapshots[i + 1].tree
-            } else {
-                &current_tree
-            };
-            for (rel, bfile) in &snap.tree {
+            // FileDiffs for files present in snap.tree and in next state (by inode ID,
+            // including files renamed within or outside root_id).
+            for bfile in snap.tree.values() {
                 if bfile.kind != Kind::File {
                     continue;
                 }
-                let Some(afile) = next_tree
-                    .get(rel)
-                    .filter(|f| f.kind == Kind::File && f.id == bfile.id)
-                else {
-                    continue;
-                };
+                let live_temp;
+                let afile: &crate::snapshot::SnapshotNode =
+                    if let Some(&(_, af)) = next_by_id.get(&bfile.id) {
+                        if af.kind != Kind::File {
+                            continue;
+                        }
+                        af
+                    } else if i + 1 == num_snaps {
+                        let Some(live_node) = namespace
+                            .nodes
+                            .get(&bfile.id)
+                            .filter(|n| n.kind == Kind::File)
+                        else {
+                            continue;
+                        };
+                        live_temp = crate::snapshot::SnapshotNode::from_node(live_node, Vec::new());
+                        &live_temp
+                    } else {
+                        continue;
+                    };
                 let meta_changed = bfile.mode != afile.mode
                     || bfile.user != afile.user
                     || bfile.group != afile.group
@@ -600,6 +773,15 @@ fn build_snapshot_image_plan(
         }
     }
 
+    // Ensure each dir's and file's diffs are ordered newest snapshot_id first
+    // (when an inode appears in multiple snapshottable roots, e.g. cross-root rename).
+    for diffs in dir_diff_map.values_mut() {
+        diffs.sort_by_key(|a| std::cmp::Reverse(a.diff.snapshot_id));
+    }
+    for diffs in file_diff_map.values_mut() {
+        diffs.sort_by_key(|a| std::cmp::Reverse(a.snapshot_id));
+    }
+
     plan.dir_diffs = dir_diff_map.into_iter().collect();
     plan.file_diffs = file_diff_map.into_iter().collect();
     Ok(plan)
@@ -609,6 +791,7 @@ fn save_snapshot(
     namespace: &Namespace,
     plan: &SnapshotImagePlan,
     strings: &StringIds,
+    ref_list: &mut Vec<PbInodeReference>,
     file: &mut File,
     sections: &mut Vec<Section>,
 ) -> Result<(), HdfsError> {
@@ -667,9 +850,30 @@ fn save_snapshot(
                     num_of_diff: Some(u32::try_from(diffs.len()).unwrap_or(0)),
                 },
             )?;
-            for (diff, created) in diffs {
-                write_message(file, diff)?;
-                for name in created {
+            for planned in diffs {
+                let mut diff = planned.diff.clone();
+                for dref in &planned.deleted_refs {
+                    let ref_idx = u32::try_from(ref_list.len()).map_err(|_| {
+                        HdfsError::Protocol("INodeReference index exceeds u32".into())
+                    })?;
+                    match dref {
+                        PlannedDeletedRef::WithName {
+                            referred_id,
+                            name,
+                            last_snapshot_id,
+                        } => {
+                            ref_list.push(PbInodeReference {
+                                referred_id: Some(*referred_id),
+                                name: Some(name.clone()),
+                                dst_snapshot_id: None,
+                                last_snapshot_id: Some(*last_snapshot_id),
+                            });
+                        }
+                    }
+                    diff.deleted_i_node_ref.push(ref_idx);
+                }
+                write_message(file, &diff)?;
+                for name in &planned.created {
                     write_message(
                         file,
                         &CreatedListEntry {
@@ -744,6 +948,18 @@ fn save_snapshot(
         commit(file, sections, "SNAPSHOT_DIFF", diff_start)?;
     }
     Ok(())
+}
+
+fn save_inode_references(
+    ref_list: &[PbInodeReference],
+    file: &mut File,
+    sections: &mut Vec<Section>,
+) -> Result<(), HdfsError> {
+    let start = position(file)?;
+    for entry in ref_list {
+        write_message(file, entry)?;
+    }
+    commit(file, sections, "INODE_REFERENCE", start)
 }
 
 fn write_directory_diffs(file: &mut File, node: &Node) -> Result<(), HdfsError> {
@@ -931,11 +1147,6 @@ fn save_strings(
         )?;
     }
     commit(file, sections, "STRING_TABLE", start)
-}
-
-fn save_empty(file: &mut File, sections: &mut Vec<Section>, name: &str) -> Result<(), HdfsError> {
-    let start = position(file)?;
-    commit(file, sections, name, start)
 }
 
 fn inode_message(node: &Node, strings: &StringIds) -> Result<INode, HdfsError> {
@@ -1421,10 +1632,87 @@ fn load_erasure_coding(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+enum LoadedInodeRef {
+    DstReference {
+        referred_id: u64,
+        dst_snapshot_id: u32,
+    },
+    WithName {
+        referred_id: u64,
+        name: String,
+        #[allow(dead_code)]
+        last_snapshot_id: u32,
+    },
+}
+
+impl LoadedInodeRef {
+    fn referred_id(&self) -> u64 {
+        match self {
+            Self::DstReference { referred_id, .. } | Self::WithName { referred_id, .. } => {
+                *referred_id
+            }
+        }
+    }
+}
+
+fn load_inode_references(
+    file: &mut File,
+    namespace: &Namespace,
+    summary: &FileSummary,
+) -> Result<Vec<LoadedInodeRef>, HdfsError> {
+    let Some((offset, length)) = section(summary, "INODE_REFERENCE") else {
+        return Ok(Vec::new());
+    };
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut remaining = length;
+    seek(file, offset)?;
+    let mut refs = Vec::new();
+    while remaining > 0 {
+        let entry = read_message::<PbInodeReference>(file, &mut remaining)?;
+        let referred_id = entry.referred_id.ok_or_else(|| {
+            HdfsError::Protocol("INODE_REFERENCE entry is missing referredId".into())
+        })?;
+        if !namespace.nodes.contains_key(&referred_id) {
+            return Err(HdfsError::Protocol(format!(
+                "INODE_REFERENCE refers to missing inode {referred_id}"
+            )));
+        }
+        if let Some(dst_snapshot_id) = entry.dst_snapshot_id {
+            refs.push(LoadedInodeRef::DstReference {
+                referred_id,
+                dst_snapshot_id,
+            });
+        } else {
+            let name = entry
+                .name
+                .as_ref()
+                .map(|bytes| {
+                    String::from_utf8(bytes.clone()).map_err(|_| {
+                        HdfsError::Protocol("INODE_REFERENCE WithName is not UTF-8".into())
+                    })
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let last_snapshot_id = entry.last_snapshot_id.unwrap_or(0);
+            refs.push(LoadedInodeRef::WithName {
+                referred_id,
+                name,
+                last_snapshot_id,
+            });
+        }
+    }
+    expect_consumed(remaining, "INODE_REFERENCE")?;
+    Ok(refs)
+}
+
 struct LoadedDirDiff {
     snapshot_id: u32,
     created: Vec<String>,
     deleted_inodes: Vec<u64>,
+    deleted_inode_refs: Vec<u32>,
 }
 
 struct LoadedFileDiff {
@@ -1439,6 +1727,7 @@ fn load_snapshots(
     namespace: &mut Namespace,
     summary: &FileSummary,
     strings: &BTreeMap<u32, String>,
+    ref_list: &[LoadedInodeRef],
 ) -> Result<(), HdfsError> {
     let Some((offset, length)) = section(summary, "SNAPSHOT") else {
         return Ok(());
@@ -1553,6 +1842,15 @@ fn load_snapshots(
                 for &del_id in &diff.deleted_i_node {
                     all_deleted_roots.insert(del_id);
                 }
+                for &ref_idx in &diff.deleted_i_node_ref {
+                    let iref = ref_list.get(ref_idx as usize).ok_or_else(|| {
+                        HdfsError::Protocol(format!(
+                            "SNAPSHOT_DIFF deleted_i_node_ref index {ref_idx} out of range (len {})",
+                            ref_list.len()
+                        ))
+                    })?;
+                    all_deleted_roots.insert(iref.referred_id());
+                }
                 let snap_id = diff.snapshot_id.unwrap_or(0);
                 let children_size = diff.children_size.unwrap_or(0);
                 let is_root = diff.is_snapshot_root == Some(true);
@@ -1567,6 +1865,7 @@ fn load_snapshots(
                     snapshot_id: snap_id,
                     created,
                     deleted_inodes: diff.deleted_i_node,
+                    deleted_inode_refs: diff.deleted_i_node_ref,
                 });
             }
         }
@@ -1591,57 +1890,118 @@ fn load_snapshots(
             Vec::with_capacity(snap_ids.len());
 
         for &snap_id in snap_ids.iter().rev() {
-            // Apply DirectoryDiffs for this snapshot_id to every matching directory in working.
-            let dir_paths: Vec<(String, u64)> = working
-                .iter()
-                .filter(|(_, sn)| sn.kind == Kind::Directory)
-                .map(|(rel, sn)| (rel.clone(), sn.id))
-                .collect();
-            for (rel, dir_id) in dir_paths {
-                let Some(diffs) = dir_diffs.get(&dir_id) else {
-                    continue;
-                };
-                let Some(d) = diffs.iter().find(|d| d.snapshot_id == snap_id) else {
-                    continue;
-                };
-                // Remove children created after this snapshot.
-                if !d.created.is_empty() {
-                    if let Some(dir_sn) = working.get_mut(&rel) {
-                        dir_sn
-                            .children
-                            .retain(|c| !d.created.iter().any(|cr| cr == c));
-                    }
-                    for cname in &d.created {
-                        let prefix = if rel.is_empty() {
-                            cname.clone()
-                        } else {
-                            format!("{rel}/{cname}")
-                        };
-                        let prefix_slash = format!("{prefix}/");
-                        working.retain(|k, _| k != &prefix && !k.starts_with(&prefix_slash));
-                    }
-                }
-                // Re-insert children deleted after this snapshot from namespace.nodes.
-                for &del_id in &d.deleted_inodes {
-                    if let Some(del_node) = namespace.nodes.get(&del_id) {
-                        let del_name = del_node.name.clone();
-                        let child_rel = if rel.is_empty() {
-                            del_name.clone()
-                        } else {
-                            format!("{rel}/{del_name}")
-                        };
-                        if let Some(dir_sn) = working.get_mut(&rel) {
-                            if !dir_sn.children.contains(&del_name) {
-                                dir_sn.children.push(del_name);
-                                dir_sn.children.sort();
+            // Apply DirectoryDiffs top-down. When a directory is re-inserted from
+            // namespace.nodes (via deleted_inodes or deleted_inode_refs), its state in
+            // namespace.nodes is its latest state, so we roll back all its own diffs with
+            // snapshot_id >= snap_id (newest-to-oldest).
+            let mut applied: std::collections::BTreeSet<(String, u32)> =
+                std::collections::BTreeSet::new();
+            let mut reinserted_prefixes: Vec<String> = Vec::new();
+            loop {
+                let dir_paths: Vec<(String, u64)> = working
+                    .iter()
+                    .filter(|(_, sn)| sn.kind == Kind::Directory)
+                    .map(|(rel, sn)| (rel.clone(), sn.id))
+                    .collect();
+                let mut progress = false;
+                for (rel, dir_id) in dir_paths {
+                    let Some(diffs) = dir_diffs.get(&dir_id) else {
+                        continue;
+                    };
+                    let is_reinserted = reinserted_prefixes
+                        .iter()
+                        .any(|p| rel == *p || rel.starts_with(&format!("{p}/")));
+                    let mut matching: Vec<&LoadedDirDiff> = diffs
+                        .iter()
+                        .filter(|d| {
+                            if is_reinserted {
+                                d.snapshot_id >= snap_id
+                            } else {
+                                d.snapshot_id == snap_id
+                            }
+                        })
+                        .collect();
+                    matching.sort_by_key(|a| std::cmp::Reverse(a.snapshot_id));
+                    for d in matching {
+                        if !applied.insert((rel.clone(), d.snapshot_id)) {
+                            continue;
+                        }
+                        progress = true;
+                        // Remove children created after this snapshot.
+                        if !d.created.is_empty() {
+                            if let Some(dir_sn) = working.get_mut(&rel) {
+                                dir_sn
+                                    .children
+                                    .retain(|c| !d.created.iter().any(|cr| cr == c));
+                            }
+                            for cname in &d.created {
+                                let prefix = if rel.is_empty() {
+                                    cname.clone()
+                                } else {
+                                    format!("{rel}/{cname}")
+                                };
+                                let prefix_slash = format!("{prefix}/");
+                                working
+                                    .retain(|k, _| k != &prefix && !k.starts_with(&prefix_slash));
                             }
                         }
-                        capture_loaded_subtree(namespace, del_id, &child_rel, &mut working);
+                        // Re-insert plain deleted children from namespace.nodes.
+                        for &del_id in &d.deleted_inodes {
+                            if let Some(del_node) = namespace.nodes.get(&del_id) {
+                                let del_name = del_node.name.clone();
+                                let child_rel = if rel.is_empty() {
+                                    del_name.clone()
+                                } else {
+                                    format!("{rel}/{del_name}")
+                                };
+                                if let Some(dir_sn) = working.get_mut(&rel) {
+                                    if !dir_sn.children.contains(&del_name) {
+                                        dir_sn.children.push(del_name);
+                                        dir_sn.children.sort();
+                                    }
+                                }
+                                capture_loaded_subtree(namespace, del_id, &child_rel, &mut working);
+                                reinserted_prefixes.push(child_rel);
+                            }
+                        }
+                        // Re-insert referenced deleted children (WithName / DstReference).
+                        for &ref_idx in &d.deleted_inode_refs {
+                            let Some(iref) = ref_list.get(ref_idx as usize) else {
+                                continue;
+                            };
+                            let del_id = iref.referred_id();
+                            let Some(del_node) = namespace.nodes.get(&del_id) else {
+                                continue;
+                            };
+                            let del_name = match iref {
+                                LoadedInodeRef::WithName { name, .. } => name.clone(),
+                                LoadedInodeRef::DstReference { .. } => del_node.name.clone(),
+                            };
+                            let child_rel = if rel.is_empty() {
+                                del_name.clone()
+                            } else {
+                                format!("{rel}/{del_name}")
+                            };
+                            if let Some(dir_sn) = working.get_mut(&rel) {
+                                if !dir_sn.children.contains(&del_name) {
+                                    dir_sn.children.push(del_name.clone());
+                                    dir_sn.children.sort();
+                                }
+                            }
+                            capture_loaded_subtree(namespace, del_id, &child_rel, &mut working);
+                            if let Some(sn) = working.get_mut(&child_rel) {
+                                sn.name = del_name;
+                            }
+                            reinserted_prefixes.push(child_rel);
+                        }
                     }
+                }
+                if !progress {
+                    break;
                 }
             }
 
-            // Apply FileDiffs for this snapshot_id to matching files in working.
+            // Apply FileDiffs for this snapshot_id (and any later diffs for re-inserted files).
             let file_paths: Vec<(String, u64)> = working
                 .iter()
                 .filter(|(_, sn)| sn.kind == Kind::File)
@@ -1651,35 +2011,48 @@ fn load_snapshots(
                 let Some(diffs) = file_diffs.get(&file_id) else {
                     continue;
                 };
-                let Some(fd) = diffs.iter().find(|f| f.snapshot_id == snap_id) else {
-                    continue;
-                };
-                if let Some(sn) = working.get_mut(&rel) {
-                    if !fd.blocks.is_empty() {
-                        sn.blocks = fd.blocks.clone();
-                    } else if let Some(fsize) = fd.file_size {
-                        truncate_snapshot_blocks(&mut sn.blocks, fsize);
-                    }
-                    if let Some(copy) = &fd.snapshot_copy {
-                        if let Ok((u, g, m)) = names(strings, copy.permission.unwrap_or(0)) {
-                            sn.user = u;
-                            sn.group = g;
-                            sn.mode = m;
+                let is_reinserted = reinserted_prefixes
+                    .iter()
+                    .any(|p| rel == *p || rel.starts_with(&format!("{p}/")));
+                let mut matching: Vec<&LoadedFileDiff> = diffs
+                    .iter()
+                    .filter(|f| {
+                        if is_reinserted {
+                            f.snapshot_id >= snap_id
+                        } else {
+                            f.snapshot_id == snap_id
                         }
-                        if let Some(mt) = copy.modification_time {
-                            sn.mtime = mt;
+                    })
+                    .collect();
+                matching.sort_by_key(|a| std::cmp::Reverse(a.snapshot_id));
+                for fd in matching {
+                    if let Some(sn) = working.get_mut(&rel) {
+                        if !fd.blocks.is_empty() {
+                            sn.blocks = fd.blocks.clone();
+                        } else if let Some(fsize) = fd.file_size {
+                            truncate_snapshot_blocks(&mut sn.blocks, fsize);
                         }
-                        if let Some(at) = copy.access_time {
-                            sn.atime = at;
-                        }
-                        if let Some(rep) = copy.replication {
-                            sn.replication = rep;
-                        }
-                        if let Ok(acls) = unpack_acls(file_id, copy.acl.as_ref(), strings) {
-                            sn.acls = acls;
-                        }
-                        if let Ok(xattrs) = file_xattrs(file_id, copy, strings) {
-                            sn.xattrs = xattrs;
+                        if let Some(copy) = &fd.snapshot_copy {
+                            if let Ok((u, g, m)) = names(strings, copy.permission.unwrap_or(0)) {
+                                sn.user = u;
+                                sn.group = g;
+                                sn.mode = m;
+                            }
+                            if let Some(mt) = copy.modification_time {
+                                sn.mtime = mt;
+                            }
+                            if let Some(at) = copy.access_time {
+                                sn.atime = at;
+                            }
+                            if let Some(rep) = copy.replication {
+                                sn.replication = rep;
+                            }
+                            if let Ok(acls) = unpack_acls(file_id, copy.acl.as_ref(), strings) {
+                                sn.acls = acls;
+                            }
+                            if let Ok(xattrs) = file_xattrs(file_id, copy, strings) {
+                                sn.xattrs = xattrs;
+                            }
                         }
                     }
                 }
@@ -2345,6 +2718,7 @@ fn load_directories(
     file: &mut File,
     namespace: &mut Namespace,
     summary: &FileSummary,
+    ref_list: &[LoadedInodeRef],
 ) -> Result<(), HdfsError> {
     let Some((offset, length)) = section(summary, "INODE_DIR") else {
         return Ok(());
@@ -2353,11 +2727,6 @@ fn load_directories(
     seek(file, offset)?;
     while remaining > 0 {
         let entry = read_message::<DirEntry>(file, &mut remaining)?;
-        if !entry.ref_children.is_empty() {
-            return Err(HdfsError::Protocol(
-                "fsimage directory lists snapshot references".into(),
-            ));
-        }
         let parent = entry.parent.unwrap_or(0);
         if !namespace.nodes.contains_key(&parent) {
             return Err(HdfsError::Protocol(format!(
@@ -2366,6 +2735,25 @@ fn load_directories(
         }
         for child in entry.children {
             link_child(namespace, parent, child)?;
+        }
+        for ref_idx in entry.ref_children {
+            let iref = ref_list.get(ref_idx as usize).ok_or_else(|| {
+                HdfsError::Protocol(format!(
+                    "INODE_DIR ref_children index {ref_idx} out of range (len {})",
+                    ref_list.len()
+                ))
+            })?;
+            let child = iref.referred_id();
+            link_child(namespace, parent, child)?;
+            if let LoadedInodeRef::DstReference {
+                referred_id,
+                dst_snapshot_id,
+            } = *iref
+            {
+                namespace
+                    .dst_references
+                    .insert(referred_id, dst_snapshot_id);
+            }
         }
     }
     Ok(())
@@ -2682,11 +3070,11 @@ mod tests {
     }
 
     #[test]
-    fn non_empty_inode_reference_section_fails_closed() {
+    fn malformed_inode_reference_section_fails_closed() {
         let mut ns = Namespace::new();
         let img =
             std::env::temp_dir().join(format!("hdfs-rs-inode-ref-fail-{}.img", std::process::id()));
-        // Write a valid image first, then rewrite it with 4 non-zero bytes in INODE_REFERENCE
+        // Write a valid image with an INODE_REFERENCE pointing to a non-existent inode.
         {
             let mut f = File::create(&img).unwrap();
             f.write_all(MAGIC).unwrap();
@@ -2696,10 +3084,12 @@ mod tests {
             let strings = StringIds::from_namespace(&ns).unwrap();
             let empty_plan = SnapshotImagePlan {
                 extra_inodes: BTreeMap::new(),
+                ref_inodes: std::collections::BTreeSet::new(),
                 dir_diffs: Vec::new(),
                 file_diffs: Vec::new(),
                 has_rich_diffs: false,
             };
+            let mut ref_list = Vec::new();
             save_inodes(
                 &ns,
                 &empty_plan.extra_inodes,
@@ -2708,12 +3098,24 @@ mod tests {
                 &mut sections,
             )
             .unwrap();
-            save_directories(&ns, &empty_plan.extra_inodes, &mut f, &mut sections).unwrap();
+            save_directories(&ns, &empty_plan, &mut ref_list, &mut f, &mut sections).unwrap();
             save_under_construction(&ns, &mut f, &mut sections).unwrap();
-            save_snapshot(&ns, &empty_plan, &strings, &mut f, &mut sections).unwrap();
-            let ref_start = position(&mut f).unwrap();
-            f.write_all(&[1, 2, 3, 4]).unwrap();
-            commit(&mut f, &mut sections, "INODE_REFERENCE", ref_start).unwrap();
+            save_snapshot(
+                &ns,
+                &empty_plan,
+                &strings,
+                &mut ref_list,
+                &mut f,
+                &mut sections,
+            )
+            .unwrap();
+            ref_list.push(PbInodeReference {
+                referred_id: Some(999_999),
+                name: Some(b"ghost".to_vec()),
+                dst_snapshot_id: None,
+                last_snapshot_id: Some(0),
+            });
+            save_inode_references(&ref_list, &mut f, &mut sections).unwrap();
             save_secret_manager(&ns, &mut f, &mut sections).unwrap();
             save_cache_manager(&ns, &mut f, &mut sections).unwrap();
             save_strings(&strings, &mut f, &mut sections).unwrap();
