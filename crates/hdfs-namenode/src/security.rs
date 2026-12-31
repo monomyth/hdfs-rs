@@ -784,7 +784,10 @@ fn check_path_mode(
             return Err(access_denied(format!(
                 "Permission denied: user={user}, access={}, inode=\"{clean}\":{}:{}:{}{}",
                 access_name(u16::from(need)),
-                st.owner, st.group, if st.kind == "DIRECTORY" { "d" } else { "-" }, permission_symbol(st.mode),
+                st.owner,
+                st.group,
+                if st.kind == "DIRECTORY" { "d" } else { "-" },
+                permission_symbol(st.mode),
             )));
         }
     }
@@ -808,7 +811,10 @@ pub(crate) fn check_path_access(
             if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o1) {
                 return Err(access_denied(format!(
                     "Permission denied: user={user}, access=EXECUTE, inode=\"{anc}\":{}:{}:{}{}",
-                st.owner, st.group, if st.kind == "DIRECTORY" { "d" } else { "-" }, permission_symbol(st.mode),
+                    st.owner,
+                    st.group,
+                    if st.kind == "DIRECTORY" { "d" } else { "-" },
+                    permission_symbol(st.mode),
                 )));
             }
             deepest_existing_ancestor = Some((anc.clone(), st));
@@ -822,7 +828,10 @@ pub(crate) fn check_path_access(
                 if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o4) {
                     return Err(access_denied(format!(
                         "Permission denied: user={user}, access=READ, inode=\"{clean}\":{}:{}:{}{}",
-                st.owner, st.group, if st.kind == "DIRECTORY" { "d" } else { "-" }, permission_symbol(st.mode),
+                        st.owner,
+                        st.group,
+                        if st.kind == "DIRECTORY" { "d" } else { "-" },
+                        permission_symbol(st.mode),
                     )));
                 }
             }
@@ -871,8 +880,6 @@ pub(crate) fn check_path_access(
         }
     }
 }
-
-
 
 /// Hadoop delete permission for rename-to-trash: ALL on the source directory
 /// and every subdirectory that is non-empty or is the source itself, plus the
@@ -956,9 +963,15 @@ fn access_name(bits: u16) -> &'static str {
 fn permission_symbol(mode: u16) -> String {
     let bit = |shift: u16, ch: char| if mode & (1 << shift) != 0 { ch } else { '-' };
     let mut s: Vec<char> = vec![
-        bit(8, 'r'), bit(7, 'w'), bit(6, 'x'),
-        bit(5, 'r'), bit(4, 'w'), bit(3, 'x'),
-        bit(2, 'r'), bit(1, 'w'), bit(0, 'x'),
+        bit(8, 'r'),
+        bit(7, 'w'),
+        bit(6, 'x'),
+        bit(5, 'r'),
+        bit(4, 'w'),
+        bit(3, 'x'),
+        bit(2, 'r'),
+        bit(1, 'w'),
+        bit(0, 'x'),
     ];
     if mode & 0o1000 != 0 {
         s[8] = if mode & 0o1 != 0 { 't' } else { 'T' };

@@ -279,7 +279,8 @@ fn local_tm(ms: i64) -> Local {
 
 /// Local wall time to Unix milliseconds (second resolution).
 fn local_to_ms(l: &Local) -> i64 {
-    let wall = days_from_civil(l.year, l.month, l.day) * 86_400 + l.hour * 3600 + l.min * 60 + l.sec;
+    let wall =
+        days_from_civil(l.year, l.month, l.day) * 86_400 + l.hour * 3600 + l.min * 60 + l.sec;
     // Offset depends on UTC time; iterate twice for DST boundaries.
     let mut utc = wall - utc_offset(wall);
     utc = wall - utc_offset(utc);
@@ -525,7 +526,10 @@ mod tests {
     fn fractional_checkpoint_interval_shortens_emptier_cycle() {
         let mut extra = std::collections::BTreeMap::new();
         extra.insert("fs.trash.interval".to_string(), "1".to_string());
-        extra.insert("fs.trash.checkpoint.interval".to_string(), "0.05".to_string());
+        extra.insert(
+            "fs.trash.checkpoint.interval".to_string(),
+            "0.05".to_string(),
+        );
         let cfg = parse_config(&extra).unwrap();
         assert_eq!(cfg.server_interval_minutes, 1);
         assert_eq!(cfg.deletion_interval_ms, 60_000);
@@ -534,4 +538,3 @@ mod tests {
         assert!(parse_config(&extra).is_err());
     }
 }
-

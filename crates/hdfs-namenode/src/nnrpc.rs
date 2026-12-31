@@ -723,7 +723,9 @@ pub fn dispatch_readonly_with_auth(
                     checksum_type: Some(checksum_type_proto(&defaults.checksum_type)),
                     key_provider_uri: None,
                     policy_id: Some(0),
-                    snapshot_trash_root_enabled: Some(crate::trash::config().snapshot_trash_root_enabled),
+                    snapshot_trash_root_enabled: Some(
+                        crate::trash::config().snapshot_trash_root_enabled,
+                    ),
                 },
             }
             .encode(&mut out)

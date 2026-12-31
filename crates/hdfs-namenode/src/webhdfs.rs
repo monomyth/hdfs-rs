@@ -95,7 +95,6 @@ fn resolve_caller<C: FailoverController>(
     Ok(crate::security::default_web_user())
 }
 
-
 /// Snapshottable-directory trash root for WebHDFS GETTRASHROOT, when
 /// dfs.namenode.snapshot.trashroot.enabled is true. Encryption zones are
 /// not supported, so no encryption-zone root is considered.
@@ -111,7 +110,9 @@ fn snapshot_trash_root<C: FailoverController>(
     let nn = guard.namesystem_read();
     let mut best: Option<String> = None;
     for dir in nn.snapshottable_dirs() {
-        if (fs_path == dir || dir == "/" || fs_path.starts_with(&format!("{dir}/"))) && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true) {
+        if (fs_path == dir || dir == "/" || fs_path.starts_with(&format!("{dir}/")))
+            && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true)
+        {
             best = Some(dir);
         }
     }
@@ -473,7 +474,11 @@ fn handle_get<C: FailoverController>(
             }
             if crate::trash::config().snapshot_trash_root_enabled {
                 for dir in nn.snapshottable_dirs() {
-                    let base = if dir == "/" { "/.Trash".to_string() } else { format!("{dir}/.Trash") };
+                    let base = if dir == "/" {
+                        "/.Trash".to_string()
+                    } else {
+                        format!("{dir}/.Trash")
+                    };
                     if !matches!(nn.ui_status(&base), Ok(Some(_))) {
                         continue;
                     }

@@ -2821,13 +2821,15 @@ impl NameNodeProcess {
         self.require_active("rename")?;
         // Hadoop FSDirRenameOp throws FileAlreadyExistsException when the
         // destination exists and overwrite is not requested.
-        self.ns.rename(src, dst, overwrite).map_err(|err| match err {
-            HdfsError::AlreadyExists(path) if !overwrite => HdfsError::Remote {
-                class: "org.apache.hadoop.fs.FileAlreadyExistsException".into(),
-                message: format!("{path} already exists"),
-            },
-            other => other,
-        })?;
+        self.ns
+            .rename(src, dst, overwrite)
+            .map_err(|err| match err {
+                HdfsError::AlreadyExists(path) if !overwrite => HdfsError::Remote {
+                    class: "org.apache.hadoop.fs.FileAlreadyExistsException".into(),
+                    message: format!("{path} already exists"),
+                },
+                other => other,
+            })?;
         let mut body = Vec::new();
         put_utf8(&mut body, src);
         put_utf8(&mut body, dst);

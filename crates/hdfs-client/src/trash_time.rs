@@ -157,7 +157,8 @@ fn local_tm(ms: i64) -> Local {
 
 /// Local wall time to Unix milliseconds (second resolution).
 fn local_to_ms(l: &Local) -> i64 {
-    let wall = days_from_civil(l.year, l.month, l.day) * 86_400 + l.hour * 3600 + l.min * 60 + l.sec;
+    let wall =
+        days_from_civil(l.year, l.month, l.day) * 86_400 + l.hour * 3600 + l.min * 60 + l.sec;
     // Offset depends on UTC time; iterate twice for DST boundaries.
     let mut utc = wall - utc_offset(wall);
     utc = wall - utc_offset(utc);
@@ -219,4 +220,3 @@ fn parse_pattern(name: &str, with_seconds: bool) -> Option<i64> {
 pub(crate) fn checkpoint_time(name: &str) -> Option<i64> {
     parse_pattern(name, true).or_else(|| parse_pattern(name, false))
 }
-

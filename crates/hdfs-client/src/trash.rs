@@ -1,4 +1,3 @@
-
 //! Client-side trash, ported from Hadoop 3.5.0 TrashPolicyDefault and the
 //! Delete shell commands (-rm without -skipTrash, -expunge).
 
@@ -27,7 +26,10 @@ fn xml_property(text: &str, key: &str) -> Option<String> {
     while let Some(start) = rest.find("<property") {
         let end = rest[start..].find("</property>")? + start;
         let block = &rest[start..end];
-        if between(block, "<name>", "</name>").map(|n| n.trim() == key).unwrap_or(false) {
+        if between(block, "<name>", "</name>")
+            .map(|n| n.trim() == key)
+            .unwrap_or(false)
+        {
             return between(block, "<value>", "</value>").map(|v| v.trim().to_string());
         }
         rest = &rest[end + "</property>".len()..];
@@ -68,7 +70,9 @@ fn client_trash_interval() -> f64 {
             }
         }
         if seen {
-            return value.and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+            return value
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0);
         }
     }
     0.0
@@ -77,7 +81,11 @@ fn client_trash_interval() -> f64 {
 fn server_defaults<R: Rpc>(
     names: &mut Names<'_, R>,
 ) -> Result<GetServerDefaultsResponseProto, HdfsError> {
-    request(names, "getServerDefaults", &GetServerDefaultsRequestProto {})
+    request(
+        names,
+        "getServerDefaults",
+        &GetServerDefaultsRequestProto {},
+    )
 }
 
 fn server_interval<R: Rpc>(names: &mut Names<'_, R>) -> Result<u64, HdfsError> {
@@ -131,7 +139,10 @@ fn parent(path: &str) -> &str {
 }
 
 fn name_of(path: &str) -> &str {
-    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
 }
 
 fn exists<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<bool, HdfsError> {
@@ -151,7 +162,10 @@ fn dir_state<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<Option<bool
 }
 
 /// DistributedFileSystem.getTrashRoot(path). Encryption zones are not supported.
-pub fn trash_root<R: Rpc>(names: &mut Names<'_, R>, path: Option<&str>) -> Result<String, HdfsError> {
+pub fn trash_root<R: Rpc>(
+    names: &mut Names<'_, R>,
+    path: Option<&str>,
+) -> Result<String, HdfsError> {
     let home = format!("/user/{}/.Trash", names.user);
     let Some(path) = path else {
         return Ok(home);
@@ -161,7 +175,9 @@ pub fn trash_root<R: Rpc>(names: &mut Names<'_, R>, path: Option<&str>) -> Resul
     }
     let mut best: Option<String> = None;
     for dir in snapshottable_dirs(names) {
-        if (path == dir || dir == "/" || path.starts_with(&format!("{dir}/"))) && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true) {
+        if (path == dir || dir == "/" || path.starts_with(&format!("{dir}/")))
+            && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true)
+        {
             best = Some(dir);
         }
     }
@@ -197,7 +213,11 @@ fn mkdirs_0700<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<bool, Hdf
     Ok(response.result)
 }
 
-fn rename_to_trash<R: Rpc>(names: &mut Names<'_, R>, src: &str, dst: &str) -> Result<(), HdfsError> {
+fn rename_to_trash<R: Rpc>(
+    names: &mut Names<'_, R>,
+    src: &str,
+    dst: &str,
+) -> Result<(), HdfsError> {
     let _: Rename2ResponseProto = request(
         names,
         "rename2",
@@ -274,7 +294,10 @@ pub fn move_to_trash<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<bool
     )))
 }
 
-fn trash_roots<R: Rpc>(names: &mut Names<'_, R>, all_users: bool) -> Result<Vec<String>, HdfsError> {
+fn trash_roots<R: Rpc>(
+    names: &mut Names<'_, R>,
+    all_users: bool,
+) -> Result<Vec<String>, HdfsError> {
     let mut roots = Vec::new();
     if all_users {
         if let Ok(listing) = list_status(names, "/user") {
@@ -295,7 +318,11 @@ fn trash_roots<R: Rpc>(names: &mut Names<'_, R>, all_users: bool) -> Result<Vec<
     }
     if snapshot_trash_enabled(names) {
         for dir in snapshottable_dirs(names) {
-            let base = if dir == "/" { "/.Trash".to_string() } else { format!("{dir}/.Trash") };
+            let base = if dir == "/" {
+                "/.Trash".to_string()
+            } else {
+                format!("{dir}/.Trash")
+            };
             if !exists(names, &base)? {
                 continue;
             }
@@ -359,7 +386,10 @@ fn create_checkpoint<R: Rpc>(names: &mut Names<'_, R>, root: &str) -> Result<(),
     if !exists(names, &current)? {
         return Ok(());
     }
-    let base = format!("{root}/{}", crate::trash_time::checkpoint_name(now_ms() as i64));
+    let base = format!(
+        "{root}/{}",
+        crate::trash_time::checkpoint_name(now_ms() as i64)
+    );
     let mut checkpoint = base.clone();
     let mut attempt = 0;
     loop {
