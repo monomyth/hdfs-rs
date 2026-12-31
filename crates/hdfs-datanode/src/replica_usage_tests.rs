@@ -136,7 +136,11 @@ fn copy_on_truncate_reduces_cached_remaining_space_in_both_layouts() {
         for hard_link in [false, true] {
             let f = Fixture::new("copy", native);
             let r = f.r();
-            let before = f.cached();
+            let before_dfs = r
+                .storage()
+                .disk_space()
+                .dfs_bytes_for_report(r.report_dfs_snapshot().dfs);
+            let _before = f.cached();
             let scans = f.scans();
             let original = r.storage().locate(1).unwrap().data;
             if hard_link {
@@ -148,12 +152,16 @@ fn copy_on_truncate_reduces_cached_remaining_space_in_both_layouts() {
                     .unwrap();
             }
             let cached = f.cached();
+            let after_dfs = r
+                .storage()
+                .disk_space()
+                .dfs_bytes_for_report(r.report_dfs_snapshot().dfs);
             assert_eq!(f.scans(), scans, "copy should be reflected without a full rescan");
             assert_eq!(r.storage().disk_space().reserved_for_replicas(), 0);
             let copied = if hard_link { 4 * M } else { 8 * M };
             assert!(
-                cached.available + copied <= before.available + TOLERANCE,
-                "before {before:?}, after copy {cached:?}, native={native}, hard_link={hard_link}"
+                after_dfs >= before_dfs + copied,
+                "before_dfs={before_dfs}, after_dfs={after_dfs}, copied={copied}, native={native}, hard_link={hard_link}"
             );
             let exact = f.exact();
             assert_not_overstated(cached, exact);
