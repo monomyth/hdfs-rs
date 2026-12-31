@@ -1221,6 +1221,11 @@ impl NameNodeProcess {
     }
 
     #[must_use]
+    pub fn has_expired_datanode_now(&self) -> bool {
+        self.ns.has_expired_datanode_at(wall_ms())
+    }
+
+    #[must_use]
     pub fn now_ms(&self) -> u64 {
         self.ns.now_ms()
     }

@@ -254,11 +254,13 @@ const COMMAND_QUEUE_BATCHES: usize = 64;
 
 type InvalidateBatch = Vec<(String, Vec<(u64, u64)>)>;
 
+const TRANSFER_WORKERS: usize = 2;
+
 #[derive(Clone)]
 struct CommandWorkers {
     invalidate_tx: std::sync::mpsc::Sender<InvalidateBatch>,
     invalidate_queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    transfer_tx: std::sync::mpsc::SyncSender<Vec<crate::commands::TransferJob>>,
+    transfer_tx: std::sync::mpsc::SyncSender<crate::commands::TransferJob>,
 }
 
 /// Run `job`, catching a panic so the worker thread survives it.
@@ -392,19 +394,47 @@ impl CommandWorkers {
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
 
         let (transfer_tx, transfer_rx) = std::sync::mpsc::sync_channel::<
-            Vec<crate::commands::TransferJob>,
-        >(COMMAND_QUEUE_BATCHES);
-        spawn_supervised("dn-transfer", transfer_rx, move |jobs| {
-            for job in jobs {
-                metrics.add_xmits_in_progress(1);
-                let _guard = XmitGuard(&metrics);
-                let result = transfer_one(&replicas, &job);
-                if let Err(err) = result {
-                    warn!(block_id = job.block_id, %err, "block transfer failed");
-                }
-            }
-        })
-        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+            crate::commands::TransferJob,
+        >(COMMAND_QUEUE_BATCHES * TRANSFER_WORKERS);
+        let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(transfer_rx));
+        for worker_idx in 0..TRANSFER_WORKERS {
+            let rx = std::sync::Arc::clone(&shared_rx);
+            let replicas = replicas.clone();
+            let metrics = metrics.clone();
+            let name: &'static str = if worker_idx == 0 {
+                "dn-transfer-0"
+            } else {
+                "dn-transfer-1"
+            };
+            thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    let mut handle = move |job: crate::commands::TransferJob| {
+                        metrics.add_xmits_in_progress(1);
+                        let _guard = XmitGuard(&metrics);
+                        let result = transfer_one(&replicas, &job);
+                        if let Err(err) = result {
+                            warn!(block_id = job.block_id, %err, "block transfer failed");
+                        }
+                    };
+                    loop {
+                        let finished =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                serve_queue(name, &rx, &mut handle)
+                            }));
+                        match finished {
+                            Ok(()) => break,
+                            Err(_) => {
+                                tracing::error!(
+                                    worker = name,
+                                    "worker thread panicked; restarting it"
+                                );
+                            }
+                        }
+                    }
+                })
+                .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+        }
 
         Ok(Self {
             invalidate_tx,
@@ -434,16 +464,12 @@ impl CommandWorkers {
     }
 
     fn enqueue_transfer(&self, effects: &[CommandEffect]) {
-        let jobs: Vec<crate::commands::TransferJob> = effects
-            .iter()
-            .filter_map(|effect| match effect {
-                CommandEffect::Transfer { jobs } => Some(jobs.iter().cloned()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
-        if !jobs.is_empty() {
-            offer("dn-transfer", &self.transfer_tx, jobs);
+        for effect in effects {
+            if let CommandEffect::Transfer { jobs } = effect {
+                for job in jobs {
+                    offer("dn-transfer", &self.transfer_tx, job.clone());
+                }
+            }
         }
     }
 }
@@ -1167,7 +1193,6 @@ fn transfer_one(
     let storage = replicas.storage();
     let data_path = storage.block_file(job.block_id)?;
     let side_path = storage.sidecar_file(job.block_id)?;
-    let bytes = fs::read(&data_path).map_err(|err| HdfsError::Protocol(err.to_string()))?;
     let side = fs::read_to_string(&side_path).unwrap_or_default();
     let generation = side
         .lines()
@@ -1202,14 +1227,14 @@ fn transfer_one(
             job.block_id,
             hdfs_pqe::AccessMode::WRITE.union(hdfs_pqe::AccessMode::COPY),
         ));
-        crate::data_xceiver::client_write_block(
+        crate::data_xceiver::client_write_block_from_file(
             "DN_TRANSFER",
             pool,
             job.block_id,
             generation,
             bpc,
             std::slice::from_ref(target),
-            &bytes,
+            &data_path,
         )?;
         crate::data_xceiver::set_transfer_token(None);
         info!(

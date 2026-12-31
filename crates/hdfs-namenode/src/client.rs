@@ -3323,6 +3323,11 @@ impl ClientNamesystem {
         self.blocks.expire_dead();
     }
 
+    #[must_use]
+    pub fn has_expired_datanode_at(&self, now_ms: u64) -> bool {
+        !self.blocks.in_safemode() && self.blocks.has_expired_datanode_at(now_ms)
+    }
+
     /// Live DataNode count at `now`, matching `getNumLiveDataNodes`.
     #[must_use]
     pub fn live_datanode_count(&mut self) -> usize {

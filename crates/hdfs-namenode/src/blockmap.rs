@@ -1090,6 +1090,17 @@ impl BlockManager {
         }
     }
 
+    #[must_use]
+    pub fn has_expired_datanode_at(&self, now_ms: u64) -> bool {
+        let expire = self.expire_ms();
+        if expire == 0 {
+            return false;
+        }
+        self.nodes
+            .values()
+            .any(|node| node.alive && now_ms.saturating_sub(node.last) >= expire)
+    }
+
     /// Remove nodes that missed the heartbeat expire interval, and their replicas.
     /// `HeartbeatManager.heartbeatCheck` skips startup safe mode.
     pub fn expire_dead(&mut self) {
@@ -1928,15 +1939,19 @@ impl BlockManager {
         block
             .replicas
             .iter()
-            .find(|(uuid, replica)| {
-                !replica.corrupt
-                    && !block.excess.contains(*uuid)
-                    && self
-                        .nodes
-                        .get(*uuid)
-                        .is_some_and(|n| n.alive && n.admin != AdminState::InMaintenance)
+            .filter_map(|(uuid, replica)| {
+                if replica.corrupt || block.excess.contains(uuid) {
+                    return None;
+                }
+                let node = self.nodes.get(uuid)?;
+                if node.alive && node.admin != AdminState::InMaintenance {
+                    Some((node.transfers.len(), uuid))
+                } else {
+                    None
+                }
             })
-            .map(|(uuid, _)| uuid.clone())
+            .min_by_key(|(queued, _)| *queued)
+            .map(|(_, uuid)| uuid.clone())
     }
 
     pub(crate) fn transfer_target(&self, id: u64) -> Option<String> {
@@ -3995,5 +4010,56 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn transfer_source_load_balances_across_datanodes() {
+        let mut blocks = BlockMap::new(1);
+        for uuid in ["dn1", "dn2", "dn3", "dn4"] {
+            blocks.register_datanode(uuid);
+            blocks.send_heartbeat(uuid).unwrap();
+        }
+        blocks.initialize_repl_queues();
+        // Two blocks each replicated on dn1, dn2, dn3 (replication=3).
+        for bid in [101u64, 102u64] {
+            blocks.remember_block(bid, 3, 1024, 1001, false);
+            for uuid in ["dn1", "dn2", "dn3"] {
+                blocks
+                    .block_received_and_deleted(
+                        uuid,
+                        &format!("stor-{uuid}"),
+                        bid,
+                        1024,
+                        1001,
+                        BlockChange::Received,
+                    )
+                    .unwrap();
+            }
+            blocks.mark_complete(bid, 1024, 1001);
+        }
+        // Kill dn3 so both blocks must replicate to dn4 from {dn1, dn2}.
+        blocks.mark_dead("dn3");
+        blocks.schedule();
+        let dn1_cmds = blocks.send_heartbeat("dn1").unwrap();
+        let dn2_cmds = blocks.send_heartbeat("dn2").unwrap();
+        let dn1_xfers = dn1_cmds
+            .iter()
+            .filter(|c| matches!(c, DatanodeCommand::Transfer { .. }))
+            .count();
+        let dn2_xfers = dn2_cmds
+            .iter()
+            .filter(|c| matches!(c, DatanodeCommand::Transfer { .. }))
+            .count();
+        assert_eq!(dn1_xfers, 1, "expected 1 transfer on dn1, got {dn1_cmds:?}");
+        assert_eq!(dn2_xfers, 1, "expected 1 transfer on dn2, got {dn2_cmds:?}");
+    }
+
+    #[test]
+    fn has_expired_datanode_at_detects_silent_node() {
+        let mut blocks = BlockMap::new(1).with_heartbeat(5_000, 1);
+        blocks.register_datanode("dn1");
+        blocks.send_heartbeat("dn1").unwrap();
+        assert!(!blocks.has_expired_datanode_at(19_999));
+        assert!(blocks.has_expired_datanode_at(20_000));
     }
 }

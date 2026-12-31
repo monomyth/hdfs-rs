@@ -3243,6 +3243,55 @@ pub fn client_write_block(
     nodes: &[TransferNode],
     data: &[u8],
 ) -> Result<(), HdfsError> {
+    let num_bytes = u64::try_from(data.len())
+        .map_err(|_| HdfsError::Protocol("write length does not fit u64".into()))?;
+    client_write_block_reader(
+        client_name,
+        pool_id,
+        block_id,
+        generation,
+        bytes_per_checksum,
+        nodes,
+        num_bytes,
+        &mut io::Cursor::new(data),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn client_write_block_from_file(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    bytes_per_checksum: u32,
+    nodes: &[TransferNode],
+    path: &Path,
+) -> Result<(), HdfsError> {
+    let mut file = File::open(path).map_err(transfer_io)?;
+    let num_bytes = file.metadata().map_err(transfer_io)?.len();
+    client_write_block_reader(
+        client_name,
+        pool_id,
+        block_id,
+        generation,
+        bytes_per_checksum,
+        nodes,
+        num_bytes,
+        &mut file,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn client_write_block_reader(
+    client_name: &str,
+    pool_id: &str,
+    block_id: u64,
+    generation: u64,
+    bytes_per_checksum: u32,
+    nodes: &[TransferNode],
+    num_bytes: u64,
+    source: &mut impl Read,
+) -> Result<(), HdfsError> {
     if nodes.is_empty() {
         return Err(HdfsError::InvalidArgument("block has no datanode".into()));
     }
@@ -3251,8 +3300,6 @@ pub fn client_write_block(
             "bytes per checksum must be non-zero".into(),
         ));
     }
-    let num_bytes = u64::try_from(data.len())
-        .map_err(|_| HdfsError::Protocol("write length does not fit u64".into()))?;
     let op = write_request(
         client_name,
         pool_id,
@@ -3277,8 +3324,10 @@ pub fn client_write_block(
     };
     let mut acks = stream.try_clone().map_err(transfer_io)?;
     let expected_replies = nodes.len();
-    let data_packets = data.len().div_ceil(packet_data);
-    let total_packets = data_packets + 1;
+    let packet_u64 = u64::try_from(packet_data).unwrap_or(u64::MAX);
+    let data_packets = num_bytes.div_ceil(packet_u64);
+    let total_packets = data_packets.saturating_add(1);
+    let mut buf = vec![0u8; packet_data];
     if total_packets <= 2 {
         let mut writer = PacketWriter::with_packet_size(
             &mut stream,
@@ -3288,15 +3337,14 @@ pub fn client_write_block(
         )
         .map_err(transfer_io)?;
         let mut expected_seqno = 0i64;
-        let mut offset = 0usize;
-        while offset < data.len() {
-            let end = offset.saturating_add(packet_data).min(data.len());
-            writer
-                .write_slice(&data[offset..end])
-                .map_err(transfer_io)?;
+        let mut remaining = num_bytes;
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(packet_u64)).unwrap_or(packet_data);
+            source.read_exact(&mut buf[..want]).map_err(transfer_io)?;
+            writer.write_slice(&buf[..want]).map_err(transfer_io)?;
             expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies)?;
             expected_seqno += 1;
-            offset = end;
+            remaining -= want as u64;
         }
         writer.finish(false).map_err(transfer_io)?;
         return expect_packet_ack(&mut acks, block_id, expected_seqno, expected_replies);
@@ -3322,8 +3370,8 @@ pub fn client_write_block(
             )
             .map_err(transfer_io)?;
             let mut in_flight = 0usize;
-            let mut offset = 0usize;
-            while offset < data.len() {
+            let mut remaining = num_bytes;
+            while remaining > 0 {
                 while in_flight >= MAX_IN_FLIGHT {
                     match ack_rx.recv() {
                         Ok(Ok(())) => in_flight -= 1,
@@ -3339,15 +3387,16 @@ pub fn client_write_block(
                     res?;
                     in_flight -= 1;
                 }
-                let end = offset.saturating_add(packet_data).min(data.len());
-                if let Err(err) = writer.write_slice(&data[offset..end]) {
+                let want = usize::try_from(remaining.min(packet_u64)).unwrap_or(packet_data);
+                source.read_exact(&mut buf[..want]).map_err(transfer_io)?;
+                if let Err(err) = writer.write_slice(&buf[..want]) {
                     while let Ok(res) = ack_rx.try_recv() {
                         res?;
                     }
                     return Err(transfer_io(err));
                 }
                 in_flight += 1;
-                offset = end;
+                remaining -= want as u64;
             }
             if let Err(err) = writer.finish(false) {
                 while let Ok(res) = ack_rx.try_recv() {
