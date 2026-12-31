@@ -1952,6 +1952,24 @@ impl Namespace {
         Ok(())
     }
 
+    /// Exact port of `INode.getStoragePolicyID()`: returns the node's local
+    /// storage policy ID if specified (non-zero), otherwise walks up the parent
+    /// chain until a non-zero policy is found, or returns `0` (unspecified).
+    pub(crate) fn storage_policy_id(&self, id: u64) -> Result<u8, HdfsError> {
+        let mut current = id;
+        for _ in 0..MAX_DEPTH {
+            let node = self.node(current)?;
+            if node.storage_policy != 0 {
+                return Ok(node.storage_policy as u8);
+            }
+            match node.parent {
+                Some(parent) if parent != current => current = parent,
+                _ => return Ok(0),
+            }
+        }
+        Ok(0)
+    }
+
     pub(crate) fn set_storage_policy(&mut self, path: &str, policy: u32) -> Result<(), HdfsError> {
         let id = self
             .find(path)?
@@ -1961,6 +1979,58 @@ impl Namespace {
         }
         self.node_mut(id)?.storage_policy = policy;
         Ok(())
+    }
+
+    /// Exact port of `FSDirAttrOp.unprotectedSetStoragePolicy`.
+    pub(crate) fn set_storage_policy_checked(
+        &mut self,
+        path: &str,
+        policy_id: u8,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(format!("File/Directory does not exist: {path}")))?;
+        let node = self.node(id)?;
+        match node.kind {
+            Kind::File => {
+                if policy_id != crate::storage_policy::POLICY_ID_UNSPECIFIED {
+                    if let Some(new_policy) = crate::storage_policy::exact_policy_by_id(policy_id) {
+                        if new_policy.copy_on_create_file {
+                            return Err(HdfsError::Remote {
+                                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                                message: format!(
+                                    "Policy {} cannot be set after file creation.",
+                                    new_policy.java_to_string()
+                                ),
+                            });
+                        }
+                    }
+                }
+                let local_id = node.storage_policy as u8;
+                if local_id != crate::storage_policy::POLICY_ID_UNSPECIFIED {
+                    if let Some(cur_policy) = crate::storage_policy::exact_policy_by_id(local_id) {
+                        if cur_policy.copy_on_create_file {
+                            return Err(HdfsError::Remote {
+                                class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+                                message: format!(
+                                    "Existing policy {} cannot be changed after file creation.",
+                                    cur_policy.name
+                                ),
+                            });
+                        }
+                    }
+                }
+                self.node_mut(id)?.storage_policy = u32::from(policy_id);
+                Ok(())
+            }
+            Kind::Directory => {
+                self.node_mut(id)?.storage_policy = u32::from(policy_id);
+                Ok(())
+            }
+            Kind::Symlink => Err(HdfsError::NotFound(format!(
+                "{path} is not a file or directory"
+            ))),
+        }
     }
 
     pub(crate) fn full_path(&self, id: u64) -> Result<String, HdfsError> {

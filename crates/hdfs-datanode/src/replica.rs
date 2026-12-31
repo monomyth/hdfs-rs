@@ -5438,6 +5438,7 @@ mod tests {
                 ctime: 0,
                 block_pool_id: pool_bg,
                 storage_uuid: "other-ds".into(),
+                storage_type: 1,
             };
             for _ in 0..2 {
                 let (sock, _) = listener.accept().unwrap();

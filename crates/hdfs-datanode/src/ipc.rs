@@ -1399,6 +1399,7 @@ mod tests {
             ctime: 0,
             block_pool_id: pool.into(),
             storage_uuid: storage_uuid.into(),
+            storage_type: 1,
         }
     }
 

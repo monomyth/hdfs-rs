@@ -675,6 +675,7 @@ mod tests {
             ctime: 0,
             block_pool_id: String::new(),
             storage_uuid: "ds-usb".into(),
+            storage_type: 1,
         };
         BpServiceActor::new(
             endpoint,

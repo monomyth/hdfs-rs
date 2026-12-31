@@ -315,6 +315,7 @@ mod tests {
             ctime: 0,
             block_pool_id: "BP-1".into(),
             storage_uuid: "ds-1".into(),
+            storage_type: 1,
         }
     }
 

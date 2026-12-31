@@ -20,6 +20,7 @@ mod jmxget;
 mod namenode_cmd;
 mod oev;
 mod oiv;
+mod storagepolicies;
 mod version;
 mod webhdfs_cli;
 mod xattr_cli;
@@ -77,6 +78,11 @@ enum Command {
     Journalnode(ServerArgs),
     /// Administrator commands: -report, -safemode, -rollEdits, and quota commands.
     Dfsadmin {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Block storage policy commands (-listPolicies, -getStoragePolicy, -setStoragePolicy, -unsetStoragePolicy, -satisfyStoragePolicy).
+    Storagepolicies {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
@@ -295,6 +301,18 @@ pub fn run() -> Result<(), CliError> {
         Command::Namenode { args } => namenode_cmd::run_namenode_command(&args),
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_journalnode(&args),
+        Command::Storagepolicies { args } => {
+            let (nameservice, endpoints) = client_config()?;
+            let user = ha_login_user();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let out = storagepolicies::execute(&mut names, &args)?;
+            print!("{out}");
+            Ok(())
+        }
         Command::Dfsadmin { args } => {
             if maybe_direct_dfsadmin_command(&args)?.is_some() {
                 return Ok(());

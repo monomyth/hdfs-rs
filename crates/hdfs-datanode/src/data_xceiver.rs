@@ -4903,6 +4903,7 @@ mod tests {
             ctime: 0,
             block_pool_id: "BP".into(),
             storage_uuid: "ds".into(),
+            storage_type: 1,
         }
     }
 

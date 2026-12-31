@@ -936,6 +936,7 @@ mod tests {
             ctime: 0,
             block_pool_id: "BP-1".into(),
             storage_uuid: "ds-1".into(),
+            storage_type: 1,
         };
         status.set_identity(&registration, &dir.display().to_string(), 0);
         status.note_registration("127.0.0.1:8020", "BP-1", "CID-1");

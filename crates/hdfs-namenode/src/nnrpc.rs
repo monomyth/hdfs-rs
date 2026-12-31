@@ -48,13 +48,16 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
     RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
     RemoveXAttrResponseProto, RenameSnapshotRequestProto, RenameSnapshotResponseProto,
-    RenewLeaseRequestProto, RenewLeaseResponseProto, SetAclRequestProto, SetAclResponseProto,
+    RenewLeaseRequestProto, RenewLeaseResponseProto, SatisfyStoragePolicyRequestProto,
+    SatisfyStoragePolicyResponseProto, SetAclRequestProto, SetAclResponseProto,
     SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
     SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
-    SetReplicationRequestProto, SetReplicationResponseProto, SetTimesRequestProto,
-    SetTimesResponseProto, SetXAttrRequestProto, SetXAttrResponseProto, StorageTypeProto,
-    StorageTypeQuotaInfoProto, StorageTypeQuotaInfosProto, StorageTypesProto, TruncateRequestProto,
-    TruncateResponseProto, UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
+    SetReplicationRequestProto, SetReplicationResponseProto, SetStoragePolicyRequestProto,
+    SetStoragePolicyResponseProto, SetTimesRequestProto, SetTimesResponseProto,
+    SetXAttrRequestProto, SetXAttrResponseProto, StorageTypeQuotaInfoProto,
+    StorageTypeQuotaInfosProto, TruncateRequestProto, TruncateResponseProto,
+    UnsetStoragePolicyRequestProto, UnsetStoragePolicyResponseProto,
+    UpdateBlockForPipelineRequestProto, UpdateBlockForPipelineResponseProto,
     UpdatePipelineRequestProto, UpdatePipelineResponseProto,
 };
 use std::net::IpAddr;
@@ -100,6 +103,9 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getDatanodeStorageReport"
             | "setQuota"
             | "setReplication"
+            | "setStoragePolicy"
+            | "unsetStoragePolicy"
+            | "satisfyStoragePolicy"
             | "setPermission"
             | "setOwner"
             | "append"
@@ -336,6 +342,19 @@ pub fn dispatch_non_edit(
             let uuid = request.registration.datanode_id.datanode_uuid.clone();
             // Decode all storage block lists outside the namesystem write lock.
             let mut decoded = Vec::with_capacity(request.reports.len());
+            let br_storage_types: Vec<(String, crate::storage_policy::StorageType)> = request
+                .reports
+                .iter()
+                .filter(|r| !r.storage.storage_uuid.is_empty())
+                .map(|r| {
+                    let st = r
+                        .storage
+                        .storage_type
+                        .map(crate::storage_policy::StorageType::from_proto_i32)
+                        .unwrap_or(crate::storage_policy::StorageType::Disk);
+                    (r.storage.storage_uuid.clone(), st)
+                })
+                .collect();
             for report in &request.reports {
                 let storage = report.storage.storage_uuid.clone();
                 let blocks = if !report.blocks_buffers.is_empty() {
@@ -354,6 +373,7 @@ pub fn dispatch_non_edit(
                     process.absorb_published();
                 }
                 let mut res = Ok(());
+                process.set_datanode_storage_types(&uuid, br_storage_types);
                 for (storage, blocks) in &decoded {
                     let storage_started = std::time::Instant::now();
                     if let Err(err) = process.full_report(&uuid, storage, blocks) {
@@ -431,6 +451,33 @@ pub fn dispatch_non_edit(
                     ..crate::blockmap::VolumeFailureReport::default()
                 },
             };
+            let reported_storage_types: Vec<(String, crate::storage_policy::StorageType)> = request
+                .reports
+                .iter()
+                .filter_map(|report| {
+                    let sid = report
+                        .storage
+                        .as_ref()
+                        .filter(|s| !s.storage_uuid.is_empty())
+                        .map(|s| s.storage_uuid.clone())
+                        .unwrap_or_else(|| {
+                            #[allow(deprecated)]
+                            {
+                                report.storage_uuid.clone()
+                            }
+                        });
+                    if sid.is_empty() {
+                        return None;
+                    }
+                    let st = report
+                        .storage
+                        .as_ref()
+                        .and_then(|s| s.storage_type)
+                        .map(crate::storage_policy::StorageType::from_proto_i32)
+                        .unwrap_or(crate::storage_policy::StorageType::Disk);
+                    Some((sid, st))
+                })
+                .collect();
             let storages: Vec<String> = request
                 .reports
                 .iter()
@@ -470,6 +517,7 @@ pub fn dispatch_non_edit(
                     process.set_placement_storages(&uuid, writable, by_storage);
                     process.note_volume_failures(&uuid, vol_report);
                     process.note_storages(&uuid, &storages);
+                    process.set_datanode_storage_types(&uuid, reported_storage_types);
                     let recoveries = process.take_block_recoveries(&uuid);
                     let work = process.take_datanode_commands(&uuid);
                     let mut cmds = if recoveries.is_empty() {
@@ -507,7 +555,10 @@ pub fn dispatch_non_edit(
                                                 "",
                                             ),
                                             is_cached: Vec::new(),
-                                            storage_types: storage_types(recovery.locations.len()),
+                                            storage_types: storage_types_for(
+                                                &process,
+                                                &recovery.locations,
+                                            ),
                                             storage_i_ds: storage_ids(
                                                 &process,
                                                 &recovery.locations,
@@ -784,7 +835,7 @@ pub fn dispatch_readonly_with_auth(
                             "",
                         ),
                         is_cached: Vec::new(),
-                        storage_types: storage_types(holders.len()),
+                        storage_types: storage_types_for(process, &holders),
                         storage_i_ds: storage_ids(process, &holders),
                         block_indices: None,
                         block_tokens: Vec::new(),
@@ -1138,7 +1189,7 @@ pub fn dispatch_readonly_with_auth(
                                         process.storage_id(holder).unwrap_or_else(|| holder.clone())
                                     })
                                     .collect(),
-                                storage_types: storage_types(holders.len()),
+                                storage_types: storage_types_for(process, &holders),
                                 indices: None,
                                 data_block_num: None,
                                 cell_size: None,
@@ -1349,6 +1400,39 @@ pub fn dispatch(
             let (changed, edits) = process.set_replication(&request.src, request.replication)?;
             let mut out = Vec::new();
             SetReplicationResponseProto { result: changed }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "setStoragePolicy" => {
+            let request = SetStoragePolicyRequestProto::decode(body).map_err(proto)?;
+            let edits = process
+                .set_storage_policy(&request.src, &request.policy_name)
+                .map_err(map_file_not_found)?;
+            let mut out = Vec::new();
+            SetStoragePolicyResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "unsetStoragePolicy" => {
+            let request = UnsetStoragePolicyRequestProto::decode(body).map_err(proto)?;
+            let edits = process
+                .unset_storage_policy(&request.src)
+                .map_err(map_file_not_found)?;
+            let mut out = Vec::new();
+            UnsetStoragePolicyResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "satisfyStoragePolicy" => {
+            let request = SatisfyStoragePolicyRequestProto::decode(body).map_err(proto)?;
+            let edits = process
+                .satisfy_storage_policy(&request.src)
+                .map_err(map_file_not_found)?;
+            let mut out = Vec::new();
+            SatisfyStoragePolicyResponseProto {}
                 .encode(&mut out)
                 .map_err(proto)?;
             Ok((out, edits))
@@ -1817,7 +1901,7 @@ pub fn dispatch(
                         "",
                     ),
                     is_cached: Vec::new(),
-                    storage_types: storage_types(targets.len()),
+                    storage_types: storage_types_for(process, &targets),
                     storage_i_ds: storage_ids(process, &targets),
                     block_indices: None,
                     block_tokens: Vec::new(),
@@ -2115,7 +2199,7 @@ pub fn dispatch(
                                         "",
                                     ),
                                     is_cached: Vec::new(),
-                                    storage_types: storage_types(recovery.locations.len()),
+                                    storage_types: storage_types_for(process, &recovery.locations),
                                     storage_i_ds: storage_ids(process, &recovery.locations),
                                     block_indices: None,
                                     block_tokens: Vec::new(),
@@ -2475,7 +2559,7 @@ fn located_block(
             "",
         ),
         is_cached: Vec::new(),
-        storage_types: storage_types(holders.len()),
+        storage_types: storage_types_for(process, holders),
         storage_i_ds: storage_ids(process, holders),
         block_indices: None,
         block_tokens: Vec::new(),
@@ -2522,81 +2606,11 @@ fn build_type_quota_infos(type_quotas: &[(u32, i64)]) -> Option<StorageTypeQuota
 }
 
 fn storage_policy_proto(id: u8) -> BlockStoragePolicyProto {
-    let st = |types: &[StorageTypeProto]| StorageTypesProto {
-        storage_types: types.iter().map(|t| *t as i32).collect(),
-    };
-    let (policy_id, name, creation, create_fb, repl_fb) = match id {
-        1 => (
-            1,
-            "PROVIDED",
-            st(&[StorageTypeProto::Provided, StorageTypeProto::Disk]),
-            Some(st(&[StorageTypeProto::Provided, StorageTypeProto::Disk])),
-            Some(st(&[StorageTypeProto::Provided, StorageTypeProto::Disk])),
-        ),
-        2 => (
-            2,
-            "COLD",
-            st(&[StorageTypeProto::Archive]),
-            Some(st(&[])),
-            Some(st(&[])),
-        ),
-        5 => (
-            5,
-            "WARM",
-            st(&[StorageTypeProto::Disk, StorageTypeProto::Archive]),
-            Some(st(&[StorageTypeProto::Disk, StorageTypeProto::Archive])),
-            Some(st(&[StorageTypeProto::Disk, StorageTypeProto::Archive])),
-        ),
-        10 => (
-            10,
-            "ONE_SSD",
-            st(&[StorageTypeProto::Ssd, StorageTypeProto::Disk]),
-            Some(st(&[StorageTypeProto::Ssd, StorageTypeProto::Disk])),
-            Some(st(&[StorageTypeProto::Ssd, StorageTypeProto::Disk])),
-        ),
-        12 => (
-            12,
-            "ALL_SSD",
-            st(&[StorageTypeProto::Ssd]),
-            Some(st(&[StorageTypeProto::Disk])),
-            Some(st(&[StorageTypeProto::Disk])),
-        ),
-        14 => (
-            14,
-            "ALL_NVDIMM",
-            st(&[StorageTypeProto::Nvdimm]),
-            Some(st(&[StorageTypeProto::Disk])),
-            Some(st(&[StorageTypeProto::Disk])),
-        ),
-        15 => (
-            15,
-            "LAZY_PERSIST",
-            st(&[StorageTypeProto::RamDisk, StorageTypeProto::Disk]),
-            Some(st(&[StorageTypeProto::Disk])),
-            Some(st(&[StorageTypeProto::Disk])),
-        ),
-        _ => (
-            7,
-            "HOT",
-            st(&[StorageTypeProto::Disk]),
-            Some(st(&[])),
-            Some(st(&[StorageTypeProto::Archive])),
-        ),
-    };
-    BlockStoragePolicyProto {
-        policy_id,
-        name: name.to_string(),
-        creation_policy: creation,
-        creation_fallback_policy: create_fb,
-        replication_fallback_policy: repl_fb,
-    }
+    crate::storage_policy::policy_by_id(id).to_proto()
 }
 
 fn all_storage_policies_proto() -> Vec<BlockStoragePolicyProto> {
-    [1u8, 2, 5, 7, 10, 12, 14, 15]
-        .into_iter()
-        .map(storage_policy_proto)
-        .collect()
+    crate::storage_policy::all_policies_proto()
 }
 
 fn build_located_blocks_for_node(
@@ -2640,7 +2654,7 @@ fn build_located_blocks_for_node(
                 service: String::new(),
             },
             is_cached: Vec::new(),
-            storage_types: storage_types(holders.len()),
+            storage_types: storage_types_for(process, &holders),
             storage_i_ds: storage_ids(process, &holders),
             block_indices: None,
             block_tokens: Vec::new(),
@@ -2675,6 +2689,7 @@ fn encoded_len_node_status(
     node: &crate::namespace::Node,
     local_name: &[u8],
     locations_bytes: Option<&[u8]>,
+    storage_policy: u8,
 ) -> (usize, u64) {
     use prost::encoding::encoded_len_varint;
     let file_type = node_file_type(node.kind);
@@ -2701,6 +2716,9 @@ fn encoded_len_node_status(
     if let Some(loc) = locations_bytes {
         total += 1 + encoded_len_varint(loc.len() as u64) + loc.len();
     }
+    if storage_policy != 0 {
+        total += prost::encoding::key_len(16) + encoded_len_varint(u64::from(storage_policy));
+    }
     let flags = node_status_flags(node);
     if flags != 0 {
         total += prost::encoding::key_len(18) + encoded_len_varint(u64::from(flags));
@@ -2713,6 +2731,7 @@ fn encode_node_status(
     local_name: &[u8],
     len: u64,
     locations_bytes: Option<&[u8]>,
+    storage_policy: u8,
     out: &mut Vec<u8>,
 ) {
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
@@ -2770,6 +2789,11 @@ fn encode_node_status(
         encode_varint(loc.len() as u64, out);
         out.extend_from_slice(loc);
     }
+    // tag 16: storage_policy (optional, default 0)
+    if storage_policy != 0 {
+        encode_key(16, WireType::Varint, out);
+        encode_varint(u64::from(storage_policy), out);
+    }
     // tag 18: flags (HAS_ACL = 0x01, SNAPSHOT_ENABLED = 0x08)
     let flags = node_status_flags(node);
     if flags != 0 {
@@ -2791,24 +2815,30 @@ fn encode_get_file_info_response(
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
             crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
         };
-        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[], None);
+        let sp = temp_node.storage_policy as u8;
+        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[], None, sp);
         let total = 1 + encoded_len_varint(status_len as u64) + status_len;
         let mut out = Vec::with_capacity(total);
         encode_key(1, WireType::LengthDelimited, &mut out);
         encode_varint(status_len as u64, &mut out);
-        encode_node_status(&temp_node, &[], file_len, None, &mut out);
+        encode_node_status(&temp_node, &[], file_len, None, sp, &mut out);
         return Ok(out);
     }
     let Some(id) = ns.lookup(src)? else {
         return Ok(Vec::new());
     };
     let node = ns.node(id)?;
-    let (status_len, file_len) = encoded_len_node_status(node, &[], None);
+    let sp = if node.kind == crate::namespace::Kind::Symlink {
+        0
+    } else {
+        ns.storage_policy_id(id).unwrap_or(0)
+    };
+    let (status_len, file_len) = encoded_len_node_status(node, &[], None, sp);
     let total = 1 + encoded_len_varint(status_len as u64) + status_len;
     let mut out = Vec::with_capacity(total);
     encode_key(1, WireType::LengthDelimited, &mut out);
     encode_varint(status_len as u64, &mut out);
-    encode_node_status(node, &[], file_len, None, &mut out);
+    encode_node_status(node, &[], file_len, None, sp, &mut out);
     Ok(out)
 }
 
@@ -2821,7 +2851,11 @@ fn encode_single_node_listing(
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
     let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
         .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
-    let (status_len, file_len) = encoded_len_node_status(node, &[], loc_bytes.as_deref());
+    let sp = process
+        .namespace()
+        .storage_policy_id(node.id)
+        .unwrap_or(node.storage_policy as u8);
+    let (status_len, file_len) = encoded_len_node_status(node, &[], loc_bytes.as_deref(), sp);
     let dir_list_len = 1 + encoded_len_varint(status_len as u64) + status_len + 2;
     let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
     let mut out = Vec::with_capacity(total);
@@ -2829,7 +2863,7 @@ fn encode_single_node_listing(
     encode_varint(dir_list_len as u64, &mut out);
     encode_key(1, WireType::LengthDelimited, &mut out);
     encode_varint(status_len as u64, &mut out);
-    encode_node_status(node, &[], file_len, loc_bytes.as_deref(), &mut out);
+    encode_node_status(node, &[], file_len, loc_bytes.as_deref(), sp, &mut out);
     out.extend_from_slice(&[0x10, 0x00]);
     out
 }
@@ -2952,18 +2986,20 @@ fn encode_get_listing_response(
         for (name, node) in after.into_iter().take(batch) {
             let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
                 .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
-            let (slen, flen) = encoded_len_node_status(node, name.as_bytes(), loc_bytes.as_deref());
+            let sp = node.storage_policy as u8;
+            let (slen, flen) =
+                encoded_len_node_status(node, name.as_bytes(), loc_bytes.as_deref(), sp);
             dir_list_len += 1 + encoded_len_varint(slen as u64) + slen;
-            encoded_items.push((name.as_bytes(), node, slen, flen, loc_bytes));
+            encoded_items.push((name.as_bytes(), node, slen, flen, loc_bytes, sp));
         }
         let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
         let mut out = Vec::with_capacity(total);
         encode_key(1, WireType::LengthDelimited, &mut out);
         encode_varint(dir_list_len as u64, &mut out);
-        for (name_bytes, node, slen, flen, loc_bytes) in encoded_items {
+        for (name_bytes, node, slen, flen, loc_bytes, sp) in encoded_items {
             encode_key(1, WireType::LengthDelimited, &mut out);
             encode_varint(slen as u64, &mut out);
-            encode_node_status(node, name_bytes, flen, loc_bytes.as_deref(), &mut out);
+            encode_node_status(node, name_bytes, flen, loc_bytes.as_deref(), sp, &mut out);
         }
         encode_remaining_entries(remaining, &mut out);
         return Ok(out);
@@ -2997,6 +3033,7 @@ fn encode_get_listing_response(
         node: &'a crate::namespace::Node,
         status_len: usize,
         file_len: u64,
+        storage_policy: u8,
         loc_bytes: Option<Vec<u8>>,
     }
     let mut items: Vec<ListingEntry<'_>> = Vec::with_capacity(entries.len());
@@ -3035,14 +3072,16 @@ fn encode_get_listing_response(
     for (name_bytes, node) in selected_nodes.into_iter().take(batch) {
         let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
             .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
+        let sp = process.namespace().storage_policy_id(node.id).unwrap_or(0);
         let (status_len, file_len) =
-            encoded_len_node_status(node, name_bytes, loc_bytes.as_deref());
+            encoded_len_node_status(node, name_bytes, loc_bytes.as_deref(), sp);
         dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
         items.push(ListingEntry {
             name: name_bytes,
             node,
             status_len,
             file_len,
+            storage_policy: sp,
             loc_bytes,
         });
     }
@@ -3061,6 +3100,7 @@ fn encode_get_listing_response(
             item.name,
             item.file_len,
             item.loc_bytes.as_deref(),
+            item.storage_policy,
             &mut out,
         );
     }
@@ -3155,8 +3195,11 @@ fn datanode_with(uuid: &str, ip: &str, host: &str, xfer: u32, rack: &str) -> Dat
 
 /// `StorageType.DISK`. Hadoop 3.5.0 `LocatedBlock` requires one storage id
 /// and one storage type per location.
-fn storage_types(count: usize) -> Vec<i32> {
-    vec![1; count]
+fn storage_types_for(process: &crate::process::NameNodeProcess, holders: &[String]) -> Vec<i32> {
+    holders
+        .iter()
+        .map(|uuid| process.storage_type(uuid).as_proto() as i32)
+        .collect()
 }
 
 /// Resolve `AddBlockRequestProto.exclude_nodes` to identifiers `choose_targets`
@@ -3364,6 +3407,7 @@ mod tests {
         DatanodeRegistrationProto, RegisterDatanodeRequestProto,
     };
     use hdfs_proto::vendor::hadoop::hdfs::GetFileInfoResponseProto;
+    use hdfs_proto::vendor::hadoop::hdfs::StorageTypeProto;
     use hdfs_proto::vendor::hadoop::hdfs::{
         AbandonBlockRequestProto, BlockKeyProto, ChecksumTypeProto, DatanodeIdProto,
         ExportedBlockKeysProto, FsyncRequestProto, FsyncResponseProto,

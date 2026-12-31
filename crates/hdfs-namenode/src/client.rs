@@ -278,6 +278,8 @@ pub struct ClientNamesystem {
     used: u64,
     remaining: u64,
     storage: BTreeMap<String, (u64, u64, u64)>,
+    /// Per-datanode reported (storage_uuid, StorageType) list from heartbeats/blockReports.
+    storage_types: BTreeMap<String, Vec<(String, crate::storage_policy::StorageType)>>,
     /// Highest generation stamp reserved while standby. Applied on promotion.
     impending_genstamp: u64,
     /// `PendingRecoveryBlocks`. A new attempt waits until the previous timeout.
@@ -319,6 +321,7 @@ impl ClientNamesystem {
             used: 0,
             remaining: 0,
             storage: BTreeMap::new(),
+            storage_types: BTreeMap::new(),
             impending_genstamp: 0,
             recovery: BTreeMap::new(),
             recovery_timeout_ms: 3_000 * 30,
@@ -619,6 +622,35 @@ impl ClientNamesystem {
         self.blocks.recheck_placement();
     }
 
+    pub(crate) fn set_datanode_storage_types(
+        &mut self,
+        uuid: &str,
+        storages: Vec<(String, crate::storage_policy::StorageType)>,
+    ) {
+        if !storages.is_empty() {
+            self.storage_types.insert(uuid.to_string(), storages);
+        }
+    }
+
+    pub(crate) fn storage_type_of(&self, uuid: &str) -> crate::storage_policy::StorageType {
+        self.storage_types
+            .get(uuid)
+            .and_then(|list| list.first())
+            .map(|(_, st)| *st)
+            .unwrap_or(crate::storage_policy::StorageType::Disk)
+    }
+
+    fn datanode_has_storage_type(
+        &self,
+        uuid: &str,
+        want: crate::storage_policy::StorageType,
+    ) -> bool {
+        match self.storage_types.get(uuid) {
+            Some(list) if !list.is_empty() => list.iter().any(|(_, st)| *st == want),
+            _ => want == crate::storage_policy::StorageType::Disk,
+        }
+    }
+
     pub(crate) fn has_placement_space(&self, uuid: &str, block_size: u64) -> bool {
         self.blocks.placement.fits(uuid, block_size)
     }
@@ -879,7 +911,13 @@ impl ClientNamesystem {
             atime: node.atime,
             file_id: node.id,
             children,
-            storage_policy: node.storage_policy as u8,
+            storage_policy: if node.kind == Kind::Symlink {
+                0
+            } else {
+                self.namespace
+                    .storage_policy_id(node.id)
+                    .unwrap_or(node.storage_policy as u8)
+            },
             symlink: if node.kind == Kind::Symlink {
                 Some(node.target.clone())
             } else {
@@ -982,11 +1020,21 @@ impl ClientNamesystem {
         Ok(node.target.clone())
     }
 
+    /// Port of `FSDirAttrOp.getStoragePolicy`: resolves inherited policy and
+    /// maps `0` (unspecified) to the suite's default policy (`HOT` = 7).
     pub fn storage_policy_of(&self, path: &str) -> Result<u8, HdfsError> {
         let Some(id) = self.namespace.lookup(path)? else {
-            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
+            return Err(HdfsError::NotFound(format!(
+                "File/Directory does not exist: {path}"
+            )));
         };
-        Ok(self.namespace.node(id)?.storage_policy as u8)
+        let raw = self.namespace.storage_policy_id(id)?;
+        Ok(crate::storage_policy::policy_by_id(raw).id)
+    }
+
+    pub fn set_storage_policy(&mut self, path: &str, policy_id: u8) -> Result<(), HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace.set_storage_policy_checked(path, policy_id)
     }
 
     pub fn mkdirs(&mut self, path: &str, mode: u16) -> Result<(), HdfsError> {
@@ -1097,6 +1145,15 @@ impl ClientNamesystem {
             }
             self.leases.release(path);
         }
+        let inherited_copy_policy = self
+            .namespace
+            .parent_path_id(path)
+            .ok()
+            .and_then(|pid| self.namespace.storage_policy_id(pid).ok())
+            .and_then(crate::storage_policy::exact_policy_by_id)
+            .filter(|p| p.copy_on_create_file)
+            .map(|p| u32::from(p.id))
+            .unwrap_or(0);
         let id = self.namespace.alloc_inode();
         self.namespace.add_file(NewFile {
             inode_id: id,
@@ -1112,7 +1169,7 @@ impl ClientNamesystem {
             client_name: client.to_string(),
             client_machine: machine.to_string(),
             overwrite,
-            storage_policy: 0,
+            storage_policy: inherited_copy_policy,
             under_construction: true,
         })?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
@@ -1133,8 +1190,16 @@ impl ClientNamesystem {
         let writer = self.file_writer(path);
         let id = self.namespace.file_id_of(path)?;
         let block_size = self.namespace.node(id)?.block_size;
+        let policy_id = self.namespace.storage_policy_id(id)?;
         let targets = self
-            .choose_targets_sized(replication, writer.as_deref(), excluded, block_size)
+            .choose_targets_for_policy(
+                replication,
+                writer.as_deref(),
+                excluded,
+                block_size,
+                policy_id,
+                true,
+            )
             .map_err(|err| self.placement_error(path, excluded, err))?;
         // `FSDirWriteFileOp.storeAllocatedBlock` commits the previous last
         // block from the client's `previous` (`FSDirWriteFileOp.java` 252).
@@ -1536,29 +1601,47 @@ impl ClientNamesystem {
         let mut live = self.live_places();
         live.retain(|place| self.blocks.placement.fits(&place.uuid, node.block_size));
         let writer = self.file_writer(path);
+        let writer_rack = writer.as_deref().map(|name| self.rack_for_reader(name));
         let needed = existings.len().saturating_add(num_additional as usize);
-        let extra = crate::topology::choose_targets(
-            &live,
-            writer.as_deref(),
-            writer
-                .as_deref()
-                .map(|name| self.rack_for_reader(name))
-                .as_deref(),
-            needed.max(live.len()),
-            self.target_cursor,
-            &blocked,
-        );
-        for uuid in extra {
-            if chosen.len() >= needed {
+        let policy_id = self.namespace.storage_policy_id(id)?;
+        let policy = crate::storage_policy::policy_by_id(policy_id);
+        let mut chosen_types: Vec<crate::storage_policy::StorageType> = existings
+            .iter()
+            .map(|uuid| self.storage_type_of(uuid))
+            .collect();
+        let mut unavailables: Vec<crate::storage_policy::StorageType> = Vec::new();
+        while chosen.len() < needed {
+            let desired = policy.choose_storage_types_with_fallback(
+                needed,
+                &chosen_types,
+                &unavailables,
+                true,
+            );
+            let Some(&want) = desired.first() else {
+                break;
+            };
+            let candidates: Vec<_> = live
+                .iter()
+                .filter(|place| self.datanode_has_storage_type(&place.uuid, want))
+                .cloned()
+                .collect();
+            let picked = crate::topology::choose_targets(
+                &candidates,
+                writer.as_deref(),
+                writer_rack.as_deref(),
+                1,
+                self.target_cursor.wrapping_add(chosen.len()),
+                &blocked,
+            );
+            if let Some(uuid) = picked.into_iter().next() {
+                blocked.push(uuid.clone());
+                chosen.push(uuid);
+                chosen_types.push(want);
+            } else if !unavailables.contains(&want) {
+                unavailables.push(want);
+            } else {
                 break;
             }
-            if blocked.iter().any(|known| known == &uuid) {
-                continue;
-            }
-            if chosen.iter().any(|known| known == &uuid) {
-                continue;
-            }
-            chosen.push(uuid);
         }
         if chosen.len() < needed {
             for node in live {
@@ -3829,6 +3912,107 @@ impl ClientNamesystem {
             return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
         }
         Ok(chosen)
+    }
+
+    /// Storage-type-aware block placement matching Hadoop 3.5.0
+    /// `BlockPlacementPolicyDefault.chooseTarget` + `BlockStoragePolicy.chooseStorageTypes`.
+    fn choose_targets_for_policy(
+        &mut self,
+        replication: u32,
+        writer: Option<&str>,
+        excluded: &[String],
+        block_size: u64,
+        policy_id: u8,
+        is_new_block: bool,
+    ) -> Result<Vec<String>, HdfsError> {
+        let policy = crate::storage_policy::policy_by_id(policy_id);
+        let mut live = self.live_places();
+        live.retain(|node| self.blocks.placement.fits(&node.uuid, block_size));
+        if live.is_empty() {
+            return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
+        }
+        let rep = replication as usize;
+        let writer_rack = writer.map(|name| self.rack_for_reader(name));
+
+        let initial_types = policy.choose_storage_types(rep);
+        if let Some(&first_type) = initial_types.first() {
+            if initial_types.len() == rep
+                && initial_types.iter().all(|t| *t == first_type)
+                && live
+                    .iter()
+                    .all(|n| self.datanode_has_storage_type(&n.uuid, first_type))
+            {
+                let chosen = crate::topology::choose_targets(
+                    &live,
+                    writer,
+                    writer_rack.as_deref(),
+                    rep,
+                    self.target_cursor,
+                    excluded,
+                );
+                self.target_cursor = self.target_cursor.wrapping_add(1);
+                if chosen.is_empty() {
+                    return Err(HdfsError::Protocol("no live datanode for addBlock".into()));
+                }
+                return Ok(chosen);
+            }
+        }
+
+        let mut chosen_nodes: Vec<String> = Vec::with_capacity(rep);
+        let mut chosen_types: Vec<crate::storage_policy::StorageType> = Vec::with_capacity(rep);
+        let mut unavailables: Vec<crate::storage_policy::StorageType> = Vec::new();
+        let mut excluded_all: Vec<String> = excluded.to_vec();
+
+        while chosen_nodes.len() < rep {
+            let desired = policy.choose_storage_types_with_fallback(
+                rep,
+                &chosen_types,
+                &unavailables,
+                is_new_block,
+            );
+            let Some(&want) = desired.first() else {
+                break;
+            };
+            let candidates: Vec<_> = live
+                .iter()
+                .filter(|node| self.datanode_has_storage_type(&node.uuid, want))
+                .cloned()
+                .collect();
+            let picked = crate::topology::choose_targets(
+                &candidates,
+                if chosen_nodes.is_empty() {
+                    writer
+                } else {
+                    None
+                },
+                if chosen_nodes.is_empty() {
+                    writer_rack.as_deref()
+                } else {
+                    None
+                },
+                1,
+                self.target_cursor.wrapping_add(chosen_nodes.len()),
+                &excluded_all,
+            );
+            if let Some(uuid) = picked.into_iter().next() {
+                excluded_all.push(uuid.clone());
+                chosen_nodes.push(uuid);
+                chosen_types.push(want);
+            } else if !unavailables.contains(&want) {
+                unavailables.push(want);
+            } else {
+                break;
+            }
+        }
+
+        self.target_cursor = self.target_cursor.wrapping_add(1);
+        if chosen_nodes.is_empty() {
+            return Err(HdfsError::Protocol(format!(
+                "File could only be written to 0 of the {rep} minReplication nodes (storagePolicy={})",
+                policy.name
+            )));
+        }
+        Ok(chosen_nodes)
     }
 }
 

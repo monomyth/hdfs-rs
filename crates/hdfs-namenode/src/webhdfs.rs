@@ -1568,12 +1568,42 @@ fn handle_put<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
+        "SETSTORAGEPOLICY" => {
+            let policy = query_param_ci(query, "storagepolicy").unwrap_or_default();
+            if policy.is_empty() {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    "Storage policy name is empty.",
+                );
+            }
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.set_storage_policy(&fs_path, &policy)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "SATISFYSTORAGEPOLICY" => {
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.satisfy_storage_policy(&fs_path)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         // Ops whose server-side feature is not implemented:
-        "SETSTORAGEPOLICY"
-        | "SATISFYSTORAGEPOLICY"
-        | "ENABLEECPOLICY"
-        | "DISABLEECPOLICY"
-        | "SETECPOLICY" => write_webhdfs_error(
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" | "SETECPOLICY" => write_webhdfs_error(
             stream,
             400,
             "UnsupportedOperationException",
@@ -1733,7 +1763,19 @@ fn handle_post<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        "UNSETSTORAGEPOLICY" | "UNSETECPOLICY" => write_webhdfs_error(
+        "UNSETSTORAGEPOLICY" => {
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.unset_storage_policy(&fs_path)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "UNSETECPOLICY" => write_webhdfs_error(
             stream,
             400,
             "UnsupportedOperationException",
@@ -1915,7 +1957,14 @@ fn write_webhdfs_hdfs_error(stream: &mut TcpStream, err: &HdfsError) -> Result<b
         }
         HdfsError::Remote { class, message } => {
             let simple = class.rsplit('.').next().unwrap_or(class.as_str());
-            write_webhdfs_error(stream, 403, simple, class, message)
+            let code = match simple {
+                "FileNotFoundException" => 404,
+                "IllegalArgumentException"
+                | "HadoopIllegalArgumentException"
+                | "UnsupportedOperationException" => 400,
+                _ => 403,
+            };
+            write_webhdfs_error(stream, code, simple, class, message)
         }
         _ => write_webhdfs_error(stream, 403, "IOException", "java.io.IOException", &msg),
     }
@@ -2115,7 +2164,11 @@ fn node_ui_status(node: &crate::namespace::Node, path: &str, children: u64) -> U
         atime: node.atime,
         file_id: node.id,
         children,
-        storage_policy: node.storage_policy as u8,
+        storage_policy: if node.kind == crate::namespace::Kind::Symlink {
+            0
+        } else {
+            node.storage_policy as u8
+        },
         symlink: if node.kind == crate::namespace::Kind::Symlink {
             Some(node.target.clone())
         } else {
@@ -2398,70 +2451,11 @@ fn block_locations_array_json(
 }
 
 fn storage_policy_json(id: u8) -> String {
-    let (pid, name, types, create_fb, repl_fb, copy_on_create) = match id {
-        1 => (
-            1,
-            "PROVIDED",
-            r#"["PROVIDED","DISK"]"#,
-            r#"["PROVIDED","DISK"]"#,
-            r#"["PROVIDED","DISK"]"#,
-            false,
-        ),
-        14 => (
-            14,
-            "ALL_NVDIMM",
-            r#"["NVDIMM"]"#,
-            r#"["DISK"]"#,
-            r#"["DISK"]"#,
-            false,
-        ),
-        2 => (2, "COLD", r#"["ARCHIVE"]"#, "[]", "[]", false),
-        5 => (
-            5,
-            "WARM",
-            r#"["DISK","ARCHIVE"]"#,
-            r#"["DISK","ARCHIVE"]"#,
-            r#"["DISK","ARCHIVE"]"#,
-            false,
-        ),
-        10 => (
-            10,
-            "ONE_SSD",
-            r#"["SSD","DISK"]"#,
-            r#"["SSD","DISK"]"#,
-            r#"["SSD","DISK"]"#,
-            false,
-        ),
-        12 => (
-            12,
-            "ALL_SSD",
-            r#"["SSD"]"#,
-            r#"["DISK"]"#,
-            r#"["DISK"]"#,
-            false,
-        ),
-        15 => (
-            15,
-            "LAZY_PERSIST",
-            r#"["RAM_DISK","DISK"]"#,
-            r#"["DISK"]"#,
-            r#"["DISK"]"#,
-            true,
-        ),
-        _ => (7, "HOT", r#"["DISK"]"#, "[]", r#"["ARCHIVE"]"#, false),
-    };
-    format!(
-        "{{\"copyOnCreateFile\":{copy_on_create},\"creationFallbacks\":{create_fb},\"id\":{pid},\"name\":\"{name}\",\"replicationFallbacks\":{repl_fb},\"storageTypes\":{types}}}"
-    )
+    crate::storage_policy::policy_by_id(id).to_json()
 }
 
 fn all_storage_policies_json() -> String {
-    let ids = [1u8, 2, 5, 7, 10, 12, 14, 15];
-    let items: Vec<String> = ids.into_iter().map(storage_policy_json).collect();
-    format!(
-        "{{\"BlockStoragePolicies\":{{\"BlockStoragePolicy\":[{}]}}}}",
-        items.join(",")
-    )
+    crate::storage_policy::all_policies_json()
 }
 
 fn parse_storage_type_id(raw: &str) -> Option<u32> {

@@ -52,6 +52,7 @@ mod security;
 pub mod snapshot;
 mod standby;
 mod statecheck;
+pub(crate) mod storage_policy;
 mod token;
 mod topology;
 pub(crate) mod trash;
@@ -104,6 +105,7 @@ pub use standby::{
     load_namespace_for_serve, local_name_dir, local_name_dirs, write_fresh_name_dir, Checkpoint,
     CheckpointOptions, FormatOptions, FormatReport, ServedIdentity,
 };
+pub use storage_policy::configure as configure_storage_policy;
 pub use trash::configure as configure_trash;
 
 /// Load-time check only. Does not open a socket.

@@ -168,6 +168,9 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "setPermission"
         | "setOwner"
         | "setReplication"
+        | "setStoragePolicy"
+        | "unsetStoragePolicy"
+        | "satisfyStoragePolicy"
         | "truncate"
         | "concat"
         | "addBlock"
@@ -531,6 +534,37 @@ pub(crate) fn check_client_rpc_permissions(
                 hdfs_proto::vendor::hadoop::hdfs::ListXAttrsRequestProto::decode(body)
             {
                 check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            }
+        }
+        "setStoragePolicy" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::SetStoragePolicyRequestProto::decode(body)
+            {
+                if crate::storage_policy::is_superuser_only() {
+                    return Err(access_denied(format!(
+                        "Access denied for user {user}. Superuser privilege is required"
+                    )));
+                }
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "unsetStoragePolicy" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::UnsetStoragePolicyRequestProto::decode(body)
+            {
+                if crate::storage_policy::is_superuser_only() {
+                    return Err(access_denied(format!(
+                        "Access denied for user {user}. Superuser privilege is required"
+                    )));
+                }
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+            }
+        }
+        "satisfyStoragePolicy" => {
+            if let Ok(req) =
+                hdfs_proto::vendor::hadoop::hdfs::SatisfyStoragePolicyRequestProto::decode(body)
+            {
+                check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
             }
         }
         "setTimes" | "setXAttr" | "removeXAttr" => {
