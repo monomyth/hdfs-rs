@@ -1501,10 +1501,10 @@ pub fn dispatch(
                     "No key provider configured, re-encryption operation is rejected",
                 ));
             }
-            return Err(HdfsError::Remote {
+            Err(HdfsError::Remote {
                 class: "java.lang.UnsupportedOperationException".into(),
                 message: "Re-encryption is not supported in hdfs-rs".into(),
-            });
+            })
         }
         "satisfyStoragePolicy" => {
             let request = SatisfyStoragePolicyRequestProto::decode(body).map_err(proto)?;
