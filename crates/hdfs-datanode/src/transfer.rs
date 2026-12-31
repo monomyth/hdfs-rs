@@ -12,11 +12,10 @@ use std::fs::File;
 use std::io::{self, IoSlice, Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::FileExt;
+use std::sync::mpsc;
 #[cfg(target_os = "linux")]
-use std::sync::{
-    mpsc::{self, SyncSender},
-    Arc, OnceLock,
-};
+use std::sync::{mpsc::SyncSender, Arc, OnceLock};
+use std::thread;
 
 use hdfs_proto::vendor::hadoop::hdfs::PacketHeaderProto;
 use prost::Message;
@@ -34,6 +33,10 @@ pub const DEFAULT_PACKET_DATA: usize = 65_536;
 /// Fits comfortably within `MAX_PACKET_SIZE` (1 MiB + 64 KiB) for wire compatibility
 /// with `03fc4fb` peers and Java Hadoop 3.5.0.
 pub const PQE_PACKET_DATA: usize = 256 * 1024;
+/// Bounded in-flight packet count for encrypted data-path pipelines.
+/// Keeps peak buffer memory small on 512 MB CHIP DataNodes (~1-1.5 MiB per
+/// active transfer at 256 KiB packets) while overlapping adjacent stages.
+pub const PQE_PIPELINE_DEPTH: usize = 4;
 
 /// Writes packets to `inner`. The reusable buffer is one packet of payload.
 #[derive(Debug)]
@@ -315,12 +318,192 @@ pub fn write_block_packets_stream(
             return write_block_packets_sendfile(tcp, file, request);
         }
     }
-    let packet_data = if stream.is_encrypted() {
-        PQE_PACKET_DATA
-    } else {
-        DEFAULT_PACKET_DATA
+    if stream.is_encrypted() {
+        if request.len > PQE_PACKET_DATA as u64 {
+            return write_block_packets_pipelined(stream, file, request, PQE_PACKET_DATA);
+        }
+        return write_block_packets_buffered_sized(stream, file, request, PQE_PACKET_DATA);
+    }
+    write_block_packets_buffered_sized(stream, file, request, DEFAULT_PACKET_DATA)
+}
+
+/// Encode a single data-transfer packet into `out`, reusing existing capacity.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_data_packet_into(
+    out: &mut Vec<u8>,
+    header_buf: &mut Vec<u8>,
+    kind: ChecksumKind,
+    bytes_per_checksum: u32,
+    offset: u64,
+    seqno: i64,
+    last: bool,
+    data: &[u8],
+) -> io::Result<()> {
+    let data_len = i32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet longer than i32"))?;
+    let offset_i64 = i64::try_from(offset).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, "block offset does not fit i64")
+    })?;
+    let header = PacketHeaderProto {
+        offset_in_block: offset_i64,
+        seqno,
+        last_packet_in_block: last,
+        data_len,
+        sync_block: None,
     };
-    write_block_packets_buffered_sized(stream, file, request, packet_data)
+    header_buf.clear();
+    header
+        .encode(header_buf)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
+    let header_len = u16::try_from(header_buf.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "packet header is too long"))?;
+    let checksums = if kind == ChecksumKind::Null || data.is_empty() {
+        Vec::new()
+    } else {
+        checksum_bytes(kind, bytes_per_checksum, data)
+    };
+    let payload_len = 4u32
+        .checked_add(u32::try_from(checksums.len()).unwrap_or(u32::MAX))
+        .and_then(|n| n.checked_add(u32::try_from(data.len()).unwrap_or(u32::MAX)))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "packet length overflow"))?;
+    let total = 6usize
+        .saturating_add(header_buf.len())
+        .saturating_add(checksums.len())
+        .saturating_add(data.len());
+    out.clear();
+    if out.capacity() < total {
+        out.reserve(total - out.capacity());
+    }
+    out.extend_from_slice(&payload_len.to_be_bytes());
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(header_buf);
+    out.extend_from_slice(&checksums);
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+/// Bounded 2-stage pipeline for encrypted DataNode sends: overlaps file reads
+/// and readahead on a scoped producer thread with packet framing, AEAD
+/// encryption, and TCP writes on the caller thread.
+fn write_block_packets_pipelined<W: Write>(
+    stream: &mut W,
+    file: &mut File,
+    request: BlockPacketRead<'_>,
+    packet_data: usize,
+) -> io::Result<u64> {
+    file.seek(SeekFrom::Start(request.start))?;
+    let partial_read = read_ends_inside_chunk(file, &request)?;
+    let mut writer = PacketWriter::with_packet_size(
+        stream,
+        request.kind,
+        request.bytes_per_checksum,
+        packet_data,
+    )?;
+    writer.set_offset(request.start);
+    writer.partial_read = partial_read;
+    if let Some(crcs) = request.stored_crcs {
+        writer.set_stored_checksums(crcs.to_vec());
+    }
+    let req_start = request.start;
+    let req_len = request.len;
+
+    thread::scope(|scope| {
+        let (data_tx, data_rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(PQE_PIPELINE_DEPTH);
+        let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(PQE_PIPELINE_DEPTH);
+        let reader_handle = scope.spawn(move || -> io::Result<()> {
+            #[cfg(target_os = "linux")]
+            let (readahead_file, mut readahead_to) = {
+                let ra = if req_len >= READAHEAD_MIN_LEN
+                    && file.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+                {
+                    let _ = rustix::fs::fadvise(
+                        &*file,
+                        req_start,
+                        std::num::NonZeroU64::new(req_len),
+                        rustix::fs::Advice::Sequential,
+                    );
+                    file.try_clone().ok().map(Arc::new)
+                } else {
+                    None
+                };
+                let mut to = req_start;
+                if let Some(ra_file) = ra.as_ref() {
+                    let first = req_len.min(READAHEAD_BYTES);
+                    submit_readahead(ra_file, req_start, first);
+                    to = req_start.saturating_add(first);
+                }
+                (ra, to)
+            };
+            let end = req_start.saturating_add(req_len);
+            let mut allocated = 0usize;
+            let mut read_total = 0u64;
+            while read_total < req_len {
+                #[cfg(target_os = "linux")]
+                if let Some(ra_file) = readahead_file.as_ref() {
+                    let cur = req_start.saturating_add(read_total);
+                    if readahead_to < end
+                        && cur.saturating_add(READAHEAD_STEP_BYTES) >= readahead_to
+                    {
+                        let next_len = (end - readahead_to).min(READAHEAD_BYTES);
+                        submit_readahead(ra_file, readahead_to, next_len);
+                        readahead_to = readahead_to.saturating_add(next_len);
+                    }
+                }
+                let mut buf = match free_rx.try_recv() {
+                    Ok(b) => b,
+                    Err(_) if allocated < PQE_PIPELINE_DEPTH => {
+                        allocated += 1;
+                        vec![0u8; packet_data]
+                    }
+                    Err(_) => match free_rx.recv() {
+                        Ok(b) => b,
+                        Err(_) => return Ok(()),
+                    },
+                };
+                let want = usize::try_from(req_len - read_total)
+                    .unwrap_or(packet_data)
+                    .min(packet_data);
+                let mut filled = 0usize;
+                while filled < want {
+                    match file.read(&mut buf[filled..want]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Err(err) => return Err(err),
+                    }
+                }
+                if filled == 0 {
+                    break;
+                }
+                read_total = read_total.saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
+                if data_tx.send((buf, filled)).is_err() {
+                    return Ok(());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = end;
+            Ok(())
+        });
+
+        let mut sent = 0u64;
+        let write_res = (|| -> io::Result<()> {
+            for (buf, filled) in &data_rx {
+                writer.write_slice(&buf[..filled])?;
+                sent = sent.saturating_add(u64::try_from(filled).unwrap_or(u64::MAX));
+                let _ = free_tx.try_send(buf);
+            }
+            Ok(())
+        })();
+        drop(data_rx);
+        drop(free_tx);
+        let read_res = reader_handle
+            .join()
+            .map_err(|_| io::Error::other("block read thread panicked"))?;
+        write_res?;
+        read_res?;
+        writer.finish(false)?;
+        Ok(sent)
+    })
 }
 
 #[cfg(test)]
@@ -844,6 +1027,24 @@ impl Packet {
     }
 }
 
+/// Verify packet checksums against the payload using the given checksum parameters.
+pub fn verify_packet_checksums(
+    kind: ChecksumKind,
+    bytes_per_checksum: u32,
+    packet: &Packet,
+) -> io::Result<()> {
+    if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
+        return Ok(());
+    }
+    if !checksums_match(kind, bytes_per_checksum, packet.data(), packet.checksums()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packet checksum mismatch",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct PacketReader<R> {
     inner: R,
@@ -955,21 +1156,7 @@ impl<R: Read> PacketReader<R> {
 
     /// Check packet checksums against the payload. Call after forwarding.
     pub fn verify_packet(&self, packet: &Packet) -> io::Result<()> {
-        if packet.seqno == -1 && packet.data().is_empty() && !packet.last_in_block {
-            return Ok(());
-        }
-        if !checksums_match(
-            self.kind,
-            self.bytes_per_checksum,
-            packet.data(),
-            packet.checksums(),
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "packet checksum mismatch",
-            ));
-        }
-        Ok(())
+        verify_packet_checksums(self.kind, self.bytes_per_checksum, packet)
     }
 
     /// Copy packet payloads to `dst` until the last packet. Returns the byte count.
@@ -1047,6 +1234,66 @@ impl<R: Read> PacketReader<R> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encode_data_packet_into_matches_packet_writer_wire_bytes() {
+        let payload: Vec<u8> = (0..(PQE_PACKET_DATA + 1234))
+            .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+            .collect();
+        let mut via_writer = Vec::new();
+        {
+            let mut pw = PacketWriter::with_packet_size(
+                &mut via_writer,
+                ChecksumKind::Crc32c,
+                512,
+                PQE_PACKET_DATA,
+            )
+            .unwrap();
+            pw.write_slice(&payload[..PQE_PACKET_DATA]).unwrap();
+            pw.write_slice(&payload[PQE_PACKET_DATA..]).unwrap();
+            pw.finish(false).unwrap();
+        }
+        let mut via_helper = Vec::new();
+        let mut wire = Vec::new();
+        let mut hbuf = Vec::new();
+        encode_data_packet_into(
+            &mut wire,
+            &mut hbuf,
+            ChecksumKind::Crc32c,
+            512,
+            0,
+            0,
+            false,
+            &payload[..PQE_PACKET_DATA],
+        )
+        .unwrap();
+        via_helper.extend_from_slice(&wire);
+        encode_data_packet_into(
+            &mut wire,
+            &mut hbuf,
+            ChecksumKind::Crc32c,
+            512,
+            PQE_PACKET_DATA as u64,
+            1,
+            false,
+            &payload[PQE_PACKET_DATA..],
+        )
+        .unwrap();
+        via_helper.extend_from_slice(&wire);
+        encode_data_packet_into(
+            &mut wire,
+            &mut hbuf,
+            ChecksumKind::Crc32c,
+            512,
+            payload.len() as u64,
+            2,
+            true,
+            &[],
+        )
+        .unwrap();
+        via_helper.extend_from_slice(&wire);
+        assert_eq!(via_writer, via_helper);
+    }
+
     use super::*;
     use crate::checksum::ChecksumKind;
 

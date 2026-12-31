@@ -1,7 +1,9 @@
 //! TCP `DataTransferProtocol` block reads used when short-circuit is unavailable.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use hdfs_proto::vendor::hadoop::hdfs::{
@@ -17,6 +19,8 @@ use crate::checksum::ChecksumKind;
 const DATA_TRANSFER_VERSION: u16 = 28;
 const OP_READ_BLOCK: u8 = 81;
 const MAX_PACKET_SIZE: usize = 1024 * 1024 + 64 * 1024;
+const PQE_PIPELINE_DEPTH: usize = 4;
+const PQE_PIPELINE_MIN_BYTES: u64 = 256 * 1024;
 
 pub fn tcp_read_block(
     client_name: &str,
@@ -121,8 +125,39 @@ fn write_op_header(output: &mut impl Write, opcode: u8, bytes: &[u8]) -> std::io
     output.flush()
 }
 
+struct RawClientPacket {
+    seqno: i64,
+    last: bool,
+    crc_range: std::ops::Range<usize>,
+    data_range: std::ops::Range<usize>,
+    buf: Vec<u8>,
+}
+
+fn verify_client_checksums(
+    kind: ChecksumKind,
+    bpc: u32,
+    checksums: &[u8],
+    data: &[u8],
+) -> Result<(), HdfsError> {
+    if kind == ChecksumKind::Null {
+        return Ok(());
+    }
+    let mut at = 0usize;
+    let mut crc_at = 0usize;
+    while at < data.len() {
+        let take = (bpc as usize).min(data.len() - at);
+        let expect = u32::from_be_bytes(checksums[crc_at..crc_at + 4].try_into().unwrap_or([0; 4]));
+        if kind.of_chunk(&data[at..at + take]) != expect {
+            return Err(HdfsError::Protocol("packet checksum mismatch".into()));
+        }
+        at += take;
+        crc_at += 4;
+    }
+    Ok(())
+}
+
 fn read_packets_into(
-    stream: &mut impl Read,
+    stream: &mut hdfs_pqe::TransferStream,
     info: &ReadOpChecksumInfoProto,
     offset: u64,
     length: u64,
@@ -136,28 +171,112 @@ fn read_packets_into(
     };
     let bpc = info.checksum.bytes_per_checksum.max(1);
     let mut out = Vec::with_capacity(want);
-    let mut rest = Vec::new();
     let mut total_received = 0usize;
-    loop {
-        let (seqno, last, data_range) = read_one_packet_into(stream, kind, bpc, &mut rest)?;
-        if seqno != -1 {
-            let data = &rest[data_range];
-            total_received = total_received.saturating_add(data.len());
-            if out.len() < want {
-                if skip >= data.len() {
-                    skip -= data.len();
-                } else {
-                    let slice = &data[skip..];
-                    skip = 0;
-                    let take = (want - out.len()).min(slice.len());
-                    if take > 0 {
-                        out.extend_from_slice(&slice[..take]);
+    if stream.is_encrypted() && length > PQE_PIPELINE_MIN_BYTES {
+        let cancel = stream.try_clone().map_err(io_err)?;
+        thread::scope(|scope| {
+            let (pkt_tx, pkt_rx) =
+                mpsc::sync_channel::<Result<RawClientPacket, HdfsError>>(PQE_PIPELINE_DEPTH);
+            let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(PQE_PIPELINE_DEPTH);
+            scope.spawn(move || {
+                let mut allocated = 0usize;
+                loop {
+                    let mut buf = match free_rx.try_recv() {
+                        Ok(b) => b,
+                        Err(_) if allocated < PQE_PIPELINE_DEPTH => {
+                            allocated += 1;
+                            Vec::new()
+                        }
+                        Err(_) => match free_rx.recv() {
+                            Ok(b) => b,
+                            Err(_) => break,
+                        },
+                    };
+                    match read_one_packet_unverified(stream, kind, bpc, &mut buf) {
+                        Ok((seqno, last, crc_range, data_range)) => {
+                            let pkt = RawClientPacket {
+                                seqno,
+                                last,
+                                crc_range,
+                                data_range,
+                                buf,
+                            };
+                            if pkt_tx.send(Ok(pkt)).is_err() || last {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = pkt_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+            let res = (|| -> Result<(), HdfsError> {
+                for item in &pkt_rx {
+                    let pkt = item?;
+                    verify_client_checksums(
+                        kind,
+                        bpc,
+                        &pkt.buf[pkt.crc_range],
+                        &pkt.buf[pkt.data_range.clone()],
+                    )?;
+                    if pkt.seqno != -1 {
+                        let data = &pkt.buf[pkt.data_range];
+                        total_received = total_received.saturating_add(data.len());
+                        if out.len() < want {
+                            if skip >= data.len() {
+                                skip -= data.len();
+                            } else {
+                                let slice = &data[skip..];
+                                skip = 0;
+                                let take = (want - out.len()).min(slice.len());
+                                if take > 0 {
+                                    out.extend_from_slice(&slice[..take]);
+                                }
+                            }
+                        }
+                    }
+                    let last = pkt.last;
+                    let _ = free_tx.try_send(pkt.buf);
+                    if last {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            if res.is_err() {
+                let _ = cancel.shutdown(Shutdown::Both);
+            }
+            drop(pkt_rx);
+            drop(free_tx);
+            res
+        })?;
+    } else {
+        let mut rest = Vec::new();
+        loop {
+            let (seqno, last, crc_range, data_range) =
+                read_one_packet_unverified(stream, kind, bpc, &mut rest)?;
+            verify_client_checksums(kind, bpc, &rest[crc_range], &rest[data_range.clone()])?;
+            if seqno != -1 {
+                let data = &rest[data_range];
+                total_received = total_received.saturating_add(data.len());
+                if out.len() < want {
+                    if skip >= data.len() {
+                        skip -= data.len();
+                    } else {
+                        let slice = &data[skip..];
+                        skip = 0;
+                        let take = (want - out.len()).min(slice.len());
+                        if take > 0 {
+                            out.extend_from_slice(&slice[..take]);
+                        }
                     }
                 }
             }
-        }
-        if last {
-            break;
+            if last {
+                break;
+            }
         }
     }
     if out.len() < want {
@@ -168,12 +287,13 @@ fn read_packets_into(
     Ok(out)
 }
 
-fn read_one_packet_into(
+#[allow(clippy::type_complexity)]
+fn read_one_packet_unverified(
     stream: &mut impl Read,
     kind: ChecksumKind,
     bpc: u32,
     rest: &mut Vec<u8>,
-) -> Result<(i64, bool, std::ops::Range<usize>), HdfsError> {
+) -> Result<(i64, bool, std::ops::Range<usize>, std::ops::Range<usize>), HdfsError> {
     let mut prefix = [0u8; 6];
     stream.read_exact(&mut prefix).map_err(io_err)?;
     let payload_len = u32::from_be_bytes(prefix[0..4].try_into().unwrap_or([0; 4]));
@@ -207,25 +327,10 @@ fn read_one_packet_into(
     }
     let data_start = hlen + checksum_len;
     let data_end = data_start + data_len;
-    if kind != ChecksumKind::Null {
-        let checksums = &rest[hlen..data_start];
-        let data = &rest[data_start..data_end];
-        let mut at = 0usize;
-        let mut crc_at = 0usize;
-        while at < data.len() {
-            let take = (bpc as usize).min(data.len() - at);
-            let expect =
-                u32::from_be_bytes(checksums[crc_at..crc_at + 4].try_into().unwrap_or([0; 4]));
-            if kind.of_chunk(&data[at..at + take]) != expect {
-                return Err(HdfsError::Protocol("packet checksum mismatch".into()));
-            }
-            at += take;
-            crc_at += 4;
-        }
-    }
     Ok((
         header.seqno,
         header.last_packet_in_block,
+        hlen..data_start,
         data_start..data_end,
     ))
 }
