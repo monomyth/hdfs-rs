@@ -120,6 +120,7 @@ pub struct Namespace {
     /// Mid-block truncates awaiting `commitBlockSynchronization` / `OP_CLOSE`,
     /// keyed by inode id so standby replay and failover preserve recovery state.
     pub(crate) pending_truncates: BTreeMap<u64, PendingTruncate>,
+    pub(crate) encryption_zones: BTreeMap<u64, crate::encryption::EncryptionZoneEntry>,
     /// The loaded image already had a `CACHE_MANAGER` section, even an empty one.
     pub(crate) cache_image_present: bool,
     /// Erasure-coding policies, including ones added or removed by edits.
@@ -397,6 +398,7 @@ impl Namespace {
             cache_pools: BTreeMap::new(),
             next_directive_id: 1,
             pending_truncates: BTreeMap::new(),
+            encryption_zones: BTreeMap::new(),
             cache_image_present: false,
             erasure_policies: Vec::new(),
             nodes,
@@ -709,6 +711,8 @@ impl Namespace {
         let (parent, name) = self.parent_of(dst)?;
         // FSDirRenameOp.validateNestSnapshot
         self.validate_nest_snapshot(src, parent, &src_snapshottable_dirs)?;
+        // FSDirRenameOp -> EncryptionZoneManager.checkMoveValidity
+        self.check_move_validity(src, dst)?;
         if let Some(dest) = self.find(dst)? {
             if !overwrite {
                 return Err(HdfsError::AlreadyExists(dst.to_string()));
@@ -823,7 +827,9 @@ impl Namespace {
             max_per_inode,
             max_size,
             allow_system,
-        )
+        )?;
+        self.sync_encryption_zone_from_xattr(id, xattr)?;
+        Ok(())
     }
 
     pub(crate) fn remove_xattr(
@@ -837,7 +843,13 @@ impl Namespace {
             .find(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
         let node = self.node_mut(id)?;
-        crate::xattr::apply_remove_xattr(&mut node.xattrs, namespace, name, allow_system)
+        crate::xattr::apply_remove_xattr(&mut node.xattrs, namespace, name, allow_system)?;
+        if namespace == crate::xattr::NS_RAW
+            && name == crate::encryption::CRYPTO_XATTR_ENCRYPTION_ZONE_NAME
+        {
+            self.encryption_zones.remove(&id);
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_set_xattrs_edit(
@@ -859,6 +871,10 @@ impl Namespace {
             } else {
                 node.xattrs.push(xattr.clone());
             }
+        }
+        // Sync encryption zone map on edit replay
+        for xattr in xattrs {
+            self.sync_encryption_zone_from_xattr(id, xattr)?;
         }
         Ok(())
     }
@@ -2169,6 +2185,340 @@ impl Namespace {
         Ok(())
     }
 
+    // -----------------------------------------------------------------------
+    // Encryption Zone management (ported from EncryptionZoneManager.java)
+    // -----------------------------------------------------------------------
+
+    fn sync_encryption_zone_from_xattr(
+        &mut self,
+        inode_id: u64,
+        xattr: &XAttrRecord,
+    ) -> Result<(), HdfsError> {
+        if xattr.namespace == crate::xattr::NS_RAW
+            && xattr.name == crate::encryption::CRYPTO_XATTR_ENCRYPTION_ZONE_NAME
+        {
+            let (suite, version, key_name) = crate::encryption::decode_zone_xattr(&xattr.value)?;
+            self.encryption_zones.insert(
+                inode_id,
+                crate::encryption::EncryptionZoneEntry {
+                    inode_id,
+                    suite,
+                    version,
+                    key_name,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rebuild_encryption_zones(&mut self) {
+        self.encryption_zones.clear();
+        let mut found = Vec::new();
+        for (&id, node) in &self.nodes {
+            if node.kind != Kind::Directory {
+                continue;
+            }
+            for x in &node.xattrs {
+                if x.namespace == crate::xattr::NS_RAW
+                    && x.name == crate::encryption::CRYPTO_XATTR_ENCRYPTION_ZONE_NAME
+                {
+                    if let Ok((suite, version, key_name)) =
+                        crate::encryption::decode_zone_xattr(&x.value)
+                    {
+                        found.push((
+                            id,
+                            crate::encryption::EncryptionZoneEntry {
+                                inode_id: id,
+                                suite,
+                                version,
+                                key_name,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        for (id, entry) in found {
+            self.encryption_zones.insert(id, entry);
+        }
+    }
+
+    /// Reconstruct absolute path of `inode_id` by walking `parent` pointers.
+    #[must_use]
+    pub(crate) fn full_path_of(&self, inode_id: u64) -> Option<String> {
+        if inode_id == ROOT_INODE_ID {
+            return Some("/".to_string());
+        }
+        let mut parts = Vec::new();
+        let mut cur = inode_id;
+        let mut guard = 0usize;
+        while cur != ROOT_INODE_ID {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                return None;
+            }
+            let node = self.nodes.get(&cur)?;
+            parts.push(node.name.as_str());
+            cur = node.parent?;
+        }
+        parts.reverse();
+        Some(format!("/{}", parts.join("/")))
+    }
+
+    /// Walk ancestors from `inode_id` up to `/` to find the nearest encryption zone.
+    #[must_use]
+    pub(crate) fn encryption_zone_for_inode(
+        &self,
+        inode_id: u64,
+    ) -> Option<crate::encryption::EncryptionZoneEntry> {
+        if self.encryption_zones.is_empty() {
+            return None;
+        }
+        let mut cur = Some(inode_id);
+        let mut guard = 0usize;
+        while let Some(id) = cur {
+            guard += 1;
+            if guard > MAX_DEPTH {
+                break;
+            }
+            let node = self.nodes.get(&id)?;
+            if node.kind == Kind::Directory {
+                if let Some(ez) = self.encryption_zones.get(&id) {
+                    return Some(ez.clone());
+                }
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// `EncryptionZoneManager.getEncryptionZoneForPath`: resolves existing prefixes of `path`
+    /// (so it also works for a not-yet-created file path under an existing parent).
+    pub(crate) fn get_encryption_zone_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::encryption::EncryptionZoneEntry>, HdfsError> {
+        if self.encryption_zones.is_empty() {
+            return Ok(None);
+        }
+        let (clean, _is_raw) = crate::encryption::strip_reserved_raw(path);
+        // Walk from root along components, tracking deepest existing inode.
+        let norm = clean.trim_end_matches('/');
+        if norm.is_empty() || norm == "/" {
+            return Ok(self.encryption_zones.get(&ROOT_INODE_ID).cloned());
+        }
+        let mut cur = ROOT_INODE_ID;
+        let mut deepest_ez = self.encryption_zones.get(&ROOT_INODE_ID).cloned();
+        for comp in norm.trim_start_matches('/').split('/') {
+            if comp.is_empty() {
+                continue;
+            }
+            let Some(next) = self.children.get(&cur).and_then(|m| m.get(comp)).copied() else {
+                break;
+            };
+            cur = next;
+            if let Some(node) = self.nodes.get(&cur) {
+                if node.kind == Kind::Directory {
+                    if let Some(ez) = self.encryption_zones.get(&cur) {
+                        deepest_ez = Some(ez.clone());
+                    }
+                }
+            }
+        }
+        Ok(deepest_ez)
+    }
+
+    /// `EncryptionZoneManager.getParentEncryptionZoneForPath`.
+    pub(crate) fn get_parent_encryption_zone_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<crate::encryption::EncryptionZoneEntry>, HdfsError> {
+        if self.encryption_zones.is_empty() {
+            return Ok(None);
+        }
+        let (clean, _) = crate::encryption::strip_reserved_raw(path);
+        let trimmed = clean.trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == "/" {
+            return Ok(None);
+        }
+        let parent = match trimmed.rsplit_once('/') {
+            Some(("", _)) => "/",
+            Some((p, _)) => p,
+            None => return Ok(None),
+        };
+        self.get_encryption_zone_for_path(parent)
+    }
+
+    /// Port of `EncryptionZoneManager.checkMoveValidity(srcIIP, dstIIP)`.
+    pub(crate) fn check_move_validity(&self, src: &str, dst: &str) -> Result<(), HdfsError> {
+        if self.encryption_zones.is_empty() {
+            return Ok(());
+        }
+        let src_parent_ez = self.get_parent_encryption_zone_for_path(src)?;
+        let dst_parent_ez = self.get_parent_encryption_zone_for_path(dst)?;
+        match (src_parent_ez, dst_parent_ez) {
+            (Some(_), None) => Err(crate::encryption::io_error(format!(
+                "{src} can't be moved from an encryption zone."
+            ))),
+            (None, Some(_)) => Err(crate::encryption::io_error(format!(
+                "{src} can't be moved into an encryption zone."
+            ))),
+            (Some(s), Some(d)) if s != d => {
+                let src_ez_path = self
+                    .full_path_of(s.inode_id)
+                    .unwrap_or_else(|| format!("#{}", s.inode_id));
+                let dst_ez_path = self
+                    .full_path_of(d.inode_id)
+                    .unwrap_or_else(|| format!("#{}", d.inode_id));
+                Err(crate::encryption::io_error(format!(
+                    "{src} can't be moved from encryption zone {src_ez_path} to encryption zone {dst_ez_path}."
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Port of `EncryptionZoneManager.createEncryptionZone`.
+    pub(crate) fn create_encryption_zone(
+        &mut self,
+        path: &str,
+        suite: i32,
+        version: i32,
+        key_name: &str,
+    ) -> Result<XAttrRecord, HdfsError> {
+        let id = self.find(path)?.ok_or_else(|| HdfsError::Remote {
+            class: "java.io.FileNotFoundException".into(),
+            message: format!("cannot find {path}"),
+        })?;
+        let node = self.node(id)?;
+        if node.kind != Kind::Directory {
+            return Err(crate::encryption::io_error(
+                "Attempt to create an encryption zone for a file.",
+            ));
+        }
+        if self.encryption_zones.contains_key(&id) {
+            return Err(crate::encryption::io_error(format!(
+                "Directory {path} is already an encryption zone."
+            )));
+        }
+        if !node.child_ids.is_empty() {
+            return Err(crate::encryption::io_error(
+                "Attempt to create an encryption zone for a non-empty directory.",
+            ));
+        }
+        let xattr = crate::encryption::encode_zone_xattr(suite, version, key_name);
+        self.set_xattr(
+            path,
+            &xattr,
+            crate::xattr::FLAG_CREATE,
+            0,
+            crate::xattr::HARD_MAX_XATTR_SIZE,
+            true,
+        )?;
+        Ok(xattr)
+    }
+
+    /// Port of `EncryptionZoneManager.listEncryptionZones(prevId)`.
+    pub(crate) fn list_encryption_zones(
+        &self,
+        prev_id: i64,
+        max_responses: usize,
+    ) -> (
+        Vec<hdfs_proto::vendor::hadoop::hdfs::EncryptionZoneProto>,
+        bool,
+    ) {
+        if self.encryption_zones.is_empty() {
+            return (Vec::new(), false);
+        }
+        let mut tail: Vec<&crate::encryption::EncryptionZoneEntry> = if prev_id < 0 {
+            self.encryption_zones.values().collect()
+        } else {
+            self.encryption_zones
+                .range((
+                    std::ops::Bound::Excluded(prev_id as u64),
+                    std::ops::Bound::Unbounded,
+                ))
+                .map(|(_, v)| v)
+                .collect()
+        };
+        let total_tail = tail.len();
+        let limit = max_responses.min(total_tail);
+        let mut zones = Vec::with_capacity(limit);
+        for ezi in tail.drain(..) {
+            if zones.len() >= limit {
+                break;
+            }
+            let Some(path_name) = self.full_path_of(ezi.inode_id) else {
+                continue;
+            };
+            // pathResolvesToId check matching Java
+            if self.find(&path_name).ok().flatten() != Some(ezi.inode_id) {
+                continue;
+            }
+            zones.push(ezi.to_proto(path_name));
+        }
+        let has_more = limit < total_tail;
+        (zones, has_more)
+    }
+
+    /// Build `FileEncryptionInfoProto` for `inode_id` if it has `raw.hdfs.crypto.file.encryption.info`.
+    pub(crate) fn file_encryption_info(
+        &self,
+        inode_id: u64,
+    ) -> Option<hdfs_proto::vendor::hadoop::hdfs::FileEncryptionInfoProto> {
+        let node = self.nodes.get(&inode_id)?;
+        let file_xattr = node.xattrs.iter().find(|x| {
+            x.namespace == crate::xattr::NS_RAW
+                && x.name == crate::encryption::CRYPTO_XATTR_FILE_ENCRYPTION_INFO_NAME
+        })?;
+        let ez = self.encryption_zone_for_inode(inode_id)?;
+        let per_file = crate::encryption::decode_file_xattr(&file_xattr.value).ok()?;
+        Some(hdfs_proto::vendor::hadoop::hdfs::FileEncryptionInfoProto {
+            suite: ez.suite,
+            crypto_protocol_version: ez.version,
+            key: per_file.key,
+            iv: per_file.iv,
+            key_name: ez.key_name,
+            ez_key_version_name: per_file.ez_key_version_name,
+        })
+    }
+
+    /// All encryption zone root paths currently in the namespace (for trash emptier / WebHDFS).
+    #[must_use]
+    pub(crate) fn encryption_zone_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for &id in self.encryption_zones.keys() {
+            if let Some(p) = self.full_path_of(id) {
+                if self.find(&p).ok().flatten() == Some(id) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Set internal xattr on an inode (used during `create` for `PerFileEncryptionInfoProto`).
+    pub(crate) fn set_node_xattr_internal(
+        &mut self,
+        path: &str,
+        xattr: XAttrRecord,
+    ) -> Result<(), HdfsError> {
+        let id = self
+            .find(path)?
+            .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
+        let node = self.node_mut(id)?;
+        if let Some(existing) = node
+            .xattrs
+            .iter_mut()
+            .find(|e| e.namespace == xattr.namespace && e.name == xattr.name)
+        {
+            existing.value = xattr.value;
+        } else {
+            node.xattrs.push(xattr);
+        }
+        Ok(())
+    }
+
     fn unlink(&mut self, id: u64) -> Result<Vec<u64>, HdfsError> {
         if id == ROOT_INODE_ID {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
@@ -2197,6 +2547,7 @@ impl Namespace {
             gone.extend(node.blocks.iter().map(|b| b.id));
             self.children.remove(&current);
             self.pending_truncates.remove(&current);
+            self.encryption_zones.remove(&current);
             stack.extend(node.child_ids);
         }
         Ok(gone)

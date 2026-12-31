@@ -1027,9 +1027,12 @@ dependencies = [
 name = "hdfs-client"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "base64 0.22.1",
+ "cipher",
  "crc32c",
  "crc32fast",
+ "ctr",
  "hdfs-datanode",
  "hdfs-pqe",
  "hdfs-proto",
@@ -1037,6 +1040,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -1089,6 +1093,7 @@ dependencies = [
 name = "hdfs-namenode"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "getrandom 0.3.4",
  "hdfs-config",

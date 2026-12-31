@@ -114,7 +114,11 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "refreshCallQueue"
         | "refresh"
         | "allowSnapshot"
-        | "disallowSnapshot" => MethodClass::AdminSuperuser,
+        | "disallowSnapshot"
+        | "createEncryptionZone"
+        | "listEncryptionZones"
+        | "reencryptEncryptionZone"
+        | "listReencryptionStatus" => MethodClass::AdminSuperuser,
         "setSafeMode" => MethodClass::SafeMode,
         "getBlockKeys" => MethodClass::BlockKeys,
         "versionRequest"
@@ -132,6 +136,7 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "getFileLinkInfo"
         | "getStoragePolicies"
         | "getStoragePolicy"
+        | "getEZForPath"
         | "isFileClosed"
         | "getLinkTarget"
         | "getFsStats"

@@ -195,6 +195,30 @@ pub(crate) fn encode_xattr_edit(path: &str, xattrs: &[XAttrRecord]) -> Vec<u8> {
 
 /// Decode `EditLogProtos.XAttrEditLogProto` (delimited) from `OP_SET_XATTR` / `OP_REMOVE_XATTR`
 /// (with trailing RPC ids) or from `OP_ADD` / `OP_MKDIR` (without trailing RPC ids).
+/// Encode delimited `EditLogProtos.XAttrEditLogProto` (without trailing RPC ids)
+/// for `OP_ADD` / `OP_MKDIR`.
+#[must_use]
+pub(crate) fn encode_xattr_edit_proto(xattrs: &[XAttrRecord]) -> Vec<u8> {
+    use prost::encoding::{encode_key, encode_varint, WireType};
+    use prost::Message;
+
+    if xattrs.is_empty() {
+        return vec![0];
+    }
+    let mut msg = Vec::new();
+    for rec in xattrs {
+        let proto = record_to_proto(rec, true);
+        let len = proto.encoded_len();
+        encode_key(2, WireType::LengthDelimited, &mut msg);
+        encode_varint(len as u64, &mut msg);
+        let _ = proto.encode(&mut msg);
+    }
+    let mut out = Vec::with_capacity(msg.len() + 4);
+    encode_varint(msg.len() as u64, &mut out);
+    out.extend_from_slice(&msg);
+    out
+}
+
 pub(crate) fn decode_xattr_edit_proto(
     data: &[u8],
 ) -> Result<(String, Vec<XAttrRecord>, usize), HdfsError> {

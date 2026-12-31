@@ -362,6 +362,20 @@ fn all_trash_roots(nn: &crate::process::NameNodeProcess, cfg: &TrashConfig) -> V
             }
         }
     }
+    for dir in nn.encryption_zone_paths() {
+        let base = join(&dir, ".Trash");
+        if !matches!(nn.ui_status(&base), Ok(Some(_))) {
+            continue;
+        }
+        if let Ok(children) = nn.ui_listing(&base) {
+            for c in children {
+                let p = join(&base, &c.path_suffix);
+                if matches!(nn.ui_status(&p), Ok(Some(_))) && !roots.contains(&p) {
+                    roots.push(p);
+                }
+            }
+        }
+    }
     if cfg.snapshot_trash_root_enabled {
         for dir in nn.snapshottable_dirs() {
             let base = join(&dir, ".Trash");

@@ -161,7 +161,7 @@ fn dir_state<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<Option<bool
     }
 }
 
-/// DistributedFileSystem.getTrashRoot(path). Encryption zones are not supported.
+/// DistributedFileSystem.getTrashRoot(path), supporting both snapshot and encryption-zone trash roots.
 pub fn trash_root<R: Rpc>(
     names: &mut Names<'_, R>,
     path: Option<&str>,
@@ -170,21 +170,49 @@ pub fn trash_root<R: Rpc>(
     let Some(path) = path else {
         return Ok(home);
     };
-    if !snapshot_trash_enabled(names) {
-        return Ok(home);
-    }
-    let mut best: Option<String> = None;
-    for dir in snapshottable_dirs(names) {
-        if (path == dir || dir == "/" || path.starts_with(&format!("{dir}/")))
-            && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true)
-        {
-            best = Some(dir);
+    let ss_trash = if snapshot_trash_enabled(names) {
+        let mut best: Option<String> = None;
+        for dir in snapshottable_dirs(names) {
+            if (path == dir || dir == "/" || path.starts_with(&format!("{dir}/")))
+                && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true)
+            {
+                best = Some(dir);
+            }
         }
-    }
-    Ok(match best {
-        Some(dir) if dir == "/" => format!("/.Trash/{}", names.user),
-        Some(dir) => format!("{dir}/.Trash/{}", names.user),
-        None => home,
+        best.map(|dir| {
+            if dir == "/" {
+                format!("/.Trash/{}", names.user)
+            } else {
+                format!("{dir}/.Trash/{}", names.user)
+            }
+        })
+    } else {
+        None
+    };
+
+    let parent_src = if path == "/" { "/" } else { parent(path) };
+    let ez_trash = crate::crypto::get_ez_for_path(names, parent_src)
+        .ok()
+        .flatten()
+        .map(|ez| {
+            if ez.path == "/" {
+                format!("/.Trash/{}", names.user)
+            } else {
+                format!("{}/.Trash/{}", ez.path.trim_end_matches('/'), names.user)
+            }
+        });
+
+    Ok(match (ss_trash, ez_trash) {
+        (Some(s), Some(e)) => {
+            if s.len() > e.len() {
+                s
+            } else {
+                e
+            }
+        }
+        (Some(s), None) => s,
+        (None, Some(e)) => e,
+        (None, None) => home,
     })
 }
 
@@ -314,6 +342,32 @@ fn trash_roots<R: Rpc>(
         let tp = format!("/user/{}/.Trash", names.user);
         if exists(names, &tp)? {
             roots.push(tp);
+        }
+    }
+    if let Ok(zones) = crate::crypto::list_encryption_zones(names) {
+        for ez in zones {
+            let base = if ez.path == "/" {
+                "/.Trash".to_string()
+            } else {
+                format!("{}/.Trash", ez.path.trim_end_matches('/'))
+            };
+            if !exists(names, &base)? {
+                continue;
+            }
+            if all_users {
+                if let Ok(listing) = list_status(names, &base) {
+                    for c in listing.entries {
+                        if !roots.contains(&c.path) {
+                            roots.push(c.path);
+                        }
+                    }
+                }
+            } else {
+                let tp = format!("{base}/{}", names.user);
+                if exists(names, &tp)? && !roots.contains(&tp) {
+                    roots.push(tp);
+                }
+            }
         }
     }
     if snapshot_trash_enabled(names) {

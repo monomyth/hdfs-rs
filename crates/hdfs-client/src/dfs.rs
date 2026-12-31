@@ -238,16 +238,29 @@ fn put_bytes_flags<R: Rpc, B: Blocks>(
             create_parent: false,
             replication: defaults.replication,
             block_size: defaults.block_size,
-            crypto_protocol_version: Vec::new(),
+            crypto_protocol_version: crate::crypto::supported_crypto_protocol_versions(),
             unmasked: None,
             ec_policy_name: None,
             storage_policy: None,
         },
     )?;
     let file_id = created.fs.as_ref().and_then(|status| status.file_id);
+    let fei = created
+        .fs
+        .as_ref()
+        .and_then(|status| status.file_encryption_info.clone());
     if len == 0 {
         return complete(names, remote, file_id, None);
     }
+    let encrypted_buf: Option<Vec<u8>> = if let Some(ref fei) = fei {
+        let dek = crate::crypto::decrypt_file_key(names, fei)?;
+        let mut buf = data.to_vec();
+        crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut buf)?;
+        Some(buf)
+    } else {
+        None
+    };
+    let wire_data: &[u8] = encrypted_buf.as_deref().unwrap_or(data);
     let mut written = 0u64;
     let mut previous: Option<ExtendedBlockProto> = None;
     while written < len {
@@ -259,7 +272,7 @@ fn put_bytes_flags<R: Rpc, B: Blocks>(
             .map_err(|_| HdfsError::Protocol("write offset does not fit usize".into()))?;
         let take = usize::try_from(chunk)
             .map_err(|_| HdfsError::Protocol("write length does not fit usize".into()))?;
-        blocks.write(&loc, &data[start..start + take])?;
+        blocks.write(&loc, &wire_data[start..start + take])?;
         previous = Some(ExtendedBlockProto {
             pool_id: loc.pool_id,
             block_id: loc.block_id,
@@ -451,6 +464,10 @@ fn read_file<R: Rpc, B: Blocks>(
     let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
     for loc in locations {
         out.extend(read_located(blocks, &loc, 0, loc.length, open)?);
+    }
+    if let Some(ref fei) = status.file_encryption_info {
+        let dek = crate::crypto::decrypt_file_key(names, fei)?;
+        crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut out)?;
     }
     Ok(out)
 }

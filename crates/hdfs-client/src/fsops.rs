@@ -477,7 +477,7 @@ pub fn create_empty<R: Rpc>(names: &mut Names<'_, R>, raw: &str) -> Result<(), H
             create_parent: false,
             replication: defaults.replication,
             block_size: defaults.block_size,
-            crypto_protocol_version: Vec::new(),
+            crypto_protocol_version: crate::crypto::supported_crypto_protocol_versions(),
             unmasked: None,
             ec_policy_name: None,
             storage_policy: None,
@@ -512,13 +512,25 @@ pub fn put_bytes<R: Rpc, B: Blocks>(
             create_parent: false,
             replication: defaults.replication,
             block_size: defaults.block_size,
-            crypto_protocol_version: Vec::new(),
+            crypto_protocol_version: crate::crypto::supported_crypto_protocol_versions(),
             unmasked: None,
             ec_policy_name: None,
             storage_policy: None,
         },
     )?;
     let file_id = created.fs.as_ref().and_then(|status| status.file_id);
+    if let Some(ref fei) = created
+        .fs
+        .as_ref()
+        .and_then(|status| status.file_encryption_info.clone())
+    {
+        if !data.is_empty() {
+            let dek = crate::crypto::decrypt_file_key(names, fei)?;
+            let mut enc = data.to_vec();
+            crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut enc)?;
+            return write_new_file(names, blocks, &remote, file_id, &enc, &defaults);
+        }
+    }
     write_new_file(names, blocks, &remote, file_id, data, &defaults)
 }
 
@@ -558,6 +570,28 @@ pub fn append_bytes<R: Rpc, B: Blocks>(
         },
     )?;
     let file_id = response.stat.as_ref().and_then(|status| status.file_id);
+    let existing_len = response.stat.as_ref().map(|s| s.length).unwrap_or(0);
+    let fei = match response
+        .stat
+        .as_ref()
+        .and_then(|s| s.file_encryption_info.clone())
+    {
+        Some(f) => Some(f),
+        None => crate::crypto::get_file_encryption_info(names, &remote)?,
+    };
+    let enc_buf: Option<Vec<u8>> = if let Some(ref fei) = fei {
+        if !data.is_empty() {
+            let dek = crate::crypto::decrypt_file_key(names, fei)?;
+            let mut buf = data.to_vec();
+            crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, existing_len, &mut buf)?;
+            Some(buf)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let data: &[u8] = enc_buf.as_deref().unwrap_or(data);
     let mut written = 0usize;
     let mut previous = None;
     if let Some(block) = response.block.as_ref() {
@@ -651,6 +685,10 @@ pub fn read_range<R: Rpc, B: Blocks>(
             stop - start,
             open,
         )?);
+    }
+    if let Some(ref fei) = crate::crypto::get_file_encryption_info(names, &remote)? {
+        let dek = crate::crypto::decrypt_file_key(names, fei)?;
+        crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, offset, &mut out)?;
     }
     Ok(out)
 }

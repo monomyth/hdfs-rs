@@ -181,6 +181,7 @@ pub struct UiStatus {
     pub storage_policy: u8,
     pub symlink: Option<String>,
     pub has_acl: bool,
+    pub is_encrypted: bool,
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -924,6 +925,7 @@ impl ClientNamesystem {
                 None
             },
             has_acl: !node.acls.is_empty(),
+            is_encrypted: self.namespace.file_encryption_info(node.id).is_some(),
         })
     }
 
@@ -1811,6 +1813,68 @@ impl ClientNamesystem {
             .lookup(path)?
             .ok_or_else(|| HdfsError::NotFound(path.to_string()))?;
         self.namespace.node(id)
+    }
+    pub(crate) fn set_node_xattr_internal(
+        &mut self,
+        path: &str,
+        xattr: crate::namespace::XAttrRecord,
+    ) -> Result<(), HdfsError> {
+        self.namespace.set_node_xattr_internal(path, xattr)
+    }
+
+    pub(crate) fn create_encryption_zone(
+        &mut self,
+        path: &str,
+        suite: i32,
+        version: i32,
+        key_name: &str,
+    ) -> Result<crate::namespace::XAttrRecord, HdfsError> {
+        self.write_allowed(path)?;
+        self.namespace
+            .create_encryption_zone(path, suite, version, key_name)
+    }
+
+    pub(crate) fn list_encryption_zones(
+        &self,
+        prev_id: i64,
+        max_responses: usize,
+    ) -> (
+        Vec<hdfs_proto::vendor::hadoop::hdfs::EncryptionZoneProto>,
+        bool,
+    ) {
+        self.namespace.list_encryption_zones(prev_id, max_responses)
+    }
+
+    pub(crate) fn get_ez_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::EncryptionZoneProto>, HdfsError> {
+        let Some(ez) = self.namespace.get_encryption_zone_for_path(path)? else {
+            return Ok(None);
+        };
+        let Some(ez_path) = self.namespace.full_path_of(ez.inode_id) else {
+            return Ok(None);
+        };
+        Ok(Some(ez.to_proto(ez_path)))
+    }
+
+    pub(crate) fn file_encryption_info_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::FileEncryptionInfoProto>, HdfsError> {
+        let (clean, is_raw) = crate::encryption::strip_reserved_raw(path);
+        if is_raw {
+            return Ok(None);
+        }
+        let Some(id) = self.namespace.lookup(clean)? else {
+            return Ok(None);
+        };
+        Ok(self.namespace.file_encryption_info(id))
+    }
+
+    #[must_use]
+    pub(crate) fn encryption_zone_paths(&self) -> Vec<String> {
+        self.namespace.encryption_zone_paths()
     }
 
     pub fn file_block_size(&self, path: &str) -> Result<u64, HdfsError> {
