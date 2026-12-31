@@ -1860,49 +1860,78 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     let lease_service = Arc::clone(&service);
     let lease_fatal = Arc::clone(&fatal);
     let lease_halt = Arc::clone(&halt);
-    thread::spawn(move || loop {
-        if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
-            break;
-        }
-        thread::sleep(Duration::from_secs(1));
-        if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
-            break;
-        }
-        let _op = set_lock_op("lease_monitor");
-        let coord = clone_journal_coord(&lease_service);
-        let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
-        let pending = {
-            let mut guard = write_service(&lease_service, "lease_monitor");
-            let process = Arc::clone(&guard.process);
-            let t_wait = std::time::Instant::now();
-            let mut nn = write_process(&process);
-            let wait_us = t_wait.elapsed().as_micros() as u64;
-            let t_hold = std::time::Instant::now();
-            let pending = if nn.lease_monitor_running() {
-                let edits = nn.tick_leases();
-                let pending = match journal_lease_edits(&mut guard, &mut nn, &edits) {
-                    Ok(pending) => pending,
-                    Err(err) => {
-                        tracing::warn!(%err, "lease monitor did not sync the edit log");
-                        None
-                    }
+    thread::spawn(move || {
+        let mut sub_tick: u8 = 0;
+        loop {
+            if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(200));
+            if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
+                break;
+            }
+            sub_tick = (sub_tick + 1) % 5;
+            if sub_tick != 0 {
+                let expired = {
+                    let guard = lease_service.read().unwrap_or_else(|err| err.into_inner());
+                    let process = Arc::clone(&guard.process);
+                    drop(guard);
+                    let has_expired = process
+                        .read()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .has_expired_datanode_now();
+                    has_expired
                 };
-                nn.redundancy_tick();
+                if expired {
+                    let _op = set_lock_op("lease_monitor");
+                    let guard = lease_service.read().unwrap_or_else(|err| err.into_inner());
+                    let process = Arc::clone(&guard.process);
+                    drop(guard);
+                    let mut nn = write_process(&process);
+                    if nn.lease_monitor_running() {
+                        nn.redundancy_tick();
+                    } else {
+                        nn.heartbeat_tick();
+                    }
+                }
+                continue;
+            }
+            let _op = set_lock_op("lease_monitor");
+            let coord = clone_journal_coord(&lease_service);
+            let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
+            let pending = {
+                let mut guard = write_service(&lease_service, "lease_monitor");
+                let process = Arc::clone(&guard.process);
+                let t_wait = std::time::Instant::now();
+                let mut nn = write_process(&process);
+                let wait_us = t_wait.elapsed().as_micros() as u64;
+                let t_hold = std::time::Instant::now();
+                let pending = if nn.lease_monitor_running() {
+                    let edits = nn.tick_leases();
+                    let pending = match journal_lease_edits(&mut guard, &mut nn, &edits) {
+                        Ok(pending) => pending,
+                        Err(err) => {
+                            tracing::warn!(%err, "lease monitor did not sync the edit log");
+                            None
+                        }
+                    };
+                    nn.redundancy_tick();
+                    pending
+                } else {
+                    // Hadoop `HeartbeatManager` is started from `startCommonServices`.
+                    nn.heartbeat_tick();
+                    None
+                };
+                let hold_us = t_hold.elapsed().as_micros() as u64;
+                drop(nn);
+                crate::lockstats::record(crate::lockstats::LockOp::LeaseMonitor, wait_us, hold_us);
                 pending
-            } else {
-                // Hadoop `HeartbeatManager` is started from `startCommonServices`.
-                nn.heartbeat_tick();
-                None
             };
-            let hold_us = t_hold.elapsed().as_micros() as u64;
-            drop(nn);
-            crate::lockstats::record(crate::lockstats::LockOp::LeaseMonitor, wait_us, hold_us);
-            pending
-        };
-        drop(journal);
-        if let Some((txid, writer)) = pending {
-            if let Err(err) = writer.log_sync(txid) {
-                tracing::warn!(%err, "lease monitor did not sync the edit log");
+            drop(journal);
+            if let Some((txid, writer)) = pending {
+                if let Err(err) = writer.log_sync(txid) {
+                    tracing::warn!(%err, "lease monitor did not sync the edit log");
+                }
             }
         }
     });
