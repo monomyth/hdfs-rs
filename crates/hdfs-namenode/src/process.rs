@@ -225,6 +225,10 @@ pub fn prepare_served(name_dir: &Path, journals: &[PathBuf]) -> Result<(), HdfsE
 
 /// Install Hadoop topology mapping on the served process.
 pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
+    if let Err(err) = crate::trash::configure(extra) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
     let configured = extra
         .get("dfs.ha.zkfc.promotion-token")
         .map(|value| value.trim().to_string())
@@ -2803,16 +2807,40 @@ impl NameNodeProcess {
         overwrite: bool,
         options: bool,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.rename_with_options(src, dst, overwrite, options, false)
+    }
+
+    pub fn rename_with_options(
+        &mut self,
+        src: &str,
+        dst: &str,
+        overwrite: bool,
+        options: bool,
+        move_to_trash: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("rename")?;
-        self.ns.rename(src, dst, overwrite)?;
+        // Hadoop FSDirRenameOp throws FileAlreadyExistsException when the
+        // destination exists and overwrite is not requested.
+        self.ns.rename(src, dst, overwrite).map_err(|err| match err {
+            HdfsError::AlreadyExists(path) if !overwrite => HdfsError::Remote {
+                class: "org.apache.hadoop.fs.FileAlreadyExistsException".into(),
+                message: format!("{path} already exists"),
+            },
+            other => other,
+        })?;
         let mut body = Vec::new();
         put_utf8(&mut body, src);
         put_utf8(&mut body, dst);
         body.extend_from_slice(&0u64.to_be_bytes());
         if options {
-            body.extend_from_slice(&u32::from(overwrite).to_be_bytes());
+            body.extend_from_slice(
+                &(u32::from(overwrite) + u32::from(move_to_trash)).to_be_bytes(),
+            );
             if overwrite {
                 body.push(1);
+            }
+            if move_to_trash {
+                body.push(2);
             }
         }
         put_absent_rpc_ids(&mut body);
@@ -2871,6 +2899,10 @@ impl NameNodeProcess {
             code: OP_UPDATE_BLOCKS,
             body: update_blocks_body(path, &blocks),
         }])
+    }
+
+    pub(crate) fn snapshottable_dirs(&self) -> Vec<String> {
+        self.ns.snapshottable_dir_paths()
     }
 
     pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {

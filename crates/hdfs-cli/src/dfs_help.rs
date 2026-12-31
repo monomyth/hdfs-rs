@@ -150,7 +150,7 @@ pub const COMMANDS: &[CommandHelp] = &[
     CommandHelp {
         name: "rm",
         usage: "-rm [-f] [-r|-R] [-skipTrash] <src> ...",
-        description: "Delete files. `-skipTrash` is accepted; trash is not enabled, so deletes are already direct.",
+        description: "Delete files. Without `-skipTrash`, files move to the user trash when `fs.trash.interval` is greater than 0.",
     },
     CommandHelp {
         name: "rmdir",

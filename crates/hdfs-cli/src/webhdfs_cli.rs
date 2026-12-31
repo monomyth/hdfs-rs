@@ -258,6 +258,7 @@ pub fn execute_webhdfs(
         DfsOp::Rm {
             recursive,
             force,
+            skip_trash: _,
             paths,
         } => {
             let rec = if *recursive { "true" } else { "false" };

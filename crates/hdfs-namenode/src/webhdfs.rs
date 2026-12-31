@@ -95,6 +95,35 @@ fn resolve_caller<C: FailoverController>(
     Ok(crate::security::default_web_user())
 }
 
+
+/// Snapshottable-directory trash root for WebHDFS GETTRASHROOT, when
+/// dfs.namenode.snapshot.trashroot.enabled is true. Encryption zones are
+/// not supported, so no encryption-zone root is considered.
+fn snapshot_trash_root<C: FailoverController>(
+    service: &RwLock<Service<C>>,
+    fs_path: &str,
+    caller: &str,
+) -> Option<String> {
+    if !crate::trash::config().snapshot_trash_root_enabled {
+        return None;
+    }
+    let guard = service.read().unwrap_or_else(|err| err.into_inner());
+    let nn = guard.namesystem_read();
+    let mut best: Option<String> = None;
+    for dir in nn.snapshottable_dirs() {
+        if (fs_path == dir || dir == "/" || fs_path.starts_with(&format!("{dir}/"))) && best.as_ref().map(|b| dir.len() > b.len()).unwrap_or(true) {
+            best = Some(dir);
+        }
+    }
+    best.map(|dir| {
+        if dir == "/" {
+            format!("/.Trash/{caller}")
+        } else {
+            format!("{dir}/.Trash/{caller}")
+        }
+    })
+}
+
 fn handle_get<C: FailoverController>(
     stream: &mut TcpStream,
     service: &RwLock<Service<C>>,
@@ -414,7 +443,8 @@ fn handle_get<C: FailoverController>(
             write_text(stream, "application/json", &body, head_only)
         }
         "GETTRASHROOT" => {
-            let trash = format!("/user/{caller}/.Trash");
+            let trash = snapshot_trash_root(service, &fs_path, &caller)
+                .unwrap_or_else(|| format!("/user/{caller}/.Trash"));
             let body = format!("{{\"Path\":\"{}\"}}", json_escape(&trash));
             write_text(stream, "application/json", &body, head_only)
         }
@@ -439,6 +469,29 @@ fn handle_get<C: FailoverController>(
                 let tp = format!("/user/{caller}/.Trash");
                 if let Ok(Some(st)) = nn.ui_status(&tp) {
                     found.push((tp, st));
+                }
+            }
+            if crate::trash::config().snapshot_trash_root_enabled {
+                for dir in nn.snapshottable_dirs() {
+                    let base = if dir == "/" { "/.Trash".to_string() } else { format!("{dir}/.Trash") };
+                    if !matches!(nn.ui_status(&base), Ok(Some(_))) {
+                        continue;
+                    }
+                    if all_users {
+                        if let Ok(children) = nn.ui_listing(&base) {
+                            for c in children {
+                                let tp = format!("{base}/{}", c.path_suffix);
+                                if let Ok(Some(st)) = nn.ui_status(&tp) {
+                                    found.push((tp, st));
+                                }
+                            }
+                        }
+                    } else {
+                        let tp = format!("{base}/{caller}");
+                        if let Ok(Some(st)) = nn.ui_status(&tp) {
+                            found.push((tp, st));
+                        }
+                    }
                 }
             }
             let body = if found.is_empty() {
@@ -530,8 +583,12 @@ fn handle_get<C: FailoverController>(
                 _ => 2, // CRC32C
             };
             let body = format!(
-                "{{\"FsServerDefaults\":{{\"blockSize\":{},\"bytesPerChecksum\":{},\"checksumType\":{},\"defaultStoragePolicyId\":7,\"encryptDataTransfer\":false,\"fileBufferSize\":4096,\"keyProviderUri\":null,\"replication\":{},\"trashInterval\":0,\"writePacketSize\":65536}}}}",
-                d.block_size, d.bytes_per_checksum, checksum_id, d.replication
+                "{{\"FsServerDefaults\":{{\"blockSize\":{},\"bytesPerChecksum\":{},\"checksumType\":{},\"defaultStoragePolicyId\":7,\"encryptDataTransfer\":false,\"fileBufferSize\":4096,\"keyProviderUri\":null,\"replication\":{},\"trashInterval\":{},\"writePacketSize\":65536}}}}",
+                d.block_size,
+                d.bytes_per_checksum,
+                checksum_id,
+                d.replication,
+                crate::trash::config().server_interval_minutes
             );
             write_text(stream, "application/json", &body, head_only)
         }

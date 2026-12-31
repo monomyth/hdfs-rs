@@ -672,6 +672,14 @@ impl ClientNamesystem {
         self.namespace.last_block_id
     }
 
+    pub(crate) fn snapshottable_dir_paths(&self) -> Vec<String> {
+        self.namespace
+            .snapshottable_dirs()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
+    }
+
     pub fn path_exists(&self, path: &str) -> Result<bool, HdfsError> {
         Ok(self.namespace.lookup(path)?.is_some())
     }

@@ -54,6 +54,7 @@ mod standby;
 mod statecheck;
 mod token;
 mod topology;
+pub(crate) mod trash;
 mod webhdfs;
 mod wire;
 mod xattr;
@@ -73,6 +74,7 @@ pub use block_tokens::{
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
 pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
+pub use trash::configure as configure_trash;
 pub use fsimage::read_image;
 pub use ha::{
     ha_roll_targets, ha_upload_targets, request_daemon_shutdown, serve_ha, serve_ha_qjournal,

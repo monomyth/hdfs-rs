@@ -73,7 +73,11 @@ pub enum DfsOp {
     Rm {
         recursive: bool,
         force: bool,
+        skip_trash: bool,
         paths: Vec<String>,
+    },
+    Expunge {
+        immediate: bool,
     },
     Cat {
         paths: Vec<String>,
@@ -262,6 +266,16 @@ pub fn parse_dfs(args: &[String]) -> Result<DfsOp, String> {
         "-moveToLocal" => parse_get(rest, true),
         "-mkdir" => parse_mkdir(rest),
         "-rm" | "-rmr" => parse_rm(rest, command == "-rmr"),
+        "-expunge" => {
+            let mut immediate = false;
+            for arg in rest {
+                match arg.as_str() {
+                    "-immediate" => immediate = true,
+                    _ => return Err("usage: hdfs dfs -expunge [-immediate]".into()),
+                }
+            }
+            Ok(DfsOp::Expunge { immediate })
+        }
         "-cat" => parse_paths(rest, "-cat").map(|paths| DfsOp::Cat { paths }),
         "-text" => parse_paths(rest, "-text").map(|paths| DfsOp::Text { paths }),
         "-checksum" => parse_checksum(rest),
@@ -372,13 +386,37 @@ pub fn execute_dfs<R: Rpc, B: Blocks>(
             }
             Ok(DfsOutput::ok(Vec::new()))
         }
+        DfsOp::Expunge { immediate } => {
+            hdfs_client::expunge(names, *immediate)?;
+            Ok(DfsOutput::ok(Vec::new()))
+        }
         DfsOp::Rm {
             recursive,
             force,
+            skip_trash,
             paths,
         } => {
             let expanded = expand_paths(names, paths, *force)?;
             for path in expanded {
+                // Hadoop Delete.Rm rejects a directory unless -r is given,
+                // before any move to trash.
+                if !*recursive {
+                    if let Ok(entry) = file_stat(names, &path) {
+                        if entry.kind == hdfs_proto::INodeKind::Directory {
+                            return Err(HdfsError::InvalidArgument(format!(
+                                "`{path}': Is a directory"
+                            )));
+                        }
+                    }
+                }
+                if !*skip_trash {
+                    match hdfs_client::move_to_trash(names, &path) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(HdfsError::NotFound(_)) if *force => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
                 match remove(names, &path, *recursive) {
                     Err(HdfsError::NotFound(_)) if *force => {}
                     other => other?,
@@ -1923,12 +1961,13 @@ fn parse_mkdir(args: &[String]) -> Result<DfsOp, String> {
 fn parse_rm(args: &[String], recursive_alias: bool) -> Result<DfsOp, String> {
     let mut recursive = recursive_alias;
     let mut force = false;
+    let mut skip_trash = false;
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-r" | "-R" => recursive = true,
             "-f" => force = true,
-            "-skipTrash" => {}
+            "-skipTrash" => skip_trash = true,
             "-rf" | "-fr" | "-Rf" | "-fR" => {
                 recursive = true;
                 force = true;
@@ -1945,6 +1984,7 @@ fn parse_rm(args: &[String], recursive_alias: bool) -> Result<DfsOp, String> {
     Ok(DfsOp::Rm {
         recursive,
         force,
+        skip_trash,
         paths,
     })
 }
@@ -2551,6 +2591,7 @@ mod tests {
             DfsOp::Rm {
                 recursive: true,
                 force: true,
+                skip_trash: false,
                 paths: vec!["/a".into()],
             }
         );
@@ -2559,6 +2600,7 @@ mod tests {
             DfsOp::Rm {
                 recursive: true,
                 force: false,
+                skip_trash: true,
                 paths: vec!["/a".into()],
             }
         );

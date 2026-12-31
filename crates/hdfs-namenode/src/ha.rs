@@ -1862,6 +1862,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
     let lease_halt = Arc::clone(&halt);
     thread::spawn(move || {
         let mut sub_tick: u8 = 0;
+        let mut trash_state = crate::trash::EmptierState::default();
         loop {
             if lease_fatal.load(Ordering::SeqCst) || lease_halt.load(Ordering::SeqCst) {
                 break;
@@ -1882,6 +1883,36 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                         .has_expired_datanode_now();
                     has_expired
                 };
+                if { let c = crate::trash::config(); c.server_interval_minutes != 0 || c.snapshot_trash_root_enabled } {
+                    // Trash emptier boundaries are checked every 200 ms so a
+                    // cycle runs close to its boundary, as the Java thread does.
+                    let _op = set_lock_op("lease_monitor");
+                    let coord = clone_journal_coord(&lease_service);
+                    let journal = coord.lock().unwrap_or_else(|err| err.into_inner());
+                    let pending = {
+                        let mut guard = write_service(&lease_service, "lease_monitor");
+                        let process = Arc::clone(&guard.process);
+                        let mut nn = write_process(&process);
+                        let edits = crate::trash::tick(&mut nn, &mut trash_state);
+                        if edits.is_empty() {
+                            None
+                        } else {
+                            match journal_lease_edits(&mut guard, &mut nn, &edits) {
+                                Ok(pending) => pending,
+                                Err(err) => {
+                                    tracing::warn!(%err, "trash emptier did not sync the edit log");
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    drop(journal);
+                    if let Some((txid, writer)) = pending {
+                        if let Err(err) = writer.log_sync(txid) {
+                            tracing::warn!(%err, "trash emptier did not sync the edit log");
+                        }
+                    }
+                }
                 if expired {
                     let _op = set_lock_op("lease_monitor");
                     let guard = lease_service.read().unwrap_or_else(|err| err.into_inner());
@@ -1907,7 +1938,8 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                 let wait_us = t_wait.elapsed().as_micros() as u64;
                 let t_hold = std::time::Instant::now();
                 let pending = if nn.lease_monitor_running() {
-                    let edits = nn.tick_leases();
+                    let mut edits = nn.tick_leases();
+                    edits.extend(crate::trash::tick(&mut nn, &mut trash_state));
                     let pending = match journal_lease_edits(&mut guard, &mut nn, &edits) {
                         Ok(pending) => pending,
                         Err(err) => {
@@ -1920,6 +1952,7 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                 } else {
                     // Hadoop `HeartbeatManager` is started from `startCommonServices`.
                     nn.heartbeat_tick();
+                    let _ = crate::trash::tick(&mut nn, &mut trash_state);
                     None
                 };
                 let hold_us = t_hold.elapsed().as_micros() as u64;
