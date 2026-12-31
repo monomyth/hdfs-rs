@@ -1549,4 +1549,87 @@ mod tests {
         assert!(!invalidated.contains(&b_ow2.id));
         assert!(!invalidated.contains(&b_ap1.id));
     }
+    #[test]
+    fn renamed_out_modified_before_later_snapshot_roundtrips_fsimage() {
+        let mut proc = crate::process::NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.register("dn1");
+        proc.heartbeat("dn1", 1_000_000_000, 0, 1_000_000_000);
+        let _ = proc.mkdirs("/snap_f1/d", 0o755).unwrap();
+        let _ = proc.mkdirs("/outside_f1", 0o755).unwrap();
+        let _ = proc
+            .create("/snap_f1/a.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let _ = proc.complete("/snap_f1/a.txt", "c1", Some(0)).unwrap();
+        let _ = proc
+            .create("/snap_f1/d/inner.txt", "c1", 1, 0o644, false, 134_217_728)
+            .unwrap();
+        let _ = proc
+            .complete("/snap_f1/d/inner.txt", "c1", Some(0))
+            .unwrap();
+        let _ = proc.allow_snapshot("/snap_f1").unwrap();
+        let _ = proc.create_snapshot("/snap_f1", Some("s1")).unwrap();
+
+        // Rename file and dir OUTSIDE /snap_f1 and modify them while live.
+        let _ = proc
+            .rename("/snap_f1/a.txt", "/outside_f1/a_live.txt", false, false)
+            .unwrap();
+        let _ = proc
+            .set_permission("/outside_f1/a_live.txt", 0o600)
+            .unwrap();
+        let _ = proc
+            .rename("/snap_f1/d", "/outside_f1/d_live", false, false)
+            .unwrap();
+        let _ = proc
+            .create(
+                "/outside_f1/d_live/added.txt",
+                "c1",
+                1,
+                0o644,
+                false,
+                134_217_728,
+            )
+            .unwrap();
+        let _ = proc
+            .complete("/outside_f1/d_live/added.txt", "c1", Some(0))
+            .unwrap();
+
+        // Take a LATER snapshot s2 on /snap_f1 so s1 is no longer the latest snapshot.
+        let _ = proc.create_snapshot("/snap_f1", Some("s2")).unwrap();
+
+        let img = std::env::temp_dir().join(format!(
+            "hdfs-rs-snap-f1-{}-fsimage_0000000000000000031",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(proc.namespace(), &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+
+        let live_id = loaded.lookup("/outside_f1/a_live.txt").unwrap().unwrap();
+        assert_eq!(loaded.nodes[&live_id].mode, 0o600);
+        let snap_a = resolve_snapshot_path(&loaded, "/snap_f1/.snapshot/s1/a.txt")
+            .unwrap()
+            .unwrap();
+        match snap_a {
+            ResolvedSnapshot::Node(sn) => assert_eq!(sn.mode, 0o644),
+            _ => panic!("expected ResolvedSnapshot::Node"),
+        }
+        assert!(
+            resolve_snapshot_path(&loaded, "/snap_f1/.snapshot/s1/d/inner.txt")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve_snapshot_path(&loaded, "/snap_f1/.snapshot/s1/d/added.txt")
+                .unwrap()
+                .is_none()
+        );
+        assert!(loaded
+            .lookup("/outside_f1/d_live/added.txt")
+            .unwrap()
+            .is_some());
+    }
 }

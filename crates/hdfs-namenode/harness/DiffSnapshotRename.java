@@ -281,6 +281,19 @@ public class DiffSnapshotRename {
     res.put("s6_live_b_after_overwrite", readFile(dfs, "/snap1/b_moved.txt"));
     res.put("s6_snap_s2_b_after_overwrite", readFile(dfs, "/snap1/.snapshot/s2/b_moved.txt"));
 
+    // Scenario 7: Rename out of snapshottable root, modify live, then take later snapshot s2
+    dfs.mkdirs(new Path("/snapC/dir_out_src"));
+    dfs.mkdirs(new Path("/outsideC"));
+    writeFile(dfs, "/snapC/moved_live.txt", "orig-moved-live");
+    writeFile(dfs, "/snapC/dir_out_src/inner.txt", "orig-inner");
+    dfs.allowSnapshot(new Path("/snapC"));
+    dfs.createSnapshot(new Path("/snapC"), "sc1");
+    dfs.rename(new Path("/snapC/moved_live.txt"), new Path("/outsideC/moved_live.txt"));
+    dfs.setPermission(new Path("/outsideC/moved_live.txt"), new FsPermission((short) 0600));
+    dfs.rename(new Path("/snapC/dir_out_src"), new Path("/outsideC/dir_moved_live"));
+    writeFile(dfs, "/outsideC/dir_moved_live/added.txt", "post-rename-added");
+    dfs.createSnapshot(new Path("/snapC"), "sc2");
+
     res.put("verify", runVerify(dfs));
     return res;
   }
@@ -346,7 +359,14 @@ public class DiffSnapshotRename {
     diffs.put("snapA:sa1->cur", diffLines(dfs, "/snapA", "sa1", ""));
     diffs.put("snapB:sb1->sb2", diffLines(dfs, "/snapB", "sb1", "sb2"));
     diffs.put("snapB:sb2->cur", diffLines(dfs, "/snapB", "sb2", ""));
+    diffs.put("snapC:sc1->sc2", diffLines(dfs, "/snapC", "sc1", "sc2"));
+    diffs.put("snapC:sc2->cur", diffLines(dfs, "/snapC", "sc2", ""));
     v.put("diffs", diffs);
+    v.put("s7_live_perm", dfs.getFileStatus(new Path("/outsideC/moved_live.txt")).getPermission().toShort());
+    v.put("s7_snap_sc1_perm", dfs.getFileStatus(new Path("/snapC/.snapshot/sc1/moved_live.txt")).getPermission().toShort());
+    v.put("s7_snap_sc1_inner_exists", dfs.exists(new Path("/snapC/.snapshot/sc1/dir_out_src/inner.txt")));
+    v.put("s7_snap_sc1_added_exists", dfs.exists(new Path("/snapC/.snapshot/sc1/dir_out_src/added.txt")));
+    v.put("s7_live_added_exists", dfs.exists(new Path("/outsideC/dir_moved_live/added.txt")));
     return v;
   }
 }
