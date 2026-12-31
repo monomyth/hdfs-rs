@@ -2821,9 +2821,23 @@ fn dispatch<C: FailoverController + Clone>(
     match method {
         "getServiceStatus" => {
             let _ = GetServiceStatusRequestProto::decode(body);
-            refresh_resource_safemode(service);
-            let guard = service.read().unwrap_or_else(|err| err.into_inner());
-            let (state, ready, reason) = service_status(&guard);
+            // Hadoop 3.5.0 NameNode.getServiceStatus is synchronized on the
+            // NameNode, as are transitionToActive and transitionToStandby
+            // (NameNode.java 2010, 2027, 2054). A status call that arrives
+            // during a promotion waits and then reports the finished role.
+            // Answering standby while the promotion is still running lets the
+            // ZKFC health monitor deliver that standby after becomeActive
+            // has recorded active, incrementing serviceStateMismatchCount.
+            let (state, ready, reason) = loop {
+                wait_while_promoting(promoting_now);
+                refresh_resource_safemode(service);
+                let guard = service.read().unwrap_or_else(|err| err.into_inner());
+                if guard.promoting {
+                    drop(guard);
+                    continue;
+                }
+                break service_status(&guard);
+            };
             let mut out = Vec::new();
             GetServiceStatusResponseProto {
                 state: state as i32,
@@ -2883,7 +2897,7 @@ fn dispatch<C: FailoverController + Clone>(
             // methods are `synchronized`, and `transitionToActive` is a
             // no-op when the node is already active (`HAServiceProtocol`).
             loop {
-                let guard = write_service(service, "transitionToActive");
+                let mut guard = write_service(service, "transitionToActive");
                 if guard.tail_only {
                     return Err(HdfsError::Remote {
                         class: "org.apache.hadoop.ha.ServiceFailedException".into(),
@@ -2919,6 +2933,13 @@ fn dispatch<C: FailoverController + Clone>(
                         "active writer is already open while the role is standby".into(),
                     ));
                 }
+                // Mark the promotion before releasing the lock. From here
+                // until promote_to_active clears the flag, getServiceStatus
+                // waits and reports the finished role, as Hadoop's
+                // synchronized getServiceStatus does for the whole
+                // transitionToActive call.
+                guard.promoting = true;
+                guard.promoting_now.store(true, Ordering::SeqCst);
                 // Catch up the finalized streams before fencing. Hadoop 3.5.0's
                 // ZKFC fences before `transitionToActive`, and
                 // `FSNamesystem.startActiveServices` then recovers unclosed
@@ -2930,20 +2951,8 @@ fn dispatch<C: FailoverController + Clone>(
                 // finalized log first leaves the old writer in place when
                 // catch-up cannot finish. After the fence, recovery finalizes
                 // the in-progress segment and a second catch-up applies it.
+                // This call marked itself promoting above.
                 drop(guard);
-                {
-                    let mut starting = write_service(service, "transitionToActive");
-                    if starting.promoting {
-                        drop(starting);
-                        wait_while_promoting(promoting_now);
-                        continue;
-                    }
-                    if starting.role == Role::Active {
-                        continue;
-                    }
-                    starting.promoting = true;
-                    starting.promoting_now.store(true, Ordering::SeqCst);
-                }
                 promote_to_active(service)?;
                 let mut out = Vec::new();
                 TransitionToActiveResponseProto {}
@@ -6085,9 +6094,18 @@ mod tests {
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(false);
+        // getServiceStatus waits out the paused promotion, as Hadoop's
+        // synchronized NameNode.getServiceStatus does.
+        let status_during = thread::spawn(move || {
+            let mut client = ha_client(port);
+            call(&mut client, 2, "getServiceStatus", &[])
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !status_during.is_finished(),
+            "getServiceStatus returned while promotion was paused"
+        );
         let mut client = ha_client(port);
-        let status = call(&mut client, 2, "getServiceStatus", &[]);
-        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
         let _ = call(&mut client, 3, "monitorHealth", &[]);
         assert_eq!(promised_epoch(&dirs[0]), epoch_before);
         let standby = spawn_ha_call(port, 4, "transitionToStandby", Vec::new());
@@ -6103,6 +6121,7 @@ mod tests {
         PROMOTE_PAUSE.store(false, Ordering::SeqCst);
         assert_rpc_ok(&promote.join().unwrap());
         assert_rpc_ok(&standby.join().unwrap());
+        let _ = status_during.join().unwrap();
         let status = call(&mut client, 5, "getServiceStatus", &[]);
         assert_eq!(status.state, HaServiceStateProto::Standby as i32);
         assert_ne!(promised_epoch(&dirs[0]), epoch_before);
@@ -6146,9 +6165,18 @@ mod tests {
         let epoch_before = promised_epoch(&dirs[0]);
         let promote = spawn_ha_call(port, 1, "transitionToActive", active_request());
         wait_until_promotion_paused(true);
+        // getServiceStatus waits out the paused promotion, as Hadoop's
+        // synchronized NameNode.getServiceStatus does.
+        let status_during = thread::spawn(move || {
+            let mut client = ha_client(port);
+            call(&mut client, 2, "getServiceStatus", &[])
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !status_during.is_finished(),
+            "getServiceStatus returned while promotion was paused"
+        );
         let mut client = ha_client(port);
-        let status = call(&mut client, 2, "getServiceStatus", &[]);
-        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
         let _ = call(&mut client, 3, "monitorHealth", &[]);
         assert_ne!(promised_epoch(&dirs[0]), epoch_before);
         let standby = spawn_ha_call(port, 4, "transitionToStandby", Vec::new());
@@ -6161,6 +6189,7 @@ mod tests {
         PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
         assert_rpc_ok(&promote.join().unwrap());
         assert_rpc_ok(&standby.join().unwrap());
+        let _ = status_during.join().unwrap();
         let status = call(&mut client, 5, "getServiceStatus", &[]);
         assert_eq!(status.state, HaServiceStateProto::Standby as i32);
         let again = spawn_ha_call(port, 6, "transitionToActive", active_request());
@@ -6219,12 +6248,21 @@ mod tests {
             "transitionToObserver returned while promotion was paused after the fence"
         );
         assert!(!promote.is_finished());
+        let status_during = thread::spawn(move || {
+            let mut client = ha_client(port);
+            call(&mut client, 3, "getServiceStatus", &[])
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            !status_during.is_finished(),
+            "getServiceStatus returned while promotion was paused after the fence"
+        );
         let mut client = ha_client(port);
-        let status = call(&mut client, 3, "getServiceStatus", &[]);
-        assert_eq!(status.state, HaServiceStateProto::Standby as i32);
         let _ = call(&mut client, 4, "monitorHealth", &[]);
         PROMOTE_PAUSE_AFTER_FENCE.store(false, Ordering::SeqCst);
         assert_rpc_ok(&promote.join().unwrap());
+        let status = status_during.join().unwrap();
+        assert_eq!(status.state, HaServiceStateProto::Active as i32);
         let refused = observer.join().unwrap();
         assert!(
             refused
