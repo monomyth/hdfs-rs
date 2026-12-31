@@ -10,7 +10,7 @@ use std::sync::RwLock;
 use hdfs_proto::HdfsError;
 
 /// Trash settings read from the Hadoop configuration.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TrashConfig {
     /// \`fs.trash.interval\` as the server reports it (whole minutes, getLong).
     pub server_interval_minutes: i64,
@@ -22,18 +22,6 @@ pub(crate) struct TrashConfig {
     pub clean_non_checkpoint: bool,
     /// \`dfs.namenode.snapshot.trashroot.enabled\`.
     pub snapshot_trash_root_enabled: bool,
-}
-
-impl Default for TrashConfig {
-    fn default() -> Self {
-        Self {
-            server_interval_minutes: 0,
-            deletion_interval_ms: 0,
-            emptier_interval_ms: 0,
-            clean_non_checkpoint: false,
-            snapshot_trash_root_enabled: false,
-        }
-    }
 }
 
 static CONFIG: RwLock<TrashConfig> = RwLock::new(TrashConfig {

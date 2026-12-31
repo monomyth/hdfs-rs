@@ -1883,10 +1883,8 @@ fn serve_loop<C: FailoverController + Clone + 'static>(
                         .has_expired_datanode_now();
                     has_expired
                 };
-                if {
-                    let c = crate::trash::config();
-                    c.server_interval_minutes != 0 || c.snapshot_trash_root_enabled
-                } {
+                let trash_cfg = crate::trash::config();
+                if trash_cfg.server_interval_minutes != 0 || trash_cfg.snapshot_trash_root_enabled {
                     // Trash emptier boundaries are checked every 200 ms so a
                     // cycle runs close to its boundary, as the Java thread does.
                     let _op = set_lock_op("lease_monitor");
