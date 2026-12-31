@@ -574,18 +574,39 @@ fn build_snapshot_image_plan(
                             }
                         }
                         Some(map)
-                    } else if i + 1 == num_snaps {
-                        if let Some(live_dir) = namespace.nodes.get(&before_dir.id) {
-                            let mut map = BTreeMap::new();
-                            for &cid in &live_dir.child_ids {
-                                if let Some(cn) = namespace.nodes.get(&cid) {
-                                    map.insert(cn.name.as_str(), cid);
-                                }
+                    } else if let Some((later_tree, later_rel, ad)) =
+                        node.snapshots[(i + 1)..num_snaps].iter().find_map(|later| {
+                            later
+                                .tree
+                                .iter()
+                                .find(|(_, s)| s.id == before_dir.id && s.kind == Kind::Directory)
+                                .map(|(r, s)| (&later.tree, r.as_str(), s))
+                        })
+                    {
+                        let mut map = BTreeMap::new();
+                        for cname in &ad.children {
+                            let crel = if later_rel.is_empty() {
+                                cname.clone()
+                            } else {
+                                format!("{later_rel}/{cname}")
+                            };
+                            if let Some(csn) = later_tree.get(&crel) {
+                                map.insert(cname.as_str(), csn.id);
                             }
-                            Some(map)
-                        } else {
-                            None
                         }
+                        Some(map)
+                    } else if let Some(live_dir) = namespace
+                        .nodes
+                        .get(&before_dir.id)
+                        .filter(|n| n.kind == Kind::Directory)
+                    {
+                        let mut map = BTreeMap::new();
+                        for &cid in &live_dir.child_ids {
+                            if let Some(cn) = namespace.nodes.get(&cid) {
+                                map.insert(cn.name.as_str(), cid);
+                            }
+                        }
+                        Some(map)
                     } else {
                         None
                     };
@@ -713,14 +734,20 @@ fn build_snapshot_image_plan(
                             continue;
                         }
                         af
-                    } else if i + 1 == num_snaps {
-                        let Some(live_node) = namespace
-                            .nodes
-                            .get(&bfile.id)
-                            .filter(|n| n.kind == Kind::File)
-                        else {
-                            continue;
-                        };
+                    } else if let Some(later_file) =
+                        node.snapshots[(i + 1)..num_snaps].iter().find_map(|later| {
+                            later
+                                .tree
+                                .values()
+                                .find(|s| s.id == bfile.id && s.kind == Kind::File)
+                        })
+                    {
+                        later_file
+                    } else if let Some(live_node) = namespace
+                        .nodes
+                        .get(&bfile.id)
+                        .filter(|n| n.kind == Kind::File)
+                    {
                         live_temp = crate::snapshot::SnapshotNode::from_node(live_node, Vec::new());
                         &live_temp
                     } else {
