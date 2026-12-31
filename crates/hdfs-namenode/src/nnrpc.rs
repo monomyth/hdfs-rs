@@ -719,11 +719,13 @@ pub fn dispatch_readonly_with_auth(
                     replication: defaults.replication,
                     file_buffer_size: 4096,
                     encrypt_data_transfer: Some(crate::block_tokens::encrypt_enabled()),
-                    trash_interval: Some(0),
+                    trash_interval: Some(crate::trash::config().server_interval_minutes as u64),
                     checksum_type: Some(checksum_type_proto(&defaults.checksum_type)),
                     key_provider_uri: None,
                     policy_id: Some(0),
-                    snapshot_trash_root_enabled: Some(false),
+                    snapshot_trash_root_enabled: Some(
+                        crate::trash::config().snapshot_trash_root_enabled,
+                    ),
                 },
             }
             .encode(&mut out)
@@ -1700,7 +1702,13 @@ pub fn dispatch(
         "rename2" => {
             let request = hdfs_proto::vendor::hadoop::hdfs::Rename2RequestProto::decode(body)
                 .map_err(proto)?;
-            let edits = process.rename(&request.src, &request.dst, request.overwrite_dest, true)?;
+            let edits = process.rename_with_options(
+                &request.src,
+                &request.dst,
+                request.overwrite_dest,
+                true,
+                request.move_to_trash.unwrap_or(false),
+            )?;
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::Rename2ResponseProto {}
                 .encode(&mut out)

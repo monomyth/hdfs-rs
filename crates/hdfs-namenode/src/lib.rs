@@ -54,6 +54,7 @@ mod standby;
 mod statecheck;
 mod token;
 mod topology;
+pub(crate) mod trash;
 mod webhdfs;
 mod wire;
 mod xattr;
@@ -103,6 +104,7 @@ pub use standby::{
     load_namespace_for_serve, local_name_dir, local_name_dirs, write_fresh_name_dir, Checkpoint,
     CheckpointOptions, FormatOptions, FormatReport, ServedIdentity,
 };
+pub use trash::configure as configure_trash;
 
 /// Load-time check only. Does not open a socket.
 pub fn run(settings: &HdfsSettings) -> Result<(), HdfsError> {

@@ -20,6 +20,8 @@ mod short_circuit;
 mod short_circuit_tests;
 mod token;
 mod transfer;
+mod trash;
+mod trash_time;
 
 use hdfs_proto::{FileStatus, INodeKind};
 
@@ -64,6 +66,7 @@ pub use token::{
     install_delegation_token, renew_delegation_token, SerializedPqeToken,
 };
 pub use transfer::tcp_read_block;
+pub use trash::{expunge, move_to_trash, trash_enabled};
 
 #[must_use]
 pub fn format_status_line(status: &FileStatus) -> String {

@@ -649,6 +649,9 @@ pub(crate) fn check_client_rpc_permissions(
                     user,
                     &groups,
                 )?;
+                if req.move_to_trash.unwrap_or(false) {
+                    check_delete_subtree(nn, &req.src, user, &groups)?;
+                }
                 check_path_access(
                     nn,
                     &req.dst,
@@ -779,8 +782,12 @@ fn check_path_mode(
         if need != 0 && !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, u16::from(need))
         {
             return Err(access_denied(format!(
-                "Permission denied: user={user}, access={need:o}, inode='{clean}':{}:{}:{:o}",
-                st.owner, st.group, st.mode
+                "Permission denied: user={user}, access={}, inode=\"{clean}\":{}:{}:{}{}",
+                access_name(u16::from(need)),
+                st.owner,
+                st.group,
+                if st.kind == "DIRECTORY" { "d" } else { "-" },
+                permission_symbol(st.mode),
             )));
         }
     }
@@ -803,8 +810,11 @@ pub(crate) fn check_path_access(
         if let Ok(Some(st)) = nn.ui_status(anc) {
             if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o1) {
                 return Err(access_denied(format!(
-                    "Permission denied: user={user}, access=EXECUTE, inode='{anc}':{}:{}:{:o}",
-                    st.owner, st.group, st.mode
+                    "Permission denied: user={user}, access=EXECUTE, inode=\"{anc}\":{}:{}:{}{}",
+                    st.owner,
+                    st.group,
+                    if st.kind == "DIRECTORY" { "d" } else { "-" },
+                    permission_symbol(st.mode),
                 )));
             }
             deepest_existing_ancestor = Some((anc.clone(), st));
@@ -817,8 +827,11 @@ pub(crate) fn check_path_access(
             if let Ok(Some(st)) = nn.ui_status(&clean) {
                 if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o4) {
                     return Err(access_denied(format!(
-                        "Permission denied: user={user}, access=READ, inode='{clean}':{}:{}:{:o}",
-                        st.owner, st.group, st.mode
+                        "Permission denied: user={user}, access=READ, inode=\"{clean}\":{}:{}:{}{}",
+                        st.owner,
+                        st.group,
+                        if st.kind == "DIRECTORY" { "d" } else { "-" },
+                        permission_symbol(st.mode),
                     )));
                 }
             }
@@ -828,8 +841,8 @@ pub(crate) fn check_path_access(
             if let Ok(Some(st)) = nn.ui_status(&clean) {
                 if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o2) {
                     return Err(access_denied(format!(
-                        "Permission denied: user={user}, access=WRITE, inode='{clean}':{}:{}:{:o}",
-                        st.owner, st.group, st.mode
+                        "Permission denied: user={user}, access=WRITE, inode=\"{clean}\":{}:{}:{}{}",
+                st.owner, st.group, if st.kind == "DIRECTORY" { "d" } else { "-" }, permission_symbol(st.mode),
                     )));
                 }
             }
@@ -839,8 +852,8 @@ pub(crate) fn check_path_access(
             if let Some((anc_path, parent)) = deepest_existing_ancestor {
                 if !has_mode_bits(&parent.owner, &parent.group, parent.mode, user, groups, 0o2) {
                     return Err(access_denied(format!(
-                        "Permission denied: user={user}, access=WRITE, inode='{anc_path}':{}:{}:{:o}",
-                        parent.owner, parent.group, parent.mode
+                        "Permission denied: user={user}, access=WRITE, inode=\"{anc_path}\":{}:{}:{}{}",
+                parent.owner, parent.group, if parent.kind == "DIRECTORY" { "d" } else { "-" }, permission_symbol(parent.mode),
                     )));
                 }
                 if check_sticky && (parent.mode & 0o1000) != 0 && parent.owner != user {
@@ -866,6 +879,104 @@ pub(crate) fn check_path_access(
             Ok(())
         }
     }
+}
+
+/// Hadoop delete permission for rename-to-trash: ALL on the source directory
+/// and every subdirectory that is non-empty or is the source itself, plus the
+/// sticky-bit check on children of sticky directories.
+fn check_delete_subtree(
+    nn: &crate::process::NameNodeProcess,
+    path: &str,
+    user: &str,
+    groups: &[String],
+) -> Result<(), HdfsError> {
+    let clean = normalize_path(path);
+    let Some(root) = nn.ui_status(&clean).ok().flatten() else {
+        return Ok(());
+    };
+    if root.kind != "DIRECTORY" {
+        return Ok(());
+    }
+    let mut stack = vec![(clean.clone(), true)];
+    while let Some((dir, is_root)) = stack.pop() {
+        let children = nn.ui_listing(&dir).unwrap_or_default();
+        if is_root || !children.is_empty() {
+            if let Ok(Some(st)) = nn.ui_status(&dir) {
+                if !has_mode_bits(&st.owner, &st.group, st.mode, user, groups, 0o7) {
+                    return Err(access_denied(format!(
+                        "Permission denied: user={user}, access=ALL, inode=\"{dir}\":{}:{}:{}{}",
+                        st.owner,
+                        st.group,
+                        if st.kind == "DIRECTORY" { "d" } else { "-" },
+                        permission_symbol(st.mode),
+                    )));
+                }
+                if st.mode & 0o1000 != 0 && st.owner != user {
+                    for child in &children {
+                        if child.owner != user {
+                            let child_path = join_child(&dir, &child.path_suffix);
+                            return Err(access_denied(format!(
+                                "Permission denied by sticky bit: user={user}, path=\"{child_path}\":{}:{}:{}{}, parent=\"{dir}\":{}:{}:d{}",
+                                child.owner,
+                                child.group,
+                                if child.kind == "DIRECTORY" { "d" } else { "-" },
+                                permission_symbol(child.mode),
+                                st.owner,
+                                st.group,
+                                permission_symbol(st.mode),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        for child in children {
+            if child.kind == "DIRECTORY" {
+                stack.push((join_child(&dir, &child.path_suffix), false));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join_child(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+fn access_name(bits: u16) -> &'static str {
+    match bits & 0o7 {
+        0 => "NONE",
+        1 => "EXECUTE",
+        2 => "WRITE",
+        3 => "WRITE_EXECUTE",
+        4 => "READ",
+        5 => "READ_EXECUTE",
+        6 => "READ_WRITE",
+        _ => "ALL",
+    }
+}
+
+fn permission_symbol(mode: u16) -> String {
+    let bit = |shift: u16, ch: char| if mode & (1 << shift) != 0 { ch } else { '-' };
+    let mut s: Vec<char> = vec![
+        bit(8, 'r'),
+        bit(7, 'w'),
+        bit(6, 'x'),
+        bit(5, 'r'),
+        bit(4, 'w'),
+        bit(3, 'x'),
+        bit(2, 'r'),
+        bit(1, 'w'),
+        bit(0, 'x'),
+    ];
+    if mode & 0o1000 != 0 {
+        s[8] = if mode & 0o1 != 0 { 't' } else { 'T' };
+    }
+    s.into_iter().collect()
 }
 
 fn has_mode_bits(
