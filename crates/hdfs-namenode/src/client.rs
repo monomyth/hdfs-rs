@@ -1620,6 +1620,10 @@ impl ClientNamesystem {
             return Err(HdfsError::NotFound(block.to_string()));
         };
         node.blocks.remove(pos);
+        // Hadoop 3.5.0 FSDirWriteFileOp.unprotectedRemoveBlock removes the
+        // abandoned block from the block map (FSDirWriteFileOp.java 79-89),
+        // which calls BlocksMap.removeBlock (BlockManager.java 5255-5261).
+        self.namespace.unindex_uc_block(block);
         self.pipeline.remove(&block);
         self.forget_blocks(&[block]);
         Ok(())
@@ -5057,6 +5061,47 @@ mod placement_tests {
         assert_eq!(ns.path_of_block(blk.id).unwrap().as_deref(), Some("/live"));
         ns.delete("/live").unwrap();
         assert_eq!(ns.path_of_block(blk.id).unwrap(), None);
+    }
+
+    #[test]
+    fn abandon_block_removes_only_the_abandoned_block_from_uc_index() {
+        let mut ns = ClientNamesystem::new(1);
+        ns.register_datanode("dn1", 10_000_000, 0, 10_000_000);
+        ns.create("/ab", "c1", "127.0.0.1", 1024, 1).unwrap();
+        ns.create("/other", "c2", "127.0.0.1", 1024, 1).unwrap();
+        let (first, _) = ns.add_block("/ab", "c1", None, &[]).unwrap();
+        let (other, _) = ns.add_block("/other", "c2", None, &[]).unwrap();
+        let (second, _) = ns.add_block("/ab", "c1", Some(&first), &[]).unwrap();
+        assert_eq!(ns.path_of_block(second.id).unwrap().as_deref(), Some("/ab"));
+
+        // A failed abandon must leave the index unchanged.
+        assert!(ns.abandon_block("/ab", "c2", second.id).is_err());
+        assert_eq!(ns.path_of_block(second.id).unwrap().as_deref(), Some("/ab"));
+
+        ns.abandon_block("/ab", "c1", second.id).unwrap();
+        assert_eq!(ns.path_of_block(second.id).unwrap(), None);
+        assert_eq!(ns.path_of_block(first.id).unwrap().as_deref(), Some("/ab"));
+        assert_eq!(ns.namespace.uc_blocks.len(), 2);
+        let err = ns.require_uc_block(second.id, "c1").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("block {} does not exist.", second.id)),
+            "{err}"
+        );
+
+        // A replacement block remains indexed, and abandoning it removes it.
+        let (third, _) = ns.add_block("/ab", "c1", Some(&first), &[]).unwrap();
+        assert_eq!(ns.path_of_block(third.id).unwrap().as_deref(), Some("/ab"));
+        ns.abandon_block("/ab", "c1", third.id).unwrap();
+        ns.abandon_block("/ab", "c1", first.id).unwrap();
+        assert_eq!(ns.path_of_block(third.id).unwrap(), None);
+        assert_eq!(ns.path_of_block(first.id).unwrap(), None);
+        assert!(ns.node_by_path("/ab").unwrap().blocks.is_empty());
+        assert_eq!(ns.namespace.uc_blocks.len(), 1);
+        assert_eq!(
+            ns.path_of_block(other.id).unwrap().as_deref(),
+            Some("/other")
+        );
     }
 
     #[test]
