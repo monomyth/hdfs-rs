@@ -769,7 +769,7 @@ pub fn dispatch_readonly_with_auth(
                             pool_name: Some(entry.name),
                             owner_name: pool.owner,
                             group_name: pool.group,
-                            mode: pool.mode.map(i32::from),
+                            mode: pool.mode.map(|m| i32::from(m & 0o1777)),
                             limit: pool.limit,
                             max_relative_expiry: pool.max_relative_expiry_ms,
                             default_replication: pool.default_replication.map(u32::from),

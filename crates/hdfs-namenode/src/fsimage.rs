@@ -1124,7 +1124,7 @@ fn cache_pool_messages(namespace: &Namespace) -> Vec<CachePoolInfoProto> {
             pool_name: Some(pool.name.clone()),
             owner_name: pool.owner.clone(),
             group_name: pool.group.clone(),
-            mode: pool.mode.map(i32::from),
+            mode: pool.mode.map(|m| i32::from(m & 0o1777)),
             limit: pool.limit,
             max_relative_expiry: pool.max_relative_expiry_ms,
             // Hadoop 3.5.0 CacheManager.saveState never writes defaultReplication,
@@ -2250,7 +2250,7 @@ fn load_cache(
                 name,
                 owner: pool.owner_name,
                 group: pool.group_name,
-                mode: pool.mode.and_then(|mode| u16::try_from(mode).ok()),
+                mode: pool.mode.map(|mode| (mode as u16) & 0o1777),
                 limit: pool.limit,
                 max_relative_expiry_ms: pool.max_relative_expiry,
                 default_replication: pool

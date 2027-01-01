@@ -429,6 +429,47 @@ fn parse_limit(limit: Option<&str>) -> Result<Option<i64>, Done> {
     }
 }
 
+fn validate_java_path(path: &str) -> Result<(), Done> {
+    if path.is_empty() {
+        return Err(illegal("Can not create a Path from an empty string".into()));
+    }
+    if let Some(colon) = path.find(':') {
+        let slash = path.find('/');
+        if slash.is_none_or(|s| colon < s) {
+            let scheme = &path[..colon];
+            let rest = &path[colon + 1..];
+            if rest.is_empty() {
+                let index = path.encode_utf16().count();
+                return Err(illegal(format!(
+                    "java.net.URISyntaxException: Expected scheme-specific part at index {index}: {path}"
+                )));
+            }
+            if !rest.starts_with('/') {
+                let mut normalized = rest.to_string();
+                while normalized.contains("//") {
+                    normalized = normalized.replace("//", "/")
+                }
+                if normalized.len() > 1 && normalized.ends_with('/') {
+                    normalized.pop();
+                }
+                let mut quoted = String::new();
+                for c in normalized.chars() {
+                    let cp = c as u32;
+                    if cp <= 0x20 || cp == 0x7f || "\"#%<>?[\\]^`{|}".contains(c) {
+                        quoted.push_str(&format!("%{cp:02X}"));
+                    } else {
+                        quoted.push(c);
+                    }
+                }
+                return Err(illegal(format!(
+                    "java.net.URISyntaxException: Relative path in absolute URI: {scheme}:{quoted}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Path normalization as the client does with `new Path(path)`.
 fn normalize(path: &str) -> String {
     let mut path = path.to_string();
@@ -839,6 +880,9 @@ fn add_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Do
     let Some(path) = path else {
         return Done::usage("You must specify a path with -path.\n");
     };
+    if let Err(e) = validate_java_path(&path) {
+        return e;
+    }
     let pool = pop!("-pool", args);
     let Some(pool) = pool else {
         return Done::usage("You must specify a pool name with -pool.\n");
@@ -888,6 +932,11 @@ fn modify_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) ->
         return number_format(&id_string, 10, NumKind::Long);
     };
     let path = pop!("-path", args);
+    if let Some(p) = path.as_deref() {
+        if let Err(e) = validate_java_path(p) {
+            return e;
+        }
+    }
     if path.is_some() {
         modified = true;
     }
@@ -982,10 +1031,12 @@ fn remove_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -
     let mut err = String::new();
     let mut code = 0;
     let filter = CacheDirectiveInfo {
-        path: Some(match check_dfs_name(&path) {
-            Ok(p) => p,
-            Err(d) => return d,
-        }),
+        path: Some(
+            match validate_java_path(&path).and_then(|()| check_dfs_name(&path)) {
+                Ok(p) => p,
+                Err(d) => return d,
+            },
+        ),
         ..Default::default()
     };
     match list_cache_directives(names, &filter) {
@@ -1014,6 +1065,11 @@ fn remove_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -
 
 fn list_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
     let path = pop!("-path", args);
+    if let Some(p) = path.as_deref() {
+        if let Err(e) = validate_java_path(p) {
+            return e;
+        }
+    }
     let pool = pop!("-pool", args);
     let stats = pop_option("-stats", args);
     let id = pop!("-id", args);
@@ -1110,7 +1166,7 @@ fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Don
             let parsed = if modify {
                 parse_int_octal(&m)
             } else {
-                parse_short(&m, 8).map(i32::from)
+                parse_short(&m, 8).map(|v| i32::from(v) & 0o1777)
             };
             match parsed {
                 Some(v) => Some(v),

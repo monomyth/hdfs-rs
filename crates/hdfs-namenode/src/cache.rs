@@ -69,7 +69,7 @@ impl PoolRequest {
             name: info.pool_name.clone(),
             owner: info.owner_name.clone(),
             group: info.group_name.clone(),
-            mode: info.mode,
+            mode: info.mode.map(|m| (m as u16 & 0o1777) as i32),
             limit: info.limit,
             max_relative_expiry: info.max_relative_expiry,
             default_replication: info.default_replication,
@@ -713,7 +713,7 @@ fn write_pool_info(body: &mut Vec<u8>, info: &PoolRequest) {
         put_utf8(body, group);
     }
     if let Some(mode) = info.mode {
-        body.extend_from_slice(&(mode as u16).to_be_bytes());
+        body.extend_from_slice(&((mode as u16) & 0o1777).to_be_bytes());
     }
     if let Some(limit) = info.limit {
         body.extend_from_slice(&limit.to_be_bytes());
@@ -904,7 +904,11 @@ impl NameNodeProcess {
             name: pool_name.clone(),
             owner: Some(owner.clone()),
             group: Some(group.clone()),
-            mode: Some(info.mode.map(|m| m as u16).unwrap_or(DEFAULT_MODE)),
+            mode: Some(
+                info.mode
+                    .map(|m| (m as u16) & 0o1777)
+                    .unwrap_or(DEFAULT_MODE),
+            ),
             limit: Some(info.limit.unwrap_or(LIMIT_UNLIMITED)),
             max_relative_expiry_ms: Some(info.max_relative_expiry.unwrap_or(RELATIVE_EXPIRY_NEVER)),
             default_replication: Some(
@@ -958,7 +962,7 @@ impl NameNodeProcess {
             pool.group = Some(group.clone());
         }
         if let Some(mode) = info.mode {
-            pool.mode = Some(mode as u16);
+            pool.mode = Some((mode as u16) & 0o1777);
         }
         if let Some(limit) = info.limit {
             pool.limit = Some(limit);
