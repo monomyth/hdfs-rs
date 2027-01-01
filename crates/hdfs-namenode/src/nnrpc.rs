@@ -879,7 +879,11 @@ pub fn dispatch_readonly_with_auth(
             } else {
                 process.file_encryption_info_for_path(clean_src)?
             };
-            let ec_policy = process.get_erasure_coding_policy(clean_src).ok().flatten();
+            let ec_policy = if view.ec_policy_id > 0 {
+                crate::erasure_coding::get_by_id(process.namespace(), view.ec_policy_id)
+            } else {
+                None
+            };
             let is_striped = ec_policy.is_some();
             let blocks = view.blocks;
             let mut file_length: u64 = blocks.iter().map(|(block, _)| block.num_bytes).sum();

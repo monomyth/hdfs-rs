@@ -277,7 +277,7 @@ fn save_erasure_coding(
     write_message(
         file,
         &ErasureCodingSection {
-            policies: namespace.erasure_policies.clone(),
+            policies: crate::erasure_coding::persisted_policies(namespace),
         },
     )?;
     commit(file, sections, "ERASURE_CODING", start)
@@ -1668,29 +1668,8 @@ fn load_erasure_coding(
     seek(file, offset)?;
     let message = read_message::<ErasureCodingSection>(file, &mut remaining)?;
     expect_consumed(remaining, "ERASURE_CODING")?;
-    namespace.erasure_policies = message
-        .policies
-        .iter()
-        .map(crate::erasure_coding::hydrate_policy_proto)
-        .collect();
-    crate::erasure_coding::ensure_initialized(namespace);
-    // Mirror Hadoop ErasureCodingPolicyManager.loadPolicies -> enableDefaultPolicy:
-    // stock Hadoop formats fsimage with all system policies DISABLED and enables
-    // the default system policy (RS-6-3-1024k) on load.
-    let enabled_i32 = hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyState::Enabled as i32;
-    if !namespace
-        .erasure_policies
-        .iter()
-        .any(|p| p.state == Some(enabled_i32))
-    {
-        if let Some(def) = namespace
-            .erasure_policies
-            .iter_mut()
-            .find(|p| p.id == u32::from(hdfs_ec::RS_6_3_POLICY_ID))
-        {
-            def.state = Some(enabled_i32);
-        }
-    }
+    namespace.erasure_policies = message.policies;
+    namespace.ec_default_overlay = true;
     Ok(())
 }
 

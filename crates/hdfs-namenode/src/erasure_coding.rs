@@ -111,6 +111,47 @@ pub fn default_system_policy_protos() -> Vec<ErasureCodingPolicyProto> {
 
 /// Ensure `namespace.erasure_policies` is populated with the 5 built-in system policies
 /// before mutating policy state.
+/// Policies as Hadoop persists them: built-in system policies carry only id and state.
+pub fn persisted_policies(namespace: &Namespace) -> Vec<ErasureCodingPolicyProto> {
+    let source = if namespace.erasure_policies.is_empty() {
+        (1..=5u32)
+            .map(|id| ErasureCodingPolicyProto {
+                name: None,
+                schema: None,
+                cell_size: None,
+                id,
+                state: Some(ErasureCodingPolicyState::Disabled as i32),
+            })
+            .collect()
+    } else {
+        namespace.erasure_policies.clone()
+    };
+    source
+        .into_iter()
+        .map(|mut p| {
+            if (1..=5).contains(&p.id) {
+                p.name = None;
+                p.schema = None;
+                p.cell_size = None;
+            }
+            p
+        })
+        .collect()
+}
+
+fn apply_default_overlay(namespace: &Namespace, list: &mut [ErasureCodingPolicyProto]) {
+    if !namespace.ec_default_overlay {
+        return;
+    }
+    for p in list.iter_mut() {
+        if p.id == u32::from(hdfs_ec::RS_6_3_POLICY_ID)
+            && p.state != Some(ErasureCodingPolicyState::Removed as i32)
+        {
+            p.state = Some(ErasureCodingPolicyState::Enabled as i32);
+        }
+    }
+}
+
 pub fn ensure_initialized(namespace: &mut Namespace) {
     if namespace.erasure_policies.is_empty() {
         namespace.erasure_policies = default_system_policy_protos();
@@ -148,6 +189,7 @@ pub fn all_policies(namespace: &Namespace) -> Vec<ErasureCodingPolicyProto> {
         .into_iter()
         .filter(|p| p.state != Some(ErasureCodingPolicyState::Removed as i32))
         .collect();
+    apply_default_overlay(namespace, &mut out);
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }

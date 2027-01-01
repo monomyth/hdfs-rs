@@ -1926,7 +1926,7 @@ impl BlockManager {
     }
 
     fn drop_satisfied_corrupt_for(&mut self, id: u64) {
-        let corrupt_replicas: Vec<(String, u64, u64)> = {
+        let corrupt_replicas: Vec<(String, u64, u64, Option<u8>)> = {
             let Some(block) = self.blocks.get(&id) else {
                 return;
             };
@@ -1940,20 +1940,44 @@ impl BlockManager {
                 .replicas
                 .iter()
                 .filter(|(_, replica)| replica.corrupt)
-                .map(|(uuid, replica)| (uuid.clone(), replica.bytes, replica.stamp))
+                .map(|(uuid, replica)| {
+                    (
+                        uuid.clone(),
+                        replica.bytes,
+                        replica.stamp,
+                        replica.block_index,
+                    )
+                })
                 .collect()
         };
         if corrupt_replicas.is_empty() {
             return;
         }
         if let Some(block) = self.blocks.get_mut(&id) {
-            for (uuid, _, _) in &corrupt_replicas {
+            for (uuid, _, _, _) in &corrupt_replicas {
                 block.replicas.remove(uuid);
                 block.excess.remove(uuid);
             }
         }
-        for (uuid, bytes, stamp) in corrupt_replicas {
-            self.queue_invalidate(&uuid, InvalidatedBlock { id, bytes, stamp });
+        let targets: Vec<(String, u64, u64, u64)> = corrupt_replicas
+            .into_iter()
+            .map(|(uuid, bytes, stamp, block_index)| {
+                let inv_id = match block_index {
+                    Some(idx) => hdfs_ec::internal_block_id(id, idx),
+                    None => id,
+                };
+                (uuid, inv_id, bytes, stamp)
+            })
+            .collect();
+        for (uuid, inv_id, bytes, stamp) in targets {
+            self.queue_invalidate(
+                &uuid,
+                InvalidatedBlock {
+                    id: inv_id,
+                    bytes,
+                    stamp,
+                },
+            );
         }
         self.dirty_blocks.insert(id);
     }

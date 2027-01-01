@@ -126,6 +126,10 @@ pub struct Namespace {
     pub(crate) cache_image_present: bool,
     /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
+    /// Hadoop `enableDefaultPolicy` turns RS-6-3-1024k on in memory at image
+    /// load without changing what the next checkpoint persists. True from
+    /// fsimage load until an enable/disable of RS-6-3-1024k (RPC or edit replay).
+    pub(crate) ec_default_overlay: bool,
     pub(crate) nodes: BTreeMap<u64, Node>,
     pub(crate) children: HashMap<u64, BTreeMap<String, u64>>,
     /// Inode IDs of currently open (under-construction) files.
@@ -403,6 +407,7 @@ impl Namespace {
             encryption_zones: BTreeMap::new(),
             cache_image_present: false,
             erasure_policies: Vec::new(),
+            ec_default_overlay: false,
             nodes,
             children: HashMap::new(),
             open_inodes: BTreeSet::new(),
@@ -1542,6 +1547,9 @@ impl Namespace {
 
     pub(crate) fn apply_enable_ec_policy(&mut self, name: &str) -> Result<bool, HdfsError> {
         crate::erasure_coding::ensure_initialized(self);
+        if name == "RS-6-3-1024k" {
+            self.ec_default_overlay = false;
+        }
         if name.eq_ignore_ascii_case(hdfs_ec::REPLICATION_POLICY_NAME) {
             return Ok(false);
         }
@@ -1570,6 +1578,9 @@ impl Namespace {
 
     pub(crate) fn apply_disable_ec_policy(&mut self, name: &str) -> Result<bool, HdfsError> {
         crate::erasure_coding::ensure_initialized(self);
+        if name == "RS-6-3-1024k" {
+            self.ec_default_overlay = false;
+        }
         if name.eq_ignore_ascii_case(hdfs_ec::REPLICATION_POLICY_NAME) {
             return Err(crate::erasure_coding::io_error(
                 "REPLICATION policy cannot be disabled",

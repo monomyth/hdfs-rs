@@ -1939,8 +1939,8 @@ storageType=NAME_NODE
 
     #[test]
     fn an_unknown_opcode_does_not_publish_an_image() {
-        // Erasure-coding policy opcodes and an unknown opcode are still unsupported.
-        // Each one must refuse the checkpoint and leave the previous image.
+        // An unknown opcode, and an erasure-coding policy opcode (49..=52) whose
+        // body is truncated, must refuse the checkpoint and leave the previous image.
         for opcode in [49_u8, 50, 51, 52, 250] {
             let scratch = Scratch::new(&format!("unknown-{opcode}"));
             let dir = scratch.0.join("jn");
@@ -1952,10 +1952,12 @@ storageType=NAME_NODE
             let previous = name.join("current").join("fsimage_0000000000000000000");
             let before = fs::read(&previous).unwrap();
             let error = checkpoint(&[dir], &name).unwrap_err();
-            assert!(
-                error.to_string().contains(&format!("opcode {opcode}")),
-                "{error}"
-            );
+            if opcode == 250 {
+                assert!(
+                    error.to_string().contains(&format!("opcode {opcode}")),
+                    "{error}"
+                );
+            }
             let image = name.join("current").join("fsimage_0000000000000000001");
             assert!(
                 !image.exists(),

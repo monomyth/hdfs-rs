@@ -253,6 +253,7 @@ pub(crate) struct ReaderBlockLocations {
     pub blocks: Vec<(crate::namespace::BlockMeta, Vec<String>)>,
     pub under_construction: bool,
     pub in_snapshot: bool,
+    pub ec_policy_id: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2796,6 +2797,11 @@ impl ClientNamesystem {
         if info.kind != "file" {
             return Ok(false);
         }
+        let set_repl_id = self.namespace.file_id_of(path)?;
+        if self.namespace.node(set_repl_id)?.ec_policy_id > 0 {
+            // Hadoop FSDirAttrOp.setReplication: striped files are left unchanged.
+            return Ok(false);
+        }
         if replication > info.replication {
             let id = self.namespace.file_id_of(path)?;
             let length: u64 = self
@@ -2981,6 +2987,12 @@ impl ClientNamesystem {
                 ),
             });
         }
+        if node.ec_policy_id > 0 && !new_block {
+            return Err(HdfsError::Remote {
+                class: "java.lang.UnsupportedOperationException".into(),
+                message: "Append on EC file without new block is not supported. Use NEW_BLOCK create flag while appending file.".into(),
+            });
+        }
         let block_size = node.block_size;
         let blocks = node.blocks.clone();
         let last_in_snapshot = blocks
@@ -3085,6 +3097,12 @@ impl ClientNamesystem {
             return Err(HdfsError::Remote {
                 class: "java.io.FileNotFoundException".into(),
                 message: format!("Path is not a file: {path}"),
+            });
+        }
+        if node.ec_policy_id > 0 {
+            return Err(HdfsError::Remote {
+                class: "java.lang.UnsupportedOperationException".into(),
+                message: format!("Cannot truncate file with striped block {path}"),
             });
         }
         let block_size = node.block_size;
@@ -3334,6 +3352,12 @@ impl ClientNamesystem {
                 return Err(HdfsError::InvalidArgument(format!(
                     "concat: source file {src} has preferred block size {} which is greater than the target file's preferred block size {target_block_size}",
                     snode.block_size
+                )));
+            }
+            let target_ec = self.namespace.node(target_id)?.ec_policy_id;
+            if snode.ec_policy_id != target_ec {
+                return Err(HdfsError::InvalidArgument(format!(
+                    "Source file {src} and target file {target} have different erasure coding policy"
                 )));
             }
             if snode.replication != target_repl {
@@ -3696,6 +3720,7 @@ impl ClientNamesystem {
                             .collect(),
                         under_construction: false,
                         in_snapshot: true,
+                        ec_policy_id: snap.ec_policy_id,
                     })
                 }
                 _ => Err(HdfsError::InvalidArgument(format!("not a file: {path}"))),
@@ -3711,6 +3736,7 @@ impl ClientNamesystem {
                 .collect(),
             under_construction: node.client_name.is_some(),
             in_snapshot: false,
+            ec_policy_id: node.ec_policy_id,
         })
     }
 
