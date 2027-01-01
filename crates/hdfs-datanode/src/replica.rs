@@ -1516,11 +1516,42 @@ impl ReplicaSet {
         let (fin_meta, rbw_meta) = self.stored_sidecars(block_id);
         let fin_data = self.storage.block_file(block_id).unwrap_or_default();
         let rbw_data = self.storage.rbw_file(block_id).unwrap_or_default();
-        let mut slots = Vec::new();
-        for (state, data, meta) in [
+        let mut pairs = [
             (ReplicaState::Finalized, fin_data, fin_meta),
             (ReplicaState::Rbw, rbw_data.clone(), rbw_meta),
-        ] {
+        ];
+        // Native crash splits pair data and checksum across directories, the
+        // same way `load_native` does: append reopen leaves rbw/<id> with
+        // blocks/<id>.chk, and split finalize leaves blocks/<id> with
+        // rbw/<id>.chk. Treat each split as the one replica it is.
+        if !self.storage.is_java_layout() {
+            let root = self.storage.root();
+            let blocks_data = root.join("blocks").join(block_id.to_string());
+            let blocks_meta = root.join("blocks").join(format!("{block_id}.chk"));
+            let rbw_data = root.join("rbw").join(block_id.to_string());
+            let rbw_meta_path = root.join("rbw").join(format!("{block_id}.chk"));
+            if !blocks_data.exists()
+                && rbw_data.exists()
+                && blocks_meta.exists()
+                && !rbw_meta_path.exists()
+            {
+                pairs = [
+                    (ReplicaState::Rbw, rbw_data, blocks_meta),
+                    (ReplicaState::Rbw, PathBuf::new(), PathBuf::new()),
+                ];
+            } else if !rbw_data.exists()
+                && blocks_data.exists()
+                && rbw_meta_path.exists()
+                && !blocks_meta.exists()
+            {
+                pairs = [
+                    (ReplicaState::Finalized, blocks_data, rbw_meta_path),
+                    (ReplicaState::Rbw, PathBuf::new(), PathBuf::new()),
+                ];
+            }
+        }
+        let mut slots = Vec::new();
+        for (state, data, meta) in pairs {
             if state == ReplicaState::Rbw
                 && data == self.storage.block_file(block_id).unwrap_or_default()
                 && !data.as_os_str().is_empty()

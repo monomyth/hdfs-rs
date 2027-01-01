@@ -2377,6 +2377,85 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Native crash splits pair data and checksum across directories:
+    /// append reopen leaves `rbw/<id>` with `blocks/<id>.chk`, split finalize
+    /// leaves `blocks/<id>` with `rbw/<id>.chk`. A matching invalidation must
+    /// delete both files of that one replica; a stale stamp or wrong pool
+    /// must leave both.
+    #[test]
+    fn native_crash_split_invalidate_deletes_both_halves_of_the_replica() {
+        let pool = "BP-200-192.0.2.20-2000";
+        let id = 4_242u64;
+        let stamp = 77u64;
+        for append_reopen in [true, false] {
+            for (request_pool, request_stamp, should_delete) in [
+                (pool, stamp, true),
+                (pool, stamp + 1, false),
+                ("BP-other-pool", stamp, false),
+            ] {
+                let dir = scratch(&format!(
+                    "native-crash-split-{append_reopen}-{request_stamp}-{should_delete}"
+                ));
+                let storage =
+                    crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                        .prepare_native()
+                        .unwrap();
+                let blocks = storage.root().join("blocks");
+                let rbw = storage.root().join("rbw");
+                fs::create_dir_all(&blocks).unwrap();
+                fs::create_dir_all(&rbw).unwrap();
+                let side = crate::replica::Sidecar {
+                    generation: stamp,
+                    kind: ChecksumKind::Crc32c,
+                    bpc: 512,
+                    len: 9,
+                    crcs: checksum_bytes(ChecksumKind::Crc32c, 512, b"123456789"),
+                    crc_base: 0,
+                    block_pool_id: pool.to_string(),
+                };
+                let (mut data, mut meta) = if append_reopen {
+                    (rbw.join(id.to_string()), blocks.join(format!("{id}.chk")))
+                } else {
+                    (blocks.join(id.to_string()), rbw.join(format!("{id}.chk")))
+                };
+                fs::write(&data, b"123456789").unwrap();
+                crate::replica::write_sidecar(&meta, &side).unwrap();
+                let replicas = crate::replica::ReplicaSet::new(storage);
+                assert!(
+                    replicas.locate(id).is_some(),
+                    "split replica must be locatable before invalidation"
+                );
+                // Lookup finishes a split finalize, moving the checksum into blocks/.
+                if !meta.exists() && blocks.join(format!("{id}.chk")).exists() {
+                    meta = blocks.join(format!("{id}.chk"));
+                }
+                if !data.exists() && blocks.join(id.to_string()).exists() {
+                    data = blocks.join(id.to_string());
+                }
+                replicas.invalidate_in_pool(request_pool, id, Some(request_stamp));
+                if should_delete {
+                    assert!(!data.exists(), "data left, append_reopen={append_reopen}");
+                    assert!(
+                        !meta.exists(),
+                        "checksum left, append_reopen={append_reopen}"
+                    );
+                } else {
+                    assert!(
+                        data.is_file(),
+                        "data deleted, append_reopen={append_reopen}"
+                    );
+                    assert!(
+                        meta.is_file(),
+                        "checksum deleted, append_reopen={append_reopen}"
+                    );
+                    assert!(replicas.locate(id).is_some());
+                }
+                drop(replicas);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
     #[test]
     fn partial_invalidate_does_not_report_the_block_deleted_while_a_slot_remains() {
         let dir = scratch("partial-invalidate-ibr");
