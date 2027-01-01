@@ -104,7 +104,7 @@ fn digits_ok(s: &str, radix: u32) -> bool {
         .strip_prefix('-')
         .or_else(|| s.strip_prefix('+'))
         .unwrap_or(s);
-    !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))
+    !digits.is_empty() && digits.chars().all(|c| unicode_digit(c, radix).is_some())
 }
 
 #[derive(Clone, Copy)]
@@ -120,7 +120,13 @@ fn number_format(s: &str, radix: u32, kind: NumKind) -> Done {
         return for_input_string(s, radix);
     }
     match kind {
-        NumKind::Short => number_error(format!("Value out of range. Value:\"{s}\" Radix:{radix}")),
+        NumKind::Short => {
+            if parse_radix_i64(s, radix).is_some_and(|v| i32::try_from(v).is_ok()) {
+                number_error(format!("Value out of range. Value:\"{s}\" Radix:{radix}"))
+            } else {
+                for_input_string(s, radix)
+            }
+        }
         NumKind::Long | NumKind::Int => for_input_string(s, radix),
     }
 }
@@ -175,11 +181,152 @@ fn pop_first_non_option(args: &mut Vec<String>) -> Option<String> {
     None
 }
 
-fn parse_long(s: &str) -> Option<i64> {
-    s.parse::<i64>().ok()
+fn unicode_digit(c: char, radix: u32) -> Option<u32> {
+    // Character.digit accepts Unicode decimal digits, not only ASCII.
+    if let Some(v) = c.to_digit(radix) {
+        return Some(v);
+    }
+    const RANGES: &[(u32, u32)] = &[
+        (0x0660, 0x0669),
+        (0x06F0, 0x06F9),
+        (0x07C0, 0x07C9),
+        (0x0966, 0x096F),
+        (0x09E6, 0x09EF),
+        (0x0A66, 0x0A6F),
+        (0x0AE6, 0x0AEF),
+        (0x0B66, 0x0B6F),
+        (0x0BE6, 0x0BEF),
+        (0x0C66, 0x0C6F),
+        (0x0CE6, 0x0CEF),
+        (0x0D66, 0x0D6F),
+        (0x0DE6, 0x0DEF),
+        (0x0E50, 0x0E59),
+        (0x0ED0, 0x0ED9),
+        (0x0F20, 0x0F29),
+        (0x1040, 0x1049),
+        (0x1090, 0x1099),
+        (0x17E0, 0x17E9),
+        (0x1810, 0x1819),
+        (0x1946, 0x194F),
+        (0x19D0, 0x19D9),
+        (0x1A80, 0x1A89),
+        (0x1A90, 0x1A99),
+        (0x1B50, 0x1B59),
+        (0x1BB0, 0x1BB9),
+        (0x1C40, 0x1C49),
+        (0x1C50, 0x1C59),
+        (0xA620, 0xA629),
+        (0xA8D0, 0xA8D9),
+        (0xA900, 0xA909),
+        (0xA9D0, 0xA9D9),
+        (0xA9F0, 0xA9F9),
+        (0xAA50, 0xAA59),
+        (0xABF0, 0xABF9),
+        (0xFF10, 0xFF19),
+        (0x104A0, 0x104A9),
+        (0x10D30, 0x10D39),
+        (0x11066, 0x1106F),
+        (0x110F0, 0x110F9),
+        (0x11136, 0x1113F),
+        (0x111D0, 0x111D9),
+        (0x112F0, 0x112F9),
+        (0x11450, 0x11459),
+        (0x114D0, 0x114D9),
+        (0x11650, 0x11659),
+        (0x116C0, 0x116C9),
+        (0x11730, 0x11739),
+        (0x118E0, 0x118E9),
+        (0x11950, 0x11959),
+        (0x11C50, 0x11C59),
+        (0x11D50, 0x11D59),
+        (0x11DA0, 0x11DA9),
+        (0x11F50, 0x11F59),
+        (0x16A60, 0x16A69),
+        (0x16AC0, 0x16AC9),
+        (0x16B50, 0x16B59),
+        (0x1D7CE, 0x1D7D7),
+        (0x1D7D8, 0x1D7E1),
+        (0x1D7E2, 0x1D7EB),
+        (0x1D7EC, 0x1D7F5),
+        (0x1D7F6, 0x1D7FF),
+        (0x1E140, 0x1E149),
+        (0x1E2F0, 0x1E2F9),
+        (0x1E4F0, 0x1E4F9),
+        (0x1E950, 0x1E959),
+        (0x1FBF0, 0x1FBF9),
+    ];
+    let cp = c as u32;
+    for &(start, end) in RANGES {
+        if cp >= start && cp <= end {
+            let v = cp - start;
+            return (v < radix).then_some(v);
+        }
+    }
+    None
 }
 
-/// Integer.parseInt(s, 8), then FsPermission uses the low 16 bits.
+fn parse_radix_i64(s: &str, radix: u32) -> Option<i64> {
+    // Long.parseLong walks UTF-16 code units, so a supplementary-plane
+    // digit is two surrogate units and is rejected.
+    let units: Vec<u16> = s.encode_utf16().collect();
+    parse_radix_units(&units, radix)
+}
+
+fn parse_radix_units(units: &[u16], radix: u32) -> Option<i64> {
+    let (neg, digits) = match units.first() {
+        Some(u) if *u == b'-' as u16 => (true, &units[1..]),
+        Some(u) if *u == b'+' as u16 => (false, &units[1..]),
+        _ => (false, units),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value: i64 = 0;
+    for &u in digits {
+        if u == b'+' as u16 || u == b'-' as u16 {
+            return None;
+        }
+        let c = char::from_u32(u32::from(u))?;
+        let d = unicode_digit(c, radix)?;
+        value = value.checked_mul(i64::from(radix))?;
+        value = value.checked_sub(i64::from(d))?;
+    }
+    if neg {
+        Some(value)
+    } else {
+        value.checked_neg()
+    }
+}
+
+fn utf16_lossy(units: &[u16]) -> String {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                let cp = 0x10000
+                    + (((u32::from(u) - 0xD800) << 10) | (u32::from(units[i + 1]) - 0xDC00));
+                out.push(char::from_u32(cp).unwrap_or('?'));
+                i += 2;
+                continue;
+            }
+            out.push('?');
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            out.push('?');
+        } else {
+            out.push(char::from_u32(u32::from(u)).unwrap_or('?'));
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_long(s: &str) -> Option<i64> {
+    parse_radix_i64(s, 10)
+}
+
+/// Integer.parseInt(s, 8), then FsPermission keeps the permission bits.
 fn parse_int_octal(s: &str) -> Option<i32> {
     let (neg, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -188,10 +335,15 @@ fn parse_int_octal(s: &str) -> Option<i32> {
     if digits.is_empty() || digits.starts_with('+') || digits.starts_with('-') {
         return None;
     }
-    let value = i64::from_str_radix(digits, 8).ok()?;
-    let value = if neg { -value } else { value };
+    let signed = if neg {
+        format!("-{digits}")
+    } else {
+        digits.to_string()
+    };
+    let value = parse_radix_i64(&signed, 8)?;
     let value = i32::try_from(value).ok()?;
-    Some(i32::from(value as i16))
+    // FsPermission.toShort keeps only the permission bits.
+    Some(value & 0o1777)
 }
 
 /// Short.parseShort(s) or Short.parseShort(s, 8).
@@ -203,35 +355,41 @@ fn parse_short(s: &str, radix: u32) -> Option<i16> {
     if digits.is_empty() || digits.starts_with('+') || digits.starts_with('-') {
         return None;
     }
-    let value = i64::from_str_radix(digits, radix).ok()?;
-    let value = if neg { -value } else { value };
+    let signed = if neg {
+        format!("-{digits}")
+    } else {
+        digits.to_string()
+    };
+    let value = parse_radix_i64(&signed, radix)?;
     i16::try_from(value).ok()
 }
 
 /// DFSUtil.parseRelativeTime.
 fn parse_relative_time(rel: &str) -> Result<i64, String> {
-    if rel.chars().count() < 2 {
+    let units: Vec<u16> = rel.encode_utf16().collect();
+    if units.len() < 2 {
         return Err(format!(
             "Unable to parse relative time value of {rel}: too short"
         ));
     }
-    let mut chars: Vec<char> = rel.chars().collect();
-    let unit = chars.pop().unwrap_or(' ');
-    let number: String = chars.into_iter().collect();
-    let Ok(mut ttl) = number.parse::<i64>() else {
+    let unit = units[units.len() - 1];
+    let number_units = &units[..units.len() - 1];
+    let number = utf16_lossy(number_units);
+    let Ok(mut ttl) = parse_radix_units(number_units, 10).ok_or(()) else {
         return Err(format!(
             "Unable to parse relative time value of {rel}: {number} is not a number"
         ));
     };
     match unit {
-        's' => {}
-        'm' => ttl = ttl.wrapping_mul(60),
-        'h' => ttl = ttl.wrapping_mul(60 * 60),
-        'd' => ttl = ttl.wrapping_mul(60 * 60 * 24),
+        u if u == b's' as u16 => {}
+        u if u == b'm' as u16 => ttl = ttl.wrapping_mul(60),
+        u if u == b'h' as u16 => ttl = ttl.wrapping_mul(60 * 60),
+        u if u == b'd' as u16 => ttl = ttl.wrapping_mul(60 * 60 * 24),
         other => {
+            let shown = utf16_lossy(&[other]);
             return Err(format!(
-                "Unable to parse relative time value of {rel}: unknown time unit {other}"
-            ))
+                "Unable to parse relative time value of {rel}: unknown time unit {shown}"
+            ));
         }
     }
     Ok(ttl.wrapping_mul(1000))
