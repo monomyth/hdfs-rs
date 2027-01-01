@@ -1,0 +1,32 @@
+[package]
+name = "hdfs-kms"
+description = "Hadoop 3.5.0 compatible Key Management Server (KMS) in Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hdfs-kms"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.9"
+base64 = "0.22"
+cipher = "0.5"
+clap = { workspace = true }
+ctr = "0.10"
+getrandom = "0.3"
+ring = "0.17"
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = "1.9"
+
+[lints]
+workspace = true

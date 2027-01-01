@@ -27,6 +27,7 @@ mod hosts;
 #[cfg(test)]
 mod hosts_gate;
 mod http;
+pub(crate) mod kms_tls;
 mod lease;
 mod liveness;
 pub(crate) mod lockstats;
@@ -75,6 +76,7 @@ pub use block_tokens::{
 };
 pub use blockmap::BlockMap;
 pub use editlog::EditLog;
+pub use encryption::set_config_dirs as set_encryption_config_dirs;
 pub use follow::{config_from_extra, follow_qjournal, FollowConfig};
 pub use fsimage::read_image;
 pub use ha::{

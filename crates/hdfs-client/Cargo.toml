@@ -18,6 +18,9 @@ hdfs-pqe = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 zeroize = "1.9"

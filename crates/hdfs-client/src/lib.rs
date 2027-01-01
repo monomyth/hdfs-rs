@@ -15,6 +15,7 @@ mod dfs;
 mod fsck;
 mod fsops;
 mod ha;
+mod kms_tls;
 mod observer;
 mod rpc;
 mod short_circuit;

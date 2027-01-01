@@ -1038,6 +1038,9 @@ dependencies = [
  "hdfs-proto",
  "prost",
  "rustix",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "zeroize",
@@ -1113,6 +1116,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdfs-kms"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "cipher",
+ "clap",
+ "ctr",
+ "getrandom 0.3.4",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "hdfs-namenode"
 version = "0.1.0"
 dependencies = [
@@ -1126,6 +1150,9 @@ dependencies = [
  "hdfs-proto",
  "prost",
  "rustix",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
