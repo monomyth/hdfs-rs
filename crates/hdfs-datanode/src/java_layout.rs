@@ -2328,6 +2328,174 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Every combination of stored slot (finalized, RBW, both), pending
+    /// generation (unset, set by a refused write), layout (Java, native),
+    /// stamp (matching, stale) and pool (matching, wrong). Invalidation must
+    /// delete exactly the stored replica files when stamp and pool match,
+    /// and nothing otherwise.
+    #[test]
+    fn invalidate_matrix_over_slots_pending_generation_layout_stamp_and_pool() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Slots {
+            Finalized,
+            Rbw,
+            Both,
+        }
+        let mut failures = Vec::new();
+        let mut cases = 0;
+        for layout_java in [true, false] {
+            for slots in [Slots::Finalized, Slots::Rbw, Slots::Both] {
+                for pending in [false, true] {
+                    for stale in [false, true] {
+                        for wrong_pool in [false, true] {
+                            cases += 1;
+                            let dir = scratch(&format!(
+                                "invalidate-matrix-{layout_java}-{slots:?}-{pending}-{stale}-{wrong_pool}"
+                            ));
+                            let id = 76_288u64;
+                            let stamp = 1_239u64;
+                            let pool = "BP-200-192.0.2.20-2000".to_string();
+                            let mut files: Vec<PathBuf> = Vec::new();
+                            let storage = if layout_java {
+                                let sample = write_sample_volume(&dir);
+                                let current = sample
+                                    .root
+                                    .join("current")
+                                    .join(&sample.pool_id)
+                                    .join("current");
+                                let rbw_dir = current.join("rbw");
+                                // The sample RBW block (id 42) is unrelated; drop it so the
+                                // case controls exactly which slots hold `id`.
+                                fs::remove_file(rbw_dir.join(block_name(sample.rbw_id))).unwrap();
+                                fs::remove_file(
+                                    rbw_dir.join(meta_name(sample.rbw_id, sample.rbw_generation)),
+                                )
+                                .unwrap();
+                                let fin =
+                                    (sample.existing_data.clone(), sample.existing_meta.clone());
+                                let rbw = (
+                                    rbw_dir.join(block_name(id)),
+                                    rbw_dir.join(meta_name(id, stamp)),
+                                );
+                                match slots {
+                                    Slots::Finalized => files.extend([fin.0, fin.1]),
+                                    Slots::Rbw => {
+                                        fs::rename(&fin.0, &rbw.0).unwrap();
+                                        fs::rename(&fin.1, &rbw.1).unwrap();
+                                        files.extend([rbw.0, rbw.1]);
+                                    }
+                                    Slots::Both => {
+                                        fs::copy(&fin.0, &rbw.0).unwrap();
+                                        fs::copy(&fin.1, &rbw.1).unwrap();
+                                        files.extend([fin.0, fin.1, rbw.0, rbw.1]);
+                                    }
+                                }
+                                crate::storage::BlockStorage::open(
+                                    dir.to_string_lossy().to_string(),
+                                    "CRC32C",
+                                )
+                                .prepare()
+                                .unwrap()
+                            } else {
+                                let storage = crate::storage::BlockStorage::open(
+                                    dir.to_string_lossy().to_string(),
+                                    "CRC32C",
+                                )
+                                .prepare_native()
+                                .unwrap();
+                                let blocks = storage.root().join("blocks");
+                                let rbw = storage.root().join("rbw");
+                                fs::create_dir_all(&blocks).unwrap();
+                                fs::create_dir_all(&rbw).unwrap();
+                                let side = crate::replica::Sidecar {
+                                    generation: stamp,
+                                    kind: ChecksumKind::Crc32c,
+                                    bpc: 512,
+                                    len: 9,
+                                    crcs: checksum_bytes(ChecksumKind::Crc32c, 512, b"123456789"),
+                                    crc_base: 0,
+                                    block_pool_id: pool.clone(),
+                                };
+                                let fin = (
+                                    blocks.join(id.to_string()),
+                                    blocks.join(format!("{id}.chk")),
+                                );
+                                let rb = (rbw.join(id.to_string()), rbw.join(format!("{id}.chk")));
+                                let put = |pair: &(PathBuf, PathBuf)| {
+                                    fs::write(&pair.0, b"123456789").unwrap();
+                                    crate::replica::write_sidecar(&pair.1, &side).unwrap();
+                                };
+                                match slots {
+                                    Slots::Finalized => {
+                                        put(&fin);
+                                        files.extend([fin.0, fin.1]);
+                                    }
+                                    Slots::Rbw => {
+                                        put(&rb);
+                                        files.extend([rb.0, rb.1]);
+                                    }
+                                    Slots::Both => {
+                                        put(&fin);
+                                        put(&rb);
+                                        files.extend([fin.0, fin.1, rb.0, rb.1]);
+                                    }
+                                }
+                                storage
+                            };
+                            let replicas = crate::replica::ReplicaSet::new(storage);
+                            if pending {
+                                replicas.storage().note_generation(id, stamp + 50);
+                            }
+                            let before_report = replicas
+                                .block_report()
+                                .iter()
+                                .any(|block| block.block_id == id);
+                            let request_pool = if wrong_pool {
+                                "BP-other-pool"
+                            } else {
+                                pool.as_str()
+                            };
+                            let request_stamp = if stale { stamp + 7 } else { stamp };
+                            replicas.invalidate_in_pool(request_pool, id, Some(request_stamp));
+                            let should_delete = !stale && !wrong_pool;
+                            let left: Vec<String> = files
+                                .iter()
+                                .filter(|p| p.exists())
+                                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+                                .collect();
+                            let after_report = replicas
+                                .block_report()
+                                .iter()
+                                .any(|block| block.block_id == id);
+                            let ok = before_report
+                                && if should_delete {
+                                    left.is_empty() && !after_report
+                                } else {
+                                    left.len() == files.len() && after_report
+                                };
+                            if !ok {
+                                failures.push(format!(
+                                    "layout={} slots={slots:?} pending={pending} stale={stale} wrong_pool={wrong_pool}: before_report={before_report} files_left={left:?} of {} after_report={after_report}",
+                                    if layout_java { "java" } else { "native" },
+                                    files.len()
+                                ));
+                            }
+                            drop(replicas);
+                            let _ = fs::remove_dir_all(&dir);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 48);
+        assert!(
+            failures.is_empty(),
+            "{} of {cases} cases wrong:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
     #[test]
     fn replica_cache_is_removed_without_touching_block_files() {
         let dir = scratch("replicas");
