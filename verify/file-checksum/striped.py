@@ -57,7 +57,7 @@ def main():
                            check=True, env=env)
             opts = ["-Xmx768m", "-Djava.net.preferIPv4Stack=true"]
             for pkg in ("java.io", "java.lang", "java.lang.reflect", "java.net", "java.util",
-                        "java.util.concurrent", "java.nio"):
+                        "java.util.concurrent", "java.nio", "sun.nio.ch"):
                 opts.append(f"--add-opens=java.base/{pkg}=ALL-UNNAMED")
             def write_xml(path, values):
                 import xml.etree.ElementTree as ET
