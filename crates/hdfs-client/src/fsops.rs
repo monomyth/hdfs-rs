@@ -528,6 +528,18 @@ pub fn put_bytes<R: Rpc, B: Blocks>(
             let dek = crate::crypto::decrypt_file_key(names, fei)?;
             let mut enc = data.to_vec();
             crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut enc)?;
+            if let Some(ec_policy) = created.fs.as_ref().and_then(|s| s.ec_policy.clone()) {
+                return crate::ec::write_striped_file(
+                    names,
+                    blocks,
+                    &remote,
+                    file_id,
+                    &ec_policy,
+                    &enc,
+                    defaults.block_size,
+                    defaults.bytes_per_checksum,
+                );
+            }
             return write_new_file(names, blocks, &remote, file_id, &enc, &defaults);
         }
     }
