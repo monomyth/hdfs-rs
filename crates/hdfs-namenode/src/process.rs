@@ -47,6 +47,10 @@ const OP_SET_QUOTA: u8 = 14;
 const OP_SYMLINK: u8 = 17;
 const OP_SET_STORAGE_POLICY: u8 = 45;
 const OP_SET_QUOTA_BY_STORAGETYPE: u8 = 48;
+const OP_ADD_ERASURE_CODING_POLICY: u8 = 49;
+const OP_ENABLE_ERASURE_CODING_POLICY: u8 = 50;
+const OP_DISABLE_ERASURE_CODING_POLICY: u8 = 51;
+const OP_REMOVE_ERASURE_CODING_POLICY: u8 = 52;
 
 /// Hadoop 3.5.0 `RpcConstants.INVALID_CALL_ID`. `FSEditLogOp.hasRpcIds()` is
 /// false when the call id is this value, so `FSEditLogLoader` does not put the
@@ -3265,6 +3269,7 @@ impl NameNodeProcess {
                 &inherited_acls,
                 &file_xattrs,
                 created_node.storage_policy as u8,
+                created_node.ec_policy_id,
             ),
         });
         Ok(edits)
@@ -3697,6 +3702,216 @@ impl NameNodeProcess {
         Err(crate::storage_policy::sps_disabled_error())
     }
 
+    pub fn striped_holders(&self, group_id: u64) -> Vec<(String, u8)> {
+        self.ns.striped_holders(group_id)
+    }
+
+    pub fn get_erasure_coding_policies(
+        &self,
+    ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>, HdfsError> {
+        self.require_readable("getErasureCodingPolicies")?;
+        Ok(crate::erasure_coding::all_policies(self.ns.namespace()))
+    }
+
+    pub fn get_erasure_coding_codecs(
+        &self,
+    ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::CodecProto>, HdfsError> {
+        self.require_readable("getErasureCodingCodecs")?;
+        Ok(crate::erasure_coding::supported_codecs())
+    }
+
+    pub fn get_erasure_coding_policy(
+        &self,
+        path: &str,
+    ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>, HdfsError> {
+        self.require_readable("getErasureCodingPolicy")?;
+        self.ns.effective_ec_policy_for_path(path)
+    }
+
+    pub fn set_erasure_coding_policy(
+        &mut self,
+        path: &str,
+        policy_name: Option<&str>,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("setErasureCodingPolicy")?;
+        let node = self.ns.node_by_path(path).map_err(|_| HdfsError::Remote {
+            class: "java.io.FileNotFoundException".into(),
+            message: format!("Path not found: {path}"),
+        })?;
+        if node.kind != crate::namespace::Kind::Directory {
+            return Err(crate::erasure_coding::io_error(format!(
+                "Attempt to set an erasure coding policy for a file {path}"
+            )));
+        }
+        let target_name = match policy_name.filter(|s| !s.is_empty()) {
+            Some(name) => name.to_string(),
+            None => "RS-6-3-1024k".to_string(),
+        };
+        let policy = crate::erasure_coding::get_enabled_by_name(self.ns.namespace(), &target_name)?;
+        let resolved_name = policy.name.as_deref().unwrap_or(&target_name);
+        let xattr = crate::erasure_coding::ec_xattr_record(resolved_name);
+        self.ns.set_node_xattr_internal(path, xattr.clone())?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_XATTR,
+            body: crate::xattr::encode_xattr_edit(path, &[xattr]),
+        }])
+    }
+
+    pub fn unset_erasure_coding_policy(
+        &mut self,
+        path: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("unsetErasureCodingPolicy")?;
+        let node = self.ns.node_by_path(path).map_err(|_| HdfsError::Remote {
+            class: "java.io.FileNotFoundException".into(),
+            message: format!("Path not found: {path}"),
+        })?;
+        if node.kind != crate::namespace::Kind::Directory {
+            return Err(crate::erasure_coding::io_error(format!(
+                "Attempt to unset an erasure coding policy for a file {path}"
+            )));
+        }
+        let existing = node
+            .xattrs
+            .iter()
+            .find(|x| crate::erasure_coding::is_ec_xattr(x))
+            .cloned();
+        let Some(xattr) = existing else {
+            return Err(crate::erasure_coding::no_ec_policy_set_error(path));
+        };
+        let id = node.id;
+        self.ns
+            .namespace_mut()
+            .node_mut_of(id)?
+            .xattrs
+            .retain(|x| !crate::erasure_coding::is_ec_xattr(x));
+        Ok(vec![PendingEdit {
+            code: OP_REMOVE_XATTR,
+            body: crate::xattr::encode_xattr_edit(path, &[xattr]),
+        }])
+    }
+
+    pub fn enable_erasure_coding_policy(
+        &mut self,
+        policy_name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("enableErasureCodingPolicy")?;
+        let changed = self
+            .ns
+            .namespace_mut()
+            .apply_enable_ec_policy(policy_name)?;
+        if changed {
+            Ok(vec![PendingEdit {
+                code: OP_ENABLE_ERASURE_CODING_POLICY,
+                body: crate::erasure_coding::encode_policy_name_edit(policy_name),
+            }])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn disable_erasure_coding_policy(
+        &mut self,
+        policy_name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("disableErasureCodingPolicy")?;
+        let changed = self
+            .ns
+            .namespace_mut()
+            .apply_disable_ec_policy(policy_name)?;
+        if changed {
+            Ok(vec![PendingEdit {
+                code: OP_DISABLE_ERASURE_CODING_POLICY,
+                body: crate::erasure_coding::encode_policy_name_edit(policy_name),
+            }])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub fn add_erasure_coding_policies(
+        &mut self,
+        policies: &[hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto],
+    ) -> Result<
+        (
+            Vec<hdfs_proto::vendor::hadoop::hdfs::AddErasureCodingPolicyResponseProto>,
+            Vec<PendingEdit>,
+        ),
+        HdfsError,
+    > {
+        self.require_active("addErasureCodingPolicies")?;
+        let mut responses = Vec::with_capacity(policies.len());
+        let mut edits = Vec::new();
+        for p in policies {
+            match self.ns.namespace_mut().apply_add_ec_policy(p.clone()) {
+                Ok(added) => {
+                    edits.push(PendingEdit {
+                        code: OP_ADD_ERASURE_CODING_POLICY,
+                        body: crate::erasure_coding::encode_add_policy_edit(&added),
+                    });
+                    responses.push(crate::erasure_coding::add_policy_response_ok(added));
+                }
+                Err(err) => {
+                    responses.push(crate::erasure_coding::add_policy_response_err(
+                        p.clone(),
+                        err.to_string(),
+                    ));
+                }
+            }
+        }
+        Ok((responses, edits))
+    }
+
+    pub fn remove_erasure_coding_policy(
+        &mut self,
+        policy_name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("removeErasureCodingPolicy")?;
+        self.ns
+            .namespace_mut()
+            .apply_remove_ec_policy(policy_name)?;
+        Ok(vec![PendingEdit {
+            code: OP_REMOVE_ERASURE_CODING_POLICY,
+            body: crate::erasure_coding::encode_policy_name_edit(policy_name),
+        }])
+    }
+
+    pub fn get_ec_topology_result_for_policies(
+        &self,
+        policy_names: &[String],
+    ) -> Result<hdfs_proto::vendor::hadoop::hdfs::EcTopologyVerifierResultProto, HdfsError> {
+        self.require_readable("getECTopologyResultForPolicies")?;
+        let policies = if policy_names.is_empty() {
+            crate::erasure_coding::enabled_policies(self.ns.namespace())
+        } else {
+            let mut list = Vec::with_capacity(policy_names.len());
+            for name in policy_names {
+                let p = crate::erasure_coding::get_by_name(self.ns.namespace(), name).ok_or_else(
+                    || {
+                        crate::erasure_coding::io_error(format!(
+                            "The policy name {name} does not exist"
+                        ))
+                    },
+                )?;
+                list.push(p);
+            }
+            list
+        };
+        let mut live_dns = 0usize;
+        let mut racks = std::collections::BTreeSet::new();
+        for (uuid, info) in &self.nodes {
+            if self.ns.is_datanode_alive(uuid) {
+                live_dns += 1;
+                racks.insert(info.rack.clone());
+            }
+        }
+        Ok(crate::erasure_coding::verify_topology(
+            racks.len(),
+            live_dns,
+            &policies,
+        ))
+    }
+
     /// Choose a live DataNode HTTP (host, info_port) for WebHDFS CREATE/APPEND,
     /// spreading redirects round-robin across all live non-excluded DataNodes.
     pub fn choose_webhdfs_datanode_for_write(&self, excluded: &[String]) -> Option<(String, u32)> {
@@ -4004,6 +4219,7 @@ fn add_body_with_acls_and_xattrs(
     acls: &[crate::namespace::AclRecord],
     xattrs: &[crate::namespace::XAttrRecord],
     storage_policy: u8,
+    ec_policy_id: u8,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&id.to_be_bytes());
@@ -4020,7 +4236,7 @@ fn add_body_with_acls_and_xattrs(
     put_utf8(&mut body, "127.0.0.1");
     body.push(0);
     body.push(storage_policy);
-    body.push(0);
+    body.push(ec_policy_id);
     put_absent_rpc_ids(&mut body);
     body
 }
@@ -5488,6 +5704,7 @@ mod tests {
                 client_machine: String::new(),
                 overwrite: false,
                 storage_policy: 0,
+                ec_policy_id: 0,
                 under_construction: false,
             })
             .unwrap();

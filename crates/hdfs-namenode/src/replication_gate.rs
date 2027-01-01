@@ -900,6 +900,7 @@ fn reload_keeps_replication_and_leaves_an_open_block_incomplete() {
             client_machine: String::new(),
             overwrite: false,
             storage_policy: 0,
+            ec_policy_id: 0,
             under_construction: false,
         })
         .unwrap();
@@ -923,6 +924,7 @@ fn reload_keeps_replication_and_leaves_an_open_block_incomplete() {
             client_machine: "127.0.0.1".into(),
             overwrite: false,
             storage_policy: 0,
+            ec_policy_id: 0,
             under_construction: true,
         })
         .unwrap();

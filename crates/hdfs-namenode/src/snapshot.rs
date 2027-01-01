@@ -80,6 +80,7 @@ impl SnapshotNode {
             client_name: None,
             client_machine: None,
             storage_policy: 0,
+            ec_policy_id: 0,
             ns_quota: -1,
             ds_quota: -1,
             target: String::new(),

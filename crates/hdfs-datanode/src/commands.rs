@@ -67,10 +67,89 @@ impl CommandHandler {
             datanode_command_proto::Type::FinalizeCommand
             | datanode_command_proto::Type::UnusedUpgradeCommand
             | datanode_command_proto::Type::NullDatanodeCommand
-            | datanode_command_proto::Type::BlockIdCommand
-            | datanode_command_proto::Type::BlockEcReconstructionCommand => CommandEffect::Noted {
+            | datanode_command_proto::Type::BlockIdCommand => CommandEffect::Noted {
                 action: kind.as_str_name(),
             },
+            datanode_command_proto::Type::BlockEcReconstructionCommand => {
+                self.ec_reconstruction_command(cmd)
+            }
+        }
+    }
+
+    fn ec_reconstruction_command(&self, cmd: &DatanodeCommandProto) -> CommandEffect {
+        let Some(rec) = cmd.blk_ec_reconstruction_cmd.as_ref() else {
+            return CommandEffect::Noted {
+                action: "BlockEcReconstructionCommand",
+            };
+        };
+        let mut jobs = Vec::new();
+        for info in &rec.block_ec_reconstructioninfo {
+            let ec_proto = &info.ec_policy;
+            let policy = if let Some(schema) = ec_proto.schema.as_ref() {
+                hdfs_ec::EcPolicy {
+                    id: ec_proto.id as u8,
+                    name: ec_proto.name.clone().unwrap_or_default(),
+                    codec_name: schema.codec_name.clone(),
+                    num_data_units: schema.data_units,
+                    num_parity_units: schema.parity_units,
+                    cell_size: ec_proto.cell_size.unwrap_or(1_048_576),
+                    state: hdfs_ec::EcPolicyState::Enabled,
+                }
+            } else if let Some(sys) = hdfs_ec::system_policy_by_id(ec_proto.id as u8) {
+                sys
+            } else {
+                continue;
+            };
+            let live_indices = &info.live_block_indices;
+            let mut sources = Vec::new();
+            for (i, dn) in info.source_dn_infos.datanodes.iter().enumerate() {
+                if let Some(&idx) = live_indices.get(i) {
+                    let id = &dn.id;
+                    sources.push((
+                        crate::data_xceiver::TransferNode {
+                            ip: id.ip_addr.clone(),
+                            host: id.host_name.clone(),
+                            uuid: id.datanode_uuid.clone(),
+                            xfer_port: id.xfer_port,
+                            info_port: id.info_port,
+                            ipc_port: id.ipc_port,
+                        },
+                        idx,
+                    ));
+                }
+            }
+            let targets: Vec<crate::data_xceiver::TransferNode> = info
+                .target_dn_infos
+                .datanodes
+                .iter()
+                .map(|dn| {
+                    let id = &dn.id;
+                    crate::data_xceiver::TransferNode {
+                        ip: id.ip_addr.clone(),
+                        host: id.host_name.clone(),
+                        uuid: id.datanode_uuid.clone(),
+                        xfer_port: id.xfer_port,
+                        info_port: id.info_port,
+                        ipc_port: id.ipc_port,
+                    }
+                })
+                .collect();
+            jobs.push(EcReconstructJob {
+                pool_id: info.block.pool_id.clone(),
+                block_group_id: info.block.block_id,
+                num_bytes: info.block.num_bytes.unwrap_or(0),
+                generation: info.block.generation_stamp,
+                policy,
+                sources,
+                targets,
+            });
+        }
+        if jobs.is_empty() {
+            CommandEffect::Noted {
+                action: "BlockEcReconstructionCommand",
+            }
+        } else {
+            CommandEffect::EcReconstruct { jobs }
         }
     }
 
@@ -228,6 +307,9 @@ pub enum CommandEffect {
     Transfer {
         jobs: Vec<TransferJob>,
     },
+    EcReconstruct {
+        jobs: Vec<EcReconstructJob>,
+    },
     Invalidate {
         pool_id: String,
         /// `(block_id, generation)` pairs. The generation lets the delete
@@ -246,6 +328,18 @@ pub enum CommandEffect {
     Noted {
         action: &'static str,
     },
+}
+
+/// One striped block group reconstruction task from a NameNode `BlockECReconstructionCommand`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcReconstructJob {
+    pub pool_id: String,
+    pub block_group_id: u64,
+    pub num_bytes: u64,
+    pub generation: u64,
+    pub policy: hdfs_ec::EcPolicy,
+    pub sources: Vec<(crate::data_xceiver::TransferNode, u8)>,
+    pub targets: Vec<crate::data_xceiver::TransferNode>,
 }
 
 /// One block the NameNode asked this DataNode to copy.

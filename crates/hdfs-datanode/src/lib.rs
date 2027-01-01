@@ -17,6 +17,7 @@ mod disk_space;
 mod domain;
 #[cfg(unix)]
 mod domain_watcher;
+mod ec_reconstruct;
 mod endpoints;
 mod heartbeat;
 mod http;
@@ -44,7 +45,7 @@ pub use bandwidth::{BalancerBandwidth, DEFAULT_BALANCE_BANDWIDTH};
 pub use block_report::BlockReports;
 pub use block_tokens::{check_token, install_exported_keys, tokens_required};
 pub use checksum::{checksum_bytes, ChecksumKind};
-pub use commands::{CommandEffect, CommandHandler, RecoveryRequest, TransferJob};
+pub use commands::{CommandEffect, CommandHandler, EcReconstructJob, RecoveryRequest, TransferJob};
 pub use data_xceiver::{
     client_append_block, client_block_checksum, client_copy_block, client_read_block,
     client_replace_block, client_transfer_block, client_write_block, set_transfer_token,

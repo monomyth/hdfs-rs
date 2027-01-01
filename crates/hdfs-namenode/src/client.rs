@@ -487,15 +487,31 @@ impl ClientNamesystem {
                 .as_ref()
                 .is_some_and(|client| !client.is_empty());
             let last = node.blocks.len().saturating_sub(1);
+            let striped_policy = if node.ec_policy_id > 0 {
+                crate::erasure_coding::get_by_id(&self.namespace, node.ec_policy_id)
+                    .and_then(|p| crate::erasure_coding::proto_to_policy(&p))
+            } else {
+                None
+            };
             for (index, block) in node.blocks.iter().enumerate() {
                 let complete = !(open && index == last);
-                self.blocks.remember_block(
-                    block.id,
-                    node.replication,
-                    block.num_bytes,
-                    block.gen_stamp,
-                    complete,
-                );
+                if let Some(pol) = &striped_policy {
+                    self.blocks.remember_striped_block(
+                        block.id,
+                        pol.clone(),
+                        block.num_bytes,
+                        block.gen_stamp,
+                        complete,
+                    );
+                } else {
+                    self.blocks.remember_block(
+                        block.id,
+                        node.replication,
+                        block.num_bytes,
+                        block.gen_stamp,
+                        complete,
+                    );
+                }
                 keep.insert(block.id);
             }
         }
@@ -684,6 +700,21 @@ impl ClientNamesystem {
     }
 
     #[must_use]
+    pub fn striped_holders(&self, group_id: u64) -> Vec<(String, u8)> {
+        self.blocks.striped_holders(group_id)
+    }
+
+    pub fn effective_ec_policy_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>, HdfsError> {
+        self.namespace.effective_ec_policy_for_path(path)
+    }
+
+    pub fn is_datanode_alive(&self, uuid: &str) -> bool {
+        self.blocks.is_alive(uuid)
+    }
+
     pub fn holders(&self, block: u64) -> Vec<String> {
         self.blocks.holders(block)
     }
@@ -1156,11 +1187,27 @@ impl ClientNamesystem {
             .filter(|p| p.copy_on_create_file)
             .map(|p| u32::from(p.id))
             .unwrap_or(0);
+        let parent_path = path
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("/");
+        let inherited_ec_policy_id = self
+            .namespace
+            .effective_ec_policy_for_path(parent_path)
+            .ok()
+            .flatten()
+            .map(|p| p.id as u8)
+            .unwrap_or(0);
+        let eff_replication = if inherited_ec_policy_id > 0 {
+            0
+        } else {
+            replication
+        };
         let id = self.namespace.alloc_inode();
         self.namespace.add_file(NewFile {
             inode_id: id,
             path: path.to_string(),
-            replication,
+            replication: eff_replication,
             mtime: self.now,
             atime: self.now,
             block_size: self.default_block_size,
@@ -1172,6 +1219,7 @@ impl ClientNamesystem {
             client_machine: machine.to_string(),
             overwrite,
             storage_policy: inherited_copy_policy,
+            ec_policy_id: inherited_ec_policy_id,
             under_construction: true,
         })?;
         let unreferenced = self.namespace.filter_unreferenced_blocks(&overwritten);
@@ -1191,8 +1239,70 @@ impl ClientNamesystem {
         let replication = self.file_replication(path)?;
         let writer = self.file_writer(path);
         let id = self.namespace.file_id_of(path)?;
+        let ec_policy_id = self.namespace.node(id)?.ec_policy_id;
         let block_size = self.namespace.node(id)?.block_size;
         let policy_id = self.namespace.storage_policy_id(id)?;
+        if ec_policy_id > 0 {
+            let ec_proto = crate::erasure_coding::get_by_id(&self.namespace, ec_policy_id)
+                .ok_or_else(|| {
+                    crate::erasure_coding::io_error(format!(
+                        "Unknown erasure coding policy id {ec_policy_id}"
+                    ))
+                })?;
+            let ec_policy = crate::erasure_coding::proto_to_policy(&ec_proto)
+                .ok_or_else(|| crate::erasure_coding::io_error("Invalid EC policy schema"))?;
+            let total_units = ec_policy.num_all_units();
+            let min_units = ec_policy.num_data_units;
+            let targets = self
+                .choose_targets_for_policy(
+                    total_units,
+                    writer.as_deref(),
+                    excluded,
+                    block_size,
+                    policy_id,
+                    true,
+                )
+                .map_err(|err| self.placement_error(path, excluded, err))?;
+            if (targets.len() as u32) < min_units {
+                return Err(HdfsError::Remote {
+                    class: "java.io.IOException".into(),
+                    message: format!(
+                        "File {path} could only be written to {} of the {min_units} minReplication nodes for EC policy {}.",
+                        targets.len(),
+                        ec_policy.name
+                    ),
+                });
+            }
+            let penultimate = self.commit_previous(path, previous)?;
+            let group_id = self.namespace.next_striped_block_group_id();
+            let gen_stamp = self.namespace.next_stamp();
+            let block = BlockMeta {
+                id: group_id,
+                num_bytes: 0,
+                gen_stamp,
+            };
+            self.namespace
+                .add_block(path, penultimate.clone(), block.clone())?;
+            if let Some(prev) = penultimate {
+                self.blocks.remember_striped_block(
+                    prev.id,
+                    ec_policy.clone(),
+                    prev.num_bytes,
+                    prev.gen_stamp,
+                    true,
+                );
+            }
+            self.blocks.expect_under_construction(block.id, total_units);
+            self.blocks.remember_striped_block(
+                block.id,
+                ec_policy,
+                block.num_bytes,
+                block.gen_stamp,
+                false,
+            );
+            self.blocks.add_expected_pending(block.id, &targets);
+            return Ok((block, targets));
+        }
         let targets = self
             .choose_targets_for_policy(
                 replication,
@@ -1296,8 +1406,23 @@ impl ClientNamesystem {
                 return Ok(false);
             }
         }
-        let last_id = blocks.last().expect("last block").id;
-        let replicated = !self.blocks.holders(last_id).is_empty();
+        let last_blk = blocks.last().expect("last block");
+        let last_id = last_blk.id;
+        let ec_policy_id = self.namespace.node(id)?.ec_policy_id;
+        let replicated = if ec_policy_id != 0 {
+            let final_len = len.unwrap_or(last_blk.num_bytes);
+            let min_needed = crate::erasure_coding::get_by_id(&self.namespace, ec_policy_id)
+                .and_then(|p| crate::erasure_coding::proto_to_policy(&p))
+                .map(|pol| {
+                    hdfs_ec::real_data_block_num(final_len, pol.cell_size, pol.num_data_units)
+                        as usize
+                })
+                .unwrap_or(1)
+                .max(1);
+            self.blocks.striped_holders(last_id).len() >= min_needed
+        } else {
+            !self.blocks.holders(last_id).is_empty()
+        };
         // Hadoop `commitOrCompleteLastBlock` is a no-op when `last` is null
         // (`BlockManager.java` 1209-1210). Keep an already-committed length.
         if let Some(len) = len {
@@ -5394,6 +5519,7 @@ mod placement_tests {
             client_machine: "127.0.0.1".into(),
             overwrite: false,
             storage_policy: 0,
+            ec_policy_id: 0,
             under_construction: true,
         })
         .unwrap();
@@ -5429,6 +5555,7 @@ mod placement_tests {
                 client_machine: String::new(),
                 overwrite: false,
                 storage_policy: 0,
+                ec_policy_id: 0,
                 under_construction: false,
             })
             .unwrap();

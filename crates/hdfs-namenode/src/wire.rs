@@ -240,7 +240,7 @@ impl<'a> Cursor<'a> {
         let mut prev_size = 0i64;
         let mut prev_stamp = 0i64;
         for _ in 0..count {
-            let id = positive_long(self.u64()?, "block id")?;
+            let id = block_id_long(self.u64()?)?;
             let (num_bytes, gen_stamp) = if raw {
                 let num_bytes = non_negative_long(self.u64()?, "block length")?;
                 let gen_stamp = non_negative_long(self.u64()?, "generation stamp")?;
@@ -268,6 +268,14 @@ impl<'a> Cursor<'a> {
             });
         }
         Ok(blocks)
+    }
+}
+
+pub(crate) fn block_id_long(raw: u64) -> Result<u64, HdfsError> {
+    if raw == 0 {
+        Err(HdfsError::Protocol("block id 0 is invalid".into()))
+    } else {
+        Ok(raw)
     }
 }
 
@@ -315,12 +323,12 @@ fn decode_modified_utf8(bytes: &[u8]) -> Result<String, HdfsError> {
         .map_err(|_| HdfsError::Protocol("edit string is not UTF-8".into()))
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) struct Writer {
     buf: Vec<u8>,
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 impl Writer {
     pub(crate) fn new() -> Self {
         Self { buf: Vec::new() }

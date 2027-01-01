@@ -87,6 +87,7 @@ impl FsckQuery {
     }
 }
 
+#[derive(Default)]
 struct Counts {
     dirs: u64,
     files: u64,
@@ -113,11 +114,26 @@ struct Counts {
     decommissioning_replicas: u64,
     entering_maintenance_replicas: u64,
     in_maintenance_replicas: u64,
+    ec_size: u64,
+    ec_files: u64,
+    ec_blocks: u64,
+    ec_total_internal_blocks: u64,
+    ec_expected_internal_blocks: u64,
+    ec_min_replicated: u64,
+    ec_under_replicated: u64,
+    ec_missing_blocks: u64,
+    ec_corrupt_blocks: u64,
+    ec_corrupt_files: u64,
+    ec_missing_size: u64,
+    ec_corrupt_size: u64,
 }
 
 impl Counts {
     fn healthy(&self) -> bool {
-        self.missing_blocks == 0 && self.corrupt_blocks == 0
+        self.missing_blocks == 0
+            && self.corrupt_blocks == 0
+            && self.ec_missing_blocks == 0
+            && self.ec_corrupt_blocks == 0
     }
 
     fn average_replication(&self) -> f32 {
@@ -192,6 +208,7 @@ pub(crate) fn run(nn: &mut NameNodeProcess, query: &FsckQuery) -> (String, Vec<P
             decommissioning_replicas: 0,
             entering_maintenance_replicas: 0,
             in_maintenance_replicas: 0,
+            ..Default::default()
         },
         listing: String::new(),
         notes: Vec::new(),
@@ -240,7 +257,7 @@ pub(crate) fn run(nn: &mut NameNodeProcess, query: &FsckQuery) -> (String, Vec<P
     ));
     out.push_str(&replicated_summary(&walk.counts, defaults.replication));
     out.push_str("\nErasure Coded Block Groups:\n");
-    out.push_str(&empty_ec_summary());
+    out.push_str(&ec_summary(&walk.counts));
     if racks <= 1 {
         if live > 0 {
             out.push_str(
@@ -479,6 +496,11 @@ fn check_file(
         walk.counts.open_files_size = walk.counts.open_files_size.saturating_add(info.len);
         walk.counts.open_files_blocks += blocks.len() as u64;
         return Ok(());
+    }
+    if let Ok(Some(ec_proto)) = nn.get_erasure_coding_policy(path) {
+        if let Some(ec_pol) = crate::erasure_coding::proto_to_policy(&ec_proto) {
+            return check_ec_file(nn, path, info, &blocks, &ec_pol, walk);
+        }
     }
     if info.under_construction {
         walk.listing.push_str(&format!(
@@ -912,6 +934,161 @@ fn replicated_summary(counts: &Counts, default_replication: u32) -> String {
         ));
     }
     out.push_str("\n Blocks queued for replication:\t0\n");
+    out
+}
+
+fn check_ec_file(
+    nn: &NameNodeProcess,
+    path: &str,
+    info: &FileInfo,
+    blocks: &[crate::namespace::BlockMeta],
+    policy: &hdfs_ec::EcPolicy,
+    walk: &mut Walk<'_>,
+) -> Result<(), String> {
+    if info.under_construction {
+        walk.listing.push_str(&format!(
+            "{path} {} bytes, erasure coding: policy={}, {} block(s), OPENFORWRITE: ",
+            info.len,
+            policy.name,
+            blocks.len()
+        ));
+    } else if walk.query.files {
+        walk.listing.push_str(&format!(
+            "{path} {} bytes, erasure coding: policy={}, {} block(s): ",
+            info.len,
+            policy.name,
+            blocks.len()
+        ));
+    }
+    walk.counts.ec_files += 1;
+    walk.counts.ec_size = walk.counts.ec_size.saturating_add(info.len);
+    walk.counts.ec_blocks += blocks.len() as u64;
+    let mut file_corrupt = false;
+    let mut under_file = 0u64;
+    for block in blocks {
+        if !nn.block_complete_flag(block.id) {
+            continue;
+        }
+        let real_data =
+            hdfs_ec::real_data_block_num(block.num_bytes, policy.cell_size, policy.num_data_units)
+                as usize;
+        let real_total = real_data + policy.num_parity_units as usize;
+        let holders = nn.striped_holders(block.id);
+        let live_indices: BTreeSet<u8> = holders.iter().map(|(_, idx)| *idx).collect();
+        let live = live_indices.len();
+        walk.counts.ec_total_internal_blocks += live as u64;
+        walk.counts.ec_expected_internal_blocks += real_total as u64;
+        if live >= real_data {
+            walk.counts.ec_min_replicated += 1;
+            if live < real_total {
+                walk.counts.ec_under_replicated += 1;
+                under_file += 1;
+            }
+        } else if live == 0 {
+            walk.counts.ec_missing_blocks += 1;
+            walk.counts.ec_missing_size =
+                walk.counts.ec_missing_size.saturating_add(block.num_bytes);
+            file_corrupt = true;
+            walk.notes
+                .push(format!("{path}: MISSING block blk_{}", block.id));
+        } else {
+            walk.counts.ec_corrupt_blocks += 1;
+            walk.counts.ec_corrupt_size =
+                walk.counts.ec_corrupt_size.saturating_add(block.num_bytes);
+            file_corrupt = true;
+            walk.notes
+                .push(format!("{path}: CORRUPT blockpool  block blk_{}", block.id));
+        }
+    }
+    if file_corrupt {
+        walk.counts.ec_corrupt_files += 1;
+        walk.corrupt_paths.push(path.to_string());
+    }
+    if walk.query.files {
+        if file_corrupt {
+            walk.listing.push_str(
+                " CORRUPT
+",
+            );
+        } else if under_file > 0 {
+            walk.listing.push_str(&format!(
+                " Under replicated {under_file} block(s).
+"
+            ));
+        } else {
+            walk.listing.push_str(
+                " OK
+",
+            );
+        }
+    }
+    Ok(())
+}
+
+fn ec_summary(counts: &Counts) -> String {
+    if counts.ec_files == 0 && counts.ec_blocks == 0 {
+        return empty_ec_summary();
+    }
+    let avg = if counts.ec_blocks == 0 {
+        0.0f32
+    } else {
+        counts.ec_total_internal_blocks as f32 / counts.ec_blocks as f32
+    };
+    let min_pct = if counts.ec_blocks == 0 {
+        0.0f32
+    } else {
+        (counts.ec_min_replicated * 100) as f32 / counts.ec_blocks as f32
+    };
+    let under_pct = if counts.ec_blocks == 0 {
+        0.0f32
+    } else {
+        (counts.ec_under_replicated * 100) as f32 / counts.ec_blocks as f32
+    };
+    let missing_internal = counts
+        .ec_expected_internal_blocks
+        .saturating_sub(counts.ec_total_internal_blocks);
+    let mut out = format!(
+        " Total size:	{} B
+ Total files:	{}
+ Total block groups (validated):	{}",
+        counts.ec_size, counts.ec_files, counts.ec_blocks
+    );
+    if counts.ec_corrupt_files > 0 {
+        out.push_str(&format!(
+            "
+ ********************************
+ UNDER MIN REPL'D BLOCK GROUPS:	{}
+ CORRUPT FILES:	{}
+ MISSING BLOCK GROUPS:	{}
+ MISSING SIZE:		{} B
+ CORRUPT BLOCK GROUPS:	{}
+ CORRUPT SIZE:		{} B
+ ********************************",
+            counts.ec_missing_blocks + counts.ec_corrupt_blocks,
+            counts.ec_corrupt_files,
+            counts.ec_missing_blocks,
+            counts.ec_missing_size,
+            counts.ec_corrupt_blocks,
+            counts.ec_corrupt_size,
+        ));
+    }
+    out.push_str(&format!(
+        "
+ Minimally erasure-coded block groups:	{} ({min_pct} %)
+ Over-erasure-coded block groups:	0 (0.0 %)
+ Under-erasure-coded block groups:	{} ({under_pct} %)
+ Unsatisfactory placement block groups:	0 (0.0 %)
+ Average block group size:	{}
+ Missing block groups:		{}
+ Corrupt block groups:		{}
+ Missing internal blocks:	{missing_internal}
+",
+        counts.ec_min_replicated,
+        counts.ec_under_replicated,
+        format_replication(avg),
+        counts.ec_missing_blocks,
+        counts.ec_corrupt_blocks,
+    ));
     out
 }
 
