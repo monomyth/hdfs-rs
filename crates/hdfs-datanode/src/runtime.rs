@@ -256,11 +256,16 @@ type InvalidateBatch = Vec<(String, Vec<(u64, u64)>)>;
 
 const TRANSFER_WORKERS: usize = 2;
 
+enum TransferWork {
+    Copy(crate::commands::TransferJob),
+    EcReconstruct(crate::commands::EcReconstructJob),
+}
+
 #[derive(Clone)]
 struct CommandWorkers {
     invalidate_tx: std::sync::mpsc::Sender<InvalidateBatch>,
     invalidate_queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    transfer_tx: std::sync::mpsc::SyncSender<crate::commands::TransferJob>,
+    transfer_tx: std::sync::mpsc::SyncSender<TransferWork>,
 }
 
 /// Run `job`, catching a panic so the worker thread survives it.
@@ -393,9 +398,8 @@ impl CommandWorkers {
         })
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
 
-        let (transfer_tx, transfer_rx) = std::sync::mpsc::sync_channel::<
-            crate::commands::TransferJob,
-        >(COMMAND_QUEUE_BATCHES * TRANSFER_WORKERS);
+        let (transfer_tx, transfer_rx) =
+            std::sync::mpsc::sync_channel::<TransferWork>(COMMAND_QUEUE_BATCHES * TRANSFER_WORKERS);
         let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(transfer_rx));
         for worker_idx in 0..TRANSFER_WORKERS {
             let rx = std::sync::Arc::clone(&shared_rx);
@@ -409,12 +413,26 @@ impl CommandWorkers {
             thread::Builder::new()
                 .name(name.into())
                 .spawn(move || {
-                    let mut handle = move |job: crate::commands::TransferJob| {
+                    let mut handle = move |work: TransferWork| {
                         metrics.add_xmits_in_progress(1);
                         let _guard = XmitGuard(&metrics);
-                        let result = transfer_one(&replicas, &job);
-                        if let Err(err) = result {
-                            warn!(block_id = job.block_id, %err, "block transfer failed");
+                        match work {
+                            TransferWork::Copy(job) => {
+                                if let Err(err) = transfer_one(&replicas, &job) {
+                                    warn!(block_id = job.block_id, %err, "block transfer failed");
+                                }
+                            }
+                            TransferWork::EcReconstruct(job) => {
+                                if let Err(err) =
+                                    crate::ec_reconstruct::reconstruct_one(&replicas, &job)
+                                {
+                                    warn!(
+                                        group_id = job.block_group_id,
+                                        %err,
+                                        "EC block reconstruction failed"
+                                    );
+                                }
+                            }
                         }
                     };
                     loop {
@@ -465,10 +483,26 @@ impl CommandWorkers {
 
     fn enqueue_transfer(&self, effects: &[CommandEffect]) {
         for effect in effects {
-            if let CommandEffect::Transfer { jobs } = effect {
-                for job in jobs {
-                    offer("dn-transfer", &self.transfer_tx, job.clone());
+            match effect {
+                CommandEffect::Transfer { jobs } => {
+                    for job in jobs {
+                        offer(
+                            "dn-transfer",
+                            &self.transfer_tx,
+                            TransferWork::Copy(job.clone()),
+                        );
+                    }
                 }
+                CommandEffect::EcReconstruct { jobs } => {
+                    for job in jobs {
+                        offer(
+                            "dn-transfer",
+                            &self.transfer_tx,
+                            TransferWork::EcReconstruct(job.clone()),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
     }

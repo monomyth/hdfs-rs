@@ -277,7 +277,7 @@ fn save_erasure_coding(
     write_message(
         file,
         &ErasureCodingSection {
-            policies: namespace.erasure_policies.clone(),
+            policies: crate::erasure_coding::persisted_policies(namespace),
         },
     )?;
     commit(file, sections, "ERASURE_CODING", start)
@@ -1251,8 +1251,13 @@ fn file_message(node: &Node, permission: u64, strings: &StringIds) -> Result<INo
             )));
         }
     };
+    let is_striped = node.ec_policy_id > 0;
     Ok(INodeFile {
-        replication: Some(node.replication),
+        replication: if is_striped {
+            None
+        } else {
+            Some(node.replication)
+        },
         modification_time: Some(node.mtime),
         access_time: Some(node.atime),
         preferred_block_size: Some(node.block_size),
@@ -1263,10 +1268,17 @@ fn file_message(node: &Node, permission: u64, strings: &StringIds) -> Result<INo
         // A file's policy is `storagePolicyID`. The directory xattr is not written here.
         x_attrs: node_xattrs(node.id, 0, &node.xattrs, strings)?,
         storage_policy_id: Some(node.storage_policy),
-        // Java's `buildINodeFile` always `setBlockType`. Contiguous is 0, and
-        // proto2 still writes that explicit value.
-        block_type: Some(BlockTypeProto::Contiguous as i32),
-        erasure_coding_policy_id: None,
+        // Java's `buildINodeFile` always `setBlockType`.
+        block_type: Some(if is_striped {
+            BlockTypeProto::Striped as i32
+        } else {
+            BlockTypeProto::Contiguous as i32
+        }),
+        erasure_coding_policy_id: if is_striped {
+            Some(u32::from(node.ec_policy_id))
+        } else {
+            None
+        },
     })
 }
 
@@ -1640,7 +1652,10 @@ fn load_name_system(
     namespace.genstamp_v2 = message.genstamp_v2.unwrap_or(0);
     namespace.genstamp_v1_limit = message.genstamp_v1_limit.unwrap_or(0);
     namespace.last_block_id = message.last_allocated_block_id.unwrap_or(0);
-    namespace.last_striped_block_id = message.last_allocated_striped_block_id.unwrap_or(0);
+    namespace.last_striped_block_id = message
+        .last_allocated_striped_block_id
+        .filter(|id| *id >= crate::namespace::INITIAL_STRIPED_BLOCK_ID)
+        .unwrap_or(crate::namespace::INITIAL_STRIPED_BLOCK_ID);
     namespace.txid = message.transaction_id.unwrap_or(0);
     namespace.rolling_upgrade_start = message.rolling_upgrade_start_time;
     Ok(())
@@ -1657,6 +1672,7 @@ fn load_erasure_coding(
     let message = read_message::<ErasureCodingSection>(file, &mut remaining)?;
     expect_consumed(remaining, "ERASURE_CODING")?;
     namespace.erasure_policies = message.policies;
+    namespace.ec_default_overlay = true;
     Ok(())
 }
 
@@ -2465,13 +2481,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
             let file = inode.file.as_ref().ok_or_else(|| {
                 HdfsError::Protocol(format!("inode {} has no file body", inode.id))
             })?;
-            if file.erasure_coding_policy_id.unwrap_or(0) != 0 || file.block_type.unwrap_or(0) != 0
-            {
-                return Err(HdfsError::Protocol(format!(
-                    "inode {} is a striped file this standby cannot checkpoint",
-                    inode.id
-                )));
-            }
+            let _ec_id = file.erasure_coding_policy_id.unwrap_or(0);
             let (user, group, mode) = names(strings, file.permission.unwrap_or(0))?;
             let acls = unpack_acls(inode.id, file.acl.as_ref(), strings)?;
             let xattrs = file_xattrs(inode.id, file, strings)?;
@@ -2524,6 +2534,7 @@ fn node_from_message(inode: &INode, strings: &BTreeMap<u32, String>) -> Result<N
         client_name: extra.client_name,
         client_machine: extra.client_machine,
         storage_policy: extra.storage_policy,
+        ec_policy_id: extra.ec_policy_id,
         ns_quota: extra.ns_quota,
         ds_quota: extra.ds_quota,
         target: extra.target,
@@ -2543,6 +2554,7 @@ struct Extra {
     client_name: Option<String>,
     client_machine: Option<String>,
     storage_policy: u32,
+    ec_policy_id: u8,
     ns_quota: i64,
     ds_quota: i64,
     target: String,
@@ -2567,6 +2579,7 @@ impl Extra {
             client_name: None,
             client_machine: None,
             storage_policy,
+            ec_policy_id: 0,
             ns_quota,
             ds_quota,
             target: String::new(),
@@ -2600,6 +2613,7 @@ impl Extra {
             client_name,
             client_machine,
             storage_policy: file.storage_policy_id.unwrap_or(0),
+            ec_policy_id: file.erasure_coding_policy_id.unwrap_or(0) as u8,
             ns_quota: -1,
             ds_quota: -1,
             target: String::new(),
@@ -2617,6 +2631,7 @@ impl Extra {
             client_name: None,
             client_machine: None,
             storage_policy: 0,
+            ec_policy_id: 0,
             ns_quota: -1,
             ds_quota: -1,
             target,

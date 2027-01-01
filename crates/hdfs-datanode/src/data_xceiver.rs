@@ -3383,7 +3383,7 @@ pub fn client_write_block_from_file(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn client_write_block_reader(
+pub(crate) fn client_write_block_reader(
     client_name: &str,
     pool_id: &str,
     block_id: u64,

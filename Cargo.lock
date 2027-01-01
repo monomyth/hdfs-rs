@@ -1013,6 +1013,7 @@ dependencies = [
  "hdfs-client",
  "hdfs-config",
  "hdfs-datanode",
+ "hdfs-ec",
  "hdfs-journalnode",
  "hdfs-namenode",
  "hdfs-pqe",
@@ -1034,6 +1035,7 @@ dependencies = [
  "crc32fast",
  "ctr",
  "hdfs-datanode",
+ "hdfs-ec",
  "hdfs-pqe",
  "hdfs-proto",
  "prost",
@@ -1070,11 +1072,19 @@ dependencies = [
  "crc32fast",
  "criterion",
  "hdfs-config",
+ "hdfs-ec",
  "hdfs-pqe",
  "hdfs-proto",
  "prost",
  "rustix",
  "tracing",
+]
+
+[[package]]
+name = "hdfs-ec"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1145,6 +1155,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hdfs-config",
  "hdfs-datanode",
+ "hdfs-ec",
  "hdfs-journalnode",
  "hdfs-pqe",
  "hdfs-proto",

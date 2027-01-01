@@ -15,6 +15,7 @@ ctr = "0.10"
 crc32c = "0.6.9"
 crc32fast = "1.5.6"
 hdfs-pqe = { workspace = true }
+hdfs-ec = { workspace = true }
 hdfs-proto = { workspace = true }
 prost = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }

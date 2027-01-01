@@ -72,8 +72,23 @@ pub struct InvalidatedBlock {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DatanodeCommand {
-    Transfer { block: u64, target: String },
-    Invalidate { block: u64, bytes: u64, stamp: u64 },
+    Transfer {
+        block: u64,
+        target: String,
+    },
+    Invalidate {
+        block: u64,
+        bytes: u64,
+        stamp: u64,
+    },
+    EcReconstruction {
+        group_id: u64,
+        stamp: u64,
+        bytes: u64,
+        policy: hdfs_ec::EcPolicy,
+        sources: Vec<(String, u8)>,
+        targets: Vec<String>,
+    },
     Register,
 }
 
@@ -101,6 +116,7 @@ struct Replica {
     bytes: u64,
     stamp: u64,
     corrupt: bool,
+    block_index: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -117,6 +133,7 @@ struct Tracked {
     /// False while the file is under construction. Reconstruction waits
     /// until the block is complete (`BlockManager.scheduleReconstruction`).
     complete: bool,
+    ec_policy: Option<hdfs_ec::EcPolicy>,
     replicas: BTreeMap<String, Replica>,
     excess: BTreeSet<String>,
     pending: Vec<Pending>,
@@ -458,6 +475,7 @@ impl BlockManager {
             bytes,
             stamp,
             complete: true,
+            ec_policy: None,
             replicas: BTreeMap::new(),
             excess: BTreeSet::new(),
             pending: Vec::new(),
@@ -576,6 +594,7 @@ impl BlockManager {
                         bytes,
                         stamp,
                         complete,
+                        ec_policy: None,
                         replicas: BTreeMap::new(),
                         excess: BTreeSet::new(),
                         pending: Vec::new(),
@@ -589,6 +608,91 @@ impl BlockManager {
         }
     }
 
+    /// Record a striped block group's EC policy, logical length, stamp, and completion.
+    pub fn remember_striped_block(
+        &mut self,
+        group_id: u64,
+        policy: hdfs_ec::EcPolicy,
+        bytes: u64,
+        stamp: u64,
+        complete: bool,
+    ) {
+        let total = policy.num_all_units();
+        match self.blocks.get_mut(&group_id) {
+            Some(tracked) => {
+                tracked.replication = total;
+                tracked.bytes = bytes;
+                tracked.stamp = stamp;
+                tracked.complete = complete;
+                tracked.ec_policy = Some(policy);
+                if !complete {
+                    tracked.pending.clear();
+                    tracked.excess.clear();
+                }
+            }
+            None => {
+                self.blocks.insert(
+                    group_id,
+                    Tracked {
+                        replication: total,
+                        bytes,
+                        stamp,
+                        complete,
+                        ec_policy: Some(policy),
+                        replicas: BTreeMap::new(),
+                        excess: BTreeSet::new(),
+                        pending: Vec::new(),
+                    },
+                );
+            }
+        }
+        self.dirty_blocks.insert(group_id);
+        if complete {
+            self.recheck_complete_replicas(group_id);
+        }
+    }
+
+    /// Return all live non-corrupt (datanode_uuid, internal_block_index) pairs for a striped block group.
+    #[must_use]
+    pub fn striped_holders(&self, group_id: u64) -> Vec<(String, u8)> {
+        let Some(tracked) = self.blocks.get(&group_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u8)> = tracked
+            .replicas
+            .iter()
+            .filter_map(|(uuid, rep)| {
+                if rep.corrupt {
+                    return None;
+                }
+                let idx = rep.block_index?;
+                let alive = self.nodes.get(uuid).is_some_and(|n| n.alive);
+                if alive {
+                    Some((uuid.clone(), idx))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        out.sort_by_key(|(_, idx)| *idx);
+        out
+    }
+
+    /// Number of reported internal replicas of a striped group, corrupt or not.
+    #[must_use]
+    pub fn striped_replica_count(&self, group_id: u64) -> usize {
+        self.blocks
+            .get(&group_id)
+            .map(|tracked| tracked.replicas.len())
+            .unwrap_or(0)
+    }
+
+    /// Return the EC policy for a tracked striped block group, if any.
+    #[must_use]
+    pub fn striped_ec_policy(&self, group_id: u64) -> Option<hdfs_ec::EcPolicy> {
+        self.blocks.get(&group_id).and_then(|t| t.ec_policy.clone())
+    }
+
     /// Once a block is complete, flag any stored replica whose reported length
     /// or generation stamp disagrees with the committed block so stale or
     /// corrupt replicas reported while under construction are not hidden.
@@ -598,9 +702,19 @@ impl BlockManager {
             if !tracked.complete || tracked.bytes == 0 {
                 return;
             }
-            let expected_bytes = tracked.bytes;
             let expected_stamp = tracked.stamp;
+            let policy = tracked.ec_policy.clone();
+            let group_bytes = tracked.bytes;
             for (uuid, replica) in &mut tracked.replicas {
+                let expected_bytes = match (&policy, replica.block_index) {
+                    (Some(pol), Some(idx)) => hdfs_ec::internal_block_length(
+                        group_bytes,
+                        pol.cell_size,
+                        pol.num_data_units,
+                        u32::from(idx),
+                    ),
+                    _ => group_bytes,
+                };
                 if replica.bytes != expected_bytes || replica.stamp != expected_stamp {
                     replica.corrupt = true;
                     tracked.excess.remove(uuid);
@@ -659,7 +773,13 @@ impl BlockManager {
                 }
                 if !in_safemode {
                     for (uuid, replica) in &tracked.replicas {
-                        let bytes = if tracked.bytes != 0 {
+                        let inv_id = match replica.block_index {
+                            Some(idx) => hdfs_ec::internal_block_id(id, idx),
+                            None => id,
+                        };
+                        let bytes = if tracked.ec_policy.is_some() {
+                            replica.bytes
+                        } else if tracked.bytes != 0 {
                             tracked.bytes
                         } else {
                             replica.bytes
@@ -669,7 +789,14 @@ impl BlockManager {
                         } else {
                             replica.stamp
                         };
-                        self.enqueue_invalidate(uuid, InvalidatedBlock { id, bytes, stamp });
+                        self.enqueue_invalidate(
+                            uuid,
+                            InvalidatedBlock {
+                                id: inv_id,
+                                bytes,
+                                stamp,
+                            },
+                        );
                     }
                 }
             }
@@ -945,14 +1072,20 @@ impl BlockManager {
                 let Some(block) = self.blocks.get_mut(&id) else {
                     continue;
                 };
-                let on_storage = block
+                let reported_id = block
                     .replicas
                     .get(uuid)
-                    .is_some_and(|replica| replica.storage == storage);
-                if on_storage && !reported.contains(&id) {
-                    block.replicas.remove(uuid);
-                    block.excess.remove(uuid);
-                    self.dirty_blocks.insert(id);
+                    .filter(|replica| replica.storage == storage)
+                    .map(|replica| match replica.block_index {
+                        Some(idx) => hdfs_ec::internal_block_id(id, idx),
+                        None => id,
+                    });
+                if let Some(expected_id) = reported_id {
+                    if !reported.contains(&expected_id) {
+                        block.replicas.remove(uuid);
+                        block.excess.remove(uuid);
+                        self.dirty_blocks.insert(id);
+                    }
                 }
             }
             for &(id, bytes, stamp) in blocks {
@@ -981,17 +1114,27 @@ impl BlockManager {
         match change {
             BlockChange::Receiving => Ok(()),
             BlockChange::Received => {
-                self.placement.release(block, uuid);
-                self.clear_pending(uuid, block, stamp);
+                let lookup_id = if hdfs_ec::is_striped_block_id(block) {
+                    hdfs_ec::block_group_id(block)
+                } else {
+                    block
+                };
+                self.placement.release(lookup_id, uuid);
+                self.clear_pending(uuid, lookup_id, stamp);
                 self.add_replica(uuid, storage, block, bytes, stamp, true);
-                self.drop_satisfied_corrupt_for(block);
+                self.drop_satisfied_corrupt_for(lookup_id);
                 Ok(())
             }
             BlockChange::Deleted => {
-                if let Some(tracked) = self.blocks.get_mut(&block) {
+                let lookup_id = if hdfs_ec::is_striped_block_id(block) {
+                    hdfs_ec::block_group_id(block)
+                } else {
+                    block
+                };
+                if let Some(tracked) = self.blocks.get_mut(&lookup_id) {
                     tracked.replicas.remove(uuid);
                     tracked.excess.remove(uuid);
-                    self.dirty_blocks.insert(block);
+                    self.dirty_blocks.insert(lookup_id);
                 }
                 Ok(())
             }
@@ -1525,6 +1668,10 @@ impl BlockManager {
 
     /// Every node that still holds the block, excess and corrupt included.
     #[must_use]
+    pub fn is_alive(&self, uuid: &str) -> bool {
+        self.nodes.get(uuid).is_some_and(|n| n.alive)
+    }
+
     pub fn holders(&self, block: u64) -> Vec<String> {
         self.blocks
             .get(&block)
@@ -1705,23 +1852,34 @@ impl BlockManager {
         stamp: u64,
         invalidate_unknown: bool,
     ) {
-        let Some(block) = self.blocks.get_mut(&id) else {
+        let (lookup_id, block_index) = if hdfs_ec::is_striped_block_id(id) {
+            (hdfs_ec::block_group_id(id), Some(hdfs_ec::block_index(id)))
+        } else {
+            (id, None)
+        };
+        let Some(block) = self.blocks.get_mut(&lookup_id) else {
             if invalidate_unknown && !self.in_safemode() {
                 self.queue_invalidate(uuid, InvalidatedBlock { id, bytes, stamp });
             }
             return;
         };
-        // Preserve corruption marked by reportBadBlocks across subsequent full
-        // block reports listing the same (bytes, stamp), matching Hadoop
-        // BlockManager (corruptReplicas is not cleared by a block report).
         let already_corrupt = block
             .replicas
             .get(uuid)
             .is_some_and(|prev| prev.corrupt && prev.bytes == bytes && prev.stamp == stamp);
+        let expected_bytes = match (&block.ec_policy, block_index) {
+            (Some(pol), Some(idx)) => hdfs_ec::internal_block_length(
+                block.bytes,
+                pol.cell_size,
+                pol.num_data_units,
+                u32::from(idx),
+            ),
+            _ => block.bytes,
+        };
         let corrupt = already_corrupt
             || (block.complete
                 && block.bytes != 0
-                && (block.bytes != bytes || block.stamp != stamp));
+                && (expected_bytes != bytes || block.stamp != stamp));
         block.replicas.insert(
             uuid.to_string(),
             Replica {
@@ -1729,9 +1887,10 @@ impl BlockManager {
                 bytes,
                 stamp,
                 corrupt,
+                block_index,
             },
         );
-        self.dirty_blocks.insert(id);
+        self.dirty_blocks.insert(lookup_id);
     }
 
     /// `BlockManager.findAndMarkBlockAsCorrupt`: mark a specific replica on
@@ -1776,7 +1935,7 @@ impl BlockManager {
     }
 
     fn drop_satisfied_corrupt_for(&mut self, id: u64) {
-        let corrupt_replicas: Vec<(String, u64, u64)> = {
+        let corrupt_replicas: Vec<(String, u64, u64, Option<u8>)> = {
             let Some(block) = self.blocks.get(&id) else {
                 return;
             };
@@ -1790,20 +1949,44 @@ impl BlockManager {
                 .replicas
                 .iter()
                 .filter(|(_, replica)| replica.corrupt)
-                .map(|(uuid, replica)| (uuid.clone(), replica.bytes, replica.stamp))
+                .map(|(uuid, replica)| {
+                    (
+                        uuid.clone(),
+                        replica.bytes,
+                        replica.stamp,
+                        replica.block_index,
+                    )
+                })
                 .collect()
         };
         if corrupt_replicas.is_empty() {
             return;
         }
         if let Some(block) = self.blocks.get_mut(&id) {
-            for (uuid, _, _) in &corrupt_replicas {
+            for (uuid, _, _, _) in &corrupt_replicas {
                 block.replicas.remove(uuid);
                 block.excess.remove(uuid);
             }
         }
-        for (uuid, bytes, stamp) in corrupt_replicas {
-            self.queue_invalidate(&uuid, InvalidatedBlock { id, bytes, stamp });
+        let targets: Vec<(String, u64, u64, u64)> = corrupt_replicas
+            .into_iter()
+            .map(|(uuid, bytes, stamp, block_index)| {
+                let inv_id = match block_index {
+                    Some(idx) => hdfs_ec::internal_block_id(id, idx),
+                    None => id,
+                };
+                (uuid, inv_id, bytes, stamp)
+            })
+            .collect();
+        for (uuid, inv_id, bytes, stamp) in targets {
+            self.queue_invalidate(
+                &uuid,
+                InvalidatedBlock {
+                    id: inv_id,
+                    bytes,
+                    stamp,
+                },
+            );
         }
         self.dirty_blocks.insert(id);
     }
@@ -1863,7 +2046,9 @@ impl BlockManager {
                 DatanodeCommand::Transfer { block, target } => {
                     !(*block == block_id && target == uuid)
                 }
-                DatanodeCommand::Invalidate { .. } | DatanodeCommand::Register => true,
+                DatanodeCommand::Invalidate { .. }
+                | DatanodeCommand::Register
+                | DatanodeCommand::EcReconstruction { .. } => true,
             });
         }
     }
@@ -1903,6 +2088,10 @@ impl BlockManager {
         if !block.complete {
             return;
         }
+        if let Some(policy) = block.ec_policy.clone() {
+            self.schedule_one_striped(id, &policy);
+            return;
+        }
         let replication = block.replication;
         let (bytes, stamp) = (block.bytes, block.stamp);
         if self.is_under_replicated(block) {
@@ -1927,6 +2116,83 @@ impl BlockManager {
             if still_under || still_over {
                 self.dirty_blocks.insert(id);
             }
+        }
+    }
+
+    fn schedule_one_striped(&mut self, group_id: u64, policy: &hdfs_ec::EcPolicy) {
+        let Some(block) = self.blocks.get(&group_id) else {
+            return;
+        };
+        if !block.pending.is_empty() {
+            return;
+        }
+        let real_data =
+            hdfs_ec::real_data_block_num(block.bytes, policy.cell_size, policy.num_data_units);
+        if real_data == 0 {
+            return;
+        }
+        let real_total = real_data + policy.num_parity_units;
+        let mut live_by_idx: BTreeMap<u8, String> = BTreeMap::new();
+        let mut used_nodes: BTreeSet<String> = BTreeSet::new();
+        for (uuid, rep) in &block.replicas {
+            if rep.corrupt {
+                continue;
+            }
+            let alive = self
+                .nodes
+                .get(uuid)
+                .is_some_and(|n| n.alive && n.admin == AdminState::Normal);
+            if !alive {
+                continue;
+            }
+            used_nodes.insert(uuid.clone());
+            if let Some(idx) = rep.block_index {
+                live_by_idx.entry(idx).or_insert_with(|| uuid.clone());
+            }
+        }
+        let live_count = live_by_idx.len() as u32;
+        // Need at least real_data live internal blocks to decode, and < real_total to need reconstruction
+        if live_count < real_data || live_count >= real_total {
+            return;
+        }
+        let missing = (real_total - live_count) as usize;
+        let mut targets: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(uuid, n)| {
+                n.alive && n.admin == AdminState::Normal && !used_nodes.contains(*uuid)
+            })
+            .map(|(uuid, n)| (n.transfers.len(), uuid.clone()))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|(_, u)| u)
+            .take(missing)
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let sources: Vec<(String, u8)> = live_by_idx.into_iter().map(|(idx, u)| (u, idx)).collect();
+        let coordinator = sources[0].0.clone();
+        let (bytes, stamp) = (block.bytes, block.stamp);
+        let now = self.now_ms;
+        if let Some(block_mut) = self.blocks.get_mut(&group_id) {
+            for t in &targets {
+                block_mut.pending.push(Pending {
+                    target: t.clone(),
+                    at: now,
+                });
+            }
+        }
+        self.pending_blocks.insert(group_id);
+        if let Some(node) = self.nodes.get_mut(&coordinator) {
+            node.transfers.push_back(DatanodeCommand::EcReconstruction {
+                group_id,
+                stamp,
+                bytes,
+                policy: policy.clone(),
+                sources,
+                targets: std::mem::take(&mut targets),
+            });
         }
     }
 
@@ -2145,7 +2411,9 @@ impl BlockManager {
         }
         if node.transfers.iter().any(|command| match command {
             DatanodeCommand::Transfer { block: queued, .. } => *queued == block,
-            DatanodeCommand::Invalidate { .. } | DatanodeCommand::Register => false,
+            DatanodeCommand::Invalidate { .. }
+            | DatanodeCommand::Register
+            | DatanodeCommand::EcReconstruction { .. } => false,
         }) {
             return;
         }
@@ -2931,6 +3199,9 @@ fn commands(blocks: &mut BlockManager, step: &str, nodes: &[&str], lines: &mut V
                     }
                     DatanodeCommand::Register => {
                         format!("STATE {step} cmd {uuid} {ACTION_REGISTER} register")
+                    }
+                    DatanodeCommand::EcReconstruction { group_id, .. } => {
+                        format!("STATE {step} cmd {uuid} ec_reconstruct {group_id}")
                     }
                 });
             }

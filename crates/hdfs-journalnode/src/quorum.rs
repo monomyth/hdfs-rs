@@ -2057,7 +2057,13 @@ mod tests {
     fn a_stalled_member_does_not_block_a_quorum_epoch() {
         let scratch = Scratch::new("stall-phase");
         let quorum = three(&scratch);
-        quorum.set_phase_timeout(Duration::from_millis(40));
+        // The phase budget also bounds the epoch promises of the healthy
+        // members, which write to disk. A 40 ms budget expired before any
+        // journal promised when the machine was busy, and the call failed
+        // with "new epoch has 0 of 3 journals". The stalled member stays
+        // stalled until the end of the test, so a call that waited on it
+        // would still miss the 2 s deadline below.
+        quorum.set_phase_timeout(Duration::from_millis(1_000));
         quorum.set_member_stalled(2, true);
         let started = Instant::now();
         quorum.new_epoch_settled(Epoch::new(1), "ns1").unwrap();
