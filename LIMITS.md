@@ -22,9 +22,9 @@ takes a new journal epoch, and serves client and DataNode RPC.
 
 The checkpoint fails closed. If an edit or an image carries something it
 cannot rebuild, it writes no new image. Replay applies storage-type quotas,
-cache pools, ACLs, extended attributes, snapshots, and delegation tokens.
-It refuses erasure-coding policy edits, erasure-coded file creation, striped
-block ids, and any other opcode it does not apply.
+cache pools, ACLs, extended attributes, snapshots, delegation tokens,
+storage policies, erasure-coding policy edits, and erasure-coded files with
+striped blocks. It refuses any other opcode it does not apply.
 
 Checkpoints read only uncompressed images. Loading an image refuses the
 `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL`
@@ -90,22 +90,23 @@ ZooKeeper path. Kerberos and ZooKeeper TLS are not implemented.
 `hdfs dfs` implements the Hadoop 3.5.0 verbs and flags that current
 ClientProtocol and DataTransfer RPCs can serve, including path globbing,
 `-df`, `-getmerge`, `-find`, `-text` for plain and gzip files, `-checksum`
-via DataNode `OP_BLOCK_CHECKSUM`, `-truncate`, and `-concat`.
+via DataNode `OP_BLOCK_CHECKSUM`, `-truncate`, `-concat`, `-setrep`, `-touch`, `-expunge`, snapshots, ACLs, and extended attributes.
 
-Still not implemented, because the NameNode or DataNode does not serve the
-needed RPC or feature:
+Storage policies are managed with `hdfs storagepolicies`. When `fs.trash.interval`
+is positive (in minutes), `hdfs dfs -rm` moves files to trash unless
+`-skipTrash` is given. `hdfs dfs -expunge [-immediate]` is implemented.
 
-- `-expunge`: trash is not enabled (`dfs.namenode.trash` / trash interval)
-- `-setStoragePolicy`, `-getStoragePolicy`, `-unsetStoragePolicy`: storage-policy RPCs
-- `-ls -e`, `-count -e`, erasure-coding policy listing: EC policy RPCs
-- `-count -t` storage-type quotas: the NameNode stores these quotas, but `getContentSummary` does not return type quota infos
+Still not implemented in the Rust command line:
+
+- `-ls -e`, `-count -e`: the Rust client rejects these flags. `hdfs ec -listPolicies` lists erasure-coding policies, and `hdfs ec -getPolicy -path <path>` shows the policy of a path.
+- `-count -t` storage-type quotas: the NameNode stores these quotas and `getContentSummary` returns type quota infos, but the Rust client rejects `-t`
 - `-find -L` / `-H` symlink follow, and other find expressions (`-print`, `-name`, `-iname`, `-print0` are implemented)
 - `-text` SequenceFile and Avro decoding
 - `-put -l` lazy persist: the flag is accepted and ignored, and no lazy-persist storage policy is applied
 - `-appendToFile` of a directory source
 - `-moveToLocal` is implemented as get plus remote delete; Java 3.5.0 itself still prints "Not implemented yet"
 
-`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-includeSnapshots`, `-openforwrite`, `-list-corruptfileblocks`, `-showprogress`, `-blockId`, `-delete` (closed corrupt files only), and `-move` (closed corrupt files to `/lost+found`) are implemented. Storage-policy, erasure-coding, upgrade-domain, and `-replicate` flags stay unimplemented.
+`hdfs fsck` talks to the active NameNode HTTP `/fsck` endpoint. `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-includeSnapshots`, `-openforwrite`, `-list-corruptfileblocks`, `-showprogress`, `-blockId`, `-delete` (closed corrupt files only), and `-move` (closed corrupt files to `/lost+found`) are implemented. The `-storagepolicies`, `-ec`, `-upgradedomains`, and `-replicate` flags stay unimplemented, although storage policies and erasure coding themselves are implemented.
 
 `hdfs dfsadmin` implements `-report` (with `-live`, `-dead`, `-decommissioning`, `-enteringmaintenance`, `-inmaintenance` filters), `-safemode` (`get|enter|leave|wait|forceExit`), `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`, `-setBalancerBandwidth`, `-getBalancerBandwidth`, `-refreshNamenodes`, `-deleteBlockPool`, `-shutdownDatanode`, `-evictWriters`, `-getDatanodeInfo`, `-triggerBlockReport`, `-reconfig datanode|namenode`, `-refreshServiceAcl`, `-refreshUserToGroupsMappings`, `-refreshSuperUserGroupsConfiguration`, `-refreshCallQueue`, `-refresh`, `-listOpenFiles`, `-metasave`, `-fetchImage`, `-allowSnapshot`, and `-disallowSnapshot`. `-refreshUserToGroupsMappings` clears the NameNode user-to-groups cache and `-refreshSuperUserGroupsConfiguration` reloads `dfs.permissions.superusergroup` from the configured site files (and clears the group cache); `-refreshServiceAcl` returns Hadoop's `IOException: Service Level Authorization not enabled!` because `hadoop-policy.xml` service-level authorization is not implemented, and `-refreshCallQueue` returns `UnsupportedOperationException` because a reloadable Hadoop FairCallQueue is not implemented.
 
@@ -117,23 +118,26 @@ Temporary Redirects (and `noredirect=true`) to DataNodes for `CREATE`,
 `APPEND`, `OPEN`, and `GETFILECHECKSUM`, and `hdfs dfs` `webhdfs://` URI
 dispatch.
 
-Supported WebHDFS operations (56 of 65 Hadoop 3.5.0 ops match Hadoop):
-- GET (28 of 30): `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
+The following counts are for the NameNode WebHDFS endpoint.
+
+Supported WebHDFS operations (58 of 65 Hadoop 3.5.0 ops match Hadoop):
+- GET (27 of 30): `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
   `LISTSTATUS_BATCH`, `GETCONTENTSUMMARY`, `GETQUOTAUSAGE`,
   `GETFILECHECKSUM`, `GETHOMEDIRECTORY`, `GETDELEGATIONTOKEN`,
   `GET_BLOCK_LOCATIONS`, `GETFILEBLOCKLOCATIONS`, `GETACLSTATUS`,
   `CHECKACCESS`, `GETXATTRS`, `LISTXATTRS`, `GETTRASHROOT`,
   `GETTRASHROOTS`, `GETALLSTORAGEPOLICY`, `GETSTORAGEPOLICY`,
-  `GETECPOLICY`, `GETSERVERDEFAULTS`, `GETLINKTARGET`, `GETSTATUS`,
+  `GETSERVERDEFAULTS`, `GETLINKTARGET`, `GETSTATUS`,
   `GETSNAPSHOTDIFF`, `GETSNAPSHOTDIFFLISTING`,
   `GETSNAPSHOTTABLEDIRECTORYLIST`, `GETSNAPSHOTLIST`.
-- PUT (23 of 28): `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
+- PUT (25 of 28): `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
   `renameoptions`), `SETREPLICATION`, `SETOWNER`, `SETPERMISSION`,
   `SETTIMES`, `RENEWDELEGATIONTOKEN`, `CANCELDELEGATIONTOKEN`, `SETACL`,
   `MODIFYACLENTRIES`, `REMOVEACLENTRIES`, `REMOVEDEFAULTACL`, `REMOVEACL`,
   `SETXATTR`, `REMOVEXATTR`, `SETQUOTA`, `SETQUOTABYSTORAGETYPE`,
-  `ALLOWSNAPSHOT`, `DISALLOWSNAPSHOT`, `CREATESNAPSHOT`, `RENAMESNAPSHOT`.
-- POST (3 of 5): `APPEND`, `CONCAT`, `TRUNCATE`.
+  `ALLOWSNAPSHOT`, `DISALLOWSNAPSHOT`, `CREATESNAPSHOT`, `RENAMESNAPSHOT`,
+  `SETSTORAGEPOLICY`, `SATISFYSTORAGEPOLICY`.
+- POST (4 of 5): `APPEND`, `CONCAT`, `TRUNCATE`, `UNSETSTORAGEPOLICY`.
 - DELETE (2 of 2): `DELETE`, `DELETESNAPSHOT`.
 
 `GETFILESTATUS`, `LISTSTATUS`, `OPEN`, and `GETFILECHECKSUM` resolve
@@ -141,15 +145,17 @@ Hadoop `.snapshot` paths the same way the RPC `getFileInfo` and
 `getListing` calls do. `GETCONTENTSUMMARY` reports the snapshot counts
 from the same `snapshot_content_summary` used by RPC.
 
-Answered, but not matching a default Hadoop 3.5.0 cluster (stubs, not counted):
+Answered, but not matching a default Hadoop 3.5.0 cluster (3 of 65, not counted):
 - `GETECPOLICIES` returns `{"ErasureCodingPolicies":{"ErasureCodingPolicyInfo":null}}`.
   A default cluster lists the built-in policies (`RS-6-3-1024k`, `RS-3-2-1024k`,
-  `RS-6-3-LEGACY`, `XOR-2-1-1024k`, `RS-10-4-1024k`).
+  `RS-LEGACY-6-3-1024k`, `XOR-2-1-1024k`, `RS-10-4-1024k`).
 - `GETECCODECS` returns `{"ErasureCodingCodecs":{}}`. A default cluster lists
   the registered codecs and their coders.
+- `GETECPOLICY` returns `{"ErasureCodingPolicy":null}` for every existing
+  path. That is what a default cluster returns for a replicated file or
+  directory, but not for a path with an erasure-coding policy. The RPC
+  `getErasureCodingPolicy` and `hdfs ec -getPolicy` return the actual policy.
 
-`GETECPOLICY` returns `{"ErasureCodingPolicy":null}` for an existing path,
-which is what a default cluster returns for a replicated file or directory.
 `GETSTORAGEPOLICY` returns the stored policy, `HOT` when none is set, and
 `GETALLSTORAGEPOLICY` lists the eight built-in policies.
 
@@ -158,12 +164,16 @@ NameNode and in safe mode, and its edits are appended to the edit log or the
 journal quorum and synced, the same as the RPC path. `CREATE` and `APPEND`
 are redirected to a DataNode, which performs them through NameNode RPC.
 
-Remaining WebHDFS operations (7 of 65) return 400 `UnsupportedOperationException`
-because the NameNode does not implement the feature:
-- Storage policy writes: `SETSTORAGEPOLICY`, `UNSETSTORAGEPOLICY`,
-  `SATISFYSTORAGEPOLICY`.
+Remaining WebHDFS operations (4 of 65) return 400 `UnsupportedOperationException`.
+The NameNode serves these changes through RPC and `hdfs ec`, but not through
+WebHDFS:
 - Erasure coding writes: `ENABLEECPOLICY`, `DISABLEECPOLICY`, `SETECPOLICY`,
   `UNSETECPOLICY`.
+
+## HttpFS
+
+`hdfs-httpfs` refuses the erasure-coding operations `GETECPOLICY`,
+`GETECPOLICIES`, `GETECCODECS`, `SETECPOLICY`, and `UNSETECPOLICY`.
 
 ## What this repository is not
 
@@ -171,6 +181,6 @@ It is not a full Hadoop distribution. There is no YARN, no router-based
 federation, and no claim that every Hadoop feature has a Rust path.
 Rollback of a DataNode is the Java unit, described in the README.
 
-## Snapshots
+## Erasure coding
 
-Renames of files or directories currently referenced by a snapshot (which require `INodeReference` records) are refused with `SnapshotException`, and loading an fsimage with a non-empty `INODE_REFERENCE` section fails closed.
+Appending to an erasure-coded file returns `UnsupportedOperationException`.

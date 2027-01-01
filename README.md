@@ -18,10 +18,13 @@ These Hadoop HDFS pieces have a Rust implementation in this repository.
 | DataNode | `hdfs-datanode` | Register, heartbeat, block reports, reads, pipeline writes, Java data directory, web UI, metrics |
 | JournalNode | `hdfs-journalnode` | Quorum journal protocol, edit-log storage in the Hadoop 3.5.0 layout, web UI, `/jmx`, and `/prom` |
 | Failover controller | `hdfs-zkfc` | ZooKeeper election, health checks, fencing, and `ZKFCProtocol` |
+| HttpFS | `hdfs-httpfs` | Separate HTTP and HTTPS gateway that serves `/webhdfs/v1` through the client library |
+| Key Management Server | `hdfs-kms` | Key management REST API and encrypted keystore for encryption zones |
 | Client library | (library) | Hadoop 3.5.0 NameNode and HA calls used by the `hdfs` command |
 | Command line | `hdfs` | A subset of Hadoop's `hdfs` command, plus the server entry points |
 | Configuration | (library) | Hadoop XML and JSON, same property names |
-| Protocol types | (library) | Block ids, errors, and Hadoop 3.5.0 protocol buffers |
+| Protocol types | (library) | Block ids, errors, file checksums, and Hadoop 3.5.0 protocol buffers |
+| Erasure coding | (library) | Reed-Solomon and XOR codecs and erasure-coding policies |
 
 `hdfs datanode`, `hdfs journalnode`, and `hdfs zkfc` start the same long-running servers. `hdfs namenode` only loads configuration and exits. The NameNode that listens is `hdfs-namenode`.
 
@@ -45,13 +48,23 @@ The HA HTTP address (`dfs.namenode.http-address`, default port 9870) serves:
 
 Client and DataNode methods on the RPC port include `getServerDefaults`, `getFileInfo`, `getListing`, `getBlockLocations`, `getFsStats`, `getContentSummary`, `listCorruptFileBlocks`, `setReplication`, `setPermission`, `setOwner`, `mkdirs`, `rename`, `rename2`, `delete`, `create`, `append`, `truncate` (block-boundary and mid-block, including copy-on-truncate for snapshots), `concat`, `addBlock`, `getAdditionalDatanode`, `updateBlockForPipeline`, `updatePipeline`, `complete`, `abandonBlock`, `fsync`, `renewLease`, `recoverLease`, `commitBlockSynchronization`, `registerDatanode`, `sendHeartbeat`, `blockReport`, `blockReceivedAndDeleted`, `versionRequest`, `getDatanodeReport`, `refreshNodes`, `setSafeMode`, `saveNamespace`, `rollEdits`, `rollEditLog`, `getHAServiceState`, `setQuota`, and `getQuotaUsage`. High-availability methods include `getServiceStatus`, `monitorHealth`, `transitionToActive`, `transitionToStandby`, and `transitionToObserver`.
 
-The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applies the common namespace edits, including permissions, owner, quotas, storage-type quotas, cache pools, cache directives, concat, append, truncate, and storage policy. Images that already contain access-control lists, extended attributes, snapshots, or delegation-token records can be loaded and written back. See [What is not implemented](#what-is-not-implemented-inside-the-converted-hdfs-components) for the edits and image sections that still stop a checkpoint.
+The checkpoint can load and save uncompressed Hadoop 3.5.0 images. Replay applies the common namespace edits, including permissions, owner, quotas, storage-type quotas, cache pools, cache directives, concat, append, truncate, storage policy, snapshots, access-control lists, extended attributes, and erasure coding. Images that contain access-control lists, extended attributes, snapshots, delegation-token records, or erasure-coded files can be loaded and written back. See [What is not implemented](#what-is-not-implemented-inside-the-converted-hdfs-components) for the edits and image sections that still stop a checkpoint.
+
+### Filesystem features
+
+- Snapshots: create, delete, and rename snapshots. A file or directory that a snapshot refers to can be renamed; the image keeps the `INODE_REFERENCE` records needed to read the snapshot.
+- Trash: `fs.trash.interval` (minutes, default 0) enables trash. `hdfs dfs -rm` then moves deleted paths to trash unless `-skipTrash` is given. The active NameNode removes expired trash.
+- Storage policies: eight built-in policies, managed with `hdfs storagepolicies` or WebHDFS. The NameNode returns both namespace and storage-type quotas in content summaries.
+- Encryption zones: `hdfs crypto` creates and manages encryption zones. The client encrypts and decrypts file contents with AES-CTR and gets keys from the key management server named by `hadoop.security.key.provider.path`.
+- Observer reads: after `hdfs haadmin -transitionToObserver`, an observer NameNode serves reads. With `dfs.namenode.state.context.enabled=true`, coordinated reads wait until the observer has applied the client's state. The Rust client reads from an observer when `dfs.client.failover.proxy.provider.<nameservice>` is `org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider`.
+- Erasure coding: the five built-in Hadoop 3.5.0 policies are present, and only `RS-6-3-1024k` is enabled by default. `hdfs ec` manages policies. The client writes and reads striped files and reconstructs data during a read when some DataNodes are unavailable. The NameNode asks DataNodes to rebuild missing striped blocks.
+- Checksums: `hdfs dfs -checksum`, NameNode/DataNode WebHDFS, and HttpFS use the shared file checksum code in `crates/hdfs-proto/src/file_checksum.rs`. See [verify/file-checksum](verify/file-checksum/README.md).
 
 ### DataNode
 
 The DataNode registers with each configured NameNode, sends heartbeats and block reports, and serves block reads, pipeline writes, and block checksums. Packet bodies are streamed. Fresh data directories and existing Java directories (`current/VERSION`) use the Hadoop 3.5.0 on-disk layout (`current/VERSION`, `current/BP-*/current/VERSION`, `finalized/subdirN/subdirN/blk_<id>`, `.meta`, `rbw/`, `tmp/`) by default, so a Rust DataNode can be stopped and replaced in place by a Java 3.5.0 DataNode. Existing legacy native directories (`dnid`, `blocks/`, or `rbw/` without `current/VERSION`) stay on the legacy native layout without migrating live data.
 
-Heartbeat commands that this process carries out: transfer a block to another DataNode, delete an invalidated block, recover a replica, re-register, and shut down. The inter-DataNode port answers `getReplicaVisibleLength`, `initReplicaRecovery`, and `updateReplicaUnderRecovery`.
+Heartbeat commands that this process carries out: transfer a block to another DataNode, delete an invalidated block, recover a replica, reconstruct a missing erasure-coded block, update block-access keys, set balancer bandwidth, re-register, and shut down. The inter-DataNode port answers `getReplicaVisibleLength`, `initReplicaRecovery`, and `updateReplicaUnderRecovery`.
 
 The HTTP address (`dfs.datanode.http.address`) serves `/` and `/datanode.html`, `/jmx` (including `DirectoryScanner` and volume health), `/prom`, `/metrics`, `/conf`, `/stacks`, `/logs`, and a read-only `/logLevel` page. A periodic directory scanner (`dfs.datanode.directoryscan.interval`, default 21600 s) reconciles on-disk blocks against the in-memory block map and checks volume health without automatically deleting block files.
 
@@ -67,14 +80,24 @@ Set `HDFS_RS_DATANODE_UUID` to the Java `datanodeUuid` when the transfer address
 
 The parent ZooKeeper path must already exist. This process does not run `hdfs zkfc -formatZK`. [deploy/README.md](deploy/README.md) has the unit file. Installing that unit is a separate operations step from landing the code.
 
+### HttpFS and key management
+
+`hdfs-httpfs --config-dir <dir>` reads `core-site.xml`, `hdfs-site.xml`, and `httpfs-site.xml`. Without `--config-dir` it uses `HTTPFS_CONFIG` or `HADOOP_CONF_DIR`. It listens on port 14000 by default and serves `/webhdfs/v1` and `/jmx`. It transfers file data itself, using its own upload URLs for the two-step create and append requests. It supports simple authentication, signed `hadoop.auth` cookies, proxy users (`doas`), read-only access mode, and optional HTTPS.
+
+`hdfs-kms serve --bind <host:port> --keystore <file> --password-file <file>` starts the key management server at `/kms/v1/`. The default bind address is `0.0.0.0:9600`. Optional `--acls-xml` reads Hadoop `kms-acls.xml`; `--tls-cert` and `--tls-key` enable HTTPS. Keys can be imported from a JSON export or from a Hadoop Java keystore. See [docs/CONFIG.md](docs/CONFIG.md).
+
 ### Client and configuration
 
 The Rust `hdfs` command accepts:
 
 - `hdfs namenode -format [-clusterid <id>] [-force] [-nonInteractive]`, `-metadataVersion`
-- `hdfs dfs` implements the Hadoop 3.5.0 verbs backed by current RPCs, including globbing, `-ls` sort flags, `-df`, `-put`/`-get` with multiple sources, `-getmerge`, `-find`, `-text`, `-checksum`, `-truncate`, `-concat`, `-help`, and `-usage`. See [LIMITS.md](LIMITS.md) for verbs and flags that still need NameNode or DataNode work.
+- `hdfs dfs` implements the Hadoop 3.5.0 verbs backed by current RPCs, including globbing, `-ls` sort flags, `-df`, `-put`/`-get` with multiple sources, `-getmerge`, `-find`, `-text`, `-checksum`, `-truncate`, `-concat`, `-setrep`, `-touch`, `-expunge`, snapshot commands, ACLs, extended attributes, `-help`, and `-usage`. See [LIMITS.md](LIMITS.md) for verbs and flags that are still missing.
+- `hdfs lsSnapshottableDir` and `hdfs snapshotDiff <snapshotDir> <from> <to>`
+- `hdfs storagepolicies -listPolicies`, `-getStoragePolicy`, `-setStoragePolicy`, `-unsetStoragePolicy`, `-satisfyStoragePolicy`
+- `hdfs ec -listPolicies`, `-listCodecs`, `-enablePolicy`, `-disablePolicy`, `-removePolicy`, `-setPolicy`, `-getPolicy`, `-unsetPolicy`, `-verifyClusterSetup`
+- `hdfs crypto -createZone`, `-listZones`, `-getFileEncryptionInfo`, `-provisionTrash`, `-reencryptZone`
 - `hdfs dfsadmin -report [-live|-dead|-decommissioning|-enteringmaintenance|-inmaintenance]`, `-safemode get|enter|leave|wait|forceExit`, `-saveNamespace`, `-refreshNodes`, `-printTopology`, `-rollEdits`, `-setQuota`, `-clrQuota`, `-setSpaceQuota`, `-clrSpaceQuota`
-- `hdfs fsck` with `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-openforwrite`, `-list-corruptfileblocks`, `-blockId`, `-showprogress`, `-delete`, and `-move`
+- `hdfs fsck` with `-files`, `-blocks`, `-locations`, `-racks`, `-replicaDetails`, `-maintenance`, `-includeSnapshots`, `-openforwrite`, `-list-corruptfileblocks`, `-blockId`, `-showprogress`, `-delete`, and `-move`
 - `hdfs haadmin -getAllServiceState`, `-getServiceState`, `-checkHealth`, `-transitionToActive`, `-transitionToStandby`, `-transitionToObserver`, `-failover`, `-ns`, `--forcemanual`, `--forceactive`, `--forcefence`
 - `hdfs dfsadmin -setBalancerBandwidth`, `-getBalancerBandwidth`
 - `hdfs balancer`
@@ -101,9 +124,7 @@ These pieces stay outside this repository. A cluster that uses hdfs-rs still nee
 | YARN | Not in this repository. |
 | MapReduce | Not in this repository. |
 | HDFS Router-Based Federation | Not in this repository. |
-| HttpFS | Not in this repository. The NameNode HTTP server exposes a WebHDFS subset. That is not the HttpFS gateway. |
 | NFS Gateway | Not in this repository. |
-| KMS | Not in this repository. |
 | Mover | Not in this repository. |
 | Secondary NameNode | Not in this repository. Checkpointing here is the HA standby path. |
 | Hadoop `hdfs` command | The full Hadoop 3.5.0 client is still Java. Operators can keep using that client against hdfs-rs. The Rust `hdfs` command covers only the subset listed above. |
@@ -119,11 +140,10 @@ Each item below was checked against the current source on `main`.
 - `hdfs-namenode` with no flags, and `hdfs namenode`, do not serve RPC.
 - `--standby --follow` never becomes active. Its HTTP port is a JSON status page, not `dfshealth.html`.
 - `hdfs namenode -format` writes Hadoop 3.5.0 `current/VERSION` (`layoutVersion=-67`), `seen_txid`, and `fsimage_0000000000000000000`; it does not format ZooKeeper or remote JournalNodes.
-- Edit replay refuses snapshot opcodes, `OP_SET_ACL`, `OP_SET_XATTR`, `OP_REMOVE_XATTR`, and erasure-coding policy opcodes. The checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`). PQE delegation-token opcodes are applied.
-- Image load refuses `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` sections, compressed images, striped files, and snapshot diffs that are not empty directory-root records (`crates/hdfs-namenode/src/fsimage.rs`).
-- Striped block ids (erasure coding) are refused.
-- The RPC port does not implement snapshot methods, ACL methods, or xattr methods. A call to one of those names returns `no such method`.
-- Located blocks carry empty block tokens. File status carries no encryption info.
+- Edit replay refuses opcodes it does not apply, and the checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`).
+- Image load refuses `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` sections, unknown sections, and compressed images (`crates/hdfs-namenode/src/fsimage.rs`).
+- Erasure-coding policies are read and changed through RPC and `hdfs ec`. WebHDFS and HttpFS do not provide the full set of erasure-coding operations; see [LIMITS.md](LIMITS.md#webhdfs).
+- Block tokens appear in located blocks only when `dfs.block.access.token.enable=true`.
 - Authentication is Hadoop `SIMPLE` or PQE. Kerberos is not implemented. When `hadoop.security.authentication=pqe`, `getDelegationToken`, `renewDelegationToken`, and `cancelDelegationToken` issue and verify ML-DSA-87 + HMAC-SHA-512 tokens only. Classical HMAC-SHA1, MD5, RSA, ECDSA, and unsigned tokens are rejected. `hdfs fetchdt` writes a JSON PQE token file.
 - Safe-mode tip strings and striped safe-block counts are not implemented (`crates/hdfs-namenode/src/blockmap.rs`). `dfs.namenode.safemode.min.datanodes` is enforced alongside the block threshold.
 - Edit-log retention (`dfs.namenode.retention.purge`, `dfs.namenode.num.extra.edits.retained`, `dfs.namenode.max.extra.edits.segments.retained`) purges local finalized edits on the standby after checkpointing and purges QJM segments from the active NameNode on checkpoint upload; the read-only standby never calls QJM `newEpoch`.
@@ -131,33 +151,32 @@ Each item below was checked against the current source on `main`.
 
 ### DataNode
 
-- Authentication is Hadoop `SIMPLE`. Kerberos is not implemented (`crates/hdfs-datanode/src/rpc.rs`).
-- Block tokens are off. Encrypted data transfer is off (`crates/hdfs-datanode/src/messages.rs`).
+- Authentication is Hadoop `SIMPLE` or PQE. Kerberos is not implemented (`crates/hdfs-datanode/src/rpc.rs`).
+- Block tokens and encrypted data transfer are off by default. They are enabled with `dfs.block.access.token.enable` and `dfs.encrypt.data.transfer`; see [docs/CONFIG.md](docs/CONFIG.md).
 - Short-circuit local reads use `dfs.client.read.shortcircuit` and `dfs.domain.socket.path`. The DataNode serves `getBlockLocalPathInfo` and the domain-socket ops `REQUEST_SHORT_CIRCUIT_SHM`, `REQUEST_SHORT_CIRCUIT_FDS`, and `RELEASE_SHORT_CIRCUIT_FDS`.
-- Data-transfer operations other than write, read, transfer, block checksum, balancer block copy and replace, and the short-circuit ops return "op is not implemented".
-- Heartbeat commands for finalize, key update, block id, and erasure-coding reconstruction are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
+- Data-transfer operations other than write, read, transfer, block checksum, striped block-group checksum, balancer block copy and replace, and the short-circuit ops return "op is not implemented".
+- Heartbeat commands for finalize and block id are noted and not executed (`crates/hdfs-datanode/src/commands.rs`).
 - There is no disk balancer or interactive volume-failure admin UI beyond `/jmx` (`DirectoryScanner` / `VolumeFailures`) and `/prom`.
 - `previous/` is left untouched. This is not Hadoop's DataNode upgrade rollback (`crates/hdfs-datanode/src/java_layout.rs`).
-- `JvmMetrics.MemHeapUsedM` is resident memory in megabytes. `GcCount` and `GcTimeMillis` are 0.
+- `JvmMetrics.MemHeapUsedM` is resident memory reported in MiB. `GcCount` and `GcTimeMillis` are 0.
 
 ### JournalNode
 
 - Layout upgrade, finalize, and pre-upgrade are refused. `canRollBack` returns false.
 - `doRollback` succeeds only when `previous/` is absent. If `previous/` exists, the call returns an error and leaves the disk unchanged (`crates/hdfs-journalnode/src/service.rs`).
-- The JournalNode syncer thread, journaled-edits cache, and lag metrics are not served (`crates/hdfs-journalnode/verify/NOT_PORTED`).
-- Authentication is Hadoop `SIMPLE`.
+- Authentication is Hadoop `SIMPLE` or PQE. Kerberos is not implemented.
 
 ### Failover controller
 
 - The controller does not format ZooKeeper.
 - ZooKeeper TLS is refused. If `hadoop.zk.ssl.enabled` or `dfs.ha.zkfc.client.ssl.enabled` is true, the process exits before connecting (`crates/hdfs-zkfc/src/config.rs`).
-- Kerberos is not implemented. Health and RPC identity follow Hadoop `SIMPLE`.
+- Kerberos is not implemented. The failover controller supports Hadoop `SIMPLE` and PQE for `ZKFCProtocol`.
 - `hdfs haadmin -failover` delegates to ZKFC `gracefulFailover` when `dfs.ha.automatic-failover.enabled` is true, and performs manual standby/active transitions otherwise.
 
 ### Rust `hdfs` command
 
-- `hdfs fsck -includeSnapshots`, `-storagepolicies`, `-maintenance`, `-ec`, `-upgradedomains`, and `-replicate` are refused until those NameNode features exist.
-- Hadoop `dfs` verbs that need RPCs this NameNode does not serve, such as snapshots, ACLs, xattrs, and `-touch` timestamp updates (`setTimes`), are not accepted. `-touch` creates a missing file and leaves an existing file unchanged.
+- `hdfs fsck -storagepolicies`, `-ec`, `-upgradedomains`, and `-replicate` are refused.
+- Some `dfs` flags are missing, including `-ls -e`, `-count -e`, and `-count -t`. See [LIMITS.md](LIMITS.md#client).
 - `dfs`, `dfsadmin`, `fsck`, and `haadmin` need a NameNode address in the loaded config. With no address they exit non-zero and do not open a socket.
 
 ## Build
@@ -204,7 +223,7 @@ cargo run -p hdfs-cli -- config convert \
 
 `hdfs-journalnode` binds `dfs.journalnode.rpc-address`. `hdfs-namenode --standby --follow` is the long-lived read-only standby. `hdfs-namenode` with `qjournal://` shared edits, or with `--journal` directories, is the HA NameNode that can become active. `hdfs-zkfc` is the failover controller. Configuration, including Hadoop XML, is described in [docs/CONFIG.md](docs/CONFIG.md).
 
-Server binaries are `hdfs-datanode`, `hdfs-namenode`, `hdfs-journalnode`, and `hdfs-zkfc`. The same DataNode, JournalNode, and failover-controller entry points run as `hdfs datanode`, `hdfs journalnode`, and `hdfs zkfc`.
+Server binaries are `hdfs-datanode`, `hdfs-namenode`, `hdfs-journalnode`, `hdfs-zkfc`, `hdfs-httpfs`, and `hdfs-kms`. The same DataNode, JournalNode, and failover-controller entry points run as `hdfs datanode`, `hdfs journalnode`, and `hdfs zkfc`.
 
 ## Gates
 
@@ -296,4 +315,7 @@ crates/hdfs-journalnode  quorum journal in the Hadoop 3.5.0 edit layout
 crates/hdfs-client       client library
 crates/hdfs-cli          hdfs command
 crates/hdfs-zkfc         ZooKeeper failover controller
+crates/hdfs-httpfs       HttpFS gateway
+crates/hdfs-kms          key management server for encryption zones
+crates/hdfs-ec           erasure-coding codecs and policies
 ```

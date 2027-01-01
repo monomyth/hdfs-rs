@@ -2,7 +2,7 @@
 
 **The standalone NameNode HA service can take over the journals.** Without `--standby --follow`, the process starts in standby and tails the shared journals. `transitionToActive` may promise a new epoch, fence, and open a segment. That is the takeover path. A process that must stay read-only is `hdfs-namenode --standby --follow`: it tails and answers `monitorHealth`, `getServiceStatus`, and `transitionToStandby`, and `transitionToActive` fails with `ServiceFailedException` before any journal write.
 
-`hdfs-zkfc` is the Hadoop 3.5.0 failover controller for one NameNode. It is not installed by this tree. Starting it is a later change. It does not format ZooKeeper, and it does not fail over unless the process is running.
+`hdfs-zkfc` is the Hadoop 3.5.0 failover controller for one NameNode. Building this tree does not install it; an example systemd unit is in [deploy/README.md](../deploy/README.md). It does not format ZooKeeper, and it does not fail over unless the process is running.
 
 Java `DFSZKFailoverController` from tag `rel/release-3.5.0` remains a working rollback. The only ZooKeeper records this process writes are the ones that controller already uses.
 
@@ -49,7 +49,7 @@ Immediately before `transitionToActive`, the controller writes a promotion token
 
 An observer does not join the election and is not asked to become active or standby. After a promotion, a lost lock or an expired session stands the local NameNode down before this process reports success.
 
-The controller listens on `dfs.ha.zkfc.port` and serves Hadoop 3.5.0 `ZKFCProtocol`: `cedeActive` and `gracefulFailover`. Before either call, the server applies the same check as `DFSZKFailoverController.checkRpcAdminAccess`: the caller must be listed in `dfs.cluster.administrators` (`DFSConfigKeys.DFS_ADMIN`) or be the ZKFC login user. Anyone else is refused with `AccessControlException`. A graceful failover asks the other controllers to cede, waits until this node holds the lock and is active, then tells the old controller it may rejoin. Health checks call `getServiceStatus` and then `monitorHealth`. `HealthCheckFailedException` is unhealthy. Any other failure is not responding. Either one quits the election and leaves the breadcrumb. The parent znode must already exist. This process does not run `-formatZK`. `hdfs haadmin -failover` stays refused in this client; a Java `haadmin` can still call the RPC.
+The controller listens on `dfs.ha.zkfc.port` and serves Hadoop 3.5.0 `ZKFCProtocol`: `cedeActive` and `gracefulFailover`. Before either call, the server applies the same check as `DFSZKFailoverController.checkRpcAdminAccess`: the caller must be listed in `dfs.cluster.administrators` (`DFSConfigKeys.DFS_ADMIN`) or be the ZKFC login user. Anyone else is refused with `AccessControlException`. A graceful failover asks the other controllers to cede, waits until this node holds the lock and is active, then tells the old controller it may rejoin. Health checks call `getServiceStatus` and then `monitorHealth`. `HealthCheckFailedException` is unhealthy. Any other failure is not responding. Either one quits the election and leaves the breadcrumb. The parent znode must already exist. This process does not run `-formatZK`. `hdfs haadmin -failover <from> <to>` asks the target's ZKFC for a graceful failover when `dfs.ha.automatic-failover.enabled` is true. Otherwise it performs manual standby and active transitions.
 
 Health identity follows Hadoop SIMPLE: `HADOOP_USER_NAME` if set, otherwise `USER`. The NameNode accepts HA RPCs from its own process user.
 

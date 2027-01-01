@@ -19,6 +19,8 @@ These checks compare the Rust JournalNode with Hadoop 3.5.0. `verify/run-gates.s
 | parity | `crates/hdfs-namenode/harness/run-wire-parity.sh` | Real Hadoop 3.5.0 clients and DataNodes run the same workload against a Java NameNode and the Rust NameNode. Client results, edit-log transactions, and the saved namespace match. |
 | ui | `crates/hdfs-namenode/harness/run-ui-compare.sh` | Hadoop 3.5.0 and the Rust NameNode serve the same UI paths. JMX bean names and the fields the overview, datanode, snapshot, and browse pages read are present on both. `/prom` uses Hadoop metric names. |
 
+The separate [file checksum differential](verify/file-checksum/README.md) compares the Java client, Rust command line, WebHDFS, and HttpFS against Hadoop 3.5.0. It is run by hand and is not one of the rows above.
+
 The four cross targets are `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `armv7-unknown-linux-gnueabihf`, and `i686-unknown-linux-gnu`.
 
 Rust and Java crash-image counts may differ. Java's preload snapshots every stop in one process. Rust's `strace -f` follows every thread, images only the last parsed syscall of each pause, and also fsyncs the current directory and the paxos directory. A difference is accepted only when the report contains `last-line-of-each-pause;strace-follows-threads;rust-fsyncs-directories`.

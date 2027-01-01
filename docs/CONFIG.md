@@ -16,7 +16,7 @@ Later sources win, except a property marked `<final>true</final>` is frozen. A l
 
 `${property}` and `${user.name}` expand after the merge, in both XML and JSON strings. `user.name` comes from the property if one was set, otherwise from the `USER` environment variable. A cycle is an error. An unknown `${name}` is left as written.
 
-Unknown keys are kept. They are strings in the JSON output. That includes HA keys such as `dfs.namenode.rpc-address.<nameservice>.<nnid>` until phase 1 resolves them.
+Unknown keys are kept. They are strings in the JSON output. That includes HA keys such as `dfs.namenode.rpc-address.<nameservice>.<nnid>`, which the DataNode and the clients read from this map.
 
 If no XML path is passed and `HADOOP_CONF_DIR` is set, `core-site.xml` and `hdfs-site.xml` in that directory are loaded when the files exist. An explicit path that is missing is an error.
 
@@ -24,11 +24,27 @@ If no XML path is passed and `HADOOP_CONF_DIR` is set, `core-site.xml` and `hdfs
 
 `hdfs_config::config_schema()` renders the schema from `HdfsSettings` (schemars). A unit test checks that `schemas/hdfs-config.schema.json` matches that output, and that `examples/hdfs.json` validates. Additional properties must be strings.
 
-JSON numbers are bytes or seconds, not the suffixed strings XML allows. `dfs.blocksize` in JSON is an integer byte count. `dfs.bytes-per-checksum` is the Hadoop checksum chunk size and defaults to 512.
+JSON numbers are bytes or seconds, not the suffixed strings XML allows. `dfs.blocksize` in JSON is an integer byte count. `dfs.bytes-per-checksum` is the Hadoop checksum chunk size and defaults to 512 bytes.
 
 `hadoop.security.authentication` is `simple` (default) or `pqe`. `kerberos` and every other value are rejected. `pqe` requires `dfs.pqe.key.file` and `dfs.pqe.truststore.file`. `dfs.pqe.cipher` defaults to `AES-256-GCM` and also accepts `CHACHA20-POLY1305`.
 
 `dfs.block.access.token.enable` defaults to `false`. `dfs.encrypt.data.transfer` defaults to `false`. `dfs.encrypt.data.transfer.cipher.suites` accepts only `AES-256-GCM` or `CHACHA20-POLY1305`. `AES/CTR/NoPadding`, `AES-128`, `3DES`, `RC4`, and other classical suites are rejected. `dfs.block.access.key.update.interval` and `dfs.block.access.token.lifetime` default to 600 minutes.
+
+## Filesystem feature settings
+
+These keys control filesystem features:
+
+| Key | Meaning |
+| --- | --- |
+| `fs.trash.interval` | Trash retention in minutes. Default 0, which disables trash. |
+| `fs.trash.checkpoint.interval` | Interval in minutes between the active NameNode's trash checkpoints. |
+| `dfs.storage.policy.enabled` | Set to `false` to refuse storage-policy changes. |
+| `dfs.storage.default.policy` | Storage policy used when a path has none set. Default `HOT`. |
+| `hadoop.security.key.provider.path` | Key management server, as `kms://http@host:port/kms` or `kms://https@host:port/kms`. The deprecated `dfs.encryption.key.provider.uri` is also accepted. |
+| `dfs.namenode.state.context.enabled` | Set to `true` so an observer NameNode waits for its applied state before serving coordinated reads. Default `false`. |
+| `dfs.client.failover.proxy.provider.<nameservice>` | Set to `org.apache.hadoop.hdfs.server.namenode.ha.ObserverReadProxyProvider` to send client reads to an observer. |
+| `dfs.client.failover.observer.auto-msync-period` | Time in milliseconds between client synchronizations with the active NameNode. Default -1 sends one before the first read only; 0 sends one before every read. |
+| `dfs.checksum.combine.mode` | `MD5MD5CRC` (default) or `COMPOSITE_CRC` for the Rust command line and HttpFS. NameNode WebHDFS always uses `MD5MD5CRC`. |
 
 ## `hdfs config convert`
 

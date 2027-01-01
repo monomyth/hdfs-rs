@@ -15,7 +15,7 @@ That registration makes the NameNode drop the old node's replicas. See
 
 The script writes one `key=value` file.
 
-- Idle RSS (max `VmRSS` over `IDLE_SECONDS`, default 20) and CPU percent from `/proc/<pid>/stat` utime+stime.
+- Idle RSS (max `VmRSS` over `IDLE_SECONDS`, default 20 s) and CPU percent from `/proc/<pid>/stat` utime+stime.
 - Max RSS while `hdfs dfs -put` and `-get` run.
 - CPU frequency from `/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq` when the sysfs node exists.
 - Optional `RUNTIME_METRICS_URL`. When set, the script saves that scrape next to the numbers. It does not require the URL.
