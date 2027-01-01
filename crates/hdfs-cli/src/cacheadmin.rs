@@ -467,7 +467,405 @@ fn validate_java_path(path: &str) -> Result<(), Done> {
             }
         }
     }
+    validate_uri_components(path)
+}
+
+#[derive(Debug)]
+struct JavaPath {
+    scheme: Option<String>,
+    authority: Option<String>,
+    path: String,
+}
+
+impl JavaPath {
+    fn parse(input: &str) -> Self {
+        let mut start = 0;
+        let mut scheme = None;
+        let mut authority = None;
+        if let Some(colon) = input.find(':') {
+            if input.find('/').is_none_or(|slash| colon < slash) {
+                scheme = Some(input[..colon].to_string());
+                start = colon + 1;
+            }
+        }
+        if input[start..].starts_with("//") && input.len() - start > 2 {
+            let end = input[start + 2..]
+                .find('/')
+                .map(|i| start + 2 + i)
+                .unwrap_or(input.len());
+            let a = &input[start + 2..end];
+            if !a.is_empty() {
+                authority = Some(a.to_string());
+            }
+            start = end;
+        }
+        Self {
+            scheme,
+            authority,
+            path: input[start..].to_string(),
+        }
+    }
+
+    fn normalized(&self) -> Self {
+        Self {
+            scheme: self.scheme.clone(),
+            authority: self.authority.clone(),
+            path: normalize_uri_path(&self.path),
+        }
+    }
+
+    fn display(&self) -> String {
+        let mut out = String::new();
+        if let Some(s) = &self.scheme {
+            out.push_str(s);
+            out.push(':');
+        }
+        if let Some(a) = &self.authority {
+            out.push_str("//");
+            out.push_str(a);
+        }
+        out.push_str(&self.path);
+        out
+    }
+}
+
+fn quote_uri(s: &str) -> String {
+    let mut quoted = String::new();
+    for c in s.chars() {
+        let cp = c as u32;
+        if cp <= 0x20
+            || cp == 0x7f
+            || [34, 35, 37, 60, 62, 63, 91, 92, 93, 94, 96, 123, 124, 125].contains(&cp)
+        {
+            quoted.push_str(&format!("%{cp:02X}"));
+        } else {
+            quoted.push(c);
+        }
+    }
+    quoted
+}
+
+/// java.net.URI normalization: remove dot segments, retaining unresolved parent segments.
+fn normalize_uri_path(path: &str) -> String {
+    let mut collapsed = String::new();
+    for c in path.chars() {
+        if c == '/' && collapsed.ends_with('/') {
+            continue;
+        }
+        collapsed.push(c);
+    }
+    if collapsed.len() > 1 && collapsed.ends_with('/') {
+        collapsed.pop();
+    }
+    if !collapsed.split('/').any(|p| p == "." || p == "..") {
+        return collapsed;
+    }
+    let absolute = collapsed.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    let split: Vec<&str> = collapsed.split('/').collect();
+    for part in split.iter().copied() {
+        match part {
+            "" => {}
+            "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = parts.join("/");
+    if absolute {
+        out.insert(0, '/');
+        if split.last() == Some(&".") && out.len() > 1 {
+            out.push('/');
+        }
+    }
+    out
+}
+
+fn split_authority(authority: &str) -> (String, Option<u16>) {
+    let hostport = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if hostport.starts_with('[') {
+        if let Some(end) = hostport.find(']') {
+            let host = &hostport[..=end];
+            let port = hostport[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse().ok());
+            return (host.to_string(), port);
+        }
+    }
+    match hostport.rsplit_once(':') {
+        Some((host, port)) => (host.to_string(), port.parse::<u16>().ok()),
+        None => (hostport.to_string(), None),
+    }
+}
+
+fn canonical_authority(authority: &str) -> String {
+    let default = DEFAULT_FS.with(|u| u.borrow().clone());
+    let default_auth = default.strip_prefix("hdfs://").unwrap_or(&default);
+    // Logical HA nameservices are not DNS names.
+    if authority.eq_ignore_ascii_case(default_auth) {
+        return authority.to_ascii_lowercase();
+    }
+    let (host, port) = split_authority(authority);
+    if authority.contains(':') && port.is_none() && !authority.ends_with(']') {
+        return authority.to_ascii_lowercase();
+    }
+    format!("{}:{}", host.to_ascii_lowercase(), port.unwrap_or(8020))
+}
+
+fn same_authority(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    canonical_authority(a) == canonical_authority(b)
+}
+
+fn default_authority() -> String {
+    DEFAULT_FS.with(|u| {
+        let u = u.borrow();
+        u.strip_prefix("hdfs://").unwrap_or(&u).to_string()
+    })
+}
+
+fn validate_uri_components(input: &str) -> Result<(), Done> {
+    let p = JavaPath::parse(input);
+    let mut normalized = p.path.clone();
+    while normalized.contains("//") {
+        normalized = normalized.replace("//", "/");
+    }
+    if normalized.len() > 1 && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    let mut encoded = String::new();
+    if let Some(s) = &p.scheme {
+        encoded.push_str(s);
+        encoded.push(':');
+    }
+    let prefix_len = encoded.encode_utf16().count() + 2;
+    if let Some(a) = &p.authority {
+        encoded.push_str("//");
+        encoded.push_str(a);
+    }
+    if p.authority.is_none() {
+        let rest = input
+            .find(':')
+            .filter(|colon| p.scheme.is_some() && *colon < input.len())
+            .map(|colon| &input[colon + 1..])
+            .unwrap_or(input);
+        if rest.starts_with("///") {
+            encoded.push_str("//");
+        }
+    }
+    encoded.push_str(&quote_uri(&normalized));
+    let error = |message: &str, index: usize| {
+        illegal(format!(
+            "java.net.URISyntaxException: {message} at index {index}: {encoded}"
+        ))
+    };
+
+    if let Some(s) = &p.scheme {
+        if s.is_empty() {
+            return Err(error("Expected scheme name", 0));
+        }
+        let mut index = 0;
+        for (i, c) in s.chars().enumerate() {
+            let valid = if i == 0 {
+                c.is_ascii_alphabetic()
+            } else {
+                c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.'
+            };
+            if !valid {
+                return Err(error("Illegal character in scheme name", index));
+            }
+            index += c.len_utf16();
+        }
+    }
+    if let Some(a) = &p.authority {
+        let user_len = a.rfind('@').map(|i| i + 1).unwrap_or(0);
+        let host = &a[user_len..];
+        let base = prefix_len + a[..user_len].encode_utf16().count();
+        if let Some(ipv6) = host.strip_prefix('[') {
+            let Some(end) = ipv6.find(']') else {
+                return Err(error(
+                    "Expected closing bracket for IPv6 address",
+                    prefix_len + a.encode_utf16().count(),
+                ));
+            };
+            let address = &ipv6[..end];
+            let plain = address.split('%').next().unwrap_or(address);
+            if plain.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(error("Malformed IPv6 address", base + 1));
+            }
+            let suffix = &ipv6[end + 1..];
+            if !suffix.is_empty() {
+                if let Some(port) = suffix.strip_prefix(':') {
+                    if let Some(i) = port.find(|c: char| !c.is_ascii_digit()) {
+                        return Err(error(
+                            "Illegal character in port number",
+                            base + end + 3 + i,
+                        ));
+                    }
+                } else {
+                    return Err(error("Illegal character in hostname", base + end + 2));
+                }
+            }
+        } else if let Some(i) = host.find(['[', ']']) {
+            return Err(error(
+                "Illegal character in hostname",
+                base + host[..i].encode_utf16().count(),
+            ));
+        }
+    }
     Ok(())
+}
+
+fn check_resolved_uri(
+    input: &str,
+    expected_authority: &str,
+    selected_other: bool,
+) -> Result<String, Done> {
+    let mut p = JavaPath::parse(input).normalized();
+    if !p.path.starts_with('/') && p.scheme.is_none() && p.authority.is_some() {
+        p.scheme = Some("hdfs".to_string());
+    }
+    let expected = format!("hdfs://{expected_authority}");
+    if let Some(scheme) = &p.scheme {
+        let matches = scheme.eq_ignore_ascii_case("hdfs")
+            && match &p.authority {
+                Some(a) if selected_other => a.eq_ignore_ascii_case(expected_authority),
+                Some(a) => same_authority(a, expected_authority),
+                None => true,
+            };
+        if !matches {
+            return Err(illegal(format!(
+                "Wrong FS: {}, expected: {expected}",
+                p.display()
+            )));
+        }
+    }
+    let components: Vec<&str> = p.path.split('/').collect();
+    let nonempty: Vec<&str> = components
+        .iter()
+        .copied()
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut ok = p.path.starts_with('/');
+    for (i, c) in components.iter().copied().enumerate() {
+        if c.is_empty() {
+            if i != 0 && i != components.len() - 1 {
+                ok = false;
+            }
+            continue;
+        }
+        if c == "." || c.contains(':') {
+            ok = false;
+        }
+        if c == ".."
+            && !(nonempty.len() > 4 && nonempty[0] == ".reserved" && nonempty[1] == ".inodes")
+        {
+            ok = false;
+        }
+    }
+    if !ok {
+        return Err(illegal(format!(
+            "Pathname {} from {} is not a valid DFS filename.",
+            p.path,
+            p.display()
+        )));
+    }
+    let mut out = p.path;
+    if out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    Ok(out)
+}
+
+fn filesystem_io_error(removing: bool, full_class: &str, message: String) -> Done {
+    let simple = full_class.rsplit('.').next().unwrap_or(full_class);
+    if removing {
+        Done {
+            out: String::new(),
+            err: format!("{simple}: {message}\n"),
+            code: 2,
+        }
+    } else {
+        Done {
+            out: String::new(),
+            err: format!("Exception in thread \"main\" {full_class}: {message}\n"),
+            code: 1,
+        }
+    }
+}
+
+/// Select the filesystem named by the URI, as addDirective and removeDirectives do.
+fn select_path_filesystem<R: Rpc>(
+    names: &mut Names<'_, R>,
+    input: &str,
+    removing: bool,
+) -> Result<String, Done> {
+    let p = JavaPath::parse(input).normalized();
+    if p.scheme.is_none() && p.authority.is_none() {
+        return check_dfs_name(input);
+    }
+    let scheme = p.scheme.as_deref().unwrap_or("null");
+    let not_hdfs = |class: &str, uri: String| {
+        Err(illegal(format!(
+            "FileSystem {uri} is not an HDFS file system. The fs class is: {class}"
+        )))
+    };
+    match scheme {
+        "hdfs" => {
+            let default = default_authority();
+            let Some(authority) = p.authority.as_deref() else {
+                return check_resolved_uri(input, &default, false);
+            };
+            if same_authority(authority, &default) {
+                return check_resolved_uri(input, &default, false);
+            }
+            let (host, port) = split_authority(authority);
+            if host.is_empty() {
+                return Err(filesystem_io_error(
+                    removing,
+                    "java.io.IOException",
+                    format!("Incomplete HDFS URI, no host: {}", p.display()),
+                ));
+            }
+            let checked = check_resolved_uri(input, authority, true)?;
+            let address = if port.is_some() {
+                authority.to_string()
+            } else {
+                format!("{authority}:8020")
+            };
+            let rpc = match names.open_authority.as_mut() {
+                Some(open) => open(&address),
+                None => Err(HdfsError::InvalidArgument(format!("no route to {address}"))),
+            };
+            match rpc {
+                Ok(rpc) => {
+                    names.direct = Some(rpc);
+                    Ok(checked)
+                }
+                Err(e) => Err(remote(&e)),
+            }
+        }
+        "file" => not_hdfs("org.apache.hadoop.fs.LocalFileSystem", "file:///".into()),
+        "http" => not_hdfs("org.apache.hadoop.fs.http.HttpFileSystem", p.display()),
+        "https" => not_hdfs("org.apache.hadoop.fs.http.HttpsFileSystem", p.display()),
+        "ftp" => not_hdfs("org.apache.hadoop.fs.ftp.FTPFileSystem", p.display()),
+        other => Err(filesystem_io_error(
+            removing,
+            "org.apache.hadoop.fs.UnsupportedFileSystemException",
+            format!("No FileSystem for scheme \"{other}\""),
+        )),
+    }
 }
 
 /// Path normalization as the client does with `new Path(path)`.
@@ -844,6 +1242,10 @@ macro_rules! pop {
 
 /// DistributedFileSystem.getPathName: IllegalArgumentException for an invalid DFS name.
 fn check_dfs_name(path: &str) -> Result<String, Done> {
+    let parsed = JavaPath::parse(path);
+    if parsed.scheme.is_some() || parsed.authority.is_some() {
+        return check_resolved_uri(path, &default_authority(), false);
+    }
     let normalized = normalize(path);
     let raw: Vec<&str> = normalized.split('/').collect();
     let mut ok = normalized.starts_with('/');
@@ -912,7 +1314,7 @@ fn add_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Do
     if !args.is_empty() {
         return Done::usage(format!("Can't understand argument: {}\n", args[0]));
     }
-    let checked = match check_dfs_name(&path) {
+    let checked = match select_path_filesystem(names, &path, false) {
         Ok(p) => p,
         Err(d) => return d,
     };
@@ -1039,7 +1441,9 @@ fn remove_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -
     let mut code = 0;
     let filter = CacheDirectiveInfo {
         path: Some(
-            match validate_java_path(&path).and_then(|()| check_dfs_name(&path)) {
+            match validate_java_path(&path)
+                .and_then(|()| select_path_filesystem(names, &path, true))
+            {
                 Ok(p) => p,
                 Err(d) => return d,
             },
