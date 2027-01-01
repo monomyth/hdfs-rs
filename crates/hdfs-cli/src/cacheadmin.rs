@@ -681,6 +681,7 @@ fn table(columns: &[(&str, bool)], rows: &[Vec<String>]) -> String {
 }
 
 thread_local! {
+    static DEFAULT_FS: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static LOGIN_USER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
@@ -787,6 +788,7 @@ pub fn local_response(args: &[String]) -> Option<(String, String, i32)> {
 
 pub fn execute<R: Rpc>(names: &mut Names<'_, R>, args: &[String]) -> (String, String, i32) {
     LOGIN_USER.with(|u| *u.borrow_mut() = names.user.to_string());
+    DEFAULT_FS.with(|u| *u.borrow_mut() = format!("hdfs://{}", names.nameservice));
     let done = run(names, args);
     (done.out, done.err, done.code)
 }
@@ -865,10 +867,15 @@ fn check_dfs_name(path: &str) -> Result<String, Done> {
     if ok {
         Ok(normalized)
     } else {
+        let from = if !path.starts_with('/') {
+            DEFAULT_FS.with(|u| format!("{}{normalized}", u.borrow()))
+        } else {
+            normalized.clone()
+        };
         Err(Done {
             out: String::new(),
             err: format!(
-                "IllegalArgumentException: Pathname {normalized} from {normalized} is not a valid DFS filename.\n"
+                "IllegalArgumentException: Pathname {normalized} from {from} is not a valid DFS filename.\n"
             ),
             code: 255,
         })
