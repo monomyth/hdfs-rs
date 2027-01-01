@@ -10,6 +10,8 @@
 //! bit). The connection context uses call id -3.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 
 use hdfs_proto::vendor::hadoop::common::{
     rpc_request_header_proto, rpc_response_header_proto, IpcConnectionContextProto,
@@ -89,6 +91,39 @@ impl<S> ClientStream<S> {
     }
 }
 
+/// Client-side Global State ID alignment context, matching Hadoop 3.5.0
+/// `ClientGSIContext`. Starts at `i64::MIN` (unset) and monotonically advances
+/// to the highest `RpcResponseHeaderProto.state_id` received from any NameNode.
+#[derive(Debug)]
+pub struct ClientStateId(AtomicI64);
+
+impl Default for ClientStateId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClientStateId {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(AtomicI64::new(i64::MIN))
+    }
+
+    #[must_use]
+    pub fn get(&self) -> Option<i64> {
+        let v = self.0.load(Ordering::Acquire);
+        if v == i64::MIN {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub fn advance(&self, state_id: i64) {
+        self.0.fetch_max(state_id, Ordering::AcqRel);
+    }
+}
+
 /// One NameNode RPC over a byte stream. The stream is not opened here.
 pub struct RpcClient<S> {
     stream: ClientStream<S>,
@@ -96,6 +131,7 @@ pub struct RpcClient<S> {
     next_call_id: i32,
     protocol_name: String,
     protocol_version: u64,
+    state_id: Option<Arc<ClientStateId>>,
 }
 
 impl<S> RpcClient<S> {
@@ -209,13 +245,21 @@ impl<S: Read + Write> RpcClient<S> {
             next_call_id: 0,
             protocol_name,
             protocol_version,
+            state_id: None,
         })
+    }
+
+    /// Attach a shared `ClientStateId` alignment context (used by
+    /// `ObserverReadProxyProvider`).
+    pub fn set_state_id(&mut self, state_id: Option<Arc<ClientStateId>>) {
+        self.state_id = state_id;
     }
 
     /// Send one protobuf RPC and return the response message bytes.
     pub fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
         let call_id = self.next_call_id;
         self.next_call_id = self.next_call_id.wrapping_add(1) & 0x7fff_ffff;
+        let req_state_id = self.state_id.as_deref().and_then(ClientStateId::get);
         let frame = call_frame(
             call_id,
             &self.client_id,
@@ -224,11 +268,12 @@ impl<S: Read + Write> RpcClient<S> {
             &self.protocol_name,
             self.protocol_version,
             request,
+            req_state_id,
         )?;
         write_frame(&mut self.stream, &frame)?;
         self.stream.flush().map_err(io_err)?;
         let response = read_frame(&mut self.stream)?;
-        decode_success(call_id, &response)
+        decode_success(call_id, &response, self.state_id.as_deref())
     }
 
     #[must_use]
@@ -266,9 +311,14 @@ fn connection_context_frame(
     client_id: &[u8; CLIENT_ID_LEN],
 ) -> Result<Vec<u8>, HdfsError> {
     let mut payload = Vec::new();
-    request_header(CONNECTION_CONTEXT_CALL_ID, client_id, INVALID_RETRY_COUNT)
-        .encode_length_delimited(&mut payload)
-        .map_err(encode_err)?;
+    request_header(
+        CONNECTION_CONTEXT_CALL_ID,
+        client_id,
+        INVALID_RETRY_COUNT,
+        None,
+    )
+    .encode_length_delimited(&mut payload)
+    .map_err(encode_err)?;
     IpcConnectionContextProto {
         user_info: Some(UserInformationProto {
             effective_user: Some(user.to_string()),
@@ -281,6 +331,7 @@ fn connection_context_frame(
     Ok(payload)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_frame(
     call_id: i32,
     client_id: &[u8; CLIENT_ID_LEN],
@@ -289,9 +340,10 @@ fn call_frame(
     protocol: &str,
     protocol_version: u64,
     request: &[u8],
+    state_id: Option<i64>,
 ) -> Result<Vec<u8>, HdfsError> {
     let mut payload = Vec::new();
-    request_header(call_id, client_id, retry_count)
+    request_header(call_id, client_id, retry_count, state_id)
         .encode_length_delimited(&mut payload)
         .map_err(encode_err)?;
     RequestHeaderProto {
@@ -305,7 +357,12 @@ fn call_frame(
     Ok(payload)
 }
 
-fn request_header(call_id: i32, client_id: &[u8], retry_count: i32) -> RpcRequestHeaderProto {
+fn request_header(
+    call_id: i32,
+    client_id: &[u8],
+    retry_count: i32,
+    state_id: Option<i64>,
+) -> RpcRequestHeaderProto {
     RpcRequestHeaderProto {
         rpc_kind: Some(PROTOCOL_BUFFER),
         rpc_op: Some(FINAL_PACKET),
@@ -314,7 +371,7 @@ fn request_header(call_id: i32, client_id: &[u8], retry_count: i32) -> RpcReques
         retry_count: Some(retry_count),
         trace_info: None,
         caller_context: None,
-        state_id: None,
+        state_id,
         router_federated_state: None,
         authorization_header: None,
     }
@@ -371,7 +428,11 @@ pub(crate) fn read_frame(input: &mut impl Read) -> Result<Vec<u8>, HdfsError> {
     Ok(body)
 }
 
-fn decode_success(call_id: i32, frame: &[u8]) -> Result<Vec<u8>, HdfsError> {
+fn decode_success(
+    call_id: i32,
+    frame: &[u8],
+    state_id: Option<&ClientStateId>,
+) -> Result<Vec<u8>, HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcResponseHeaderProto::decode(header_bytes.as_slice())
         .map_err(|err| HdfsError::Protocol(format!("RPC response header: {err}")))?;
@@ -381,6 +442,9 @@ fn decode_success(call_id: i32, frame: &[u8]) -> Result<Vec<u8>, HdfsError> {
             "RPC response call id {} does not match {call_id}",
             header.call_id
         )));
+    }
+    if let (Some(ctx), Some(s)) = (state_id, header.state_id) {
+        ctx.advance(s);
     }
     let status = rpc_response_header_proto::RpcStatusProto::try_from(header.status)
         .unwrap_or(rpc_response_header_proto::RpcStatusProto::Fatal);

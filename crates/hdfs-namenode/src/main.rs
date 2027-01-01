@@ -227,9 +227,14 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             &std::env::var("HADOOP_LOG_DIR").unwrap_or_default(),
         );
         let follow = hdfs_namenode::config_from_extra(&loaded.extra)?;
+        let state_context_enabled = loaded
+            .extra
+            .get("dfs.namenode.state.context.enabled")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
         hdfs_namenode::set_ha_tail(hdfs_namenode::HaTailSettings {
             period: follow.period,
             in_progress: follow.in_progress,
+            state_context_enabled,
             select_timeout: follow.select_timeout,
             http_open: follow.http_open,
             http_read: follow.http_read,

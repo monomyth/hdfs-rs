@@ -194,7 +194,9 @@ fn is_failover(err: &HdfsError) -> bool {
     matches!(
         err,
         HdfsError::Remote { class, .. }
-            if class.ends_with("StandbyException") || class.ends_with("RetriableException")
+            if class.ends_with("StandbyException")
+                || class.ends_with("ObserverRetryOnActiveException")
+                || class.ends_with("RetriableException")
     )
 }
 

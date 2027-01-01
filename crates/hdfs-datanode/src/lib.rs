@@ -63,7 +63,7 @@ pub use ipc::client_replica_visible_length;
 pub use messages::{BlockChange, BlockEvent, HaRole, Registration, StorageStats};
 pub use metrics::DnMetrics;
 pub use replica::ReplicaSet;
-pub use rpc::{NamenodeRpc, RpcClient, CLIENT_ID_LEN, RPC_VERSION};
+pub use rpc::{ClientStateId, NamenodeRpc, RpcClient, CLIENT_ID_LEN, RPC_VERSION};
 pub use scanner::{check_volume_health, scan_once, ScanReport};
 pub use short_circuit::{
     mark_slot_valid, ShmId, ShortCircuitConfig, ShortCircuitRegistry, SlotId,

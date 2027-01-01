@@ -3876,14 +3876,61 @@ impl NameNodeProcess {
         Ok(())
     }
 
-    fn require_active(&self, op: &str) -> Result<(), HdfsError> {
-        if self.role == ProcessRole::Active {
-            return Ok(());
+    /// Hadoop 3.5.0 `StandbyState.checkOperation(OperationCategory.WRITE)`:
+    /// Observer throws `ObserverRetryOnActiveException` (a subclass of
+    /// `StandbyException`) so `ObserverReadProxyProvider` retries on Active;
+    /// Standby throws `StandbyException`.
+    pub(crate) fn require_active(&self, op: &str) -> Result<(), HdfsError> {
+        match self.role {
+            ProcessRole::Active => Ok(()),
+            ProcessRole::Observer => Err(HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.ObserverRetryOnActiveException".into(),
+                message: format!(
+                    "Operation category WRITE is not supported in state observer ({op})"
+                ),
+            }),
+            ProcessRole::Standby => Err(HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.StandbyException".into(),
+                message: format!(
+                    "Operation category WRITE is not supported in state standby ({op})"
+                ),
+            }),
         }
-        Err(HdfsError::Remote {
-            class: "org.apache.hadoop.ipc.StandbyException".into(),
-            message: format!("Operation category WRITE is not supported in state standby ({op})"),
-        })
+    }
+
+    /// Hadoop 3.5.0 `NameNodeRpcServer.msync()`: checks `OperationCategory.WRITE`
+    /// so only Active succeeds and returns its latest txid in `RpcResponseHeaderProto.stateId`.
+    pub fn msync(&self) -> Result<(), HdfsError> {
+        self.require_active("msync")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_txid_for_test(&mut self, target: u64) {
+        self.ns.set_txid(target);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_test_edits(&mut self, edits: &[PendingEdit]) {
+        let mut seg = Vec::new();
+        seg.extend_from_slice(&(-67i32).to_be_bytes());
+        seg.extend_from_slice(&0i32.to_be_bytes());
+        let mut tx = self.ns.txid();
+        for edit in edits {
+            tx += 1;
+            seg.extend_from_slice(
+                &hdfs_journalnode::encode_edit(edit.code, tx, &edit.body).unwrap(),
+            );
+        }
+        seg.push(0xff);
+        let tail = crate::qtail::Tail {
+            limit: tx,
+            segments: vec![crate::qtail::SegmentBytes {
+                start: self.ns.txid() + 1,
+                end: tx,
+                bytes: seg,
+            }],
+        };
+        self.apply_remote_tail(&tail).unwrap();
     }
 
     /// Hadoop 3.5.0 `StandbyState.checkOperation`: Active and Observer serve

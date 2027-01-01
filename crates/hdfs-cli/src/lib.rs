@@ -31,7 +31,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use connect::{connect_peers, TcpBlocks};
+use connect::{connect_client_peers, connect_peers, observer_config_from_extra, TcpBlocks};
 use hdfs_client::{
     admin_text, cancel_delegation_token, fsck_exit_code, fsck_http, fsck_text,
     get_delegation_token, ha_text, namenode_http_is_active, renew_delegation_token,
@@ -261,10 +261,10 @@ pub fn run() -> Result<(), CliError> {
                 }
                 return Ok(());
             }
-            let (nameservice, endpoints) = client_config()?;
+            let (nameservice, endpoints, observer) = client_config_with_observer()?;
             let user = ha_login_user();
             let mut peers =
-                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+                connect_client_peers(&endpoints, &user, &nameservice, observer.as_ref())?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
             let loaded = load_from_flags(&ConfigFlags {
                 config: None,
@@ -308,10 +308,10 @@ pub fn run() -> Result<(), CliError> {
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_journalnode(&args),
         Command::Crypto { args } => {
-            let (nameservice, endpoints) = client_config()?;
+            let (nameservice, endpoints, observer) = client_config_with_observer()?;
             let user = ha_login_user();
             let mut peers =
-                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+                connect_client_peers(&endpoints, &user, &nameservice, observer.as_ref())?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
             let mut dial = authority_dial(user.clone());
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
@@ -320,10 +320,10 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
         Command::Storagepolicies { args } => {
-            let (nameservice, endpoints) = client_config()?;
+            let (nameservice, endpoints, observer) = client_config_with_observer()?;
             let user = ha_login_user();
             let mut peers =
-                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+                connect_client_peers(&endpoints, &user, &nameservice, observer.as_ref())?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
             let mut dial = authority_dial(user.clone());
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
@@ -360,10 +360,10 @@ pub fn run() -> Result<(), CliError> {
                     *tx_gap = gap;
                 }
             }
-            let (nameservice, endpoints) = client_config()?;
+            let (nameservice, endpoints, observer) = client_config_with_observer()?;
             let user = ha_login_user();
             let mut peers =
-                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+                connect_client_peers(&endpoints, &user, &nameservice, observer.as_ref())?;
             let client_name = format!("hdfs-rs-{}", std::process::id());
             let mut dial = authority_dial(user.clone());
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
@@ -1260,6 +1260,18 @@ fn install_client_security(settings: &hdfs_config::HdfsSettings) -> Result<(), C
 }
 
 fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
+    let (nameservice, endpoints, _) = client_config_with_observer()?;
+    Ok((nameservice, endpoints))
+}
+
+fn client_config_with_observer() -> Result<
+    (
+        String,
+        Vec<NamenodeEndpoint>,
+        Option<hdfs_client::ObserverConfig>,
+    ),
+    CliError,
+> {
     let loaded = load_from_flags(&ConfigFlags {
         config: None,
         core_site: None,
@@ -1280,7 +1292,8 @@ fn client_config() -> Result<(String, Vec<NamenodeEndpoint>), CliError> {
         .strip_prefix("hdfs://")
         .map(|rest| rest.split('/').next().unwrap_or("").to_string())
         .unwrap_or_default();
-    Ok((nameservice, endpoints))
+    let observer = observer_config_from_extra(&loaded.extra, &nameservice);
+    Ok((nameservice, endpoints, observer))
 }
 
 fn authority_dial(user: String) -> impl FnMut(&str) -> Result<Box<dyn Rpc>, HdfsError> {

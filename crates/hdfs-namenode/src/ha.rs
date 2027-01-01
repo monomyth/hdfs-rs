@@ -130,6 +130,22 @@ pub(crate) struct Service<C: FailoverController> {
     /// stops so the health monitor sees this node gone, matching Hadoop's
     /// `doImmediateShutdown` (`NameNode.java` 2192-2198).
     fatal: Arc<AtomicBool>,
+    /// `dfs.namenode.state.context.enabled` (default false). Enables
+    /// `GlobalStateIdContext` state ID headers and Observer deferral.
+    state_context_enabled: bool,
+    /// Notifies deferred Observer reads when `last_applied` advances or role changes.
+    state_id_notify: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl<C: FailoverController> Service<C> {
+    fn notify_state_id(&self, txid: u64) {
+        let (lock, cvar) = &*self.state_id_notify;
+        let mut cur = lock.lock().unwrap_or_else(|err| err.into_inner());
+        if txid > *cur {
+            *cur = txid;
+        }
+        cvar.notify_all();
+    }
 }
 
 /// One directory `NameNodeResourceChecker.CheckedVolume` stats.
@@ -216,6 +232,8 @@ fn new_service<C: FailoverController>(
         rpc_security: rpc_security(),
         halt: Arc::new(AtomicBool::new(false)),
         fatal: Arc::new(AtomicBool::new(false)),
+        state_context_enabled: ha_tail_settings().state_context_enabled,
+        state_id_notify: Arc::new((Mutex::new(last_applied), Condvar::new())),
     }
 }
 
@@ -385,6 +403,8 @@ pub fn set_http_address(addr: &str) {
 pub struct HaTailSettings {
     pub period: Duration,
     pub in_progress: bool,
+    /// `dfs.namenode.state.context.enabled` (default false).
+    pub state_context_enabled: bool,
     pub select_timeout: Duration,
     pub http_open: Duration,
     pub http_read: Duration,
@@ -422,6 +442,7 @@ impl Default for HaTailSettings {
         Self {
             period: Duration::from_secs(60),
             in_progress: false,
+            state_context_enabled: false,
             select_timeout: Duration::from_millis(20_000),
             http_open: Duration::from_millis(60_000),
             http_read: Duration::from_millis(60_000),
@@ -447,6 +468,7 @@ impl Default for HaTailSettings {
 static HA_TAIL: Mutex<HaTailSettings> = Mutex::new(HaTailSettings {
     period: Duration::from_secs(60),
     in_progress: false,
+    state_context_enabled: false,
     select_timeout: Duration::from_millis(20_000),
     http_open: Duration::from_millis(60_000),
     http_read: Duration::from_millis(60_000),
@@ -1430,6 +1452,7 @@ fn promote_to_active<C: FailoverController + Clone>(
         }
         guard.last_applied = start;
         guard.role = Role::Active;
+        guard.notify_state_id(start);
         let segment_open_ms = segment_started.elapsed().as_millis();
         tracing::info!(
             catchup_ms,
@@ -1664,6 +1687,7 @@ fn tail_standby_journals<C: FailoverController + Clone + 'static>(
                             Ok(_) => {
                                 let now = guard.namesystem().txid();
                                 guard.last_applied = now;
+                                guard.notify_state_id(now);
                             }
                             Err(err) => {
                                 tracing::warn!(%err, "standby could not apply edits; will try again");
@@ -2229,7 +2253,11 @@ impl ConnRpc {
 struct RpcJob<C: FailoverController> {
     frame: Vec<u8>,
     call_id: i32,
+    client_state_id: Option<i64>,
     header_end: usize,
+    state_context_enabled: bool,
+    state_id_notify: Arc<(Mutex<u64>, Condvar)>,
+    halt: Arc<AtomicBool>,
     writer: Arc<Mutex<NnWriter>>,
     service: Arc<RwLock<Service<C>>>,
     process: Arc<RwLock<crate::process::NameNodeProcess>>,
@@ -2347,7 +2375,11 @@ fn rpc_worker<C: FailoverController + Clone + 'static>(pool: Arc<RpcPool<C>>) {
                 &job.writer,
                 &job.frame,
                 job.call_id,
+                job.client_state_id,
                 job.header_end,
+                job.state_context_enabled,
+                &job.state_id_notify,
+                &job.halt,
                 &job.service,
                 &job.process,
                 &job.caller,
@@ -2476,9 +2508,14 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
     let caller = Arc::new(Mutex::new(initial_caller));
     let mut context_seen = pqe_binding.is_some();
     let presented_token = Arc::new(Mutex::new(None));
-    let (promoting_now, process) = {
+    let (promoting_now, process, state_context_enabled, state_id_notify) = {
         let guard = service.read().unwrap_or_else(|err| err.into_inner());
-        (Arc::clone(&guard.promoting_now), Arc::clone(&guard.process))
+        (
+            Arc::clone(&guard.promoting_now),
+            Arc::clone(&guard.process),
+            guard.state_context_enabled,
+            Arc::clone(&guard.state_id_notify),
+        )
     };
     let conn = Arc::new(ConnRpc::new());
     // Hadoop sends the connection context (`call_id == -3`) before any RPC.
@@ -2493,7 +2530,7 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         if read_frame_into(&mut reader, &mut frame_buf).is_err() {
             break;
         }
-        let (call_id, header_end) = match frame_call_id(&frame_buf) {
+        let (call_id, client_state_id, header_end) = match frame_call_header(&frame_buf) {
             Ok(parsed) => parsed,
             Err(_) => break,
         };
@@ -2554,70 +2591,93 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
                         && !presented_token_is_set(&presented_token)
                     {
                         if let Ok(proc_guard) = process.try_read() {
-                            let body = split_delimited(rest.get(request_end..).unwrap_or_default())
-                                .map(|(b, _)| b)
-                                .unwrap_or(&[]);
-                            // Inline calls never wait in the RpcPool, so their
-                            // queue time is zero. Still record processing time
-                            // and errors so RPC metrics cover the fast path.
-                            crate::metrics::nn_metrics().record_rpc_queue(Duration::ZERO);
-                            let proc_started = Instant::now();
-                            let caller_name =
-                                caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
-                            let reply_res = crate::security::check_method_policy(
-                                &request.method_name,
-                                body,
-                                caller_name.as_deref(),
-                                pqe_binding.as_deref(),
-                                &supergroup,
-                                context_seen,
-                            )
-                            .and_then(|()| {
-                                crate::security::check_client_rpc_permissions(
-                                    &proc_guard,
+                            let needs_pool = state_context_enabled
+                                && crate::nnrpc::is_coordinated_read(&request.method_name)
+                                && proc_guard.role() == crate::process::ProcessRole::Observer
+                                && client_state_id
+                                    .is_none_or(|req_id| req_id > proc_guard.txid() as i64);
+                            if !needs_pool {
+                                let body =
+                                    split_delimited(rest.get(request_end..).unwrap_or_default())
+                                        .map(|(b, _)| b)
+                                        .unwrap_or(&[]);
+                                // Inline calls never wait in the RpcPool, so their
+                                // queue time is zero. Still record processing time
+                                // and errors so RPC metrics cover the fast path.
+                                crate::metrics::nn_metrics().record_rpc_queue(Duration::ZERO);
+                                let proc_started = Instant::now();
+                                let caller_name =
+                                    caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
+                                let reply_res = crate::security::check_method_policy(
                                     &request.method_name,
                                     body,
                                     caller_name.as_deref(),
                                     pqe_binding.as_deref(),
                                     &supergroup,
+                                    context_seen,
                                 )
-                            })
-                            .and_then(|()| {
-                                crate::nnrpc::dispatch_readonly_with_auth(
-                                    &request.method_name,
-                                    body,
-                                    &proc_guard,
-                                    peer_ip.as_deref(),
-                                    caller_name.as_deref(),
-                                    pqe_binding.as_deref(),
-                                )
-                            });
-                            drop(proc_guard);
-                            crate::metrics::nn_metrics()
-                                .record_rpc_processing(proc_started.elapsed());
-                            let encoded = match reply_res {
-                                Ok(bytes) => encode_success_frame(call_id, &bytes),
-                                Err(err) => {
-                                    let (class, message) = match err {
-                                        HdfsError::Remote { class, message } => {
-                                            (Some(class), message)
-                                        }
-                                        other => (None, other.to_string()),
-                                    };
-                                    crate::metrics::nn_metrics().record_rpc_error(
-                                        class.as_deref().unwrap_or("IOException"),
-                                    );
-                                    encode_failure_frame(call_id, class, &message)
+                                .and_then(|()| {
+                                    crate::security::check_client_rpc_permissions(
+                                        &proc_guard,
+                                        &request.method_name,
+                                        body,
+                                        caller_name.as_deref(),
+                                        pqe_binding.as_deref(),
+                                        &supergroup,
+                                    )
+                                })
+                                .and_then(|()| {
+                                    crate::nnrpc::dispatch_readonly_with_auth(
+                                        &request.method_name,
+                                        body,
+                                        &proc_guard,
+                                        peer_ip.as_deref(),
+                                        caller_name.as_deref(),
+                                        pqe_binding.as_deref(),
+                                    )
+                                });
+                                let resp_state_id = if state_context_enabled {
+                                    Some(proc_guard.txid() as i64)
+                                } else {
+                                    None
+                                };
+                                drop(proc_guard);
+                                crate::metrics::nn_metrics()
+                                    .record_rpc_processing(proc_started.elapsed());
+                                let encoded = match reply_res {
+                                    Ok(bytes) => encode_success_frame_with_state(
+                                        call_id,
+                                        &bytes,
+                                        resp_state_id,
+                                    ),
+                                    Err(err) => {
+                                        let (class, message) = match err {
+                                            HdfsError::Remote { class, message } => {
+                                                (Some(class), message)
+                                            }
+                                            other => (None, other.to_string()),
+                                        };
+                                        crate::metrics::nn_metrics().record_rpc_error(
+                                            class.as_deref().unwrap_or("IOException"),
+                                        );
+                                        encode_failure_frame_with_state(
+                                            call_id,
+                                            class,
+                                            &message,
+                                            resp_state_id,
+                                        )
+                                    }
+                                };
+                                let Ok(reply) = encoded else {
+                                    break;
+                                };
+                                let mut stream =
+                                    writer.lock().unwrap_or_else(|err| err.into_inner());
+                                if stream.write_all(&reply).is_err() {
+                                    break;
                                 }
-                            };
-                            let Ok(reply) = encoded else {
-                                break;
-                            };
-                            let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
-                            if stream.write_all(&reply).is_err() {
-                                break;
+                                continue;
                             }
-                            continue;
                         }
                     }
                 }
@@ -2628,7 +2688,11 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
         pool.submit(RpcJob {
             frame,
             call_id,
+            client_state_id,
             header_end,
+            state_context_enabled,
+            state_id_notify: Arc::clone(&state_id_notify),
+            halt: Arc::clone(&halt),
             writer: Arc::clone(&writer),
             service: Arc::clone(&service),
             process: Arc::clone(&process),
@@ -2651,11 +2715,83 @@ fn serve_connection<C: FailoverController + Clone + 'static>(
     Ok(())
 }
 
-fn frame_call_id(frame: &[u8]) -> Result<(i32, usize), HdfsError> {
+fn frame_call_header(frame: &[u8]) -> Result<(i32, Option<i64>, usize), HdfsError> {
     let (header_bytes, header_end) = split_delimited(frame)?;
     let header = RpcRequestHeaderProto::decode(header_bytes)
         .map_err(|err| HdfsError::Protocol(format!("RPC request header: {err}")))?;
-    Ok((header.call_id, header_end))
+    Ok((header.call_id, header.state_id, header_end))
+}
+
+/// Hadoop 3.5.0 `GlobalStateIdContext.receiveRequestState` + `Server$Handler`
+/// deferral. On an Observer, coordinated reads must carry a `stateId`; if the
+/// client is ahead of the Observer's applied txid, wait until the tailer catches
+/// up or return `RetriableException` on excessive lag / timeout.
+const STATE_ID_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// `ESTIMATED_TRANSACTIONS_PER_SECOND (10_000) * 10s * ESTIMATED_SERVER_TIME_MULTIPLIER (0.8)`.
+const MAX_OBSERVER_LAG_TXIDS: i64 = 80_000;
+
+fn align_observer_request(
+    process: &RwLock<crate::process::NameNodeProcess>,
+    client_state_id: Option<i64>,
+    state_id_notify: &(Mutex<u64>, Condvar),
+    halt: &AtomicBool,
+) -> Result<(), HdfsError> {
+    let deadline = Instant::now() + STATE_ID_WAIT_TIMEOUT;
+    loop {
+        let (role, server_txid) = {
+            let guard = process.read().unwrap_or_else(|err| err.into_inner());
+            (guard.role(), guard.txid() as i64)
+        };
+        match role {
+            crate::process::ProcessRole::Observer => {
+                let Some(req_id) = client_state_id else {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ipc.StandbyException".into(),
+                        message: "Observer Node received request without stateId. This mostly likely is because client is not configured with ObserverReadProxyProvider".into(),
+                    });
+                };
+                if req_id <= server_txid {
+                    return Ok(());
+                }
+                if req_id.saturating_sub(server_txid) > MAX_OBSERVER_LAG_TXIDS {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ipc.RetriableException".into(),
+                        message: format!(
+                            "Observer Node is too far behind: server state ID = {server_txid}, client state ID = {req_id}"
+                        ),
+                    });
+                }
+                let now = Instant::now();
+                if halt.load(Ordering::Acquire) || now >= deadline {
+                    return Err(HdfsError::Remote {
+                        class: "org.apache.hadoop.ipc.RetriableException".into(),
+                        message: format!(
+                            "Observer Node is too far behind: server state ID = {server_txid}, client state ID = {req_id}"
+                        ),
+                    });
+                }
+                let wait_for = (deadline - now).min(Duration::from_millis(50));
+                let (lock, cvar) = state_id_notify;
+                let guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+                if (*guard as i64) < req_id {
+                    let _ = cvar.wait_timeout(guard, wait_for);
+                }
+            }
+            crate::process::ProcessRole::Active => {
+                if let Some(req_id) = client_state_id {
+                    if req_id > server_txid {
+                        tracing::warn!(
+                            client_state_id = req_id,
+                            server_state_id = server_txid,
+                            "client stateId is greater than active server stateId; resetting"
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            crate::process::ProcessRole::Standby => return Ok(()),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2663,7 +2799,11 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
     writer: &Mutex<NnWriter>,
     frame: &[u8],
     call_id: i32,
+    client_state_id: Option<i64>,
     header_end: usize,
+    state_context_enabled: bool,
+    state_id_notify: &(Mutex<u64>, Condvar),
+    halt: &AtomicBool,
     service: &RwLock<Service<C>>,
     process: &RwLock<crate::process::NameNodeProcess>,
     caller: &Mutex<Option<String>>,
@@ -2766,7 +2906,15 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         "saveNamespace" => "saveNamespace",
         _ => "rpc",
     });
-    let result = if is_readonly_namesystem_method(&request.method_name)
+    let align_res =
+        if state_context_enabled && crate::nnrpc::is_coordinated_read(&request.method_name) {
+            align_observer_request(process, client_state_id, state_id_notify, halt)
+        } else {
+            Ok(())
+        };
+    let result = if let Err(err) = align_res {
+        Err(err)
+    } else if is_readonly_namesystem_method(&request.method_name)
         && !promoting_now.load(Ordering::Acquire)
         && !crate::process::published_pending()
     {
@@ -2783,14 +2931,29 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
             None
         };
         let proc_guard = process.read().unwrap_or_else(|err| err.into_inner());
-        crate::nnrpc::dispatch_readonly_with_auth(
-            &request.method_name,
-            body,
-            &proc_guard,
-            peer_ip,
-            caller_name.as_deref(),
-            pqe_binding,
-        )
+        if state_context_enabled
+            && crate::nnrpc::is_coordinated_read(&request.method_name)
+            && proc_guard.role() == crate::process::ProcessRole::Observer
+            && client_state_id.is_none_or(|req_id| req_id > proc_guard.txid() as i64)
+        {
+            Err(HdfsError::Remote {
+                class: "org.apache.hadoop.ipc.RetriableException".into(),
+                message: format!(
+                    "Observer Node is too far behind: server state ID = {}, client state ID = {:?}",
+                    proc_guard.txid(),
+                    client_state_id
+                ),
+            })
+        } else {
+            crate::nnrpc::dispatch_readonly_with_auth(
+                &request.method_name,
+                body,
+                &proc_guard,
+                peer_ip,
+                caller_name.as_deref(),
+                pqe_binding,
+            )
+        }
     } else {
         let caller_name = caller.lock().unwrap_or_else(|err| err.into_inner()).clone();
         dispatch(
@@ -2837,8 +3000,13 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
         other => other,
     };
     crate::metrics::nn_metrics().record_rpc_processing(proc_started.elapsed());
+    let resp_state_id = if state_context_enabled {
+        Some(process.read().unwrap_or_else(|err| err.into_inner()).txid() as i64)
+    } else {
+        None
+    };
     let reply = match result {
-        Ok(bytes) => encode_success_frame(call_id, &bytes)?,
+        Ok(bytes) => encode_success_frame_with_state(call_id, &bytes, resp_state_id)?,
         Err(err) => {
             let (class, message) = match err {
                 HdfsError::Remote { class, message } => (Some(class), message),
@@ -2846,7 +3014,7 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
             };
             crate::metrics::nn_metrics()
                 .record_rpc_error(class.as_deref().unwrap_or("IOException"));
-            encode_failure_frame(call_id, class, &message)?
+            encode_failure_frame_with_state(call_id, class, &message, resp_state_id)?
         }
     };
     let mut stream = writer.lock().unwrap_or_else(|err| err.into_inner());
@@ -3069,6 +3237,7 @@ fn dispatch<C: FailoverController + Clone>(
                     guard.namesystem().become_standby();
                     let applied = guard.namesystem().txid();
                     guard.last_applied = applied;
+                    guard.notify_state_id(applied);
                     if guard.safemode_from_resources {
                         guard.safemode_from_resources = false;
                         if !guard.manual_safemode {
@@ -3110,6 +3279,8 @@ fn dispatch<C: FailoverController + Clone>(
                 if guard.role != Role::Observer {
                     guard.role = Role::Observer;
                     guard.namesystem().become_observer();
+                    let applied = guard.namesystem().txid();
+                    guard.notify_state_id(applied);
                 }
                 let mut out = Vec::new();
                 TransitionToObserverResponseProto {}
@@ -3468,12 +3639,21 @@ fn write_failure(
 }
 
 fn encode_success_frame(call_id: i32, body: &[u8]) -> Result<Vec<u8>, HdfsError> {
+    encode_success_frame_with_state(call_id, body, None)
+}
+
+fn encode_success_frame_with_state(
+    call_id: i32,
+    body: &[u8],
+    state_id: Option<i64>,
+) -> Result<Vec<u8>, HdfsError> {
     encode_rpc_frame(
         call_id,
         rpc_response_header_proto::RpcStatusProto::Success as i32,
         None,
         None,
         body,
+        state_id,
     )
 }
 
@@ -3482,12 +3662,22 @@ fn encode_failure_frame(
     class_name: Option<String>,
     message: &str,
 ) -> Result<Vec<u8>, HdfsError> {
+    encode_failure_frame_with_state(call_id, class_name, message, None)
+}
+
+fn encode_failure_frame_with_state(
+    call_id: i32,
+    class_name: Option<String>,
+    message: &str,
+    state_id: Option<i64>,
+) -> Result<Vec<u8>, HdfsError> {
     encode_rpc_frame(
         call_id,
         rpc_response_header_proto::RpcStatusProto::Error as i32,
         class_name,
         Some(message.to_string()),
         &[],
+        state_id,
     )
 }
 
@@ -3497,6 +3687,7 @@ fn encode_rpc_frame(
     class_name: Option<String>,
     error_msg: Option<String>,
     body: &[u8],
+    state_id: Option<i64>,
 ) -> Result<Vec<u8>, HdfsError> {
     let header = RpcResponseHeaderProto {
         call_id: u32::try_from(call_id).unwrap_or(0),
@@ -3507,7 +3698,7 @@ fn encode_rpc_frame(
         error_detail: None,
         client_id: None,
         retry_count: None,
-        state_id: None,
+        state_id,
         router_federated_state: None,
     };
     let is_success = status == rpc_response_header_proto::RpcStatusProto::Success as i32;
@@ -3543,7 +3734,7 @@ fn write_rpc(
     error_msg: Option<String>,
     body: &[u8],
 ) -> Result<(), HdfsError> {
-    let frame = encode_rpc_frame(call_id, status, class_name, error_msg, body)?;
+    let frame = encode_rpc_frame(call_id, status, class_name, error_msg, body, None)?;
     stream
         .write_all(&frame)
         .map_err(|err| HdfsError::Protocol(err.to_string()))?;
@@ -8069,5 +8260,55 @@ mod tests {
             user_seen, 1,
             "a non-admin PQE user sees only directories it owns"
         );
+    }
+    #[test]
+    fn align_observer_request_enforces_state_id_defers_and_rejects_excessive_lag() {
+        let proc = Arc::new(RwLock::new(crate::process::NameNodeProcess::new()));
+        {
+            let mut g = proc.write().unwrap();
+            g.become_observer();
+        }
+        let notify = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let halt = Arc::new(AtomicBool::new(false));
+
+        // 1. Missing stateId on Observer throws StandbyException.
+        let missing = align_observer_request(&proc, None, &notify, &halt)
+            .expect_err("missing stateId must fail on observer");
+        assert!(
+            matches!(&missing, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.StandbyException"),
+            "{missing}"
+        );
+
+        // 2. stateId <= server txid (0) succeeds immediately.
+        align_observer_request(&proc, Some(0), &notify, &halt).unwrap();
+
+        // 3. Excessive lag (> MAX_OBSERVER_LAG_TXIDS) throws RetriableException immediately.
+        let far = align_observer_request(&proc, Some(MAX_OBSERVER_LAG_TXIDS + 100), &notify, &halt)
+            .expect_err("excessive lag must fail with RetriableException");
+        assert!(
+            matches!(&far, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.RetriableException"),
+            "{far}"
+        );
+
+        // 4. Deferral: client asks for stateId = 5 while server txid = 0; background thread advances txid -> succeeds!
+        let proc_bg = Arc::clone(&proc);
+        let notify_bg = Arc::clone(&notify);
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            {
+                let mut g = proc_bg.write().unwrap();
+                g.advance_txid_for_test(5);
+            }
+            let (lock, cvar) = &*notify_bg;
+            *lock.lock().unwrap() = 5;
+            cvar.notify_all();
+        });
+        let started = Instant::now();
+        align_observer_request(&proc, Some(5), &notify, &halt).unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "should have waited for txid to advance"
+        );
+        t.join().unwrap();
     }
 }

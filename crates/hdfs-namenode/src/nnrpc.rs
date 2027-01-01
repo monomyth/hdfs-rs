@@ -176,6 +176,7 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getSnapshotListing"
             | "getSnapshotDiffReport"
             | "getSnapshotDiffReportListing"
+            | "msync"
     )
 }
 
@@ -212,6 +213,42 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getDataEncryptionKey"
             | "isUpgradeFinalized"
             | "isRollingUpgrade"
+            | "getAclStatus"
+            | "checkAccess"
+            | "getXAttrs"
+            | "listXAttrs"
+            | "getSnapshottableDirListing"
+            | "getSnapshotListing"
+            | "getSnapshotDiffReport"
+            | "getSnapshotDiffReportListing"
+            | "msync"
+    )
+}
+
+/// ClientProtocol methods annotated `@ReadOnly(isCoordinated = true)` in
+/// Hadoop 3.5.0 (`GlobalStateIdContext.java`). On an Observer with
+/// `dfs.namenode.state.context.enabled = true`, these require a client
+/// `stateId` and defer until the Observer's applied txid catches up.
+#[must_use]
+pub fn is_coordinated_read(method: &str) -> bool {
+    matches!(
+        method,
+        "getServerDefaults"
+            | "getFileInfo"
+            | "getFileLinkInfo"
+            | "getStoragePolicies"
+            | "getStoragePolicy"
+            | "listEncryptionZones"
+            | "getEZForPath"
+            | "listReencryptionStatus"
+            | "isFileClosed"
+            | "getLinkTarget"
+            | "getListing"
+            | "getBlockLocations"
+            | "getContentSummary"
+            | "listCorruptFileBlocks"
+            | "listOpenFiles"
+            | "getDataEncryptionKey"
             | "getAclStatus"
             | "checkAccess"
             | "getXAttrs"
@@ -769,6 +806,14 @@ pub fn dispatch_readonly_with_auth(
                 .map_err(proto)?;
             Ok(out)
         }
+        "msync" => {
+            process.msync()?;
+            let mut out = Vec::new();
+            hdfs_proto::vendor::hadoop::hdfs::MsyncResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
         "getServerDefaults" => {
             process.require_readable("getServerDefaults")?;
             let _ = GetServerDefaultsRequestProto::decode(body);
@@ -860,6 +905,19 @@ pub fn dispatch_readonly_with_auth(
                     }
                 })
                 .collect::<Vec<_>>();
+            // Hadoop 3.5.0 FSNamesystem.checkBlockLocationsWhenObserver: if the
+            // observer has not yet received block reports for any block of this
+            // file, tell ObserverReadProxyProvider to retry on Active.
+            if process.role() == ProcessRole::Observer && located.iter().any(|b| b.locs.is_empty())
+            {
+                return Err(HdfsError::Remote {
+                    class: "org.apache.hadoop.ipc.ObserverRetryOnActiveException".into(),
+                    message: format!(
+                        "Location of block(s) for {} are not available on Observer Node, retry on Active",
+                        request.src
+                    ),
+                });
+            }
             let mut out = Vec::new();
             GetBlockLocationsResponseProto {
                 locations: Some(LocatedBlocksProto {
@@ -2501,12 +2559,7 @@ pub fn dispatch(
             Ok((out, Vec::new()))
         }
         "rollEdits" | "rollEditLog" => {
-            if process.role() != ProcessRole::Active {
-                return Err(HdfsError::Remote {
-                    class: "org.apache.hadoop.ipc.StandbyException".into(),
-                    message: "Operation category WRITE is not supported in state standby".into(),
-                });
-            }
+            process.require_active("rollEdits")?;
             Ok((Vec::new(), Vec::new()))
         }
         "getDelegationToken" => {
@@ -7526,5 +7579,91 @@ mod tests {
         assert_eq!(live.blocks[0].id, tb.id);
         assert_eq!(live.blocks[0].num_bytes, 400);
         assert_eq!(live.blocks[0].gen_stamp, rec.new_stamp);
+    }
+    #[test]
+    fn observer_msync_write_exceptions_and_empty_block_locations_match_hadoop() {
+        use hdfs_proto::vendor::hadoop::hdfs::MsyncRequestProto;
+
+        let mut nn = NameNodeProcess::new();
+        // Standby: msync and writes throw StandbyException.
+        let standby_msync = rpc("msync", &MsyncRequestProto {}.encode_to_vec(), &mut nn)
+            .expect_err("standby msync");
+        assert!(
+            matches!(&standby_msync, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.StandbyException"),
+            "{standby_msync}"
+        );
+
+        // Observer: msync and writes throw ObserverRetryOnActiveException.
+        nn.become_observer();
+        let obs_msync = rpc("msync", &MsyncRequestProto {}.encode_to_vec(), &mut nn)
+            .expect_err("observer msync");
+        assert!(
+            matches!(&obs_msync, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.ObserverRetryOnActiveException"),
+            "{obs_msync}"
+        );
+        let obs_write = rpc(
+            "mkdirs",
+            &MkdirsRequestProto {
+                src: "/obs-denied".into(),
+                masked: FsPermissionProto { perm: 0o755 },
+                create_parent: true,
+                unmasked: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect_err("observer write");
+        assert!(
+            matches!(&obs_write, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.ObserverRetryOnActiveException"),
+            "{obs_write}"
+        );
+
+        // Active: msync succeeds and writes succeed.
+        nn.become_active_logged().unwrap();
+        let (bytes, edits) = rpc("msync", &MsyncRequestProto {}.encode_to_vec(), &mut nn).unwrap();
+        assert!(bytes.is_empty());
+        assert!(edits.is_empty());
+
+        // Coordinated read classification matches Hadoop 3.5.0 @ReadOnly(isCoordinated).
+        assert!(is_coordinated_read("getFileInfo"));
+        assert!(is_coordinated_read("getBlockLocations"));
+        assert!(is_coordinated_read("getListing"));
+        assert!(!is_coordinated_read("getHAServiceState"));
+        assert!(!is_coordinated_read("msync"));
+        assert!(!is_coordinated_read("getQuotaUsage"));
+        assert!(!is_coordinated_read("getDatanodeReport"));
+
+        // Observer checkBlockLocationsWhenObserver: block with 0 locations throws ObserverRetryOnActiveException.
+        let mut active_ed = active_with_dn();
+        let mut ed = Vec::new();
+        ed.extend(
+            active_ed
+                .create("/f", "client", 1, 0o644, true, 1024)
+                .unwrap(),
+        );
+        let (b, add_ed) = add_block_rpc(&mut active_ed, "/f", None);
+        ed.extend(add_ed);
+        let (_, comp_ed) = active_ed
+            .complete("/f", "client", Some(b.b.block_id))
+            .unwrap();
+        ed.extend(comp_ed);
+        let mut obs_only = NameNodeProcess::new();
+        obs_only.apply_test_edits(&ed);
+        obs_only.become_observer();
+        let err = rpc(
+            "getBlockLocations",
+            &GetBlockLocationsRequestProto {
+                src: "/f".into(),
+                offset: 0,
+                length: 1024,
+            }
+            .encode_to_vec(),
+            &mut obs_only,
+        )
+        .expect_err("observer block with 0 locations must throw ObserverRetryOnActiveException");
+        assert!(
+            matches!(&err, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.ObserverRetryOnActiveException"),
+            "{err}"
+        );
     }
 }
