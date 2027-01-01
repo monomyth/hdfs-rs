@@ -94,7 +94,8 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// Block storage policy commands (-listPolicies, -getStoragePolicy, -setStoragePolicy, -unsetStoragePolicy, -satisfyStoragePolicy).
+    /// Cache pool and cache directive commands (hdfs cacheadmin).
+    #[command(disable_help_flag = true)]
     Cacheadmin {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,

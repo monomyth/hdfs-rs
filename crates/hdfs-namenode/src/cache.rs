@@ -475,6 +475,55 @@ fn file_size(node: &crate::namespace::Node) -> i64 {
     node.blocks.iter().map(|b| b.num_bytes as i64).sum()
 }
 
+/// INodeFile.computeFileSizeNotIncludingLastUcBlock: drops the last block when
+/// it is not complete. Used by CacheReplicationMonitor.rescanFile for listed stats.
+fn file_size_without_last_uc_block(
+    complete: &dyn Fn(u64) -> Option<bool>,
+    node: &crate::namespace::Node,
+) -> i64 {
+    let Some((last, rest)) = node.blocks.split_last() else {
+        return 0;
+    };
+    let mut size = if complete(last.id) == Some(false) {
+        0
+    } else {
+        last.num_bytes as i64
+    };
+    size += rest.iter().map(|b| b.num_bytes as i64).sum::<i64>();
+    size
+}
+
+/// Bytes needed as the monitor counts them for -stats listings.
+fn compute_needed_listed(
+    ns: &Namespace,
+    complete: &dyn Fn(u64) -> Option<bool>,
+    path: &str,
+    replication: i32,
+) -> i64 {
+    let Ok(Some(id)) = ns.lookup(path) else {
+        return 0;
+    };
+    let Ok(node) = ns.node(id) else {
+        return 0;
+    };
+    let bytes = match node.kind {
+        Kind::File => file_size_without_last_uc_block(complete, node),
+        Kind::Directory => ns
+            .children_of(id)
+            .map(|children| {
+                children
+                    .values()
+                    .filter_map(|child| ns.node(*child).ok())
+                    .filter(|child| child.kind == Kind::File)
+                    .map(|child| file_size_without_last_uc_block(complete, child))
+                    .sum()
+            })
+            .unwrap_or(0),
+        Kind::Symlink => 0,
+    };
+    bytes * i64::from(replication)
+}
+
 /// Files counted by CacheReplicationMonitor.rescanCacheDirectives: a file is 1,
 /// a directory counts only its children that are files.
 fn count_files(ns: &Namespace, path: &str) -> i64 {
@@ -852,6 +901,7 @@ impl NameNodeProcess {
         caller: Option<&str>,
     ) -> Result<(Vec<PoolListing>, bool), HdfsError> {
         self.require_readable("listCachePools")?;
+        let complete = |block: u64| self.ns.block_complete(block);
         let ns = self.namespace();
         let mut out = Vec::new();
         for (name, pool) in ns
@@ -871,12 +921,12 @@ impl NameNodeProcess {
                     if directive.expiration.is_some_and(|e| now_ms() > e) {
                         continue;
                     }
-                    let (bytes, _) = compute_needed(
+                    stats.bytes_needed += compute_needed_listed(
                         ns,
+                        &complete,
                         directive.path.as_deref().unwrap_or(""),
                         i32::from(directive.replication.unwrap_or(1)),
                     );
-                    stats.bytes_needed += bytes;
                     stats.files_needed += count_files(ns, directive.path.as_deref().unwrap_or(""));
                 }
                 stats.bytes_overlimit = (stats.bytes_needed - pool_limit(pool)).max(0);
@@ -1087,6 +1137,7 @@ impl NameNodeProcess {
         if filter.replication.is_some() {
             return Err(invalid("Filtering by replication is unsupported."));
         }
+        let complete = |block: u64| self.ns.block_complete(block);
         let ns = self.namespace();
         let mut prev_id = prev_id;
         if let Some(id) = filter.id {
@@ -1128,7 +1179,7 @@ impl NameNodeProcess {
             }
             let expiry = directive.expiration.unwrap_or(0);
             let expired = now_ms() > expiry;
-            let (bytes, _files) = if expired {
+            let (_bytes, _files) = if expired {
                 (0, 0)
             } else {
                 compute_needed(
@@ -1140,7 +1191,16 @@ impl NameNodeProcess {
             out.push((
                 directive.clone(),
                 DirectiveStats {
-                    bytes_needed: bytes,
+                    bytes_needed: if expired {
+                        0
+                    } else {
+                        compute_needed_listed(
+                            ns,
+                            &complete,
+                            directive.path.as_deref().unwrap_or(""),
+                            i32::from(directive.replication.unwrap_or(1)),
+                        )
+                    },
                     bytes_cached: 0,
                     files_needed: if expired {
                         0
