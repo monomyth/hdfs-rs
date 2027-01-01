@@ -1,0 +1,34 @@
+[package]
+name = "hdfs-httpfs"
+description = "Hadoop 3.5.0 compatible HttpFS HTTP gateway for HDFS in Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hdfs-httpfs"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+clap = { workspace = true }
+getrandom = "0.3"
+hdfs-client = { workspace = true }
+hdfs-config = { workspace = true }
+hdfs-datanode = { workspace = true }
+hdfs-proto = { workspace = true }
+prost = { workspace = true }
+quick-xml = { workspace = true }
+ring = "0.17"
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

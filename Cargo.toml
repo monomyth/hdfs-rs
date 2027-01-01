@@ -11,6 +11,7 @@ members = [
     "crates/hdfs-client",
     "crates/hdfs-cli",
     "crates/hdfs-kms",
+    "crates/hdfs-httpfs",
 ]
 
 [workspace.package]

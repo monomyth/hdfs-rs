@@ -1078,6 +1078,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "hdfs-httpfs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "clap",
+ "getrandom 0.3.4",
+ "hdfs-client",
+ "hdfs-config",
+ "hdfs-datanode",
+ "hdfs-proto",
+ "prost",
+ "quick-xml",
+ "ring",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "hdfs-journalnode"
 version = "0.1.0"
 dependencies = [
