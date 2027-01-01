@@ -185,7 +185,7 @@ fn parse_short(s: &str, radix: u32) -> Option<i16> {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    if digits.is_empty() {
+    if digits.is_empty() || digits.starts_with('+') || digits.starts_with('-') {
         return None;
     }
     let value = i64::from_str_radix(digits, radix).ok()?;
@@ -935,9 +935,7 @@ fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Don
     let mode = match mode_string {
         Some(m) => {
             let parsed = if modify {
-                i32::from_str_radix(m.trim_start_matches('+'), 8)
-                    .ok()
-                    .map(|v| (v as i16) as i32)
+                parse_short(&m, 8).map(i32::from)
             } else {
                 parse_short(&m, 8).map(i32::from)
             };
