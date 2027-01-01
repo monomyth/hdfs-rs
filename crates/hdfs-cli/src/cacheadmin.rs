@@ -934,11 +934,7 @@ fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Don
     let mode_string = pop_option_with_argument("-mode", args)?;
     let mode = match mode_string {
         Some(m) => {
-            let parsed = if modify {
-                parse_short(&m, 8).map(i32::from)
-            } else {
-                parse_short(&m, 8).map(i32::from)
-            };
+            let parsed = parse_short(&m, 8).map(i32::from);
             match parsed {
                 Some(v) => Some(v),
                 None => {
