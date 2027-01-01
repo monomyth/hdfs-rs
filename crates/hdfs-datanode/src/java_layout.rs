@@ -405,6 +405,14 @@ impl JavaVolume {
         self.lock().protected_ids.contains(&block_id)
     }
 
+    /// Drop startup protection for a block the NameNode asked to invalidate,
+    /// so the delete also drops it from the index that block reports read.
+    /// Protection against rewriting an adopted file is unaffected for every
+    /// block that is not being deleted.
+    pub fn release_protection(&self, block_id: u64) {
+        self.lock().protected_ids.remove(&block_id);
+    }
+
     pub fn note_generation(&self, block_id: u64, generation: u64) {
         self.lock().pending_generation.insert(block_id, generation);
     }
@@ -2208,8 +2216,16 @@ mod tests {
             .find(|block| block.block_id == sample.rbw_id)
             .unwrap();
         assert_eq!(rbw.state, 1);
-        assert!(!replicas.invalidate(sample.existing_id));
-        assert_eq!(fs::read(&sample.existing_data).unwrap(), before_data);
+        // Startup protection blocks rewrites, not a NameNode invalidation.
+        assert!(replicas.storage().is_protected(sample.existing_id));
+        assert!(replicas.invalidate(sample.existing_id));
+        assert!(!sample.existing_data.exists());
+        assert!(!sample.existing_meta.exists());
+        assert!(replicas
+            .block_report()
+            .iter()
+            .all(|block| block.block_id != sample.existing_id));
+        let _ = before_data;
         let fresh = 76_290u64;
         replicas
             .storage()

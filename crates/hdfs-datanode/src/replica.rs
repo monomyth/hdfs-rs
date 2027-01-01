@@ -1574,10 +1574,12 @@ impl ReplicaSet {
             return false;
         }
         self.lock().deferred_invalidates.remove(&block_id);
-        if self.storage.is_protected(block_id) {
-            tracing::warn!(block_id, "leaving an adopted Java block file in place");
-            return false;
-        }
+        // A block file adopted from a Java-layout volume at startup is
+        // protected against being rewritten, but a NameNode invalidation is
+        // authoritative, as on a Java DataNode (`FsDatasetImpl.invalidate`).
+        // Refusing it left excess replicas on disk forever (fsck
+        // over-replicated blocks never cleared after DataNode restarts).
+        self.storage.release_protection(block_id);
         let data = self.storage.block_file(block_id).unwrap_or_default();
         let side = self.storage.sidecar_file(block_id).unwrap_or_default();
         let rbw = self.storage.rbw_file(block_id).unwrap_or_default();

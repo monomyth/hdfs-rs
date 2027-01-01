@@ -193,6 +193,13 @@ impl BlockStorage {
         }
     }
 
+    /// See [`crate::java_layout::JavaVolume::release_protection`].
+    pub fn release_protection(&self, block_id: u64) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.release_protection(block_id);
+        }
+    }
+
     #[must_use]
     pub fn current_meta(&self, block_id: u64) -> Option<PathBuf> {
         match &self.layout {
