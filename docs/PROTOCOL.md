@@ -6,13 +6,13 @@ The DataNode speaks Hadoop's wire protocols. A replacement for one Java DataNode
 
 `ClientProtocol` (`ClientNamenodeProtocol`) and `QJournalProtocol` are different. `hdfs dfs`, `dfsadmin`, and `fsck` call `ClientProtocol`. `hdfs haadmin` calls `HAServiceProtocol`. `hdfs-journalnode` speaks `QJournalProtocol` (Hadoop RPC) on `dfs.journalnode.rpc-address`. The messages in `hdfs-proto::protocol` are a native JSON framing (a big-endian `u32` length and a JSON body) used by the in-process quorum helper. They are not Hadoop IPC.
 
-Authentication for the DataNode is Hadoop `SIMPLE` first. Kerberos is later.
+Authentication for the DataNode is Hadoop `SIMPLE` by default, or PQE when configured. Kerberos is not implemented.
 
 ## Pluggable Hadoop version
 
 The vendored proto bundle is Hadoop 3.5.0. Proto sources are still chosen at build time. `vendor/VERSION` is the release `prost` compiles.
 
-1. Set `HDFS_HADOOP_VERSION` or write the version as the first non-comment line of `crates/hdfs-proto/vendor/VERSION`. The default is `unset`.
+1. Set `HDFS_HADOOP_VERSION` or write the version as the first non-comment line of `crates/hdfs-proto/vendor/VERSION`. The checked-in value is `3.5.0`.
 2. Put that release's `.proto` files in `crates/hdfs-proto/vendor/hadoop/<version>/`.
 3. `build.rs` runs `prost-build` on `proto/bundle.proto` and, when the directory exists, on every `.proto` in the vendor directory.
 
