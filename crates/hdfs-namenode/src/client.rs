@@ -3081,9 +3081,11 @@ impl ClientNamesystem {
         }
         let block_size = node.block_size;
         let blocks = node.blocks.clone();
-        // Hadoop 3.5.0 BlockManager.convertLastBlockToUnderConstruction reopens
-        // a partial last block even when a snapshot still names it.
+        let last_in_snapshot = blocks
+            .last()
+            .is_some_and(|last| self.namespace.is_block_in_snapshot(last.id));
         if new_block
+            || last_in_snapshot
             || blocks
                 .last()
                 .is_some_and(|last| last.num_bytes >= block_size)
@@ -3113,7 +3115,7 @@ impl ClientNamesystem {
                     offset,
                     holders: Vec::new(),
                 })
-            } else if last.num_bytes < block_size {
+            } else if last.num_bytes < block_size && !last_in_snapshot {
                 let replication = self.file_replication(path)?;
                 self.blocks.mark_under_construction(last.id, replication);
                 let mut holders: Vec<String> = self

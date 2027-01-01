@@ -1502,26 +1502,27 @@ mod tests {
         let live_tr = proc.reader_block_locations("/data/tr.txt").unwrap().blocks;
         assert_eq!(live_tr.len(), 1);
 
-        // Append /data/ap.txt without NEW_BLOCK: Hadoop 3.5.0 reopens the partial
-        // last block even when a snapshot still names it, and grows that block.
+        // Append /data/ap.txt without NEW_BLOCK: must NOT mutate partial snapshotted block b_ap1
         let (append_blk, _, _) = proc
             .append("/data/ap.txt", "c4", "127.0.0.1", false)
             .unwrap();
-        let append_blk =
-            append_blk.expect("append on snapshotted partial block must reopen that block");
-        assert_eq!(append_blk.block.id, b_ap1.id);
-        let _ = proc.received("dn1", "s1", b_ap1.id, 150, append_blk.block.gen_stamp);
-        let _ = proc.complete("/data/ap.txt", "c4", Some(150)).unwrap();
+        assert!(
+            append_blk.is_none(),
+            "append on snapshotted partial block must force new block allocation"
+        );
+        let (b_ap2, _, _) = proc.add_block("/data/ap.txt", "c4", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_ap2.id, 50, b_ap2.gen_stamp);
+        let _ = proc.complete("/data/ap.txt", "c4", Some(50)).unwrap();
         let snap_ap = proc
             .reader_block_locations("/data/.snapshot/s1/ap.txt")
             .unwrap()
             .blocks;
         assert_eq!(snap_ap.len(), 1);
         assert_eq!(snap_ap[0].0.id, b_ap1.id);
+        assert_eq!(snap_ap[0].0.num_bytes, 100);
         let live_ap = proc.reader_block_locations("/data/ap.txt").unwrap().blocks;
-        assert_eq!(live_ap.len(), 1);
-        assert_eq!(live_ap[0].0.id, b_ap1.id);
-        assert_eq!(live_ap[0].0.num_bytes, 150);
+        assert_eq!(live_ap.len(), 2);
+        assert_eq!(live_ap[1].0.id, b_ap2.id);
 
         // Concat on snapshotted target or source -> SnapshotException
         let err = proc

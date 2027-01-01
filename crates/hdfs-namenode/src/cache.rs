@@ -552,40 +552,12 @@ fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
             if let Some(live) = live_target(ns, snap.id) {
                 return Some(live);
             }
-            let current = ns.snapshot_deleted.get(&snap.id);
-            let blocks = current
-                .map(|n| n.blocks.clone())
-                .unwrap_or_else(|| snap.blocks.clone());
+            // The inode is gone from the live tree. Use the snapshot copy that
+            // main already stores. Deletion-time state of deleted snapshot inodes
+            // is left to the snapshot/append parity branch.
+            let blocks = snap.blocks.clone();
             let mut children = Vec::new();
-            // A deleted directory keeps the children it still had when it was
-            // deleted, minus those created after the latest snapshot:
-            // DirectoryWithSnapshotFeature.cleanDirectory destroys the last
-            // diff's created list. Children deleted or renamed away before the
-            // directory was deleted are gone.
-            let deleted_dir = current.filter(|n| n.kind == Kind::Directory);
-            if let Some(deleted) = deleted_dir {
-                if let Some(ParsedSnapshotPath::SnapshotPath { root, .. }) =
-                    crate::snapshot::parse_snapshot_path(path)
-                {
-                    let latest: Option<std::collections::HashSet<u64>> = ns
-                        .lookup(&root)
-                        .ok()
-                        .flatten()
-                        .and_then(|root_id| ns.node(root_id).ok())
-                        .and_then(|root_node| root_node.snapshots.last())
-                        .map(|last| last.tree.values().map(|sn| sn.id).collect());
-                    for cid in &deleted.child_ids {
-                        if latest.as_ref().is_some_and(|ids| !ids.contains(cid)) {
-                            continue;
-                        }
-                        if let Some(child) = ns.snapshot_deleted.get(cid) {
-                            children.push((child.kind, child.blocks.clone()));
-                        } else if let Ok(child) = ns.node(*cid) {
-                            children.push((child.kind, child.blocks.clone()));
-                        }
-                    }
-                }
-            } else if snap.kind == Kind::Directory {
+            if snap.kind == Kind::Directory {
                 if let Some(ParsedSnapshotPath::SnapshotPath {
                     root,
                     snap_name,
@@ -608,9 +580,6 @@ fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
                                     };
                                     if let Some(live) = live_target(ns, child.id) {
                                         children.push((live.kind, live.blocks));
-                                    } else if let Some(deleted) = ns.snapshot_deleted.get(&child.id)
-                                    {
-                                        children.push((deleted.kind, deleted.blocks.clone()));
                                     } else {
                                         children.push((child.kind, child.blocks.clone()));
                                     }
