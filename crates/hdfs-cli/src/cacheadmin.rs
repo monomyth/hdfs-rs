@@ -172,16 +172,16 @@ fn parse_relative_time(rel: &str) -> Result<i64, String> {
     };
     match unit {
         's' => {}
-        'm' => ttl *= 60,
-        'h' => ttl *= 60 * 60,
-        'd' => ttl *= 60 * 60 * 24,
+        'm' => ttl = ttl.wrapping_mul(60),
+        'h' => ttl = ttl.wrapping_mul(60 * 60),
+        'd' => ttl = ttl.wrapping_mul(60 * 60 * 24),
         other => {
             return Err(format!(
                 "Unable to parse relative time value of {rel}: unknown time unit {other}"
             ))
         }
     }
-    Ok(ttl * 1000)
+    Ok(ttl.wrapping_mul(1000))
 }
 
 /// CacheAdmin.parseExpirationString.
@@ -189,7 +189,14 @@ fn parse_expiration(ttl: Option<&str>) -> Result<Option<(i64, bool)>, String> {
     match ttl {
         None => Ok(None),
         Some(t) if t.eq_ignore_ascii_case("never") => Ok(Some((NEVER, true))),
-        Some(t) => Ok(Some((parse_relative_time(t)?, true))),
+        Some(t) => {
+            let millis = parse_relative_time(t)?;
+            // Expiration.newRelative rejects values above MAX_RELATIVE_EXPIRY_MS.
+            if millis > NEVER {
+                return Err(TOO_FAR.into());
+            }
+            Ok(Some((millis, true)))
+        }
     }
 }
 
@@ -423,6 +430,18 @@ thread_local! {
     static LOGIN_USER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+/// Hadoop 3.5.0 CacheAdmin -help texts, printed to stderr.
+const HELP_ADDDIRECTIVE: &str = "[-addDirective -path <path> -pool <pool-name> [-force] [-replication <replication>] [-ttl <time-to-live>]]\n\nAdd a new cache directive.\n\n<path>          A path to cache. The path can be a directory or a file.        \n<pool-name>     The pool to which the directive will be added. You must have   \n                write permission on the cache pool in order to add new         \n                directives.                                                    \n-force          Skips checking of cache pool resource limits.                  \n<replication>   The cache replication factor to use. Defaults to 1.            \n<time-to-live>  How long the directive is valid. Can be specified in minutes,  \n                hours, and days, e.g. 30m, 4h, 2d. Valid units are [smhd].     \n                \"never\" indicates a directive that never expires. If           \n                unspecified, the directive never expires.                      \n";
+const HELP_MODIFYDIRECTIVE: &str = "[-modifyDirective -id <id> [-path <path>] [-force] [-replication <replication>] [-pool <pool-name>] [-ttl <time-to-live>]]\n\nModify a cache directive.\n\n<id>            The ID of the directive to modify (required)                   \n<path>          A path to cache. The path can be a directory or a file.        \n                (optional)                                                     \n-force          Skips checking of cache pool resource limits.                  \n<replication>   The cache replication factor to use. (optional)                \n<pool-name>     The pool to which the directive will be added. You must have   \n                write permission on the cache pool in order to move a directive\n                into it. (optional)                                            \n<time-to-live>  How long the directive is valid. Can be specified in minutes,  \n                hours, and days, e.g. 30m, 4h, 2d. Valid units are [smhd].     \n                \"never\" indicates a directive that never expires.              \n";
+const HELP_LISTDIRECTIVES: &str = "[-listDirectives [-stats] [-path <path>] [-pool <pool>] [-id <id>]]\n\nList cache directives.\n\n-stats  List path-based cache directive statistics.                            \n<path>  List only cache directives with this path. Note that if there is a     \n        cache directive for <path> in a cache pool that we don't have read     \n        access for, it will not be listed.                                     \n<pool>  List only path cache directives in that pool.                          \n<id>    List the cache directive with this id.                                 \n";
+const HELP_REMOVEDIRECTIVE: &str = "[-removeDirective <id>]\n\nRemove a cache directive.\n\n<id>  The id of the cache directive to remove.  You must have write permission \n      on the pool of the directive in order to remove it.  To see a list of    \n      cache directive IDs, use the -listDirectives command.                    \n";
+const HELP_REMOVEDIRECTIVES: &str = "[-removeDirectives -path <path>]\n\nRemove every cache directive with the specified path.\n\n-path <path>  The path of the cache directives to remove.  You must have write \n              permission on the pool of the directive in order to remove it.   \n              To see a list of cache directives, use the -listDirectives       \n              command.                                                         \n";
+const HELP_ADDPOOL: &str = "[-addPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-defaultReplication <defaultReplication>] [-maxTtl <maxTtl>]]\n\nAdd a new cache pool.\n\n<name>                Name of the new pool.                                    \n<owner>               Username of the owner of the pool. Defaults to the       \n                      current user.                                            \n<group>               Group of the pool. Defaults to the primary group name of \n                      the current user.                                        \n<mode>                UNIX-style permissions for the pool. Permissions are     \n                      specified in octal, e.g. 0755. By default, this is set to\n                      0755.                                                    \n<limit>               The maximum number of bytes that can be cached by        \n                      directives in this pool, in aggregate. By default, no    \n                      limit is set.                                            \n<defaultReplication>  The default replication number for cache directive in the\n                      pool. If not set, the replication is set to 1            \n<maxTtl>              The maximum allowed time-to-live for directives being    \n                      added to the pool. This can be specified in seconds,     \n                      minutes, hours, and days, e.g. 120s, 30m, 4h, 2d. Valid  \n                      units are [smhd]. By default, no maximum is set. A value \n                      of \"never\" specifies that there is no limit.             \n";
+const HELP_MODIFYPOOL: &str = "[-modifyPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-defaultReplication <defaultReplication>] [-maxTtl <maxTtl>]]\n\nModifies the metadata of an existing cache pool. See usage of -addPool for more\ndetails.\n\n<name>                Name of the pool to modify.                              \n<owner>               Username of the owner of the pool                        \n<group>               Groupname of the group of the pool.                      \n<mode>                Unix-style permissions of the pool in octal.             \n<limit>               Maximum number of bytes that can be cached by this pool. \n<defaultReplication>  Default replication num for directives in this pool      \n<maxTtl>              The maximum allowed time-to-live for directives being    \n                      added to the pool.                                       \n";
+const HELP_REMOVEPOOL: &str = "[-removePool <name>]\n\nRemove a cache pool. This also uncaches paths associated with the pool.\n\n<name>  Name of the cache pool to remove.\n";
+const HELP_LISTPOOLS: &str = "[-listPools [-stats] [<name>]]\n\nDisplay information about one or more cache pools, e.g. name, owner, group,\npermissions, etc.\n\n-stats  Display additional cache pool statistics.     \n<name>  If specified, list only the named cache pool. \n";
+const HELP_ALL: &str = "[-addDirective -path <path> -pool <pool-name> [-force] [-replication <replication>] [-ttl <time-to-live>]]\n\nAdd a new cache directive.\n\n<path>          A path to cache. The path can be a directory or a file.        \n<pool-name>     The pool to which the directive will be added. You must have   \n                write permission on the cache pool in order to add new         \n                directives.                                                    \n-force          Skips checking of cache pool resource limits.                  \n<replication>   The cache replication factor to use. Defaults to 1.            \n<time-to-live>  How long the directive is valid. Can be specified in minutes,  \n                hours, and days, e.g. 30m, 4h, 2d. Valid units are [smhd].     \n                \"never\" indicates a directive that never expires. If           \n                unspecified, the directive never expires.                      \n\n[-modifyDirective -id <id> [-path <path>] [-force] [-replication <replication>] [-pool <pool-name>] [-ttl <time-to-live>]]\n\nModify a cache directive.\n\n<id>            The ID of the directive to modify (required)                   \n<path>          A path to cache. The path can be a directory or a file.        \n                (optional)                                                     \n-force          Skips checking of cache pool resource limits.                  \n<replication>   The cache replication factor to use. (optional)                \n<pool-name>     The pool to which the directive will be added. You must have   \n                write permission on the cache pool in order to move a directive\n                into it. (optional)                                            \n<time-to-live>  How long the directive is valid. Can be specified in minutes,  \n                hours, and days, e.g. 30m, 4h, 2d. Valid units are [smhd].     \n                \"never\" indicates a directive that never expires.              \n\n[-listDirectives [-stats] [-path <path>] [-pool <pool>] [-id <id>]]\n\nList cache directives.\n\n-stats  List path-based cache directive statistics.                            \n<path>  List only cache directives with this path. Note that if there is a     \n        cache directive for <path> in a cache pool that we don't have read     \n        access for, it will not be listed.                                     \n<pool>  List only path cache directives in that pool.                          \n<id>    List the cache directive with this id.                                 \n\n[-removeDirective <id>]\n\nRemove a cache directive.\n\n<id>  The id of the cache directive to remove.  You must have write permission \n      on the pool of the directive in order to remove it.  To see a list of    \n      cache directive IDs, use the -listDirectives command.                    \n\n[-removeDirectives -path <path>]\n\nRemove every cache directive with the specified path.\n\n-path <path>  The path of the cache directives to remove.  You must have write \n              permission on the pool of the directive in order to remove it.   \n              To see a list of cache directives, use the -listDirectives       \n              command.                                                         \n\n[-addPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-defaultReplication <defaultReplication>] [-maxTtl <maxTtl>]]\n\nAdd a new cache pool.\n\n<name>                Name of the new pool.                                    \n<owner>               Username of the owner of the pool. Defaults to the       \n                      current user.                                            \n<group>               Group of the pool. Defaults to the primary group name of \n                      the current user.                                        \n<mode>                UNIX-style permissions for the pool. Permissions are     \n                      specified in octal, e.g. 0755. By default, this is set to\n                      0755.                                                    \n<limit>               The maximum number of bytes that can be cached by        \n                      directives in this pool, in aggregate. By default, no    \n                      limit is set.                                            \n<defaultReplication>  The default replication number for cache directive in the\n                      pool. If not set, the replication is set to 1            \n<maxTtl>              The maximum allowed time-to-live for directives being    \n                      added to the pool. This can be specified in seconds,     \n                      minutes, hours, and days, e.g. 120s, 30m, 4h, 2d. Valid  \n                      units are [smhd]. By default, no maximum is set. A value \n                      of \"never\" specifies that there is no limit.             \n\n[-modifyPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-defaultReplication <defaultReplication>] [-maxTtl <maxTtl>]]\n\nModifies the metadata of an existing cache pool. See usage of -addPool for more\ndetails.\n\n<name>                Name of the pool to modify.                              \n<owner>               Username of the owner of the pool                        \n<group>               Groupname of the group of the pool.                      \n<mode>                Unix-style permissions of the pool in octal.             \n<limit>               Maximum number of bytes that can be cached by this pool. \n<defaultReplication>  Default replication num for directives in this pool      \n<maxTtl>              The maximum allowed time-to-live for directives being    \n                      added to the pool.                                       \n\n[-removePool <name>]\n\nRemove a cache pool. This also uncaches paths associated with the pool.\n\n<name>  Name of the cache pool to remove.\n\n[-listPools [-stats] [<name>]]\n\nDisplay information about one or more cache pools, e.g. name, owner, group,\npermissions, etc.\n\n-stats  Display additional cache pool statistics.     \n<name>  If specified, list only the named cache pool. \n\n";
+
 const COMMANDS: &[&str] = &[
     "-addDirective",
     "-modifyDirective",
@@ -461,6 +480,51 @@ fn usage_text() -> String {
         + "-archives <archive1,...>          specify a comma-separated list of archives to be unarchived on the compute machines\n"
         + "\nThe general command line syntax is:\n"
         + "command [genericOptions] [commandOptions]\n\n"
+}
+
+
+const TOO_FAR: &str = "Expiration time is too far in the future!";
+
+/// Hadoop CacheAdmin.run answers usage, unknown commands and -help before it
+/// opens the filesystem. Returns that answer, if the arguments are one of them.
+pub fn local_response(args: &[String]) -> Option<(String, String, i32)> {
+    let usage = |err: String| Some((String::new(), err, 1));
+    if args.is_empty() {
+        return usage(usage_text());
+    }
+    let command = args[0].as_str();
+    if !COMMANDS.contains(&command) {
+        let mut err = format!("Can't understand command '{command}'\n");
+        if !command.starts_with('-') {
+            err.push_str("Command names must start with dashes.\n");
+        }
+        err.push_str(&usage_text());
+        return usage(err);
+    }
+    if command == "-help" {
+        if args.len() < 2 {
+            return usage(HELP_ALL.to_string());
+        }
+        let name = args[1].as_str();
+        let text = match name {
+            "addDirective" => HELP_ADDDIRECTIVE,
+            "modifyDirective" => HELP_MODIFYDIRECTIVE,
+            "listDirectives" => HELP_LISTDIRECTIVES,
+            "removeDirective" => HELP_REMOVEDIRECTIVE,
+            "removeDirectives" => HELP_REMOVEDIRECTIVES,
+            "addPool" => HELP_ADDPOOL,
+            "modifyPool" => HELP_MODIFYPOOL,
+            "removePool" => HELP_REMOVEPOOL,
+            "listPools" => HELP_LISTPOOLS,
+            _ => {
+                return usage(format!(
+                    "Unknown command '{name}'.\nValid help command names are:\naddDirective, modifyDirective, listDirectives, removeDirective, removeDirectives, addPool, modifyPool, removePool, listPools\n"
+                ));
+            }
+        };
+        return Some((String::new(), text.to_string(), 0));
+    }
+    None
 }
 
 pub fn execute<R: Rpc>(names: &mut Names<'_, R>, args: &[String]) -> (String, String, i32) {
@@ -574,6 +638,7 @@ fn add_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Do
     let ttl = pop!("-ttl", args);
     let expiration = match parse_expiration(ttl.as_deref()) {
         Ok(e) => e,
+        Err(e) if e == TOO_FAR => return illegal(e),
         Err(e) => return Done::usage(format!("Error while parsing ttl value: {e}\n")),
     };
     if !args.is_empty() {
@@ -628,6 +693,7 @@ fn modify_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) ->
     let ttl = pop!("-ttl", args);
     let expiration = match parse_expiration(ttl.as_deref()) {
         Ok(e) => e,
+        Err(e) if e == TOO_FAR => return illegal(e),
         Err(e) => return Done::usage(format!("Error while parsing ttl value: {e}\n")),
     };
     if expiration.is_some() {
@@ -644,7 +710,10 @@ fn modify_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) ->
     }
     let info = CacheDirectiveInfo {
         id: Some(id),
-        path: path.map(|p| normalize(&p)),
+        path: match path.as_deref().map(check_dfs_name).transpose() {
+            Ok(p) => p,
+            Err(d) => return d,
+        },
         replication,
         pool,
         expiration,
@@ -696,7 +765,10 @@ fn remove_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -
     let mut err = String::new();
     let mut code = 0;
     let filter = CacheDirectiveInfo {
-        path: Some(normalize(&path)),
+        path: Some(match check_dfs_name(&path) {
+            Ok(p) => p,
+            Err(d) => return d,
+        }),
         ..Default::default()
     };
     match list_cache_directives(names, &filter) {
@@ -740,7 +812,10 @@ fn list_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> 
     }
     let filter = CacheDirectiveInfo {
         id,
-        path: path.map(|p| normalize(&p)),
+        path: match path.as_deref().map(check_dfs_name).transpose() {
+            Ok(p) => p,
+            Err(d) => return d,
+        },
         replication: None,
         pool,
         expiration: None,

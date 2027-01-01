@@ -331,6 +331,14 @@ pub fn run() -> Result<(), CliError> {
             Ok(())
         }
         Command::Cacheadmin { args } => {
+            if let Some((out, err, code)) = cacheadmin::local_response(&args) {
+                print!("{out}");
+                eprint!("{err}");
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                return Ok(());
+            }
             let (nameservice, endpoints, observer) = client_config_with_observer()?;
             let user = ha_login_user();
             let mut peers =

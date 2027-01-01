@@ -274,6 +274,8 @@ pub fn is_coordinated_read(method: &str) -> bool {
             | "getSnapshotListing"
             | "getSnapshotDiffReport"
             | "getSnapshotDiffReportListing"
+            | "listCachePools"
+            | "listCacheDirectives"
     )
 }
 

@@ -475,6 +475,30 @@ fn file_size(node: &crate::namespace::Node) -> i64 {
     node.blocks.iter().map(|b| b.num_bytes as i64).sum()
 }
 
+/// Files counted by CacheReplicationMonitor.rescanCacheDirectives: a file is 1,
+/// a directory counts only its children that are files.
+fn count_files(ns: &Namespace, path: &str) -> i64 {
+    let Ok(Some(id)) = ns.lookup(path) else {
+        return 0;
+    };
+    let Ok(node) = ns.node(id) else {
+        return 0;
+    };
+    match node.kind {
+        Kind::File => 1,
+        Kind::Directory => ns
+            .children_of(id)
+            .map(|children| {
+                children
+                    .values()
+                    .filter(|child| ns.node(**child).is_ok_and(|n| n.kind == Kind::File))
+                    .count() as i64
+            })
+            .unwrap_or(0),
+        Kind::Symlink => 0,
+    }
+}
+
 /// CacheManager.computeNeeded: (bytes needed, files needed).
 fn compute_needed(ns: &Namespace, path: &str, replication: i32) -> (i64, i64) {
     let Ok(Some(id)) = ns.lookup(path) else {
@@ -487,6 +511,7 @@ fn compute_needed(ns: &Namespace, path: &str, replication: i32) -> (i64, i64) {
         Kind::File => (file_size(node), 1),
         Kind::Directory => {
             let children = ns.children_of(id);
+            // CacheManager.computeNeeded counts every child for the limit check.
             let files = children.map(|c| c.len() as i64).unwrap_or(0);
             let mut bytes = 0;
             if let Some(children) = children {
@@ -583,7 +608,7 @@ impl NameNodeProcess {
         Ok(())
     }
 
-    fn cache_superuser(&self, caller: Option<&str>) -> Result<(), HdfsError> {
+    fn cache_superuser(&self, caller: Option<&str>, operation: &str) -> Result<(), HdfsError> {
         if !crate::security::permissions_enabled() {
             return Ok(());
         }
@@ -595,7 +620,7 @@ impl NameNodeProcess {
             .map(str::to_string)
             .unwrap_or_else(crate::security::process_user);
         Err(access_denied(format!(
-            "Access denied for user {user}. Superuser privilege is required"
+            "Access denied for user {user}. Superuser privilege is required for operation {operation}"
         )))
     }
 
@@ -658,7 +683,12 @@ impl NameNodeProcess {
     fn pool_bytes_needed(&self, pool_name: &str) -> i64 {
         let ns = self.namespace();
         let mut total = 0;
+        let now = now_ms();
         for directive in ns.cache_directives.values() {
+            // CacheReplicationMonitor.rescanCacheDirectives skips expired directives.
+            if directive.expiration.is_some_and(|e| e > 0 && e <= now) {
+                continue;
+            }
             if directive.pool.as_deref() == Some(pool_name) {
                 let (bytes, _) = compute_needed(
                     ns,
@@ -696,7 +726,7 @@ impl NameNodeProcess {
         caller: Option<&str>,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("addCachePool")?;
-        self.cache_superuser(caller)?;
+        self.cache_superuser(caller, "addCachePool")?;
         let name = info.name.clone().unwrap_or_else(|| "null".into());
         self.cache_safemode(&format!("Cannot add cache pool{name}"))?;
         validate_pool_info(info)?;
@@ -752,7 +782,7 @@ impl NameNodeProcess {
         caller: Option<&str>,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("modifyCachePool")?;
-        self.cache_superuser(caller)?;
+        self.cache_superuser(caller, "modifyCachePool")?;
         let name = info.name.clone().unwrap_or_else(|| "null".into());
         self.cache_safemode(&format!("Cannot modify cache pool{name}"))?;
         validate_pool_info(info)?;
@@ -796,7 +826,7 @@ impl NameNodeProcess {
         caller: Option<&str>,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("removeCachePool")?;
-        self.cache_superuser(caller)?;
+        self.cache_superuser(caller, "removeCachePool")?;
         self.cache_safemode(&format!("Cannot modify cache pool{name}"))?;
         validate_name(Some(name))?;
         let ns = self.namespace_mut_for_cache();
@@ -841,13 +871,14 @@ impl NameNodeProcess {
                     if directive.expiration.is_some_and(|e| now_ms() > e) {
                         continue;
                     }
-                    let (bytes, files) = compute_needed(
+                    let (bytes, _) = compute_needed(
                         ns,
                         directive.path.as_deref().unwrap_or(""),
                         i32::from(directive.replication.unwrap_or(1)),
                     );
                     stats.bytes_needed += bytes;
-                    stats.files_needed += files;
+                    stats.files_needed +=
+                        count_files(ns, directive.path.as_deref().unwrap_or(""));
                 }
                 stats.bytes_overlimit = (stats.bytes_needed - pool_limit(pool)).max(0);
             }
@@ -991,9 +1022,25 @@ impl NameNodeProcess {
                 expiration: Some(expiry),
             },
         );
-        // FSNDNCacheOp logs the request as received.
+        // FSNDNCacheOp logs the request as received, but the request was built by
+        // PBHelperClient.convert: the path went through `new Path(...)` and
+        // FSImageSerialization.writeCacheDirectiveInfo writes
+        // getAbsoluteMillis(), so a relative TTL is logged as an epoch time.
+        let logged = DirectiveRequest {
+            id: info.id,
+            path: info.path.as_deref().map(normalize_path),
+            replication: info.replication,
+            pool: info.pool.clone(),
+            expiration: info.expiration.map(|(millis, relative)| {
+                if relative {
+                    (now_ms().saturating_add(millis), false)
+                } else {
+                    (millis, false)
+                }
+            }),
+        };
         let mut body = Vec::new();
-        write_directive_info(&mut body, info);
+        write_directive_info(&mut body, &logged);
         Ok(vec![PendingEdit {
             code: OP_MODIFY_CACHE_DIRECTIVE,
             body,
@@ -1082,7 +1129,7 @@ impl NameNodeProcess {
             }
             let expiry = directive.expiration.unwrap_or(0);
             let expired = now_ms() > expiry;
-            let (bytes, files) = if expired {
+            let (bytes, _files) = if expired {
                 (0, 0)
             } else {
                 compute_needed(
@@ -1096,7 +1143,11 @@ impl NameNodeProcess {
                 DirectiveStats {
                     bytes_needed: bytes,
                     bytes_cached: 0,
-                    files_needed: files,
+                    files_needed: if expired {
+                        0
+                    } else {
+                        count_files(ns, directive.path.as_deref().unwrap_or(""))
+                    },
                     files_cached: 0,
                     has_expired: expired,
                 },
