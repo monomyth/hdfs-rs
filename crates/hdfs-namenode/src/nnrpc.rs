@@ -2131,7 +2131,8 @@ pub fn dispatch(
         "abandonBlock" => {
             let request = hdfs_proto::vendor::hadoop::hdfs::AbandonBlockRequestProto::decode(body)
                 .map_err(proto)?;
-            let edits = process.abandon_block(&request.src, &request.holder, request.b.block_id)?;
+            let (clean_src, _) = crate::encryption::strip_reserved_raw(&request.src);
+            let edits = process.abandon_block(clean_src, &request.holder, request.b.block_id)?;
             let mut out = Vec::new();
             hdfs_proto::vendor::hadoop::hdfs::AbandonBlockResponseProto {}
                 .encode(&mut out)
@@ -2213,14 +2214,15 @@ pub fn dispatch(
                     gen_stamp: block.generation_stamp,
                 });
             let excluded = excluded_nodes(process, &request.exclude_nodes);
+            let (clean_src, _) = crate::encryption::strip_reserved_raw(&request.src);
             let (block, targets, edits) = process.add_block(
-                &request.src,
+                clean_src,
                 &request.client_name,
                 previous.as_ref(),
                 &excluded,
             )?;
             let offset = process
-                .file_blocks(&request.src)?
+                .file_blocks(clean_src)?
                 .iter()
                 .rev()
                 .skip(1)
@@ -2287,8 +2289,9 @@ pub fn dispatch(
                 .iter()
                 .map(|node| node.id.datanode_uuid.clone())
                 .collect();
+            let (clean_src, _) = crate::encryption::strip_reserved_raw(&request.src);
             let (block, targets) = process.get_additional_datanode(
-                &request.src,
+                clean_src,
                 &request.client_name,
                 request.blk.block_id,
                 &existings,
@@ -2342,7 +2345,8 @@ pub fn dispatch(
                 .last
                 .as_ref()
                 .map(|block| block.num_bytes.unwrap_or(0));
-            let (closed, edits) = process.complete(&request.src, &request.client_name, len)?;
+            let (clean_src, _) = crate::encryption::strip_reserved_raw(&request.src);
+            let (closed, edits) = process.complete(clean_src, &request.client_name, len)?;
             let mut out = Vec::new();
             CompleteResponseProto { result: closed }
                 .encode(&mut out)
@@ -2378,7 +2382,8 @@ pub fn dispatch(
             // and omitted `fileId` is `GRANDFATHER_INODE_ID` (0).
             let last_block_length = request.last_block_length.unwrap_or(-1);
             let file_id = request.file_id.unwrap_or(0);
-            let edits = process.fsync(&request.src, &request.client, last_block_length, file_id)?;
+            let (clean_src, _) = crate::encryption::strip_reserved_raw(&request.src);
+            let edits = process.fsync(clean_src, &request.client, last_block_length, file_id)?;
             let mut out = Vec::new();
             FsyncResponseProto {}.encode(&mut out).map_err(proto)?;
             Ok((out, edits))
@@ -8007,5 +8012,80 @@ mod tests {
             matches!(&err, HdfsError::Remote { class, .. } if class == "org.apache.hadoop.ipc.ObserverRetryOnActiveException"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn raw_path_overwrite_create_can_add_block_and_complete() {
+        let mut nn = NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        rpc(
+            "registerDatanode",
+            &registration_request("dn-1", "10.0.0.1", "dn1"),
+            &mut nn,
+        )
+        .unwrap();
+        nn.heartbeat("dn-1", 1_000_001_000, 1_000, 1_000_000_000);
+        let mut edits = Vec::new();
+        create_closed_file(&mut nn, "/raww/f", "c1", 1, &[100], "dn-1", &mut edits);
+        let raw = "/.reserved/raw/raww/f";
+        rpc(
+            "create",
+            &CreateRequestProto {
+                src: raw.into(),
+                masked: FsPermissionProto { perm: 0o644 },
+                client_name: "c2".into(),
+                create_flag: 1 | CreateFlagProto::Overwrite as u32,
+                create_parent: true,
+                replication: 1,
+                block_size: 1024 * 1024,
+                crypto_protocol_version: Vec::new(),
+                unmasked: None,
+                ec_policy_name: None,
+                storage_policy: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect("overwrite create through /.reserved/raw");
+        let (resp, _) = rpc(
+            "addBlock",
+            &AddBlockRequestProto {
+                src: raw.into(),
+                client_name: "c2".into(),
+                previous: None,
+                exclude_nodes: Vec::new(),
+                file_id: None,
+                favored_nodes: Vec::new(),
+                flags: Vec::new(),
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect("addBlock through /.reserved/raw after overwrite create");
+        let mut last = AddBlockResponseProto::decode(resp.as_slice())
+            .unwrap()
+            .block
+            .b;
+        nn.received("dn-1", "DS-1", last.block_id, 50, last.generation_stamp)
+            .unwrap();
+        last.num_bytes = Some(50);
+        let (resp, _) = rpc(
+            "complete",
+            &CompleteRequestProto {
+                src: raw.into(),
+                client_name: "c2".into(),
+                last: Some(last),
+                file_id: None,
+            }
+            .encode_to_vec(),
+            &mut nn,
+        )
+        .expect("complete through /.reserved/raw");
+        assert!(
+            CompleteResponseProto::decode(resp.as_slice())
+                .unwrap()
+                .result
+        );
+        assert_eq!(nn.get_file_info("/raww/f").unwrap().unwrap().len, 50);
     }
 }
