@@ -179,6 +179,21 @@ fn parse_long(s: &str) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
+/// Integer.parseInt(s, 8), then FsPermission uses the low 16 bits.
+fn parse_int_octal(s: &str) -> Option<i32> {
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if digits.is_empty() || digits.starts_with('+') || digits.starts_with('-') {
+        return None;
+    }
+    let value = i64::from_str_radix(digits, 8).ok()?;
+    let value = if neg { -value } else { value };
+    let value = i32::try_from(value).ok()?;
+    Some(i32::from(value as i16))
+}
+
 /// Short.parseShort(s) or Short.parseShort(s, 8).
 fn parse_short(s: &str, radix: u32) -> Option<i16> {
     let (neg, digits) = match s.strip_prefix('-') {
@@ -934,7 +949,11 @@ fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Don
     let mode_string = pop_option_with_argument("-mode", args)?;
     let mode = match mode_string {
         Some(m) => {
-            let parsed = parse_short(&m, 8).map(i32::from);
+            let parsed = if modify {
+                parse_int_octal(&m)
+            } else {
+                parse_short(&m, 8).map(i32::from)
+            };
             match parsed {
                 Some(v) => Some(v),
                 None => {
