@@ -839,6 +839,14 @@ impl JavaVolume {
             .join(meta_name(block_id, generation)))
     }
 
+    /// Meta files indexed for this block in the finalized and RBW slots.
+    pub fn indexed_metas(&self, block_id: u64) -> (Option<PathBuf>, Option<PathBuf>) {
+        (
+            self.locate_meta(block_id, ReplicaState::Finalized),
+            self.locate_meta(block_id, ReplicaState::Rbw),
+        )
+    }
+
     /// Meta file currently stored for this block, ignoring a generation that
     /// is about to be written.
     pub fn current_meta(&self, block_id: u64) -> Option<PathBuf> {
@@ -2274,6 +2282,49 @@ mod tests {
             .block_report()
             .iter()
             .all(|block| block.block_id != id));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopted_invalidate_removes_a_coexisting_rbw_meta_after_a_refused_write() {
+        let dir = scratch("adopted-invalidate-coexist");
+        let sample = write_sample_volume(&dir);
+        let id = sample.existing_id;
+        let stamp = sample.existing_generation;
+        let rbw_dir = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("rbw");
+        let rbw_data = rbw_dir.join(block_name(id));
+        let rbw_meta = rbw_dir.join(meta_name(id, stamp + 1));
+        fs::copy(&sample.existing_data, &rbw_data).unwrap();
+        fs::copy(&sample.existing_meta, &rbw_meta).unwrap();
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare()
+                .unwrap();
+        let replicas = crate::replica::ReplicaSet::new(storage);
+        replicas.storage().note_generation(id, stamp + 50);
+
+        assert!(!replicas.invalidate_in_pool(&sample.pool_id, id, Some(1)));
+        assert!(sample.existing_data.is_file());
+        assert!(rbw_meta.is_file());
+
+        assert!(replicas.invalidate_in_pool(&sample.pool_id, id, Some(stamp)));
+        assert!(!sample.existing_data.exists());
+        assert!(!sample.existing_meta.exists());
+        assert!(!rbw_data.exists());
+        assert!(!rbw_meta.exists());
+        drop(replicas);
+
+        // A restart must not adopt a leftover meta and refuse the block id.
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare()
+                .unwrap();
+        assert!(!storage.is_protected(id));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1487,7 +1487,6 @@ impl ReplicaSet {
         *pending = merged;
     }
 
-    /// Invalidate a block only when it belongs to `pool_id` (if non-empty).
     /// Sidecar paths of the replica actually stored for this id.
     ///
     /// On a Java-layout volume `sidecar_file`/`rbw_sidecar` follow
@@ -1499,6 +1498,10 @@ impl ReplicaSet {
     fn stored_sidecars(&self, block_id: u64) -> (std::path::PathBuf, std::path::PathBuf) {
         let side = self.storage.sidecar_file(block_id).unwrap_or_default();
         let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
+        let (finalized, rbw) = self.storage.indexed_metas(block_id);
+        if finalized.is_some() || rbw.is_some() {
+            return (finalized.unwrap_or(side), rbw.unwrap_or(rbw_side));
+        }
         let Some(indexed) = self.storage.current_meta(block_id) else {
             return (side, rbw_side);
         };
@@ -1539,6 +1542,7 @@ impl ReplicaSet {
         }
     }
 
+    /// Invalidate a block only when it belongs to `pool_id` (if non-empty).
     /// Invalidate a block in `pool_id`, but only the replica generation the
     /// NameNode named. `None` deletes whatever generation is stored.
     pub fn invalidate_in_pool(

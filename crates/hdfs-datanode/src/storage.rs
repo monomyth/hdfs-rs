@@ -210,6 +210,15 @@ impl BlockStorage {
         }
     }
 
+    /// Indexed finalized and RBW meta files on a Java-layout volume.
+    #[must_use]
+    pub fn indexed_metas(&self, block_id: u64) -> (Option<PathBuf>, Option<PathBuf>) {
+        match &self.layout {
+            Layout::Java(volume) => volume.indexed_metas(block_id),
+            Layout::Native => (None, None),
+        }
+    }
+
     pub fn note_generation(&self, block_id: u64, generation: u64) {
         if let Layout::Java(volume) = &self.layout {
             volume.note_generation(block_id, generation);
