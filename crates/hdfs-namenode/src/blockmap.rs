@@ -678,6 +678,15 @@ impl BlockManager {
         out
     }
 
+    /// Number of reported internal replicas of a striped group, corrupt or not.
+    #[must_use]
+    pub fn striped_replica_count(&self, group_id: u64) -> usize {
+        self.blocks
+            .get(&group_id)
+            .map(|tracked| tracked.replicas.len())
+            .unwrap_or(0)
+    }
+
     /// Return the EC policy for a tracked striped block group, if any.
     #[must_use]
     pub fn striped_ec_policy(&self, group_id: u64) -> Option<hdfs_ec::EcPolicy> {

@@ -273,6 +273,7 @@ pub(crate) fn write_striped_file<R: Rpc, B: Blocks>(
             .clone()
             .unwrap_or_else(|| (0..lb.locs.len() as u8).collect());
         let mut successes = 0usize;
+        let mut written_idx: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut last_err: Option<HdfsError> = None;
         for (slot, dn_proto) in lb.locs.iter().enumerate() {
             let idx = *indices.get(slot).unwrap_or(&(slot as u8)) as usize;
@@ -296,13 +297,20 @@ pub(crate) fn write_striped_file<R: Rpc, B: Blocks>(
                 token,
             };
             match blocks.write(&loc, &unit_bufs[idx]) {
-                Ok(()) => successes += 1,
+                Ok(()) => {
+                    successes += 1;
+                    written_idx.insert(idx);
+                }
                 Err(e) => last_err = Some(e),
             }
         }
         let real_data =
             hdfs_ec::real_data_block_num(group_len as u64, cell_size as u32, k as u32) as usize;
-        if successes < real_data {
+        // Every data cell that holds bytes must be stored. Parity cells alone
+        // must not let a short last group (real_data == 1) count as written.
+        let missing_data =
+            (0..real_data).any(|i| !unit_bufs[i].is_empty() && !written_idx.contains(&i));
+        if successes < real_data || missing_data {
             return Err(last_err.unwrap_or_else(|| {
                 HdfsError::Protocol(format!(
                     "EC write failed: only {successes} of {real_data} required internal blocks written"

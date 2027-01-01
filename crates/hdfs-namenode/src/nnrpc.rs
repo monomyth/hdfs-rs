@@ -3289,12 +3289,23 @@ fn encode_get_file_info_response(
             crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
         };
         let sp = temp_node.storage_policy as u8;
-        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[], None, None, sp, None);
+        let ec_bytes = node_ec_policy_bytes(ns, &temp_node);
+        let (status_len, file_len) =
+            encoded_len_node_status(&temp_node, &[], None, None, sp, ec_bytes.as_deref());
         let total = 1 + encoded_len_varint(status_len as u64) + status_len;
         let mut out = Vec::with_capacity(total);
         encode_key(1, WireType::LengthDelimited, &mut out);
         encode_varint(status_len as u64, &mut out);
-        encode_node_status(&temp_node, &[], file_len, None, None, sp, None, &mut out);
+        encode_node_status(
+            &temp_node,
+            &[],
+            file_len,
+            None,
+            None,
+            sp,
+            ec_bytes.as_deref(),
+            &mut out,
+        );
         return Ok(out);
     }
     let Some(id) = ns.lookup(clean_src)? else {
@@ -3509,7 +3520,7 @@ fn encode_get_listing_response(
                 loc_bytes.as_deref(),
                 None,
                 sp,
-                None,
+                node_ec_policy_bytes(ns, node).as_deref(),
             );
             dir_list_len += 1 + encoded_len_varint(slen as u64) + slen;
             encoded_items.push((name.as_bytes(), node, slen, flen, loc_bytes, sp));
@@ -3528,7 +3539,7 @@ fn encode_get_listing_response(
                 loc_bytes.as_deref(),
                 None,
                 sp,
-                None,
+                node_ec_policy_bytes(ns, node).as_deref(),
                 &mut out,
             );
         }

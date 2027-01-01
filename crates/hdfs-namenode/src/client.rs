@@ -523,8 +523,24 @@ impl ClientNamesystem {
                         if sn.kind != Kind::File {
                             continue;
                         }
+                        let snap_policy = if sn.ec_policy_id > 0 {
+                            crate::erasure_coding::get_by_id(&self.namespace, sn.ec_policy_id)
+                                .and_then(|p| crate::erasure_coding::proto_to_policy(&p))
+                        } else {
+                            None
+                        };
                         for block in &sn.blocks {
                             if keep.insert(block.id) {
+                                if let Some(pol) = &snap_policy {
+                                    self.blocks.remember_striped_block(
+                                        block.id,
+                                        pol.clone(),
+                                        block.num_bytes,
+                                        block.gen_stamp,
+                                        true,
+                                    );
+                                    continue;
+                                }
                                 self.blocks.remember_block(
                                     block.id,
                                     sn.replication,
@@ -1420,7 +1436,13 @@ impl ClientNamesystem {
                 })
                 .unwrap_or(1)
                 .max(1);
-            self.blocks.striped_holders(last_id).len() >= min_needed
+            self.blocks
+                .striped_holders(last_id)
+                .iter()
+                .map(|(_, idx)| *idx)
+                .collect::<std::collections::BTreeSet<u8>>()
+                .len()
+                >= min_needed
         } else {
             !self.blocks.holders(last_id).is_empty()
         };
@@ -1450,15 +1472,30 @@ impl ClientNamesystem {
             if let Some(block) = node.blocks.last_mut() {
                 block.num_bytes = len;
             }
-            if let Some(block) = self.namespace.node(id)?.blocks.last() {
-                let replication = self.namespace.node(id)?.replication;
-                self.blocks.remember_block(
-                    block.id,
-                    replication,
-                    block.num_bytes,
-                    block.gen_stamp,
-                    false,
-                );
+            if let Some(block) = self.namespace.node(id)?.blocks.last().cloned() {
+                if ec_policy_id != 0 {
+                    if let Some(pol) =
+                        crate::erasure_coding::get_by_id(&self.namespace, ec_policy_id)
+                            .and_then(|p| crate::erasure_coding::proto_to_policy(&p))
+                    {
+                        self.blocks.remember_striped_block(
+                            block.id,
+                            pol,
+                            block.num_bytes,
+                            block.gen_stamp,
+                            false,
+                        );
+                    }
+                } else {
+                    let replication = self.namespace.node(id)?.replication;
+                    self.blocks.remember_block(
+                        block.id,
+                        replication,
+                        block.num_bytes,
+                        block.gen_stamp,
+                        false,
+                    );
+                }
             }
         }
         if !replicated {
@@ -1549,14 +1586,30 @@ impl ClientNamesystem {
                 last.num_bytes = len;
             }
             let node = self.namespace.node(id)?;
-            if let Some(block) = node.blocks.last() {
-                self.blocks.remember_block(
-                    block.id,
-                    node.replication,
-                    block.num_bytes,
-                    block.gen_stamp,
-                    false,
-                );
+            if let Some(block) = node.blocks.last().cloned() {
+                let ec_policy_id = node.ec_policy_id;
+                if ec_policy_id != 0 {
+                    if let Some(pol) =
+                        crate::erasure_coding::get_by_id(&self.namespace, ec_policy_id)
+                            .and_then(|p| crate::erasure_coding::proto_to_policy(&p))
+                    {
+                        self.blocks.remember_striped_block(
+                            block.id,
+                            pol,
+                            block.num_bytes,
+                            block.gen_stamp,
+                            false,
+                        );
+                    }
+                } else {
+                    self.blocks.remember_block(
+                        block.id,
+                        node.replication,
+                        block.num_bytes,
+                        block.gen_stamp,
+                        false,
+                    );
+                }
             }
         }
         Ok(())
@@ -2273,6 +2326,11 @@ impl ClientNamesystem {
             }
         };
         let id = self.namespace.file_id_of(&path)?;
+        // Contiguous block synchronization must not rewrite a striped group:
+        // the recovered length would be one internal block's length.
+        if hdfs_ec::is_striped_block_id(block_id) || self.namespace.node(id)?.ec_policy_id > 0 {
+            return Ok(Vec::new());
+        }
         let under = self.namespace.node(id)?.client_name.is_some();
         if !under {
             return Ok(Vec::new());
@@ -2520,6 +2578,28 @@ impl ClientNamesystem {
             });
         }
         let last = blocks.last().expect("last block").clone();
+        let striped =
+            hdfs_ec::is_striped_block_id(last.id) || self.namespace.node(id)?.ec_policy_id > 0;
+        if striped {
+            // A striped group has no contiguous pipeline. Never delete a group
+            // that still has reported internal replicas, and never run the
+            // contiguous DNA_RECOVERBLOCK path, which would commit the
+            // index-0 length as the group length. Leave the file open.
+            let reported = self.blocks.striped_replica_count(last.id);
+            if reported == 0 && last.num_bytes == 0 {
+                self.remove_block(path, last.id)?;
+                let edit = self.close_edit(path)?;
+                self.close_uc(path)?;
+                return Ok(LeaseRelease {
+                    closed: true,
+                    edits: vec![edit],
+                });
+            }
+            return Ok(LeaseRelease {
+                closed: false,
+                edits: Vec::new(),
+            });
+        }
         let locations = self.pipeline.get(&last.id).cloned().unwrap_or_default();
         if locations.is_empty() && last.num_bytes == 0 {
             self.remove_block(path, last.id)?;
@@ -2985,6 +3065,12 @@ impl ClientNamesystem {
                 message: format!(
                     "Failed to APPEND_FILE {path} for {client} on {machine} because lease is already held"
                 ),
+            });
+        }
+        if node.ec_policy_id > 0 && new_block {
+            return Err(HdfsError::Remote {
+                class: "java.lang.UnsupportedOperationException".into(),
+                message: "Append with NEW_BLOCK on an erasure coded file is not supported.".into(),
             });
         }
         if node.ec_policy_id > 0 && !new_block {

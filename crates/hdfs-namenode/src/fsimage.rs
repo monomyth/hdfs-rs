@@ -1652,7 +1652,10 @@ fn load_name_system(
     namespace.genstamp_v2 = message.genstamp_v2.unwrap_or(0);
     namespace.genstamp_v1_limit = message.genstamp_v1_limit.unwrap_or(0);
     namespace.last_block_id = message.last_allocated_block_id.unwrap_or(0);
-    namespace.last_striped_block_id = message.last_allocated_striped_block_id.unwrap_or(0);
+    namespace.last_striped_block_id = message
+        .last_allocated_striped_block_id
+        .filter(|id| *id >= crate::namespace::INITIAL_STRIPED_BLOCK_ID)
+        .unwrap_or(crate::namespace::INITIAL_STRIPED_BLOCK_ID);
     namespace.txid = message.transaction_id.unwrap_or(0);
     namespace.rolling_upgrade_start = message.rolling_upgrade_start_time;
     Ok(())
