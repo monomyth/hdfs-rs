@@ -83,8 +83,46 @@ fn illegal(message: String) -> Done {
     }
 }
 
-fn number_format(s: &str) -> Done {
-    illegal(format!("For input string: \"{s}\""))
+fn number_error(message: String) -> Done {
+    Done {
+        out: String::new(),
+        err: format!("NumberFormatException: {message}\n"),
+        code: 255,
+    }
+}
+
+fn for_input_string(s: &str, radix: u32) -> Done {
+    if radix == 10 {
+        number_error(format!("For input string: \"{s}\""))
+    } else {
+        number_error(format!("For input string: \"{s}\" under radix {radix}"))
+    }
+}
+
+fn digits_ok(s: &str, radix: u32) -> bool {
+    let digits = s
+        .strip_prefix('-')
+        .or_else(|| s.strip_prefix('+'))
+        .unwrap_or(s);
+    !digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))
+}
+
+#[derive(Clone, Copy)]
+enum NumKind {
+    Short,
+    Long,
+    Int,
+}
+
+/// Message Java prints when Short.parseShort, Long.parseLong, or Integer.parseInt fails.
+fn number_format(s: &str, radix: u32, kind: NumKind) -> Done {
+    if !digits_ok(s, radix) {
+        return for_input_string(s, radix);
+    }
+    match kind {
+        NumKind::Short => number_error(format!("Value out of range. Value:\"{s}\" Radix:{radix}")),
+        NumKind::Long | NumKind::Int => for_input_string(s, radix),
+    }
 }
 
 /// StringUtils.popOptionWithArgument.
@@ -212,7 +250,9 @@ fn parse_limit(limit: Option<&str>) -> Result<Option<i64>, Done> {
     match limit {
         None => Ok(None),
         Some(l) if l.eq_ignore_ascii_case("unlimited") => Ok(Some(i64::MAX)),
-        Some(l) => parse_long(l).map(Some).ok_or_else(|| number_format(l)),
+        Some(l) => parse_long(l)
+            .map(Some)
+            .ok_or_else(|| number_format(l, 10, NumKind::Long)),
     }
 }
 
@@ -635,7 +675,7 @@ fn add_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Do
     let replication = match replication {
         Some(r) => match parse_short(&r, 10) {
             Some(v) => Some(u32::from(v as u16)),
-            None => return number_format(&r),
+            None => return number_format(&r, 10, NumKind::Short),
         },
         None => None,
     };
@@ -672,7 +712,7 @@ fn modify_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) ->
         return Done::usage("You must specify a directive ID with -id.\n");
     };
     let Some(id) = parse_long(&id_string) else {
-        return number_format(&id_string);
+        return number_format(&id_string, 10, NumKind::Long);
     };
     let path = pop!("-path", args);
     if path.is_some() {
@@ -685,7 +725,7 @@ fn modify_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) ->
             modified = true;
             match parse_short(&r, 10) {
                 Some(v) => Some(u32::from(v as u16)),
-                None => return number_format(&r),
+                None => return number_format(&r, 10, NumKind::Short),
             }
         }
         None => None,
@@ -807,7 +847,7 @@ fn list_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> 
     let id = match id {
         Some(s) => match parse_long(&s) {
             Some(v) => Some(v),
-            None => return number_format(&s),
+            None => return number_format(&s, 10, NumKind::Long),
         },
         None => None,
     };
@@ -903,7 +943,13 @@ fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Don
             };
             match parsed {
                 Some(v) => Some(v),
-                None => return Err(number_format(&m)),
+                None => {
+                    return Err(number_format(
+                        &m,
+                        8,
+                        if modify { NumKind::Int } else { NumKind::Short },
+                    ))
+                }
             }
         }
         None => None,
@@ -914,7 +960,7 @@ fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Don
     let replication = match replication_string {
         Some(r) => match parse_short(&r, 10) {
             Some(v) => Some(u32::from(v as u16)),
-            None => return Err(number_format(&r)),
+            None => return Err(number_format(&r, 10, NumKind::Short)),
         },
         None => None,
     };
