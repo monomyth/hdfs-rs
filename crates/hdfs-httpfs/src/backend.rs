@@ -637,6 +637,19 @@ pub fn create_file_with_opts<R: Rpc, B: Blocks>(
     };
     let wire_data = encrypted_buf.as_deref().unwrap_or(data);
 
+    if let Some(ec_policy) = created.fs.as_ref().and_then(|s| s.ec_policy.clone()) {
+        return hdfs_client::ec::write_striped_file(
+            names,
+            blocks,
+            path,
+            file_id,
+            &ec_policy,
+            wire_data,
+            block_size,
+            bytes_per_checksum,
+        );
+    }
+
     let mut written = 0u64;
     let mut previous: Option<ExtendedBlockProto> = None;
     while written < len {

@@ -528,8 +528,32 @@ pub fn put_bytes<R: Rpc, B: Blocks>(
             let dek = crate::crypto::decrypt_file_key(names, fei)?;
             let mut enc = data.to_vec();
             crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut enc)?;
+            if let Some(ec_policy) = created.fs.as_ref().and_then(|s| s.ec_policy.clone()) {
+                return crate::ec::write_striped_file(
+                    names,
+                    blocks,
+                    &remote,
+                    file_id,
+                    &ec_policy,
+                    &enc,
+                    defaults.block_size,
+                    defaults.bytes_per_checksum,
+                );
+            }
             return write_new_file(names, blocks, &remote, file_id, &enc, &defaults);
         }
+    }
+    if let Some(ec_policy) = created.fs.as_ref().and_then(|s| s.ec_policy.clone()) {
+        return crate::ec::write_striped_file(
+            names,
+            blocks,
+            &remote,
+            file_id,
+            &ec_policy,
+            data,
+            defaults.block_size,
+            defaults.bytes_per_checksum,
+        );
     }
     write_new_file(names, blocks, &remote, file_id, data, &defaults)
 }
@@ -649,6 +673,18 @@ pub fn read_range<R: Rpc, B: Blocks>(
     }
     if length == 0 {
         return Ok(Vec::new());
+    }
+    if status.ec_policy.is_some() {
+        // Striped groups are not contiguous replicas: decode the file, then slice.
+        let mut all = crate::ec::read_striped_file(names, blocks, &remote, entry.length)?;
+        if let Some(ref fei) = crate::crypto::get_file_encryption_info(names, &remote)? {
+            let dek = crate::crypto::decrypt_file_key(names, fei)?;
+            crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut all)?;
+        }
+        let start = usize::try_from(offset.min(all.len() as u64)).unwrap_or(all.len());
+        let end = usize::try_from(offset.saturating_add(length).min(all.len() as u64))
+            .unwrap_or(all.len());
+        return Ok(all[start..end.max(start)].to_vec());
     }
     let (locations, open) = crate::dfs::visible_locations_at(names, blocks, &remote, entry.length)?;
     let readable = if open {

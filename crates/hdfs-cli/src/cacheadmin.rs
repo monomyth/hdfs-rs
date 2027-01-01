@@ -482,7 +482,6 @@ fn usage_text() -> String {
         + "command [genericOptions] [commandOptions]\n\n"
 }
 
-
 const TOO_FAR: &str = "Expiration time is too far in the future!";
 
 /// Hadoop CacheAdmin.run answers usage, unknown commands and -help before it

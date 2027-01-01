@@ -118,7 +118,11 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "createEncryptionZone"
         | "listEncryptionZones"
         | "reencryptEncryptionZone"
-        | "listReencryptionStatus" => MethodClass::AdminSuperuser,
+        | "listReencryptionStatus"
+        | "enableErasureCodingPolicy"
+        | "disableErasureCodingPolicy"
+        | "addErasureCodingPolicies"
+        | "removeErasureCodingPolicy" => MethodClass::AdminSuperuser,
         "setSafeMode" => MethodClass::SafeMode,
         "getBlockKeys" => MethodClass::BlockKeys,
         "versionRequest"
@@ -136,6 +140,10 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "getFileLinkInfo"
         | "getStoragePolicies"
         | "getStoragePolicy"
+        | "getErasureCodingPolicies"
+        | "getErasureCodingCodecs"
+        | "getErasureCodingPolicy"
+        | "getECTopologyResultForPolicies"
         | "getEZForPath"
         | "isFileClosed"
         | "getLinkTarget"
@@ -178,6 +186,8 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "setReplication"
         | "setStoragePolicy"
         | "unsetStoragePolicy"
+        | "setErasureCodingPolicy"
+        | "unsetErasureCodingPolicy"
         | "satisfyStoragePolicy"
         | "truncate"
         | "concat"

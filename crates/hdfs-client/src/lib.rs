@@ -13,6 +13,7 @@ pub mod cache;
 mod checksum;
 pub mod crypto;
 mod dfs;
+pub mod ec;
 mod fsck;
 mod fsops;
 mod ha;
@@ -48,6 +49,10 @@ pub use cache::{
 pub use dfs::{
     cat, format_entry, get, list_status, mkdir, put, put_with, read_locations, remove,
     set_replication, visible_file_length, Entry, Listing,
+};
+pub use ec::{
+    add_ec_policies, disable_ec_policy, enable_ec_policy, get_ec_codecs, get_ec_policies,
+    get_ec_policy, remove_ec_policy, set_ec_policy, unset_ec_policy, verify_cluster_setup,
 };
 pub use fsck::{
     fsck_exit_code, fsck_http, fsck_query, fsck_text, namenode_http_is_active, FsckOptions,

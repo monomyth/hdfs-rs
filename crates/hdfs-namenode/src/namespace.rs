@@ -79,6 +79,7 @@ pub(crate) struct Node {
     pub client_name: Option<String>,
     pub client_machine: Option<String>,
     pub storage_policy: u32,
+    pub ec_policy_id: u8,
     pub ns_quota: i64,
     pub ds_quota: i64,
     pub target: String,
@@ -125,6 +126,10 @@ pub struct Namespace {
     pub(crate) cache_image_present: bool,
     /// Erasure-coding policies, including ones added or removed by edits.
     pub(crate) erasure_policies: Vec<ErasureCodingPolicyProto>,
+    /// Hadoop `enableDefaultPolicy` turns RS-6-3-1024k on in memory at image
+    /// load without changing what the next checkpoint persists. True from
+    /// fsimage load until an enable/disable of RS-6-3-1024k (RPC or edit replay).
+    pub(crate) ec_default_overlay: bool,
     pub(crate) nodes: BTreeMap<u64, Node>,
     pub(crate) children: HashMap<u64, BTreeMap<String, u64>>,
     /// Inode IDs of currently open (under-construction) files.
@@ -260,6 +265,7 @@ pub(crate) struct NewFile {
     pub client_machine: String,
     pub overwrite: bool,
     pub storage_policy: u32,
+    pub ec_policy_id: u8,
     pub under_construction: bool,
 }
 
@@ -401,6 +407,7 @@ impl Namespace {
             encryption_zones: BTreeMap::new(),
             cache_image_present: false,
             erasure_policies: Vec::new(),
+            ec_default_overlay: false,
             nodes,
             children: HashMap::new(),
             open_inodes: BTreeSet::new(),
@@ -466,6 +473,7 @@ impl Namespace {
                 client_name: None,
                 client_machine: None,
                 storage_policy: 0,
+                ec_policy_id: 0,
                 ns_quota: -1,
                 ds_quota: -1,
                 target: String::new(),
@@ -481,7 +489,7 @@ impl Namespace {
 
     pub(crate) fn add_file(&mut self, file: NewFile) -> Result<(), HdfsError> {
         self.require_owner(&file.user, &file.group)?;
-        if file.replication == 0 {
+        if file.replication == 0 && file.ec_policy_id == 0 {
             return Err(HdfsError::Protocol(format!(
                 "{} has replication 0",
                 file.path
@@ -529,6 +537,7 @@ impl Namespace {
                 client_name: client.0,
                 client_machine: client.1,
                 storage_policy: file.storage_policy,
+                ec_policy_id: file.ec_policy_id,
                 ns_quota: -1,
                 ds_quota: -1,
                 target: String::new(),
@@ -1467,11 +1476,158 @@ impl Namespace {
 
     pub(crate) fn allocate_block_id(&mut self, id: u64) -> Result<(), HdfsError> {
         if id >= INITIAL_STRIPED_BLOCK_ID {
-            return Err(HdfsError::Protocol(format!(
-                "striped block id {id} is not checkpointed"
+            let group_id = hdfs_ec::block_group_id(id);
+            self.last_striped_block_id = self.last_striped_block_id.max(group_id);
+        } else {
+            self.last_block_id = self.last_block_id.max(id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_striped_block_group_id(&mut self) -> u64 {
+        let next = self
+            .last_striped_block_id
+            .wrapping_add(hdfs_ec::MAX_BLOCKS_IN_GROUP)
+            & !hdfs_ec::BLOCK_GROUP_INDEX_MASK;
+        self.last_striped_block_id = next;
+        next
+    }
+
+    pub(crate) fn effective_ec_policy_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<ErasureCodingPolicyProto>, HdfsError> {
+        let Some(id) = self.lookup(path)? else {
+            return Err(HdfsError::Remote {
+                class: "java.io.FileNotFoundException".into(),
+                message: format!("File does not exist: {path}"),
+            });
+        };
+        let node = self.node(id)?;
+        if node.kind == Kind::File {
+            if node.ec_policy_id == 0 {
+                return Ok(None);
+            }
+            return Ok(crate::erasure_coding::get_by_id(self, node.ec_policy_id));
+        }
+        if node.kind == Kind::Symlink {
+            return Ok(None);
+        }
+        // Walk from directory up to root looking for system.hdfs.erasurecoding.policy xattr
+        let mut cur = Some(id);
+        while let Some(nid) = cur {
+            let n = self.node(nid)?;
+            if let Some(x) = n
+                .xattrs
+                .iter()
+                .find(|x| crate::erasure_coding::is_ec_xattr(x))
+            {
+                if let Some(name) = crate::erasure_coding::decode_policy_xattr(&x.value) {
+                    if name.eq_ignore_ascii_case(hdfs_ec::REPLICATION_POLICY_NAME) {
+                        return Ok(None);
+                    }
+                    return Ok(crate::erasure_coding::get_by_name(self, &name));
+                }
+            }
+            cur = n.parent;
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn apply_add_ec_policy(
+        &mut self,
+        policy: ErasureCodingPolicyProto,
+    ) -> Result<ErasureCodingPolicyProto, HdfsError> {
+        crate::erasure_coding::ensure_initialized(self);
+        let validated = crate::erasure_coding::validate_new_policy(self, &policy)
+            .map_err(crate::erasure_coding::io_error)?;
+        self.erasure_policies.push(validated.clone());
+        Ok(validated)
+    }
+
+    pub(crate) fn apply_enable_ec_policy(&mut self, name: &str) -> Result<bool, HdfsError> {
+        crate::erasure_coding::ensure_initialized(self);
+        if name == "RS-6-3-1024k" {
+            self.ec_default_overlay = false;
+        }
+        if name.eq_ignore_ascii_case(hdfs_ec::REPLICATION_POLICY_NAME) {
+            return Ok(false);
+        }
+        let Some(p) = self
+            .erasure_policies
+            .iter_mut()
+            .find(|p| p.name.as_deref() == Some(name))
+        else {
+            return Err(crate::erasure_coding::io_error(format!(
+                "The policy name {name} does not exist"
+            )));
+        };
+        let state_enabled =
+            hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyState::Enabled as i32;
+        let state_removed =
+            hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyState::Removed as i32;
+        if p.state == Some(state_removed) {
+            return Err(crate::erasure_coding::io_error(format!(
+                "The policy {name} is removed and cannot be enabled"
             )));
         }
-        self.last_block_id = self.last_block_id.max(id);
+        let changed = p.state != Some(state_enabled);
+        p.state = Some(state_enabled);
+        Ok(changed)
+    }
+
+    pub(crate) fn apply_disable_ec_policy(&mut self, name: &str) -> Result<bool, HdfsError> {
+        crate::erasure_coding::ensure_initialized(self);
+        if name == "RS-6-3-1024k" {
+            self.ec_default_overlay = false;
+        }
+        if name.eq_ignore_ascii_case(hdfs_ec::REPLICATION_POLICY_NAME) {
+            return Err(crate::erasure_coding::io_error(
+                "REPLICATION policy cannot be disabled",
+            ));
+        }
+        let Some(p) = self
+            .erasure_policies
+            .iter_mut()
+            .find(|p| p.name.as_deref() == Some(name))
+        else {
+            return Err(crate::erasure_coding::io_error(format!(
+                "The policy name {name} does not exist"
+            )));
+        };
+        let state_disabled =
+            hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyState::Disabled as i32;
+        let state_removed =
+            hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyState::Removed as i32;
+        if p.state == Some(state_removed) {
+            return Err(crate::erasure_coding::io_error(format!(
+                "The policy {name} is removed and cannot be disabled"
+            )));
+        }
+        let changed = p.state != Some(state_disabled);
+        p.state = Some(state_disabled);
+        Ok(changed)
+    }
+
+    pub(crate) fn apply_remove_ec_policy(&mut self, name: &str) -> Result<(), HdfsError> {
+        crate::erasure_coding::ensure_initialized(self);
+        let Some(p) = self
+            .erasure_policies
+            .iter_mut()
+            .find(|p| p.name.as_deref() == Some(name))
+        else {
+            return Err(crate::erasure_coding::io_error(format!(
+                "The policy name {name} does not exist"
+            )));
+        };
+        if p.id < u32::from(hdfs_ec::USER_DEFINED_POLICY_START_ID) {
+            return Err(crate::erasure_coding::io_error(format!(
+                "System erasure coding policy {name} cannot be removed"
+            )));
+        }
+        let state_removed =
+            hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyState::Removed as i32;
+        p.state = Some(state_removed);
         Ok(())
     }
 
@@ -1682,6 +1838,7 @@ impl Namespace {
                 client_name: None,
                 client_machine: None,
                 storage_policy: 0,
+                ec_policy_id: 0,
                 ns_quota: -1,
                 ds_quota: -1,
                 target: link.target,
@@ -2571,11 +2728,8 @@ impl Namespace {
     }
 
     fn note_block(&mut self, block: &BlockMeta) -> Result<(), HdfsError> {
-        if block.id == 0 || block.id >= INITIAL_STRIPED_BLOCK_ID {
-            return Err(HdfsError::Protocol(format!(
-                "block id {} is not a contiguous id",
-                block.id
-            )));
+        if block.id == 0 {
+            return Err(HdfsError::Protocol("block id 0 is invalid".into()));
         }
         // `OP_ALLOCATE_BLOCK_ID` is what moves the allocator. A block that
         // appears in an add or a close does not.
@@ -2694,6 +2848,7 @@ fn root_node() -> Node {
         client_name: None,
         client_machine: None,
         storage_policy: 0,
+        ec_policy_id: 0,
         ns_quota: -1,
         ds_quota: -1,
         target: String::new(),
@@ -2780,6 +2935,7 @@ mod tests {
             client_machine: String::new(),
             overwrite: false,
             storage_policy: 0,
+            ec_policy_id: 0,
             under_construction: false,
         }
     }

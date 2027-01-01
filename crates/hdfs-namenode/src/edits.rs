@@ -155,10 +155,25 @@ pub(crate) fn apply(namespace: &mut Namespace, code: u8, body: &[u8]) -> Result<
         OP_SET_ACL => set_acl(namespace, body),
         OP_SET_XATTR => set_xattr(namespace, body),
         OP_REMOVE_XATTR => remove_xattr(namespace, body),
-        OP_ADD_ERASURE_CODING_POLICY
-        | OP_ENABLE_ERASURE_CODING_POLICY
-        | OP_DISABLE_ERASURE_CODING_POLICY
-        | OP_REMOVE_ERASURE_CODING_POLICY => refuse(code),
+        OP_ADD_ERASURE_CODING_POLICY => {
+            let policy = crate::erasure_coding::decode_add_policy_edit(body)?;
+            let _ = namespace.apply_add_ec_policy(policy)?;
+            Ok(())
+        }
+        OP_ENABLE_ERASURE_CODING_POLICY => {
+            let name = crate::erasure_coding::decode_policy_name_edit(body)?;
+            let _ = namespace.apply_enable_ec_policy(&name)?;
+            Ok(())
+        }
+        OP_DISABLE_ERASURE_CODING_POLICY => {
+            let name = crate::erasure_coding::decode_policy_name_edit(body)?;
+            let _ = namespace.apply_disable_ec_policy(&name)?;
+            Ok(())
+        }
+        OP_REMOVE_ERASURE_CODING_POLICY => {
+            let name = crate::erasure_coding::decode_policy_name_edit(body)?;
+            namespace.apply_remove_ec_policy(&name)
+        }
         _ => refuse(code),
     }
 }
@@ -207,11 +222,6 @@ fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let overwrite = cursor.bool()?;
     let storage_policy = u32::from(cursor.u8()?);
     let erasure = cursor.u8()?;
-    if erasure != 0 {
-        return Err(HdfsError::Protocol(
-            "erasure-coded create is not checkpointed".into(),
-        ));
-    }
     cursor.skip_rpc()?;
     cursor.finish()?;
     let path = file.path.clone();
@@ -220,6 +230,7 @@ fn add(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
         client_machine,
         overwrite,
         storage_policy,
+        ec_policy_id: erasure,
         under_construction: true,
         ..file
     })?;
@@ -270,6 +281,7 @@ fn read_add_prefix(cursor: &mut Cursor<'_>, allow_zero_inode: bool) -> Result<Ne
         client_machine: String::new(),
         overwrite: false,
         storage_policy: 0,
+        ec_policy_id: 0,
         under_construction: false,
     })
 }
@@ -485,7 +497,7 @@ fn set_genstamp_v2(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsErr
 
 fn allocate_block_id(namespace: &mut Namespace, body: &[u8]) -> Result<(), HdfsError> {
     let mut cursor = Cursor::new(body);
-    let id = wire::positive_long(cursor.u64()?, "block id")?;
+    let id = wire::block_id_long(cursor.u64()?)?;
     cursor.finish()?;
     namespace.allocate_block_id(id)
 }
@@ -1091,21 +1103,26 @@ mod tests {
     }
 
     #[test]
-    fn acl_xattr_snapshot_and_ec_edits_still_refuse() {
-        let refused = [
-            (49, "OP_ADD_ERASURE_CODING_POLICY"),
-            (50, "OP_ENABLE_ERASURE_CODING_POLICY"),
-            (51, "OP_DISABLE_ERASURE_CODING_POLICY"),
-            (52, "OP_REMOVE_ERASURE_CODING_POLICY"),
-        ];
+    fn ec_policy_edits_roundtrip_and_unknown_opcode_refuses() {
         let mut namespace = Namespace::new();
-        for (code, name) in refused {
-            let err = apply(&mut namespace, code, &[]).unwrap_err();
-            assert!(
-                err.to_string().contains(&format!("opcode {code}")),
-                "{name}: {err}"
-            );
-        }
+        let enable_body = crate::erasure_coding::encode_policy_name_edit("RS-3-2-1024k");
+        apply(
+            &mut namespace,
+            OP_ENABLE_ERASURE_CODING_POLICY,
+            &enable_body,
+        )
+        .unwrap();
+        assert!(crate::erasure_coding::get_enabled_by_name(&namespace, "RS-3-2-1024k").is_ok());
+        let disable_body = crate::erasure_coding::encode_policy_name_edit("RS-3-2-1024k");
+        apply(
+            &mut namespace,
+            OP_DISABLE_ERASURE_CODING_POLICY,
+            &disable_body,
+        )
+        .unwrap();
+        assert!(crate::erasure_coding::get_enabled_by_name(&namespace, "RS-3-2-1024k").is_err());
+        let err = apply(&mut namespace, 250, &[]).unwrap_err();
+        assert!(err.to_string().contains("opcode 250"), "{err}");
     }
 
     fn oev_opcodes(xml: &str) -> Vec<&str> {

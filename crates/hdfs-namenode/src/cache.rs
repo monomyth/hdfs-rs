@@ -877,8 +877,7 @@ impl NameNodeProcess {
                         i32::from(directive.replication.unwrap_or(1)),
                     );
                     stats.bytes_needed += bytes;
-                    stats.files_needed +=
-                        count_files(ns, directive.path.as_deref().unwrap_or(""));
+                    stats.files_needed += count_files(ns, directive.path.as_deref().unwrap_or(""));
                 }
                 stats.bytes_overlimit = (stats.bytes_needed - pool_limit(pool)).max(0);
             }

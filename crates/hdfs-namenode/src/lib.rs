@@ -19,6 +19,7 @@ mod editcommit;
 mod editlog;
 mod edits;
 pub(crate) mod encryption;
+pub(crate) mod erasure_coding;
 mod follow;
 mod fsck;
 mod fsimage;

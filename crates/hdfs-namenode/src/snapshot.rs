@@ -35,6 +35,8 @@ pub(crate) struct SnapshotNode {
     pub acls: Vec<AclRecord>,
     pub xattrs: Vec<XAttrRecord>,
     pub children: Vec<String>,
+    /// Erasure coding policy id of a frozen file (0 = replicated).
+    pub ec_policy_id: u8,
 }
 
 impl SnapshotNode {
@@ -54,6 +56,7 @@ impl SnapshotNode {
             acls: node.acls.clone(),
             xattrs: node.xattrs.clone(),
             children: child_names,
+            ec_policy_id: node.ec_policy_id,
         }
     }
 
@@ -80,6 +83,7 @@ impl SnapshotNode {
             client_name: None,
             client_machine: None,
             storage_policy: 0,
+            ec_policy_id: self.ec_policy_id,
             ns_quota: -1,
             ds_quota: -1,
             target: String::new(),

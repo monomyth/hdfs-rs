@@ -261,6 +261,18 @@ fn put_bytes_flags<R: Rpc, B: Blocks>(
         None
     };
     let wire_data: &[u8] = encrypted_buf.as_deref().unwrap_or(data);
+    if let Some(ec_policy) = created.fs.as_ref().and_then(|s| s.ec_policy.as_ref()) {
+        return crate::ec::write_striped_file(
+            names,
+            blocks,
+            remote,
+            file_id,
+            ec_policy,
+            wire_data,
+            defaults.block_size,
+            defaults.bytes_per_checksum,
+        );
+    }
     let mut written = 0u64;
     let mut previous: Option<ExtendedBlockProto> = None;
     while written < len {
@@ -460,11 +472,16 @@ fn read_file<R: Rpc, B: Blocks>(
     if kind != INodeKind::File {
         return Err(HdfsError::NotAFile(remote.clone()));
     }
-    let mut out = Vec::new();
-    let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
-    for loc in locations {
-        out.extend(read_located(blocks, &loc, 0, loc.length, open)?);
-    }
+    let mut out = if status.ec_policy.is_some() {
+        crate::ec::read_striped_file(names, blocks, &remote, status.length)?
+    } else {
+        let mut buf = Vec::new();
+        let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
+        for loc in locations {
+            buf.extend(read_located(blocks, &loc, 0, loc.length, open)?);
+        }
+        buf
+    };
     if let Some(ref fei) = status.file_encryption_info {
         let dek = crate::crypto::decrypt_file_key(names, fei)?;
         crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut out)?;
@@ -483,6 +500,10 @@ pub fn visible_file_length<R: Rpc, B: Blocks>(
     let status = file_info(names, &remote)?;
     if inode_kind(status.file_type)? != INodeKind::File {
         return Err(HdfsError::NotAFile(remote));
+    }
+    if status.ec_policy.is_some() {
+        // A striped group's visible length is not the length of internal block 0.
+        return Ok(status.length);
     }
     let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
     if !open {
