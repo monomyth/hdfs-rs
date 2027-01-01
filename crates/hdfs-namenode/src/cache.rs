@@ -471,54 +471,165 @@ fn pool_max_expiry(pool: &CachePool) -> i64 {
     pool.max_relative_expiry_ms.unwrap_or(RELATIVE_EXPIRY_NEVER)
 }
 
-fn file_size(node: &crate::namespace::Node) -> i64 {
-    node.blocks.iter().map(|b| b.num_bytes as i64).sum()
+/// A file or directory a cache directive names, live or inside a snapshot.
+struct CacheTarget {
+    kind: Kind,
+    blocks: Vec<crate::namespace::BlockMeta>,
+    /// Direct children: (kind, blocks).
+    children: Vec<(Kind, Vec<crate::namespace::BlockMeta>)>,
+}
+
+fn live_target(ns: &Namespace, id: u64) -> Option<CacheTarget> {
+    let node = ns.node(id).ok()?;
+    let children = if node.kind == Kind::Directory {
+        ns.children_of(id)
+            .map(|children| {
+                children
+                    .values()
+                    .filter_map(|child| ns.node(*child).ok())
+                    .map(|child| (child.kind, child.blocks.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some(CacheTarget {
+        kind: node.kind,
+        blocks: node.blocks.clone(),
+        children,
+    })
+}
+
+/// FSDirectory.getINode through INodesInPath.resolve, which follows
+/// `.snapshot/<name>` paths. None when the path does not resolve.
+fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
+    use crate::snapshot::{resolve_snapshot_path, ParsedSnapshotPath, ResolvedSnapshot};
+    match resolve_snapshot_path(ns, path) {
+        Ok(Some(ResolvedSnapshot::DotSnapshotDir { .. })) => {
+            // The .snapshot directory itself lists snapshot roots, which are directories.
+            let parsed = crate::snapshot::parse_snapshot_path(path)?;
+            let ParsedSnapshotPath::DotSnapshotDir { root } = parsed else {
+                return None;
+            };
+            let id = ns.lookup(&root).ok()??;
+            let node = ns.node(id).ok()?;
+            Some(CacheTarget {
+                kind: Kind::Directory,
+                blocks: Vec::new(),
+                children: node
+                    .snapshots
+                    .iter()
+                    .map(|_| (Kind::Directory, Vec::new()))
+                    .collect(),
+            })
+        }
+        Ok(Some(ResolvedSnapshot::Node(snap))) => {
+            let mut children = Vec::new();
+            // Snapshot.Root.getChildrenList returns the parent directory's children in
+            // the current state, not the snapshot's children.
+            if snap.kind == Kind::Directory
+                && matches!(
+                    crate::snapshot::parse_snapshot_path(path),
+                    Some(ParsedSnapshotPath::SnapshotPath { ref rel, .. }) if rel.is_empty()
+                )
+            {
+                if let Some(ParsedSnapshotPath::SnapshotPath { root, .. }) =
+                    crate::snapshot::parse_snapshot_path(path)
+                {
+                    if let Ok(Some(id)) = ns.lookup(&root) {
+                        if let Some(live) = live_target(ns, id) {
+                            children = live.children;
+                        }
+                    }
+                }
+            } else if snap.kind == Kind::Directory {
+                if let Some(ParsedSnapshotPath::SnapshotPath {
+                    root,
+                    snap_name,
+                    rel,
+                }) = crate::snapshot::parse_snapshot_path(path)
+                {
+                    let root_id = ns.lookup(&root).ok()??;
+                    let root_node = ns.node(root_id).ok()?;
+                    if let Some(taken) = root_node.snapshots.iter().find(|s| s.name == snap_name) {
+                        for name in &snap.children {
+                            let child_rel = if rel.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{rel}/{name}")
+                            };
+                            if let Some(child) = taken.tree.get(&child_rel) {
+                                children.push((child.kind, child.blocks.clone()));
+                            } else if taken.tree.is_empty() {
+                                let live = if root == "/" {
+                                    format!("/{child_rel}")
+                                } else {
+                                    format!("{root}/{child_rel}")
+                                };
+                                if let Ok(Some(id)) = ns.lookup(&live) {
+                                    if let Ok(n) = ns.node(id) {
+                                        children.push((n.kind, n.blocks.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Some(CacheTarget {
+                kind: snap.kind,
+                blocks: snap.blocks.clone(),
+                children,
+            })
+        }
+        Ok(None) if crate::snapshot::parse_snapshot_path(path).is_some() => None,
+        _ => {
+            let id = ns.lookup(path).ok()??;
+            live_target(ns, id)
+        }
+    }
+}
+
+fn blocks_size(blocks: &[crate::namespace::BlockMeta]) -> i64 {
+    blocks.iter().map(|b| b.num_bytes as i64).sum()
 }
 
 /// INodeFile.computeFileSizeNotIncludingLastUcBlock: drops the last block when
-/// it is not complete. Used by CacheReplicationMonitor.rescanFile for listed stats.
-fn file_size_without_last_uc_block(
+/// it is not complete. Used by CacheReplicationMonitor.rescanFile.
+fn blocks_size_without_last_uc_block(
     complete: &dyn Fn(u64) -> Option<bool>,
-    node: &crate::namespace::Node,
+    blocks: &[crate::namespace::BlockMeta],
 ) -> i64 {
-    let Some((last, rest)) = node.blocks.split_last() else {
+    let Some((last, rest)) = blocks.split_last() else {
         return 0;
     };
-    let mut size = if complete(last.id) == Some(false) {
+    let size = if complete(last.id) == Some(false) {
         0
     } else {
         last.num_bytes as i64
     };
-    size += rest.iter().map(|b| b.num_bytes as i64).sum::<i64>();
-    size
+    size + blocks_size(rest)
 }
 
-/// Bytes needed as the monitor counts them for -stats listings.
+/// Bytes needed as the monitor counts them for -stats listings and pool totals.
 fn compute_needed_listed(
     ns: &Namespace,
     complete: &dyn Fn(u64) -> Option<bool>,
     path: &str,
     replication: i32,
 ) -> i64 {
-    let Ok(Some(id)) = ns.lookup(path) else {
+    let Some(target) = cache_target(ns, path) else {
         return 0;
     };
-    let Ok(node) = ns.node(id) else {
-        return 0;
-    };
-    let bytes = match node.kind {
-        Kind::File => file_size_without_last_uc_block(complete, node),
-        Kind::Directory => ns
-            .children_of(id)
-            .map(|children| {
-                children
-                    .values()
-                    .filter_map(|child| ns.node(*child).ok())
-                    .filter(|child| child.kind == Kind::File)
-                    .map(|child| file_size_without_last_uc_block(complete, child))
-                    .sum()
-            })
-            .unwrap_or(0),
+    let bytes = match target.kind {
+        Kind::File => blocks_size_without_last_uc_block(complete, &target.blocks),
+        Kind::Directory => target
+            .children
+            .iter()
+            .filter(|(kind, _)| *kind == Kind::File)
+            .map(|(_, blocks)| blocks_size_without_last_uc_block(complete, blocks))
+            .sum(),
         Kind::Symlink => 0,
     };
     bytes * i64::from(replication)
@@ -527,52 +638,36 @@ fn compute_needed_listed(
 /// Files counted by CacheReplicationMonitor.rescanCacheDirectives: a file is 1,
 /// a directory counts only its children that are files.
 fn count_files(ns: &Namespace, path: &str) -> i64 {
-    let Ok(Some(id)) = ns.lookup(path) else {
+    let Some(target) = cache_target(ns, path) else {
         return 0;
     };
-    let Ok(node) = ns.node(id) else {
-        return 0;
-    };
-    match node.kind {
+    match target.kind {
         Kind::File => 1,
-        Kind::Directory => ns
-            .children_of(id)
-            .map(|children| {
-                children
-                    .values()
-                    .filter(|child| ns.node(**child).is_ok_and(|n| n.kind == Kind::File))
-                    .count() as i64
-            })
-            .unwrap_or(0),
+        Kind::Directory => target
+            .children
+            .iter()
+            .filter(|(kind, _)| *kind == Kind::File)
+            .count() as i64,
         Kind::Symlink => 0,
     }
 }
 
 /// CacheManager.computeNeeded: (bytes needed, files needed).
 fn compute_needed(ns: &Namespace, path: &str, replication: i32) -> (i64, i64) {
-    let Ok(Some(id)) = ns.lookup(path) else {
+    let Some(target) = cache_target(ns, path) else {
         return (0, 0);
     };
-    let Ok(node) = ns.node(id) else {
-        return (0, 0);
-    };
-    let (bytes, files) = match node.kind {
-        Kind::File => (file_size(node), 1),
+    let (bytes, files) = match target.kind {
+        Kind::File => (blocks_size(&target.blocks), 1),
         Kind::Directory => {
-            let children = ns.children_of(id);
             // CacheManager.computeNeeded counts every child for the limit check.
-            let files = children.map(|c| c.len() as i64).unwrap_or(0);
-            let mut bytes = 0;
-            if let Some(children) = children {
-                for child in children.values() {
-                    if let Ok(child) = ns.node(*child) {
-                        if child.kind == Kind::File {
-                            bytes += file_size(child);
-                        }
-                    }
-                }
-            }
-            (bytes, files)
+            let bytes = target
+                .children
+                .iter()
+                .filter(|(kind, _)| *kind == Kind::File)
+                .map(|(_, blocks)| blocks_size(blocks))
+                .sum();
+            (bytes, target.children.len() as i64)
         }
         Kind::Symlink => (0, 0),
     };
@@ -739,12 +834,14 @@ impl NameNodeProcess {
                 continue;
             }
             if directive.pool.as_deref() == Some(pool_name) {
-                let (bytes, _) = compute_needed(
+                // After waitForRescanIfNeeded, pool bytesNeeded is the monitor total,
+                // which excludes an unfinished last block.
+                total += compute_needed_listed(
                     ns,
+                    &|block| self.ns.block_complete(block),
                     directive.path.as_deref().unwrap_or(""),
                     i32::from(directive.replication.unwrap_or(1)),
                 );
-                total += bytes;
             }
         }
         total
@@ -918,7 +1015,7 @@ impl NameNodeProcess {
                     if directive.pool.as_deref() != Some(name.as_str()) {
                         continue;
                     }
-                    if directive.expiration.is_some_and(|e| now_ms() > e) {
+                    if directive.expiration.is_some_and(|e| e > 0 && e <= now_ms()) {
                         continue;
                     }
                     stats.bytes_needed += compute_needed_listed(
@@ -1178,7 +1275,7 @@ impl NameNodeProcess {
                 continue;
             }
             let expiry = directive.expiration.unwrap_or(0);
-            let expired = now_ms() > expiry;
+            let expired = expiry > 0 && expiry <= now_ms();
             let (_bytes, _files) = if expired {
                 (0, 0)
             } else {
@@ -1208,7 +1305,8 @@ impl NameNodeProcess {
                         count_files(ns, directive.path.as_deref().unwrap_or(""))
                     },
                     files_cached: 0,
-                    has_expired: expired,
+                    // CacheDirective.toStats: hasExpired = now > expiryTime.
+                    has_expired: now_ms() > expiry,
                 },
             ));
             replies += 1;
