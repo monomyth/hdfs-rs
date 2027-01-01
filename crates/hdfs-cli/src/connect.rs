@@ -1,16 +1,18 @@
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use hdfs_client::{
-    read_prefer_short_circuit, BlockLoc, Blocks, DataNode, Peer, Rpc, ShortCircuitClientConfig,
-    CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
+    read_prefer_short_circuit, BlockLoc, Blocks, DataNode, ObserverConfig, ObserverReadProxy, Peer,
+    Rpc, ShortCircuitClientConfig, AUTO_MSYNC_PERIOD_DEFAULT_MS, CLIENT_PROTOCOL,
+    CLIENT_PROTOCOL_VERSION, OBSERVER_PROBE_RETRY_PERIOD_DEFAULT_MS,
 };
 use hdfs_datanode::{
     client_append_block, client_block_checksum, client_read_block, client_write_block,
-    NamenodeEndpoint, RpcClient, TransferNode,
+    ClientStateId, NamenodeEndpoint, RpcClient, TransferNode,
 };
 use hdfs_proto::HdfsError;
 
@@ -20,9 +22,112 @@ pub struct Wire<S> {
     rpc: RpcClient<S>,
 }
 
+impl<S: Read + Write> Wire<S> {
+    pub fn set_state_id(&mut self, state_id: Option<Arc<ClientStateId>>) {
+        self.rpc.set_state_id(state_id);
+    }
+}
+
 impl<S: Read + Write> Rpc for Wire<S> {
     fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
         self.rpc.call(method, request)
+    }
+}
+
+pub enum ClientRpc {
+    Direct(Wire<TcpStream>),
+    Observer(ObserverReadProxy<Wire<TcpStream>>),
+}
+
+impl Rpc for ClientRpc {
+    fn call(&mut self, method: &str, request: &[u8]) -> Result<Vec<u8>, HdfsError> {
+        match self {
+            Self::Direct(wire) => wire.call(method, request),
+            Self::Observer(proxy) => proxy.call(method, request),
+        }
+    }
+}
+
+fn parse_ms_duration(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(n) = s.parse::<i64>() {
+        return Some(n);
+    }
+    if let Some(v) = s.strip_suffix("ms") {
+        return v.trim().parse::<i64>().ok();
+    }
+    if let Some(v) = s.strip_suffix('s') {
+        return v.trim().parse::<i64>().ok().map(|n| n.saturating_mul(1000));
+    }
+    if let Some(v) = s.strip_suffix('m') {
+        return v
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .map(|n| n.saturating_mul(60_000));
+    }
+    None
+}
+
+/// Detect Hadoop 3.5.0 `ObserverReadProxyProvider` config for `nameservice`.
+#[must_use]
+pub fn observer_config_from_extra(
+    extra: &BTreeMap<String, String>,
+    nameservice: &str,
+) -> Option<ObserverConfig> {
+    let provider_key = if nameservice.is_empty() {
+        "dfs.client.failover.proxy.provider".to_string()
+    } else {
+        format!("dfs.client.failover.proxy.provider.{nameservice}")
+    };
+    let provider = extra.get(&provider_key)?;
+    if !provider.trim().ends_with("ObserverReadProxyProvider") {
+        return None;
+    }
+    let msync_ns_key = format!("dfs.client.failover.observer.auto-msync-period.{nameservice}");
+    let auto_msync_period_ms = extra
+        .get(&msync_ns_key)
+        .or_else(|| extra.get("dfs.client.failover.observer.auto-msync-period"))
+        .and_then(|v| parse_ms_duration(v))
+        .unwrap_or(AUTO_MSYNC_PERIOD_DEFAULT_MS);
+    let probe_retry_period_ms = extra
+        .get("dfs.client.failover.observer.probe.retry.period")
+        .and_then(|v| parse_ms_duration(v))
+        .and_then(|v| u64::try_from(v).ok())
+        .unwrap_or(OBSERVER_PROBE_RETRY_PERIOD_DEFAULT_MS);
+    Some(ObserverConfig {
+        auto_msync_period_ms,
+        probe_retry_period_ms,
+    })
+}
+
+pub fn connect_client_peers(
+    endpoints: &[NamenodeEndpoint],
+    user: &str,
+    nameservice: &str,
+    observer: Option<&ObserverConfig>,
+) -> Result<Vec<Peer<ClientRpc>>, CliError> {
+    let mut peers = connect_peers(endpoints, user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+    if let Some(cfg) = observer {
+        let state_id = Arc::new(ClientStateId::new());
+        for peer in &mut peers {
+            peer.rpc.set_state_id(Some(Arc::clone(&state_id)));
+        }
+        let proxy = ObserverReadProxy::new(peers, nameservice.to_string(), cfg.clone());
+        Ok(vec![Peer {
+            id: nameservice.to_string(),
+            nameservice: nameservice.to_string(),
+            rpc: ClientRpc::Observer(proxy),
+        }])
+    } else {
+        Ok(peers
+            .into_iter()
+            .map(|p| Peer {
+                id: p.id,
+                nameservice: p.nameservice,
+                rpc: ClientRpc::Direct(p.rpc),
+            })
+            .collect())
     }
 }
 

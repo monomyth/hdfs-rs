@@ -15,6 +15,7 @@ mod dfs;
 mod fsck;
 mod fsops;
 mod ha;
+mod observer;
 mod rpc;
 mod short_circuit;
 #[cfg(test)]
@@ -56,6 +57,10 @@ pub use fsops::{
     unset_storage_policy, write_local, ContentSummary, FileChecksum, FsStats, QuotaUsage,
 };
 pub use ha::{ha_text, zkfc_graceful_failover, HaAction};
+pub use observer::{
+    is_observer_read_method, is_observer_retry_on_active, ObserverConfig, ObserverReadProxy,
+    AUTO_MSYNC_PERIOD_DEFAULT_MS, OBSERVER_PROBE_RETRY_PERIOD_DEFAULT_MS,
+};
 pub use rpc::{
     call_active, AuthorityDial, Names, Peer, Rpc, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION,
     HA_PROTOCOL, HA_PROTOCOL_VERSION, ZKFC_PROTOCOL, ZKFC_PROTOCOL_VERSION,

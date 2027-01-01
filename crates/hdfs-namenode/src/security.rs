@@ -148,6 +148,7 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "isRollingUpgrade"
         | "getDatanodeReport"
         | "getHAServiceState"
+        | "msync"
         | "getDelegationToken"
         | "renewDelegationToken"
         | "cancelDelegationToken"
