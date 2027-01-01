@@ -132,11 +132,16 @@ pub fn connect_client_peers(
 }
 
 pub struct TcpBlocks {
+    pub checksum_mode: hdfs_proto::file_checksum::ChecksumCombineMode,
     pub client_name: String,
     pub short_circuit: ShortCircuitClientConfig,
 }
 
 impl Blocks for TcpBlocks {
+    fn checksum_combine_mode(&self) -> hdfs_proto::file_checksum::ChecksumCombineMode {
+        self.checksum_mode
+    }
+
     fn write(&mut self, loc: &BlockLoc, data: &[u8]) -> Result<(), HdfsError> {
         hdfs_datanode::set_transfer_token(loc.token.clone());
         client_write_block(
@@ -212,6 +217,22 @@ impl Blocks for TcpBlocks {
             existing,
             data,
         )
+    }
+
+    fn file_block_checksum(
+        &mut self,
+        located: &hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto,
+        requested: u64,
+        ec: Option<&hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>,
+        mode: hdfs_proto::file_checksum::ChecksumCombineMode,
+    ) -> Result<hdfs_client::BlockChecksum, HdfsError> {
+        let c = hdfs_datanode::client_file_block_checksum(located, requested, ec, mode)?;
+        Ok(hdfs_client::BlockChecksum {
+            bytes_per_crc: c.bytes_per_crc,
+            crc_per_block: c.crc_per_block,
+            digest: c.digest,
+            crc_type: c.crc_type,
+        })
     }
 
     fn checksum(&mut self, loc: &BlockLoc) -> Result<hdfs_client::BlockChecksum, HdfsError> {

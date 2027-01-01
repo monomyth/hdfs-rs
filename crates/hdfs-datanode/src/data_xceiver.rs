@@ -120,6 +120,8 @@ const OP_READ_BLOCK: u8 = 81;
 const OP_REPLACE_BLOCK: u8 = 83;
 const OP_COPY_BLOCK: u8 = 84;
 const OP_BLOCK_CHECKSUM: u8 = 85;
+mod file_checksum;
+pub use file_checksum::client_file_block_checksum;
 const OP_TRANSFER_BLOCK: u8 = 86;
 
 thread_local! {
@@ -278,6 +280,9 @@ fn dispatch(
             OP_REPLACE_BLOCK => replace_block(stream, reader, &body, replicas, identity)?,
             OP_COPY_BLOCK => copy_block(stream, &body, replicas, config)?,
             OP_BLOCK_CHECKSUM => block_checksum(stream, &body, replicas)?,
+            file_checksum::OP_BLOCK_GROUP_CHECKSUM => {
+                file_checksum::block_group_checksum(stream, &body)?
+            }
             OP_TRANSFER_BLOCK => transfer_block(stream, &body, replicas, identity)?,
             crate::domain::OP_REQUEST_SHORT_CIRCUIT_FDS
             | crate::domain::OP_REQUEST_SHORT_CIRCUIT_SHM => {
@@ -4863,6 +4868,16 @@ fn verify_op_token(op: u8, body: &[u8], replicas: &ReplicaSet) -> Result<(), Str
         }
         OP_BLOCK_CHECKSUM => {
             let parsed = OpBlockChecksumProto::decode(body).map_err(|err| err.to_string())?;
+            (
+                parsed.header.token,
+                parsed.header.block.pool_id,
+                parsed.header.block.block_id,
+                AccessMode::READ,
+            )
+        }
+        file_checksum::OP_BLOCK_GROUP_CHECKSUM => {
+            let parsed = hdfs_proto::vendor::hadoop::hdfs::OpBlockGroupChecksumProto::decode(body)
+                .map_err(|err| err.to_string())?;
             (
                 parsed.header.token,
                 parsed.header.block.pool_id,

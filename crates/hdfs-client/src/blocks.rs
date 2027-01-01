@@ -50,6 +50,29 @@ pub trait Blocks {
         Err(HdfsError::Unimplemented("block append"))
     }
 
+    fn checksum_combine_mode(&self) -> hdfs_proto::file_checksum::ChecksumCombineMode {
+        hdfs_proto::file_checksum::ChecksumCombineMode::default()
+    }
+
+    /// Checksum of a replicated block or erasure-coded block group.
+    fn file_block_checksum(
+        &mut self,
+        located: &hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto,
+        requested: u64,
+        ec: Option<&hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>,
+        mode: hdfs_proto::file_checksum::ChecksumCombineMode,
+    ) -> Result<BlockChecksum, HdfsError> {
+        if ec.is_some() {
+            return Err(HdfsError::Unimplemented("striped block checksum"));
+        }
+        if mode != hdfs_proto::file_checksum::ChecksumCombineMode::Md5Md5Crc {
+            return Err(HdfsError::Unimplemented("composite CRC"));
+        }
+        let mut loc = crate::dfs::block_loc(located, 512)?;
+        loc.length = requested;
+        self.checksum(&loc)
+    }
+
     /// Hadoop `MD5CRC` of one replica: MD5 of the stored chunk CRCs.
     fn checksum(&mut self, loc: &BlockLoc) -> Result<BlockChecksum, HdfsError> {
         let _ = loc;

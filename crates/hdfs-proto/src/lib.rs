@@ -9,6 +9,7 @@
 //! `vendor/VERSION` (Hadoop 3.5.0). See `docs/PROTOCOL.md`.
 
 mod error;
+pub mod file_checksum;
 mod ids;
 mod inode;
 pub mod protocol;
