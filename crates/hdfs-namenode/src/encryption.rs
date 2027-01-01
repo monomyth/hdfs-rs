@@ -16,6 +16,7 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 use hdfs_proto::HdfsError;
 use prost::Message as _;
 
+use crate::kms_tls::{self, KmsTlsConfig};
 use crate::namespace::XAttrRecord;
 use crate::xattr::NS_RAW;
 
@@ -40,6 +41,8 @@ pub struct EncryptionConfig {
     pub max_list_zones_responses: usize,
     /// Login user sent as `user.name` on KMS HTTP requests.
     pub kms_user: String,
+    /// TLS truststore settings for `kms://https@` URIs (`ssl-client.xml`).
+    pub tls: KmsTlsConfig,
 }
 
 impl Default for EncryptionConfig {
@@ -48,6 +51,7 @@ impl Default for EncryptionConfig {
             key_provider_uri: None,
             max_list_zones_responses: DEFAULT_LIST_ZONES_NUM_RESPONSES,
             kms_user: current_login_user(),
+            tls: KmsTlsConfig::default(),
         }
     }
 }
@@ -61,6 +65,22 @@ fn current_login_user() -> String {
 }
 
 static CONFIG: OnceLock<RwLock<EncryptionConfig>> = OnceLock::new();
+static CONFIG_DIRS: OnceLock<RwLock<Vec<std::path::PathBuf>>> = OnceLock::new();
+
+pub fn set_config_dirs(dirs: Vec<std::path::PathBuf>) {
+    *CONFIG_DIRS
+        .get_or_init(|| RwLock::new(Vec::new()))
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = dirs;
+}
+
+fn config_dirs() -> Vec<std::path::PathBuf> {
+    CONFIG_DIRS
+        .get_or_init(|| RwLock::new(Vec::new()))
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
 
 fn config_lock() -> &'static RwLock<EncryptionConfig> {
     CONFIG.get_or_init(|| RwLock::new(EncryptionConfig::default()))
@@ -102,6 +122,13 @@ pub fn parse_config(extra: &BTreeMap<String, String>) -> Result<EncryptionConfig
         }
         cfg.max_list_zones_responses = parsed as usize;
     }
+    let mut tls = KmsTlsConfig::from_properties(extra);
+    if !tls.has_truststore() {
+        let search_dirs = kms_tls::default_conf_dirs(&config_dirs());
+        let ssl_conf = extra.get("hadoop.ssl.client.conf").map(String::as_str);
+        tls = kms_tls::load_tls_config_from_dirs(&search_dirs, ssl_conf);
+    }
+    cfg.tls = tls;
     Ok(cfg)
 }
 
@@ -295,6 +322,7 @@ pub fn io_error(message: impl Into<String>) -> HdfsError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KmsEndpoint {
+    pub https: bool,
     pub host: String,
     pub port: u16,
     pub base_path: String,
@@ -302,18 +330,19 @@ pub struct KmsEndpoint {
 
 /// Parse Hadoop KMS provider URI:
 /// - `kms://http@host:port/kms`
-/// - `kms://http@host1;host2:port/kms`
-/// - `http://host:port/kms`
+/// - `kms://https@host:port/kms`
+/// - `kms://https@host1;host2:port/kms`
+/// - `http://host:port/kms` / `https://host:port/kms`
 pub fn parse_kms_uri(uri: &str) -> Result<Vec<KmsEndpoint>, HdfsError> {
     let trimmed = uri.trim();
-    let rest = if let Some(after) = trimmed.strip_prefix("kms://http@") {
-        after
-    } else if trimmed.starts_with("kms://https@") || trimmed.starts_with("https://") {
-        return Err(io_error(format!(
-            "HTTPS KMS provider URI is not supported yet: {trimmed}"
-        )));
+    let (https, rest) = if let Some(after) = trimmed.strip_prefix("kms://https@") {
+        (true, after)
+    } else if let Some(after) = trimmed.strip_prefix("https://") {
+        (true, after)
+    } else if let Some(after) = trimmed.strip_prefix("kms://http@") {
+        (false, after)
     } else if let Some(after) = trimmed.strip_prefix("http://") {
-        after
+        (false, after)
     } else {
         return Err(io_error(format!("Unsupported key provider URI: {trimmed}")));
     };
@@ -355,6 +384,7 @@ pub fn parse_kms_uri(uri: &str) -> Result<Vec<KmsEndpoint>, HdfsError> {
             (h.to_string(), shared_port.unwrap_or(9600))
         };
         endpoints.push(KmsEndpoint {
+            https,
             host,
             port,
             base_path: base_path.clone(),
@@ -391,7 +421,14 @@ pub fn decode_kms_base64(s: &str) -> Result<Vec<u8>, HdfsError> {
 fn http_get_json(
     endpoint: &KmsEndpoint,
     path_and_query: &str,
+    tls_cfg: &KmsTlsConfig,
 ) -> Result<(u16, serde_json::Value), HdfsError> {
+    let tls_client = if endpoint.https {
+        Some(kms_tls::build_client_config(tls_cfg).map_err(io_error)?)
+    } else {
+        None
+    };
+
     let addr = format!("{}:{}", endpoint.host, endpoint.port);
     let sock_addr = addr
         .to_socket_addrs()
@@ -408,14 +445,19 @@ fn http_get_json(
         "GET {path_and_query} HTTP/1.1\r\nHost: {}:{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
         endpoint.host, endpoint.port
     );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| io_error(format!("KMS write failed: {e}")))?;
-
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .map_err(|e| io_error(format!("KMS read failed: {e}")))?;
+    let raw = if let Some(client_cfg) = tls_client {
+        kms_tls::https_exchange(&mut stream, &endpoint.host, req.as_bytes(), client_cfg)
+            .map_err(io_error)?
+    } else {
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| io_error(format!("KMS write failed: {e}")))?;
+        let mut buf = Vec::new();
+        stream
+            .read_to_end(&mut buf)
+            .map_err(|e| io_error(format!("KMS read failed: {e}")))?;
+        buf
+    };
 
     parse_http_json_response(&raw)
 }
@@ -438,12 +480,15 @@ fn parse_http_json_response(raw: &[u8]) -> Result<(u16, serde_json::Value), Hdfs
         .ok_or_else(|| io_error(format!("Invalid HTTP status from KMS: {status_line}")))?;
 
     let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("transfer-encoding")
                 && v.to_ascii_lowercase().contains("chunked")
             {
                 is_chunked = true;
+            } else if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
             }
         }
     }
@@ -452,7 +497,17 @@ fn parse_http_json_response(raw: &[u8]) -> Result<(u16, serde_json::Value), Hdfs
     let body_bytes = if is_chunked {
         decode_chunked(body_raw)?
     } else {
-        body_raw.to_vec()
+        if let Some(expected) = content_length {
+            if body_raw.len() < expected {
+                return Err(io_error(format!(
+                    "Truncated HTTP body from KMS (got {} of {expected} bytes)",
+                    body_raw.len()
+                )));
+            }
+            body_raw[..expected].to_vec()
+        } else {
+            body_raw.to_vec()
+        }
     };
 
     if body_bytes.is_empty() {
@@ -465,6 +520,7 @@ fn parse_http_json_response(raw: &[u8]) -> Result<(u16, serde_json::Value), Hdfs
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HdfsError> {
     let mut out = Vec::new();
+    let mut saw_zero = false;
     while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..pos])
             .map_err(|_| io_error("Invalid chunk size from KMS"))?
@@ -476,6 +532,7 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HdfsError> {
             .map_err(|_| io_error(format!("Invalid hex chunk size from KMS: {size_str}")))?;
         data = &data[pos + 2..];
         if size == 0 {
+            saw_zero = true;
             break;
         }
         if data.len() < size {
@@ -486,6 +543,11 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, HdfsError> {
         if data.starts_with(b"\r\n") {
             data = &data[2..];
         }
+    }
+    if !saw_zero {
+        return Err(io_error(
+            "Truncated chunked body from KMS (missing terminator)",
+        ));
     }
     Ok(out)
 }
@@ -512,10 +574,11 @@ fn call_kms_get(
     path_and_query_fn: impl Fn(&KmsEndpoint) -> String,
 ) -> Result<(u16, serde_json::Value), HdfsError> {
     let endpoints = parse_kms_uri(uri)?;
+    let tls_cfg = config().tls;
     let mut last_err = None;
     for ep in &endpoints {
         let pq = path_and_query_fn(ep);
-        match http_get_json(ep, &pq) {
+        match http_get_json(ep, &pq, &tls_cfg) {
             Ok(resp) => return Ok(resp),
             Err(e) => last_err = Some(e),
         }
@@ -682,12 +745,41 @@ mod tests {
         assert_eq!(eps[0].port, 16000);
         assert_eq!(eps[0].base_path, "/kms");
 
+        assert!(!eps[0].https);
+
         let multi = parse_kms_uri("kms://http@k1;k2:9600/kms/").unwrap();
         assert_eq!(multi.len(), 2);
+        assert!(!multi[0].https);
         assert_eq!(multi[0].host, "k1");
         assert_eq!(multi[1].host, "k2");
         assert_eq!(multi[1].port, 9600);
         assert_eq!(multi[1].base_path, "/kms");
+
+        let https_multi = parse_kms_uri("kms://https@192.168.1.66;k2:9600/kms").unwrap();
+        assert_eq!(https_multi.len(), 2);
+        assert!(https_multi[0].https);
+        assert!(https_multi[1].https);
+        assert_eq!(https_multi[0].host, "192.168.1.66");
+        assert_eq!(https_multi[0].port, 9600);
+        assert_eq!(https_multi[1].host, "k2");
+        assert_eq!(https_multi[1].port, 9600);
+    }
+
+    #[test]
+    fn https_kms_fails_closed_without_truststore() {
+        let ep = parse_kms_uri("kms://https@127.0.0.1:9600/kms")
+            .unwrap()
+            .remove(0);
+        assert!(ep.https);
+        let err = http_get_json(&ep, "/kms/v1/keys/names", &KmsTlsConfig::default()).unwrap_err();
+        let msg = format!("{err:?}");
+        assert!(msg.contains("ssl.client.truststore.location"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_truncated_content_length() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{}";
+        assert!(parse_http_json_response(raw).is_err());
     }
 
     #[test]
