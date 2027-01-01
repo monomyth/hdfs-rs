@@ -2377,6 +2377,54 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn partial_invalidate_does_not_report_the_block_deleted_while_a_slot_remains() {
+        let dir = scratch("partial-invalidate-ibr");
+        let sample = write_sample_volume(&dir);
+        let id = sample.existing_id;
+        let stamp = sample.existing_generation;
+        let rbw_dir = sample
+            .root
+            .join("current")
+            .join(&sample.pool_id)
+            .join("current")
+            .join("rbw");
+        let rbw_data = rbw_dir.join(block_name(id));
+        let rbw_meta = rbw_dir.join(meta_name(id, stamp + 1));
+        fs::copy(&sample.existing_data, &rbw_data).unwrap();
+        fs::copy(&sample.existing_meta, &rbw_meta).unwrap();
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare()
+                .unwrap();
+        let replicas = crate::replica::ReplicaSet::new(storage);
+        let _wake = replicas.register_actor("test");
+        let deleted = |replicas: &crate::replica::ReplicaSet| {
+            replicas
+                .take("test")
+                .iter()
+                .filter(|event| event.block_id == id && event.change == crate::BlockChange::Deleted)
+                .count()
+        };
+
+        // Only the finalized copy (stamp) is removed; the RBW copy (stamp + 1) stays.
+        assert!(replicas.invalidate_in_pool(&sample.pool_id, id, Some(stamp)));
+        assert!(!sample.existing_data.exists());
+        assert!(rbw_data.is_file());
+        assert_eq!(
+            deleted(&replicas),
+            0,
+            "a surviving slot must not be reported deleted"
+        );
+
+        // Removing the last slot reports the deletion once.
+        assert!(replicas.invalidate_in_pool(&sample.pool_id, id, Some(stamp + 1)));
+        assert!(!rbw_data.exists());
+        assert_eq!(deleted(&replicas), 1);
+        drop(replicas);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Every combination of stored slot (finalized, RBW, both), pending
     /// generation (unset, set by a refused write), layout (Java, native),
     /// stamp (matching, stale) and pool (matching, wrong). Invalidation must

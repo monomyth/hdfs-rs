@@ -1371,11 +1371,8 @@ impl ReplicaSet {
                 .collect()
         };
         for (id, generation) in ready {
-            if self.generation_mismatch(id, generation) {
-                self.lock().deferred_invalidates.remove(&id);
-                continue;
-            }
             // Slot checks run again here, including the pool-free stamp check.
+            // Each slot is compared on its own stamp there.
             self.invalidate_in_pool("", id, generation);
         }
     }
@@ -1510,36 +1507,6 @@ impl ReplicaSet {
             (side, indexed)
         } else {
             (indexed, rbw_side)
-        }
-    }
-
-    /// Stored generation of the replica with this id, if it has a sidecar.
-    fn stored_generation(&self, block_id: u64) -> Option<u64> {
-        let (side, rbw_side) = self.stored_sidecars(block_id);
-        read_sidecar(&side)
-            .or_else(|| read_sidecar(&rbw_side))
-            .map(|meta| meta.generation)
-    }
-
-    /// True when the NameNode named a generation and the stored replica has a
-    /// different one. Hadoop `FsDatasetImpl.invalidate` looks the replica up
-    /// by block id and generation stamp and leaves a replica whose stamp
-    /// differs in place.
-    fn generation_mismatch(&self, block_id: u64, generation: Option<u64>) -> bool {
-        let Some(wanted) = generation else {
-            return false;
-        };
-        match self.stored_generation(block_id) {
-            Some(stored) if stored != wanted => {
-                tracing::warn!(
-                    block_id,
-                    requested_generation = wanted,
-                    stored_generation = stored,
-                    "skipping invalidate: generation stamp does not match"
-                );
-                true
-            }
-            _ => false,
         }
     }
 
@@ -1707,14 +1674,20 @@ impl ReplicaSet {
             self.storage.release_protection(block_id);
             self.storage.forget(block_id);
         }
-        let first = &doomed[0];
-        self.publish(BlockEvent {
-            block_id,
-            generation: first.generation.unwrap_or(0),
-            num_bytes: first.len,
-            change: BlockChange::Deleted,
-            block_pool_id: first.pool.clone().unwrap_or_default(),
-        });
+        // Report the deletion only when no copy of the id remains. If a slot
+        // with another stamp is still stored, this DataNode still holds the
+        // block, and a Deleted report would make the NameNode drop it until
+        // the next full block report.
+        if remaining.is_empty() {
+            let first = &doomed[0];
+            self.publish(BlockEvent {
+                block_id,
+                generation: first.generation.unwrap_or(0),
+                num_bytes: first.len,
+                change: BlockChange::Deleted,
+                block_pool_id: first.pool.clone().unwrap_or_default(),
+            });
+        }
         true
     }
 
