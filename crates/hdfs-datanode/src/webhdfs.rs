@@ -24,7 +24,8 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     AddBlockResponseProto, AppendRequestProto, AppendResponseProto, ChecksumTypeProto,
     CompleteRequestProto, CompleteResponseProto, CreateRequestProto, CreateResponseProto,
     ExtendedBlockProto, FsPermissionProto, GetBlockLocationsRequestProto,
-    GetBlockLocationsResponseProto, GetFileInfoRequestProto, GetFileInfoResponseProto,
+    GetBlockLocationsResponseProto, GetErasureCodingPolicyRequestProto,
+    GetErasureCodingPolicyResponseProto, GetFileInfoRequestProto, GetFileInfoResponseProto,
     GetServerDefaultsRequestProto, GetServerDefaultsResponseProto, LocatedBlockProto,
 };
 use hdfs_proto::HdfsError;
@@ -167,28 +168,56 @@ fn on_create(
     }
 
     // Refuse erasure-coded targets before create, because an overwrite create
-    // deletes the existing file's blocks.
-    for probe in [fs_path.to_string(), {
+    // deletes the existing file's blocks. getErasureCodingPolicy resolves
+    // inherited policies, unlike the directory status.
+    let parent = {
         let trimmed = fs_path.trim_end_matches('/');
         match trimmed.rsplit_once('/') {
             Some((p, _)) if !p.is_empty() => p.to_string(),
             _ => "/".to_string(),
         }
-    }] {
-        let info: GetFileInfoResponseProto = rpc_call_retry(
+    };
+    let mut probe = fs_path.to_string();
+    loop {
+        let policy: Result<GetErasureCodingPolicyResponseProto, HdfsError> = rpc_call_retry(
             &nn_addr,
             &user,
             &mut conn,
-            "getFileInfo",
-            &GetFileInfoRequestProto { src: probe.clone() },
-        )?;
-        if info.fs.as_ref().is_some_and(|fs| fs.ec_policy.is_some()) {
-            return Err(HdfsError::Remote {
-                class: "java.lang.UnsupportedOperationException".into(),
-                message: format!(
-                    "CREATE of erasure coded file {fs_path} is not supported by this DataNode"
-                ),
-            });
+            "getErasureCodingPolicy",
+            &GetErasureCodingPolicyRequestProto { src: probe.clone() },
+        );
+        match policy {
+            Ok(resp) => {
+                if resp.ec_policy.is_some() {
+                    return Err(HdfsError::Remote {
+                        class: "java.lang.UnsupportedOperationException".into(),
+                        message: format!(
+                            "CREATE of erasure coded file {fs_path} is not supported by this DataNode"
+                        ),
+                    });
+                }
+                if probe == fs_path {
+                    // An existing replicated file may sit in a directory that inherits EC.
+                    probe = parent.clone();
+                    continue;
+                }
+                break;
+            }
+            Err(_) if probe != parent => {
+                // The target does not exist yet: check the directory it would be created in.
+                probe = parent.clone();
+            }
+            Err(_) => {
+                // Parent missing: the nearest existing ancestor decides inheritance.
+                let next = match probe.trim_end_matches('/').rsplit_once('/') {
+                    Some((p, _)) if !p.is_empty() => p.to_string(),
+                    _ => "/".to_string(),
+                };
+                if next == probe {
+                    break;
+                }
+                probe = next;
+            }
         }
     }
 

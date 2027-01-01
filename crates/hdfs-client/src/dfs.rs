@@ -501,6 +501,10 @@ pub fn visible_file_length<R: Rpc, B: Blocks>(
     if inode_kind(status.file_type)? != INodeKind::File {
         return Err(HdfsError::NotAFile(remote));
     }
+    if status.ec_policy.is_some() {
+        // A striped group's visible length is not the length of internal block 0.
+        return Ok(status.length);
+    }
     let (locations, open) = visible_locations_at(names, blocks, &remote, status.length)?;
     if !open {
         return Ok(status.length);
