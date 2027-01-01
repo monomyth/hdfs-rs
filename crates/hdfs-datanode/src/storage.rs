@@ -193,6 +193,13 @@ impl BlockStorage {
         }
     }
 
+    /// See [`crate::java_layout::JavaVolume::release_protection`].
+    pub fn release_protection(&self, block_id: u64) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.release_protection(block_id);
+        }
+    }
+
     #[must_use]
     pub fn current_meta(&self, block_id: u64) -> Option<PathBuf> {
         match &self.layout {
@@ -200,6 +207,15 @@ impl BlockStorage {
             Layout::Native => {
                 crate::replica::locate_native(&self.root, block_id).map(|replica| replica.meta)
             }
+        }
+    }
+
+    /// Indexed finalized and RBW meta files on a Java-layout volume.
+    #[must_use]
+    pub fn indexed_metas(&self, block_id: u64) -> (Option<PathBuf>, Option<PathBuf>) {
+        match &self.layout {
+            Layout::Java(volume) => volume.indexed_metas(block_id),
+            Layout::Native => (None, None),
         }
     }
 
@@ -341,6 +357,23 @@ impl BlockStorage {
         if let Layout::Java(volume) = &self.layout {
             volume.forget(block_id);
         }
+    }
+
+    pub fn forget_slot(&self, block_id: u64, state: crate::java_layout::ReplicaState) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.forget_slot(block_id, state);
+        }
+    }
+
+    pub fn other_metas(&self, block_id: u64, meta: &Path) -> Vec<PathBuf> {
+        match &self.layout {
+            Layout::Java(volume) => volume.other_metas(block_id, meta),
+            Layout::Native => Vec::new(),
+        }
+    }
+
+    pub fn is_java_layout(&self) -> bool {
+        matches!(self.layout, Layout::Java(_))
     }
 
     #[must_use]

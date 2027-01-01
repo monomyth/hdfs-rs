@@ -1371,11 +1371,9 @@ impl ReplicaSet {
                 .collect()
         };
         for (id, generation) in ready {
-            if self.generation_mismatch(id, generation) {
-                self.lock().deferred_invalidates.remove(&id);
-                continue;
-            }
-            self.invalidate_with_generation(id, generation);
+            // Slot checks run again here, including the pool-free stamp check.
+            // Each slot is compared on its own stamp there.
+            self.invalidate_in_pool("", id, generation);
         }
     }
 
@@ -1487,64 +1485,246 @@ impl ReplicaSet {
         *pending = merged;
     }
 
-    /// Invalidate a block only when it belongs to `pool_id` (if non-empty).
-    /// Stored generation of the replica with this id, if it has a sidecar.
-    fn stored_generation(&self, block_id: u64) -> Option<u64> {
+    /// Sidecar paths of the replica actually stored for this id.
+    ///
+    /// On a Java-layout volume `sidecar_file`/`rbw_sidecar` follow
+    /// `pending_generation`, which a refused write, append, or transfer of an
+    /// adopted block sets before the protection check rejects it. After that
+    /// they name a `.meta` that does not exist, so the stamp and pool checks
+    /// would see no sidecar and the delete would leave the real `.meta`.
+    /// Prefer the indexed replica's own meta file.
+    fn stored_sidecars(&self, block_id: u64) -> (std::path::PathBuf, std::path::PathBuf) {
         let side = self.storage.sidecar_file(block_id).unwrap_or_default();
         let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
-        read_sidecar(&side)
-            .or_else(|| read_sidecar(&rbw_side))
-            .map(|meta| meta.generation)
+        let (finalized, rbw) = self.storage.indexed_metas(block_id);
+        if finalized.is_some() || rbw.is_some() {
+            return (finalized.unwrap_or(side), rbw.unwrap_or(rbw_side));
+        }
+        let Some(indexed) = self.storage.current_meta(block_id) else {
+            return (side, rbw_side);
+        };
+        if indexed.parent().is_some_and(|dir| dir.ends_with("rbw")) {
+            (side, indexed)
+        } else {
+            (indexed, rbw_side)
+        }
     }
 
-    /// True when the NameNode named a generation and the stored replica has a
-    /// different one. Hadoop `FsDatasetImpl.invalidate` looks the replica up
-    /// by block id and generation stamp and leaves a replica whose stamp
-    /// differs in place.
-    fn generation_mismatch(&self, block_id: u64, generation: Option<u64>) -> bool {
-        let Some(wanted) = generation else {
-            return false;
-        };
-        match self.stored_generation(block_id) {
-            Some(stored) if stored != wanted => {
-                tracing::warn!(
-                    block_id,
-                    requested_generation = wanted,
-                    stored_generation = stored,
-                    "skipping invalidate: generation stamp does not match"
-                );
-                true
+    /// Slots stored for this id: finalized, then RBW. Each carries the data
+    /// file, the indexed meta, and the stamp and pool read from that meta.
+    fn stored_slots(&self, block_id: u64) -> Vec<StoredSlot> {
+        let (fin_meta, rbw_meta) = self.stored_sidecars(block_id);
+        let fin_data = self.storage.block_file(block_id).unwrap_or_default();
+        let rbw_data = self.storage.rbw_file(block_id).unwrap_or_default();
+        let mut pairs = [
+            (ReplicaState::Finalized, fin_data, fin_meta),
+            (ReplicaState::Rbw, rbw_data.clone(), rbw_meta),
+        ];
+        // Native crash splits pair data and checksum across directories, the
+        // same way `load_native` does: append reopen leaves rbw/<id> with
+        // blocks/<id>.chk, and split finalize leaves blocks/<id> with
+        // rbw/<id>.chk. Treat each split as the one replica it is.
+        if !self.storage.is_java_layout() {
+            let root = self.storage.root();
+            let blocks_data = root.join("blocks").join(block_id.to_string());
+            let blocks_meta = root.join("blocks").join(format!("{block_id}.chk"));
+            let rbw_data = root.join("rbw").join(block_id.to_string());
+            let rbw_meta_path = root.join("rbw").join(format!("{block_id}.chk"));
+            if !blocks_data.exists()
+                && rbw_data.exists()
+                && blocks_meta.exists()
+                && !rbw_meta_path.exists()
+            {
+                pairs = [
+                    (ReplicaState::Rbw, rbw_data, blocks_meta),
+                    (ReplicaState::Rbw, PathBuf::new(), PathBuf::new()),
+                ];
+            } else if !rbw_data.exists()
+                && blocks_data.exists()
+                && rbw_meta_path.exists()
+                && !blocks_meta.exists()
+            {
+                pairs = [
+                    (ReplicaState::Finalized, blocks_data, rbw_meta_path),
+                    (ReplicaState::Rbw, PathBuf::new(), PathBuf::new()),
+                ];
             }
-            _ => false,
         }
+        let mut slots = Vec::new();
+        for (state, data, meta) in pairs {
+            if state == ReplicaState::Rbw
+                && data == self.storage.block_file(block_id).unwrap_or_default()
+                && !data.as_os_str().is_empty()
+            {
+                continue;
+            }
+            if data.as_os_str().is_empty() && meta.as_os_str().is_empty() {
+                continue;
+            }
+            if !data.exists() && !meta.exists() {
+                continue;
+            }
+            let side = read_sidecar(&meta);
+            // A Java `.meta` carries its stamp in the file name, so the stamp
+            // is known even when the meta header cannot be read.
+            let generation = side.as_ref().map(|s| s.generation).or_else(|| {
+                meta.file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(crate::java_layout::generation_from_meta_name)
+            });
+            let pool = side
+                .as_ref()
+                .map(|s| s.block_pool_id.clone())
+                .filter(|pool| !pool.is_empty())
+                .or_else(|| java_pool_from_path(&meta));
+            slots.push(StoredSlot {
+                state,
+                data,
+                meta,
+                generation,
+                pool,
+                len: side.as_ref().map(|s| s.len).unwrap_or(0),
+            });
+        }
+        slots
     }
 
     /// Invalidate a block in `pool_id`, but only the replica generation the
     /// NameNode named. `None` deletes whatever generation is stored.
+    ///
+    /// Each stored slot (finalized, RBW) is checked on its own stamp and
+    /// pool. A slot is deleted only when its stamp equals the named stamp
+    /// (or no stamp was named) and its pool matches. A copy with a different
+    /// stamp, such as a newer RBW copy left beside an older finalized copy
+    /// by a crash during a copy-on-write append, stays on disk and stays in
+    /// the index. A slot whose stamp cannot be read is kept when the
+    /// NameNode named a stamp.
     pub fn invalidate_in_pool(
         &self,
         pool_id: &str,
         block_id: u64,
         generation: Option<u64>,
     ) -> bool {
-        if !pool_id.is_empty() {
-            let side = self.storage.sidecar_file(block_id).unwrap_or_default();
-            let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
-            if let Some(meta) = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side)) {
-                if !meta.block_pool_id.is_empty() && meta.block_pool_id != pool_id {
-                    tracing::warn!(
-                        block_id,
-                        requested_pool = %pool_id,
-                        stored_pool = %meta.block_pool_id,
-                        "refusing cross-pool block invalidation"
-                    );
-                    return false;
+        let slots = self.stored_slots(block_id);
+        if slots.is_empty() {
+            return self.invalidate_missing(pool_id, block_id, generation);
+        }
+        let mut doomed = Vec::new();
+        for slot in slots.iter() {
+            if !pool_id.is_empty() {
+                match slot.pool.as_deref() {
+                    Some(stored) if stored != pool_id => {
+                        tracing::warn!(
+                            block_id,
+                            requested_pool = %pool_id,
+                            stored_pool = %stored,
+                            "refusing cross-pool block invalidation"
+                        );
+                        continue;
+                    }
+                    None if self.storage.is_java_layout() => {
+                        tracing::warn!(block_id, "skipping invalidate: stored pool unknown");
+                        continue;
+                    }
+                    _ => {}
                 }
             }
+            if let Some(wanted) = generation {
+                match slot.generation {
+                    Some(stored) if stored == wanted => {}
+                    Some(stored) => {
+                        tracing::warn!(
+                            block_id,
+                            requested_generation = wanted,
+                            stored_generation = stored,
+                            "skipping invalidate: generation stamp does not match"
+                        );
+                        continue;
+                    }
+                    None => {
+                        tracing::warn!(
+                            block_id,
+                            requested_generation = wanted,
+                            "skipping invalidate: stored generation stamp unknown"
+                        );
+                        continue;
+                    }
+                }
+            }
+            doomed.push(slot.clone());
         }
-        if self.generation_mismatch(block_id, generation) {
+        if doomed.is_empty() {
+            self.lock().deferred_invalidates.remove(&block_id);
             return false;
         }
+        if self.fresh_invalidate(block_id) {
+            self.lock()
+                .deferred_invalidates
+                .insert(block_id, generation);
+            return false;
+        }
+        self.lock().deferred_invalidates.remove(&block_id);
+        // A block file adopted from a Java-layout volume at startup is
+        // protected against being rewritten, but a NameNode invalidation is
+        // authoritative, as on a Java DataNode (`FsDatasetImpl.invalidate`).
+        // Refusing it left excess replicas on disk forever (fsck
+        // over-replicated blocks never cleared after DataNode restarts).
+        let mut deletion = self.storage.disk_space().begin_deletion(block_id);
+        let mut removed_any = false;
+        let mut removed_all = true;
+        for slot in &doomed {
+            deletion.remove(&slot.data);
+            let _ = fs::remove_file(&slot.meta);
+            for extra in self.storage.other_metas(block_id, &slot.meta) {
+                let _ = fs::remove_file(extra);
+            }
+            if slot.data.exists() || slot.meta.exists() {
+                removed_all = false;
+                tracing::warn!(
+                    block_id,
+                    "invalidate could not remove the replica files; keeping it indexed"
+                );
+                continue;
+            }
+            removed_any = true;
+            self.storage.forget_slot(block_id, slot.state);
+        }
+        drop(deletion);
+        if !removed_any {
+            return false;
+        }
+        self.storage.bump_epoch();
+        self.clear_native_cache();
+        let remaining = self.stored_slots(block_id);
+        if remaining.is_empty() && removed_all {
+            self.storage.disk_space().release_block(block_id);
+            self.forget_adoption(block_id);
+            // Release only after the files are gone, so rewrite protection stays
+            // in place while the adopted bytes are still on disk; `forget` needs
+            // the id unprotected to drop it from the index.
+            self.storage.release_protection(block_id);
+            self.storage.forget(block_id);
+        }
+        // Report the deletion only when no copy of the id remains. If a slot
+        // with another stamp is still stored, this DataNode still holds the
+        // block, and a Deleted report would make the NameNode drop it until
+        // the next full block report.
+        if remaining.is_empty() {
+            let first = &doomed[0];
+            self.publish(BlockEvent {
+                block_id,
+                generation: first.generation.unwrap_or(0),
+                num_bytes: first.len,
+                change: BlockChange::Deleted,
+                block_pool_id: first.pool.clone().unwrap_or_default(),
+            });
+        }
+        true
+    }
+
+    /// The block is not stored. Keep the previous behavior for an
+    /// invalidation of a block this node does not have.
+    fn invalidate_missing(&self, pool_id: &str, block_id: u64, generation: Option<u64>) -> bool {
         let existed = self.invalidate_with_generation(block_id, generation);
         if !existed
             && !pool_id.is_empty()
@@ -1563,7 +1743,7 @@ impl ReplicaSet {
     }
 
     pub fn invalidate(&self, block_id: u64) -> bool {
-        self.invalidate_with_generation(block_id, None)
+        self.invalidate_in_pool("", block_id, None)
     }
 
     fn invalidate_with_generation(&self, block_id: u64, generation: Option<u64>) -> bool {
@@ -1574,14 +1754,14 @@ impl ReplicaSet {
             return false;
         }
         self.lock().deferred_invalidates.remove(&block_id);
-        if self.storage.is_protected(block_id) {
-            tracing::warn!(block_id, "leaving an adopted Java block file in place");
-            return false;
-        }
+        // A block file adopted from a Java-layout volume at startup is
+        // protected against being rewritten, but a NameNode invalidation is
+        // authoritative, as on a Java DataNode (`FsDatasetImpl.invalidate`).
+        // Refusing it left excess replicas on disk forever (fsck
+        // over-replicated blocks never cleared after DataNode restarts).
         let data = self.storage.block_file(block_id).unwrap_or_default();
-        let side = self.storage.sidecar_file(block_id).unwrap_or_default();
+        let (side, rbw_side) = self.stored_sidecars(block_id);
         let rbw = self.storage.rbw_file(block_id).unwrap_or_default();
-        let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
         let meta = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side));
         let existed = data.exists() || side.exists() || rbw.exists() || rbw_side.exists();
         let mut deletion = self.storage.disk_space().begin_deletion(block_id);
@@ -1597,6 +1777,10 @@ impl ReplicaSet {
         }
         self.clear_native_cache();
         self.forget_adoption(block_id);
+        // Release only after the files are gone, so rewrite protection stays
+        // in place while the adopted bytes are still on disk; `forget` needs
+        // the id unprotected to drop it from the index.
+        self.storage.release_protection(block_id);
         self.storage.forget(block_id);
         drop(deletion);
         if existed {
@@ -2957,6 +3141,21 @@ fn read_field(reader: &mut impl Read, consumed: &mut u64) -> io::Result<Option<F
     Ok(Some(Field::Line(
         String::from_utf8_lossy(&out).into_owned(),
     )))
+}
+
+fn java_pool_from_path(path: &Path) -> Option<String> {
+    let pool = pool_from_path(path);
+    (!pool.is_empty()).then_some(pool)
+}
+
+#[derive(Clone, Debug)]
+struct StoredSlot {
+    state: ReplicaState,
+    data: PathBuf,
+    meta: PathBuf,
+    generation: Option<u64>,
+    pool: Option<String>,
+    len: u64,
 }
 
 fn pool_from_path(path: &Path) -> String {
