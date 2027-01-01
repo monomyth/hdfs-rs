@@ -12,6 +12,7 @@ mod acl;
 mod active;
 mod block_tokens;
 mod blockmap;
+mod cache;
 mod client;
 mod duration;
 mod editcommit;

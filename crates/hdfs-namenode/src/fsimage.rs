@@ -1127,7 +1127,9 @@ fn cache_pool_messages(namespace: &Namespace) -> Vec<CachePoolInfoProto> {
             mode: pool.mode.map(i32::from),
             limit: pool.limit,
             max_relative_expiry: pool.max_relative_expiry_ms,
-            default_replication: pool.default_replication.map(u32::from),
+            // Hadoop 3.5.0 CacheManager.saveState never writes defaultReplication,
+            // so a saved image drops it and the loader falls back to 1.
+            default_replication: None,
         })
         .collect()
 }

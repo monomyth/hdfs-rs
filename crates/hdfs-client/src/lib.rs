@@ -9,6 +9,7 @@
 mod admin;
 mod balancer;
 mod blocks;
+pub mod cache;
 mod checksum;
 pub mod crypto;
 mod dfs;
@@ -39,6 +40,11 @@ pub use balancer::{
     BalancerPolicy, UtilizationPlan,
 };
 pub use blocks::{BlockChecksum, BlockLoc, Blocks, DataNode, MemoryBlocks};
+pub use cache::{
+    add_cache_directive, add_cache_pool, list_cache_directives, list_cache_pools,
+    modify_cache_directive, modify_cache_pool, remove_cache_directive, remove_cache_pool,
+    CacheDirectiveInfo, CacheDirectiveStats, CachePoolInfo, CachePoolStats,
+};
 pub use dfs::{
     cat, format_entry, get, list_status, mkdir, put, put_with, read_locations, remove,
     set_replication, visible_file_length, Entry, Listing,

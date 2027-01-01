@@ -5,6 +5,7 @@
 
 mod acl_cli;
 mod balancer;
+mod cacheadmin;
 mod connect;
 mod crypto;
 mod dfs;
@@ -88,6 +89,10 @@ enum Command {
         args: Vec<String>,
     },
     /// Block storage policy commands (-listPolicies, -getStoragePolicy, -setStoragePolicy, -unsetStoragePolicy, -satisfyStoragePolicy).
+    Cacheadmin {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
     Storagepolicies {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
@@ -323,6 +328,22 @@ pub fn run() -> Result<(), CliError> {
             let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
             let out = crypto::execute(&mut names, &args)?;
             print!("{out}");
+            Ok(())
+        }
+        Command::Cacheadmin { args } => {
+            let (nameservice, endpoints, observer) = client_config_with_observer()?;
+            let user = ha_login_user();
+            let mut peers =
+                connect_client_peers(&endpoints, &user, &nameservice, observer.as_ref())?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let (out, err, code) = cacheadmin::execute(&mut names, &args);
+            print!("{out}");
+            eprint!("{err}");
+            if code != 0 {
+                std::process::exit(code);
+            }
             Ok(())
         }
         Command::Storagepolicies { args } => {

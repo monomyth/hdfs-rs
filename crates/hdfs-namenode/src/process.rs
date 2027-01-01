@@ -98,7 +98,7 @@ struct QueuedReport {
 /// Client, DataNode, and journal state for one NameNode process.
 pub struct NameNodeProcess {
     role: ProcessRole,
-    ns: ClientNamesystem,
+    pub(crate) ns: ClientNamesystem,
     pending: Vec<QueuedReport>,
     /// Next txid the in-process journal will assign. The RPC server uses
     /// the writer's txid instead and calls [`Self::note_txid`].

@@ -164,7 +164,9 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "getSnapshottableDirListing"
         | "getSnapshotListing"
         | "getSnapshotDiffReport"
-        | "getSnapshotDiffReportListing" => MethodClass::ClientRead,
+        | "getSnapshotDiffReportListing"
+        | "listCachePools"
+        | "listCacheDirectives" => MethodClass::ClientRead,
         "create"
         | "append"
         | "mkdirs"
@@ -197,6 +199,12 @@ pub(crate) fn classify_method(method: &str) -> MethodClass {
         | "setXAttr"
         | "removeXAttr"
         | "createSymlink"
+        | "addCachePool"
+        | "modifyCachePool"
+        | "removeCachePool"
+        | "addCacheDirective"
+        | "modifyCacheDirective"
+        | "removeCacheDirective"
         | "createSnapshot"
         | "deleteSnapshot"
         | "renameSnapshot" => MethodClass::ClientWrite,

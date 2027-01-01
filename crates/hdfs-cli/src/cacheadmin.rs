@@ -1,0 +1,1056 @@
+//! `hdfs cacheadmin` — port of Hadoop 3.5.0 `CacheAdmin`.
+//!
+//! Returns the process exit code: 0 success, 1 usage error, 2 remote error,
+//! 255 (-1) for an IllegalArgumentException such as a bad number.
+
+use hdfs_client::{
+    add_cache_directive, add_cache_pool, list_cache_directives, list_cache_pools,
+    modify_cache_directive, modify_cache_pool, remove_cache_directive, remove_cache_pool,
+    CacheDirectiveInfo, CachePoolInfo, Names, Rpc,
+};
+use hdfs_proto::HdfsError;
+
+const NEVER: i64 = i64::MAX / 4;
+
+struct Done {
+    out: String,
+    err: String,
+    code: i32,
+}
+
+impl Done {
+    fn ok(out: String) -> Self {
+        Self {
+            out,
+            err: String::new(),
+            code: 0,
+        }
+    }
+    fn usage(err: impl Into<String>) -> Self {
+        Self {
+            out: String::new(),
+            err: err.into(),
+            code: 1,
+        }
+    }
+}
+
+/// AdminHelper.prettifyException: simple class name and the first message line.
+fn prettify(err: &HdfsError) -> String {
+    match err {
+        HdfsError::Remote { class, message } => {
+            let simple = class.rsplit('.').next().unwrap_or(class);
+            let first = message.split('\n').next().unwrap_or("");
+            if message.is_empty() {
+                simple.to_string()
+            } else {
+                format!("{simple}: {first}")
+            }
+        }
+        other => format!("IOException: {other}"),
+    }
+}
+
+/// listCachePools/listCacheDirectives go through BatchedRemoteIterator, which does
+/// not unwrap RemoteException, so the Java CLI prints "RemoteException: ...".
+fn remote_list(err: &HdfsError) -> Done {
+    match err {
+        HdfsError::Remote { message, .. } => Done {
+            out: String::new(),
+            err: format!(
+                "RemoteException: {}\n",
+                message.split('\n').next().unwrap_or("")
+            ),
+            code: 2,
+        },
+        other => remote(other),
+    }
+}
+
+fn remote(err: &HdfsError) -> Done {
+    Done {
+        out: String::new(),
+        err: format!("{}\n", prettify(err)),
+        code: 2,
+    }
+}
+
+fn illegal(message: String) -> Done {
+    Done {
+        out: String::new(),
+        err: format!("IllegalArgumentException: {message}\n"),
+        code: 255,
+    }
+}
+
+fn number_format(s: &str) -> Done {
+    illegal(format!("For input string: \"{s}\""))
+}
+
+/// StringUtils.popOptionWithArgument.
+fn pop_option_with_argument(name: &str, args: &mut Vec<String>) -> Result<Option<String>, Done> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        if args[i] == name {
+            args.remove(i);
+            if i >= args.len() {
+                return Err(illegal(format!("option {name} requires 1 argument.")));
+            }
+            return Ok(Some(args.remove(i)));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn pop_option(name: &str, args: &mut Vec<String>) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            break;
+        }
+        if args[i] == name {
+            args.remove(i);
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn pop_first_non_option(args: &mut Vec<String>) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--" {
+            if i + 1 >= args.len() {
+                return None;
+            }
+            return Some(args.remove(i + 1));
+        } else if !args[i].starts_with('-') {
+            return Some(args.remove(i));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_long(s: &str) -> Option<i64> {
+    s.parse::<i64>().ok()
+}
+
+/// Short.parseShort(s) or Short.parseShort(s, 8).
+fn parse_short(s: &str, radix: u32) -> Option<i16> {
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let value = i64::from_str_radix(digits, radix).ok()?;
+    let value = if neg { -value } else { value };
+    i16::try_from(value).ok()
+}
+
+/// DFSUtil.parseRelativeTime.
+fn parse_relative_time(rel: &str) -> Result<i64, String> {
+    if rel.chars().count() < 2 {
+        return Err(format!(
+            "Unable to parse relative time value of {rel}: too short"
+        ));
+    }
+    let mut chars: Vec<char> = rel.chars().collect();
+    let unit = chars.pop().unwrap_or(' ');
+    let number: String = chars.into_iter().collect();
+    let Ok(mut ttl) = number.parse::<i64>() else {
+        return Err(format!(
+            "Unable to parse relative time value of {rel}: {number} is not a number"
+        ));
+    };
+    match unit {
+        's' => {}
+        'm' => ttl *= 60,
+        'h' => ttl *= 60 * 60,
+        'd' => ttl *= 60 * 60 * 24,
+        other => {
+            return Err(format!(
+                "Unable to parse relative time value of {rel}: unknown time unit {other}"
+            ))
+        }
+    }
+    Ok(ttl * 1000)
+}
+
+/// CacheAdmin.parseExpirationString.
+fn parse_expiration(ttl: Option<&str>) -> Result<Option<(i64, bool)>, String> {
+    match ttl {
+        None => Ok(None),
+        Some(t) if t.eq_ignore_ascii_case("never") => Ok(Some((NEVER, true))),
+        Some(t) => Ok(Some((parse_relative_time(t)?, true))),
+    }
+}
+
+fn parse_ttl(ttl: Option<&str>) -> Result<Option<i64>, String> {
+    match ttl {
+        None => Ok(None),
+        Some(t) if t.eq_ignore_ascii_case("never") => Ok(Some(NEVER)),
+        Some(t) => Ok(Some(parse_relative_time(t)?)),
+    }
+}
+
+fn parse_limit(limit: Option<&str>) -> Result<Option<i64>, Done> {
+    match limit {
+        None => Ok(None),
+        Some(l) if l.eq_ignore_ascii_case("unlimited") => Ok(Some(i64::MAX)),
+        Some(l) => parse_long(l).map(Some).ok_or_else(|| number_format(l)),
+    }
+}
+
+/// Path normalization as the client does with `new Path(path)`.
+fn normalize(path: &str) -> String {
+    let mut path = path.to_string();
+    if !path.starts_with('/') {
+        // FileSystem resolves a relative path against the user's home, /user/<login>.
+        let user = LOGIN_USER.with(|u| u.borrow().clone());
+        path = format!("/user/{user}/{path}");
+    }
+    while path.contains("//") {
+        path = path.replace("//", "/");
+    }
+    if path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = parts.join("/");
+    if absolute {
+        out.insert(0, '/');
+    }
+    out
+}
+
+fn duration_to_string(duration_ms: i64) -> String {
+    let negative = duration_ms < 0;
+    let duration_ms = duration_ms.unsigned_abs();
+    let mut secs = duration_ms / 1000;
+    let days = secs / 86_400;
+    secs -= days * 86_400;
+    let hours = secs / 3_600;
+    secs -= hours * 3_600;
+    let minutes = secs / 60;
+    secs -= minutes * 60;
+    format!(
+        "{}{days:03}:{hours:02}:{minutes:02}:{secs:02}.{:03}",
+        if negative { "-" } else { "" },
+        duration_ms % 1000
+    )
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn be32(data: &[u8], at: usize) -> Option<i64> {
+    data.get(at..at + 4)
+        .map(|b| i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+}
+
+fn be64(data: &[u8], at: usize) -> Option<i64> {
+    data.get(at..at + 8)
+        .map(|b| i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+}
+
+/// Offset east of UTC at `secs` from the local TZif file.
+fn local_offset(secs: i64) -> i64 {
+    let tz = std::env::var("TZ").unwrap_or_default();
+    let path = if let Some(rest) = tz.strip_prefix(':') {
+        format!("/usr/share/zoneinfo/{rest}")
+    } else if !tz.is_empty() {
+        format!("/usr/share/zoneinfo/{tz}")
+    } else {
+        "/etc/localtime".to_string()
+    };
+    let Ok(data) = std::fs::read(&path) else {
+        return 0;
+    };
+    tzif_offset(&data, secs).unwrap_or(0)
+}
+
+fn tzif_offset(data: &[u8], secs: i64) -> Option<i64> {
+    if data.len() < 44 || &data[..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let mut base = 0;
+    let mut wide = false;
+    if version == b'2' || version == b'3' {
+        let isut = be32(data, 20)? as usize;
+        let isstd = be32(data, 24)? as usize;
+        let leap = be32(data, 28)? as usize;
+        let timecnt = be32(data, 32)? as usize;
+        let typecnt = be32(data, 36)? as usize;
+        let charcnt = be32(data, 40)? as usize;
+        base = 44 + timecnt * 5 + typecnt * 6 + charcnt + leap * 8 + isstd + isut;
+        wide = true;
+    }
+    let timecnt = be32(data, base + 32)? as usize;
+    let typecnt = be32(data, base + 36)? as usize;
+    let time_size = if wide { 8 } else { 4 };
+    let times_at = base + 44;
+    let idx_at = times_at + timecnt * time_size;
+    let types_at = idx_at + timecnt;
+    let mut chosen: Option<usize> = None;
+    for i in 0..timecnt {
+        let t = if wide {
+            be64(data, times_at + i * 8)?
+        } else {
+            be32(data, times_at + i * 4)?
+        };
+        if t <= secs {
+            chosen = Some(*data.get(idx_at + i)? as usize);
+        } else {
+            break;
+        }
+    }
+    let index = match chosen {
+        Some(i) => i,
+        None => (0..typecnt)
+            .find(|i| data.get(types_at + i * 6 + 4) == Some(&0))
+            .unwrap_or(0),
+    };
+    be32(data, types_at + index * 6)
+}
+
+fn iso8601(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let offset = local_offset(secs);
+    let local = secs + offset;
+    let days = local.div_euclid(86_400);
+    let rem = local.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let sign = if offset < 0 { '-' } else { '+' };
+    let abs = offset.abs();
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{sign}{:02}{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        abs / 3600,
+        abs % 3600 / 60
+    )
+}
+
+/// FsPermission.toString.
+fn permission_string(mode: i32) -> String {
+    let sym = |bits: i32| -> String {
+        let mut s = String::new();
+        s.push(if bits & 4 != 0 { 'r' } else { '-' });
+        s.push(if bits & 2 != 0 { 'w' } else { '-' });
+        s.push(if bits & 1 != 0 { 'x' } else { '-' });
+        s
+    };
+    let mut out = format!(
+        "{}{}{}",
+        sym(mode >> 6 & 7),
+        sym(mode >> 3 & 7),
+        sym(mode & 7)
+    );
+    if mode & 0o1000 != 0 {
+        let last = if mode & 1 != 0 { 't' } else { 'T' };
+        out.pop();
+        out.push(last);
+    }
+    out
+}
+
+/// TableListing with no wrapping: columns padded to max width + 1, one space between.
+fn table(columns: &[(&str, bool)], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = columns.iter().map(|(title, _)| title.len() + 1).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len() + 1);
+        }
+    }
+    let mut out = String::new();
+    let header: Vec<String> = columns.iter().map(|(t, _)| t.to_string()).collect();
+    for row in std::iter::once(&header).chain(rows.iter()) {
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                line.push(' ');
+            }
+            let pad = widths[i].saturating_sub(cell.len());
+            if columns[i].1 {
+                line.push_str(&" ".repeat(pad));
+                line.push_str(cell);
+            } else {
+                line.push_str(cell);
+                line.push_str(&" ".repeat(pad));
+            }
+        }
+        out.push_str(line.trim_end_matches(|c| c == ' ' && false));
+        out.push('\n');
+    }
+    out
+}
+
+thread_local! {
+    static LOGIN_USER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+const COMMANDS: &[&str] = &[
+    "-addDirective",
+    "-modifyDirective",
+    "-listDirectives",
+    "-removeDirective",
+    "-removeDirectives",
+    "-addPool",
+    "-modifyPool",
+    "-removePool",
+    "-listPools",
+    "-help",
+];
+
+fn usage_text() -> String {
+    String::from(
+        "Usage: bin/hdfs cacheadmin [COMMAND]\n"
+            .to_string()
+            .as_str(),
+    ) + "          [-addDirective -path <path> -pool <pool-name> [-force] [-replication <replication>] [-ttl <time-to-live>]]\n"
+        + "          [-modifyDirective -id <id> [-path <path>] [-force] [-replication <replication>] [-pool <pool-name>] [-ttl <time-to-live>]]\n"
+        + "          [-listDirectives [-stats] [-path <path>] [-pool <pool>] [-id <id>]]\n"
+        + "          [-removeDirective <id>]\n"
+        + "          [-removeDirectives -path <path>]\n"
+        + "          [-addPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-defaultReplication <defaultReplication>] [-maxTtl <maxTtl>]]\n"
+        + "          [-modifyPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-defaultReplication <defaultReplication>] [-maxTtl <maxTtl>]]\n"
+        + "          [-removePool <name>]\n"
+        + "          [-listPools [-stats] [<name>]]\n"
+        + "          [-help <command-name>]\n"
+        + "\nGeneric options supported are:\n"
+        + "-conf <configuration file>        specify an application configuration file\n"
+        + "-D <property=value>               define a value for a given property\n"
+        + "-fs <file:///|hdfs://namenode:port> specify default filesystem URL to use, overrides 'fs.defaultFS' property from configurations.\n"
+        + "-jt <local|resourcemanager:port>  specify a ResourceManager\n"
+        + "-files <file1,...>                specify a comma-separated list of files to be copied to the map reduce cluster\n"
+        + "-libjars <jar1,...>               specify a comma-separated list of jar files to be included in the classpath\n"
+        + "-archives <archive1,...>          specify a comma-separated list of archives to be unarchived on the compute machines\n"
+        + "\nThe general command line syntax is:\n"
+        + "command [genericOptions] [commandOptions]\n\n"
+}
+
+pub fn execute<R: Rpc>(names: &mut Names<'_, R>, args: &[String]) -> (String, String, i32) {
+    LOGIN_USER.with(|u| *u.borrow_mut() = names.user.to_string());
+    let done = run(names, args);
+    (done.out, done.err, done.code)
+}
+
+fn run<R: Rpc>(names: &mut Names<'_, R>, args: &[String]) -> Done {
+    if args.is_empty() {
+        return Done {
+            out: String::new(),
+            err: usage_text(),
+            code: 1,
+        };
+    }
+    let command = args[0].as_str();
+    let mut rest: Vec<String> = args[1..].to_vec();
+    if !COMMANDS.contains(&command) {
+        let mut err = format!("Can't understand command '{command}'\n");
+        if !command.starts_with('-') {
+            err.push_str("Command names must start with dashes.\n");
+        }
+        err.push_str(&usage_text());
+        return Done {
+            out: String::new(),
+            err,
+            code: 1,
+        };
+    }
+    match command {
+        "-addDirective" => add_directive(names, &mut rest),
+        "-modifyDirective" => modify_directive(names, &mut rest),
+        "-removeDirective" => remove_directive(names, &mut rest),
+        "-removeDirectives" => remove_directives(names, &mut rest),
+        "-listDirectives" => list_directives(names, &mut rest),
+        "-addPool" => add_pool(names, &mut rest),
+        "-modifyPool" => modify_pool(names, &mut rest),
+        "-removePool" => remove_pool(names, &mut rest),
+        "-listPools" => list_pools(names, &mut rest),
+        _ => Done {
+            out: String::new(),
+            err: usage_text(),
+            code: 1,
+        },
+    }
+}
+
+macro_rules! pop {
+    ($name:expr, $args:expr) => {
+        match pop_option_with_argument($name, $args) {
+            Ok(v) => v,
+            Err(done) => return done,
+        }
+    };
+}
+
+/// DistributedFileSystem.getPathName: IllegalArgumentException for an invalid DFS name.
+fn check_dfs_name(path: &str) -> Result<String, Done> {
+    let normalized = normalize(path);
+    let raw: Vec<&str> = normalized.split('/').collect();
+    let mut ok = normalized.starts_with('/');
+    let components: Vec<&str> = raw.iter().copied().filter(|c| !c.is_empty()).collect();
+    for (i, element) in raw.iter().enumerate() {
+        if element.is_empty() && i != 0 && i != raw.len() - 1 {
+            ok = false;
+        }
+        if element.is_empty() {
+            continue;
+        }
+        if *element == "." || element.contains(':') {
+            ok = false;
+        }
+        if *element == ".."
+            && !(components.len() > 4 && components[0] == ".reserved" && components[1] == ".inodes")
+        {
+            ok = false;
+        }
+    }
+    if ok {
+        Ok(normalized)
+    } else {
+        Err(Done {
+            out: String::new(),
+            err: format!(
+                "IllegalArgumentException: Pathname {normalized} from {normalized} is not a valid DFS filename.\n"
+            ),
+            code: 255,
+        })
+    }
+}
+
+fn add_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let path = pop!("-path", args);
+    let Some(path) = path else {
+        return Done::usage("You must specify a path with -path.\n");
+    };
+    let pool = pop!("-pool", args);
+    let Some(pool) = pool else {
+        return Done::usage("You must specify a pool name with -pool.\n");
+    };
+    let force = pop_option("-force", args);
+    let replication = pop!("-replication", args);
+    let replication = match replication {
+        Some(r) => match parse_short(&r, 10) {
+            Some(v) => Some(u32::from(v as u16)),
+            None => return number_format(&r),
+        },
+        None => None,
+    };
+    let ttl = pop!("-ttl", args);
+    let expiration = match parse_expiration(ttl.as_deref()) {
+        Ok(e) => e,
+        Err(e) => return Done::usage(format!("Error while parsing ttl value: {e}\n")),
+    };
+    if !args.is_empty() {
+        return Done::usage(format!("Can't understand argument: {}\n", args[0]));
+    }
+    let checked = match check_dfs_name(&path) {
+        Ok(p) => p,
+        Err(d) => return d,
+    };
+    let info = CacheDirectiveInfo {
+        id: None,
+        path: Some(checked),
+        replication,
+        pool: Some(pool),
+        expiration,
+    };
+    match add_cache_directive(names, &info, force) {
+        Ok(id) => Done::ok(format!("Added cache directive {id}\n")),
+        Err(e) => remote(&e),
+    }
+}
+
+fn modify_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let mut modified = false;
+    let id = pop!("-id", args);
+    let Some(id_string) = id else {
+        return Done::usage("You must specify a directive ID with -id.\n");
+    };
+    let Some(id) = parse_long(&id_string) else {
+        return number_format(&id_string);
+    };
+    let path = pop!("-path", args);
+    if path.is_some() {
+        modified = true;
+    }
+    let force = pop_option("-force", args);
+    let replication = pop!("-replication", args);
+    let replication = match replication {
+        Some(r) => {
+            modified = true;
+            match parse_short(&r, 10) {
+                Some(v) => Some(u32::from(v as u16)),
+                None => return number_format(&r),
+            }
+        }
+        None => None,
+    };
+    let pool = pop!("-pool", args);
+    if pool.is_some() {
+        modified = true;
+    }
+    let ttl = pop!("-ttl", args);
+    let expiration = match parse_expiration(ttl.as_deref()) {
+        Ok(e) => e,
+        Err(e) => return Done::usage(format!("Error while parsing ttl value: {e}\n")),
+    };
+    if expiration.is_some() {
+        modified = true;
+    }
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand argument: {}\nUsage is [-modifyDirective -id <id> [-path <path>] [-force] [-replication <replication>] [-pool <pool-name>] [-ttl <time-to-live>]]\n\n",
+            args[0]
+        ));
+    }
+    if !modified {
+        return Done::usage("No modifications were specified.\n");
+    }
+    let info = CacheDirectiveInfo {
+        id: Some(id),
+        path: path.map(|p| normalize(&p)),
+        replication,
+        pool,
+        expiration,
+    };
+    match modify_cache_directive(names, &info, force) {
+        Ok(()) => Done::ok(format!("Modified cache directive {id_string}\n")),
+        Err(e) => remote(&e),
+    }
+}
+
+fn remove_directive<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let Some(id_string) = pop_first_non_option(args) else {
+        return Done::usage("You must specify a directive ID to remove.\n");
+    };
+    let Some(id) = parse_long(&id_string) else {
+        return Done::usage(format!(
+            "Invalid directive ID {id_string}: expected a numeric value.\n"
+        ));
+    };
+    if id <= 0 {
+        return Done::usage(format!(
+            "Invalid directive ID {id}: ids must be greater than 0.\n"
+        ));
+    }
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand argument: {}\nUsage is [-removeDirective <id>]\n\n",
+            args[0]
+        ));
+    }
+    match remove_cache_directive(names, id) {
+        Ok(()) => Done::ok(format!("Removed cached directive {id}\n")),
+        Err(e) => remote(&e),
+    }
+}
+
+fn remove_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let path = pop!("-path", args);
+    let Some(path) = path else {
+        return Done::usage("You must specify a path with -path.\n");
+    };
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand argument: {}\nUsage is [-removeDirectives -path <path>]\n\n",
+            args[0]
+        ));
+    }
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut code = 0;
+    let filter = CacheDirectiveInfo {
+        path: Some(normalize(&path)),
+        ..Default::default()
+    };
+    match list_cache_directives(names, &filter) {
+        Ok(entries) => {
+            for (info, _) in entries {
+                let id = info.id.unwrap_or(0);
+                match remove_cache_directive(names, id) {
+                    Ok(()) => out.push_str(&format!("Removed cache directive {id}\n")),
+                    Err(e) => {
+                        err.push_str(&format!("{}\n", prettify(&e)));
+                        code = 2;
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            err.push_str(&format!("{}\n", prettify(&e)));
+            code = 2;
+        }
+    }
+    if code == 0 {
+        out.push_str(&format!("Removed every cache directive with path {path}\n"));
+    }
+    Done { out, err, code }
+}
+
+fn list_directives<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let path = pop!("-path", args);
+    let pool = pop!("-pool", args);
+    let stats = pop_option("-stats", args);
+    let id = pop!("-id", args);
+    let id = match id {
+        Some(s) => match parse_long(&s) {
+            Some(v) => Some(v),
+            None => return number_format(&s),
+        },
+        None => None,
+    };
+    if !args.is_empty() {
+        return Done::usage(format!("Can't understand argument: {}\n", args[0]));
+    }
+    let filter = CacheDirectiveInfo {
+        id,
+        path: path.map(|p| normalize(&p)),
+        replication: None,
+        pool,
+        expiration: None,
+    };
+    let entries = match list_cache_directives(names, &filter) {
+        Ok(e) => e,
+        Err(e) => return remote_list(&e),
+    };
+    let mut columns = vec![
+        ("ID", true),
+        ("POOL", false),
+        ("REPL", true),
+        ("EXPIRY", false),
+        ("PATH", false),
+    ];
+    if stats {
+        columns.extend([
+            ("BYTES_NEEDED", true),
+            ("BYTES_CACHED", true),
+            ("FILES_NEEDED", true),
+            ("FILES_CACHED", true),
+        ]);
+    }
+    let mut rows = Vec::new();
+    for (info, st) in &entries {
+        let mut row = vec![
+            info.id
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "null".into()),
+            info.pool.clone().unwrap_or_default(),
+            info.replication
+                .map(|v| (v as u16 as i16).to_string())
+                .unwrap_or_else(|| "null".into()),
+        ];
+        let expiry = match info.expiration {
+            Some((millis, _relative)) if millis > NEVER / 2 => "never".to_string(),
+            Some((millis, true)) => duration_to_string(millis),
+            Some((millis, false)) => iso8601(millis),
+            None => "null".to_string(),
+        };
+        row.push(expiry);
+        row.push(info.path.clone().unwrap_or_default());
+        if stats {
+            row.push(st.bytes_needed.to_string());
+            row.push(st.bytes_cached.to_string());
+            row.push(st.files_needed.to_string());
+            row.push(st.files_cached.to_string());
+        }
+        rows.push(row);
+    }
+    let n = entries.len();
+    let mut out = format!("Found {n} entr{}\n", if n == 1 { "y" } else { "ies" });
+    if n > 0 {
+        out.push_str(&table(&columns, &rows));
+    }
+    Done::ok(out)
+}
+
+struct PoolOptions {
+    owner: Option<String>,
+    group: Option<String>,
+    mode: Option<i32>,
+    limit: Option<i64>,
+    replication: Option<u32>,
+    max_ttl: Option<i64>,
+    max_ttl_text: Option<String>,
+}
+
+fn pool_options(args: &mut Vec<String>, modify: bool) -> Result<PoolOptions, Done> {
+    let owner = pop_option_with_argument("-owner", args)?;
+    let group = pop_option_with_argument("-group", args)?;
+    let mode_string = pop_option_with_argument("-mode", args)?;
+    let mode = match mode_string {
+        Some(m) => {
+            let parsed = if modify {
+                i32::from_str_radix(m.trim_start_matches('+'), 8)
+                    .ok()
+                    .map(|v| (v as i16) as i32)
+            } else {
+                parse_short(&m, 8).map(i32::from)
+            };
+            match parsed {
+                Some(v) => Some(v),
+                None => return Err(number_format(&m)),
+            }
+        }
+        None => None,
+    };
+    let limit_string = pop_option_with_argument("-limit", args)?;
+    let limit = parse_limit(limit_string.as_deref())?;
+    let replication_string = pop_option_with_argument("-defaultReplication", args)?;
+    let replication = match replication_string {
+        Some(r) => match parse_short(&r, 10) {
+            Some(v) => Some(u32::from(v as u16)),
+            None => return Err(number_format(&r)),
+        },
+        None => None,
+    };
+    let max_ttl_string = pop_option_with_argument("-maxTtl", args)?;
+    let max_ttl = match parse_ttl(max_ttl_string.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(Done::usage(format!(
+                "Error while parsing maxTtl value: {e}\n"
+            )))
+        }
+    };
+    Ok(PoolOptions {
+        owner,
+        group,
+        mode,
+        limit,
+        replication,
+        max_ttl,
+        max_ttl_text: max_ttl_string,
+    })
+}
+
+fn add_pool<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let name = pop_first_non_option(args);
+    let Some(name) = name else {
+        return Done::usage("You must specify a name when creating a cache pool.\n");
+    };
+    let options = match pool_options(args, false) {
+        Ok(o) => o,
+        Err(d) => return d,
+    };
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand arguments: {}\nUsage is [-addPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-maxTtl <maxTtl>] [-defaultReplication <defaultReplication>]]\n\n",
+            args.join(" ")
+        ));
+    }
+    let info = CachePoolInfo {
+        name: Some(name.clone()),
+        owner: options.owner,
+        group: options.group,
+        mode: options.mode,
+        limit: options.limit,
+        max_relative_expiry: options.max_ttl,
+        default_replication: options.replication,
+    };
+    match add_cache_pool(names, &info) {
+        Ok(()) => Done::ok(format!("Successfully added cache pool {name}.\n")),
+        Err(e) => remote(&e),
+    }
+}
+
+fn modify_pool<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let options = match pool_options(args, true) {
+        Ok(o) => o,
+        Err(d) => return d,
+    };
+    let name = pop_first_non_option(args);
+    let Some(name) = name else {
+        return Done::usage("You must specify a name when creating a cache pool.\n");
+    };
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand arguments: {}\nUsage is [-modifyPool <name> [-owner <owner>] [-group <group>] [-mode <mode>] [-limit <limit>] [-maxTtl <maxTtl>]]\n\n",
+            args.join(" ")
+        ));
+    }
+    let changed = options.owner.is_some()
+        || options.group.is_some()
+        || options.mode.is_some()
+        || options.limit.is_some()
+        || options.replication.is_some()
+        || options.max_ttl.is_some();
+    if !changed {
+        return Done::usage(
+            "You must specify at least one attribute to change in the cache pool.\n",
+        );
+    }
+    let info = CachePoolInfo {
+        name: Some(name.clone()),
+        owner: options.owner.clone(),
+        group: options.group.clone(),
+        mode: options.mode,
+        limit: options.limit,
+        max_relative_expiry: options.max_ttl,
+        default_replication: options.replication,
+    };
+    if let Err(e) = modify_cache_pool(names, &info) {
+        return remote(&e);
+    }
+    let mut out = format!("Successfully modified cache pool {name}");
+    let mut prefix = " to have ";
+    if let Some(owner) = &options.owner {
+        out.push_str(&format!("{prefix}owner name {owner}"));
+        prefix = " and ";
+    }
+    if let Some(group) = &options.group {
+        out.push_str(&format!("{prefix}group name {group}"));
+        prefix = " and ";
+    }
+    if let Some(mode) = options.mode {
+        out.push_str(&format!("{prefix}mode {}", permission_string(mode)));
+        prefix = " and ";
+    }
+    if let Some(limit) = options.limit {
+        out.push_str(&format!("{prefix}limit {limit}"));
+        prefix = " and ";
+    }
+    if let Some(repl) = options.replication {
+        // CacheAdmin prints this field with println, then continues on the next line.
+        out.push_str(&format!("{prefix}replication {}\n", repl as u16 as i16));
+        prefix = " replication ";
+    }
+    if options.max_ttl.is_some() {
+        // CacheAdmin prints the maxTtl argument as typed, not the parsed duration.
+        let text = options.max_ttl_text.clone().unwrap_or_default();
+        out.push_str(&format!("{prefix}max time-to-live {text}"));
+    }
+    out.push('\n');
+    Done::ok(out)
+}
+
+fn remove_pool<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let name = pop_first_non_option(args);
+    let Some(name) = name else {
+        return Done::usage("You must specify a name when deleting a cache pool.\n");
+    };
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand arguments: {}\nUsage is [-removePool <name>]\n\n",
+            args.join(" ")
+        ));
+    }
+    if let Err(e) = remove_cache_pool(names, &name) {
+        return remote(&e);
+    }
+    Done::ok(format!("Successfully removed cache pool {name}.\n"))
+}
+
+fn list_pools<R: Rpc>(names: &mut Names<'_, R>, args: &mut Vec<String>) -> Done {
+    let name = pop_first_non_option(args);
+    let stats = pop_option("-stats", args);
+    if !args.is_empty() {
+        return Done::usage(format!(
+            "Can't understand arguments: {}\nUsage is [-listPools [-stats] [<name>]]\n\n",
+            args.join(" ")
+        ));
+    }
+    let entries = match list_cache_pools(names) {
+        Ok(e) => e,
+        Err(e) => return remote_list(&e),
+    };
+    let mut columns = vec![
+        ("NAME", false),
+        ("OWNER", false),
+        ("GROUP", false),
+        ("MODE", false),
+        ("LIMIT", true),
+        ("MAXTTL", true),
+        ("DEFAULT_REPLICATION", true),
+    ];
+    if stats {
+        columns.extend([
+            ("BYTES_NEEDED", true),
+            ("BYTES_CACHED", true),
+            ("BYTES_OVERLIMIT", true),
+            ("FILES_NEEDED", true),
+            ("FILES_CACHED", true),
+        ]);
+    }
+    let mut rows = Vec::new();
+    for (info, st) in &entries {
+        if let Some(wanted) = &name {
+            if info.name.as_deref() != Some(wanted.as_str()) {
+                continue;
+            }
+        }
+        let limit = match info.limit {
+            Some(l) if l == i64::MAX => "unlimited".to_string(),
+            Some(l) => l.to_string(),
+            None => "null".to_string(),
+        };
+        let max_ttl = match info.max_relative_expiry {
+            Some(m) if m == NEVER => "never".to_string(),
+            Some(m) => duration_to_string(m),
+            None => String::new(),
+        };
+        let mut row = vec![
+            info.name.clone().unwrap_or_default(),
+            info.owner.clone().unwrap_or_default(),
+            info.group.clone().unwrap_or_default(),
+            info.mode.map(permission_string).unwrap_or_default(),
+            limit,
+            max_ttl,
+            info.default_replication
+                .map(|r| (r as u16 as i16).to_string())
+                .unwrap_or_else(|| "null".into()),
+        ];
+        if stats {
+            row.push(st.bytes_needed.to_string());
+            row.push(st.bytes_cached.to_string());
+            row.push(st.bytes_overlimit.to_string());
+            row.push(st.files_needed.to_string());
+            row.push(st.files_cached.to_string());
+        }
+        rows.push(row);
+        if name.is_some() {
+            break;
+        }
+    }
+    let n = rows.len();
+    let mut out = format!("Found {n} result{}.\n", if n == 1 { "" } else { "s" });
+    if n > 0 {
+        out.push_str(&table(&columns, &rows));
+    }
+    Done::ok(out)
+}

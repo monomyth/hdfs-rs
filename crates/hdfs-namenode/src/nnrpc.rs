@@ -16,45 +16,52 @@ use hdfs_proto::vendor::hadoop::hdfs::datanode::{
 };
 use hdfs_proto::vendor::hadoop::hdfs::{
     datanode_info_proto, hdfs_file_status_proto, AddBlockRequestProto, AddBlockResponseProto,
-    AllowSnapshotRequestProto, AllowSnapshotResponseProto, AppendRequestProto, AppendResponseProto,
-    BlockProto, BlockStoragePolicyProto, CheckAccessRequestProto, CheckAccessResponseProto,
-    ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto, ConcatRequestProto,
-    ConcatResponseProto, ContentSummaryProto, CorruptFileBlocksProto,
-    CreateEncryptionZoneRequestProto, CreateEncryptionZoneResponseProto, CreateFlagProto,
-    CreateRequestProto, CreateResponseProto, CreateSnapshotRequestProto,
-    CreateSnapshotResponseProto, CreateSymlinkRequestProto, CreateSymlinkResponseProto,
-    CryptoProtocolVersionProto, DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto,
-    DatanodeReportTypeProto, DeleteSnapshotRequestProto, DeleteSnapshotResponseProto,
-    DisallowSnapshotRequestProto, DisallowSnapshotResponseProto, ExtendedBlockProto,
-    FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto, FsyncResponseProto,
-    GetAclStatusRequestProto, GetAclStatusResponseProto, GetAdditionalDatanodeRequestProto,
-    GetAdditionalDatanodeResponseProto, GetBlockLocationsRequestProto,
-    GetBlockLocationsResponseProto, GetContentSummaryRequestProto, GetContentSummaryResponseProto,
-    GetEzForPathRequestProto, GetEzForPathResponseProto, GetFileInfoRequestProto,
-    GetFileLinkInfoRequestProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
-    GetLinkTargetRequestProto, GetLinkTargetResponseProto, GetQuotaUsageRequestProto,
-    GetQuotaUsageResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
-    GetSnapshotDiffReportListingRequestProto, GetSnapshotDiffReportListingResponseProto,
-    GetSnapshotDiffReportRequestProto, GetSnapshotDiffReportResponseProto,
-    GetSnapshotListingRequestProto, GetSnapshotListingResponseProto,
-    GetSnapshottableDirListingRequestProto, GetSnapshottableDirListingResponseProto,
-    GetStoragePoliciesRequestProto, GetStoragePoliciesResponseProto, GetStoragePolicyRequestProto,
-    GetStoragePolicyResponseProto, GetXAttrsRequestProto, GetXAttrsResponseProto,
-    HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
-    IsFileClosedRequestProto, IsFileClosedResponseProto, ListCorruptFileBlocksRequestProto,
+    AddCacheDirectiveRequestProto, AddCacheDirectiveResponseProto, AddCachePoolRequestProto,
+    AddCachePoolResponseProto, AllowSnapshotRequestProto, AllowSnapshotResponseProto,
+    AppendRequestProto, AppendResponseProto, BlockProto, BlockStoragePolicyProto,
+    CacheDirectiveEntryProto, CacheDirectiveStatsProto, CachePoolEntryProto, CachePoolInfoProto,
+    CachePoolStatsProto, CheckAccessRequestProto, CheckAccessResponseProto, ChecksumTypeProto,
+    CompleteRequestProto, CompleteResponseProto, ConcatRequestProto, ConcatResponseProto,
+    ContentSummaryProto, CorruptFileBlocksProto, CreateEncryptionZoneRequestProto,
+    CreateEncryptionZoneResponseProto, CreateFlagProto, CreateRequestProto, CreateResponseProto,
+    CreateSnapshotRequestProto, CreateSnapshotResponseProto, CreateSymlinkRequestProto,
+    CreateSymlinkResponseProto, CryptoProtocolVersionProto, DatanodeIdProto, DatanodeInfoProto,
+    DatanodeInfosProto, DatanodeReportTypeProto, DeleteSnapshotRequestProto,
+    DeleteSnapshotResponseProto, DisallowSnapshotRequestProto, DisallowSnapshotResponseProto,
+    ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto,
+    FsyncResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
+    GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
+    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
+    GetContentSummaryResponseProto, GetEzForPathRequestProto, GetEzForPathResponseProto,
+    GetFileInfoRequestProto, GetFileLinkInfoRequestProto, GetFsStatsResponseProto,
+    GetFsStatusRequestProto, GetLinkTargetRequestProto, GetLinkTargetResponseProto,
+    GetQuotaUsageRequestProto, GetQuotaUsageResponseProto, GetServerDefaultsRequestProto,
+    GetServerDefaultsResponseProto, GetSnapshotDiffReportListingRequestProto,
+    GetSnapshotDiffReportListingResponseProto, GetSnapshotDiffReportRequestProto,
+    GetSnapshotDiffReportResponseProto, GetSnapshotListingRequestProto,
+    GetSnapshotListingResponseProto, GetSnapshottableDirListingRequestProto,
+    GetSnapshottableDirListingResponseProto, GetStoragePoliciesRequestProto,
+    GetStoragePoliciesResponseProto, GetStoragePolicyRequestProto, GetStoragePolicyResponseProto,
+    GetXAttrsRequestProto, GetXAttrsResponseProto, HaServiceStateRequestProto,
+    HaServiceStateResponseProto, HdfsFileStatusProto, IsFileClosedRequestProto,
+    IsFileClosedResponseProto, ListCacheDirectivesRequestProto, ListCacheDirectivesResponseProto,
+    ListCachePoolsRequestProto, ListCachePoolsResponseProto, ListCorruptFileBlocksRequestProto,
     ListCorruptFileBlocksResponseProto, ListEncryptionZonesRequestProto,
     ListEncryptionZonesResponseProto, ListReencryptionStatusRequestProto,
     ListReencryptionStatusResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
     LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
-    ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, NnhaStatusHeartbeatProto,
-    QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
-    ReencryptEncryptionZoneRequestProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
-    RemoveAclEntriesRequestProto, RemoveAclEntriesResponseProto, RemoveAclRequestProto,
-    RemoveAclResponseProto, RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto,
-    RemoveXAttrRequestProto, RemoveXAttrResponseProto, RenameSnapshotRequestProto,
-    RenameSnapshotResponseProto, RenewLeaseRequestProto, RenewLeaseResponseProto,
-    SatisfyStoragePolicyRequestProto, SatisfyStoragePolicyResponseProto, SetAclRequestProto,
-    SetAclResponseProto, SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
+    ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, ModifyCacheDirectiveRequestProto,
+    ModifyCacheDirectiveResponseProto, ModifyCachePoolRequestProto, ModifyCachePoolResponseProto,
+    NnhaStatusHeartbeatProto, QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto,
+    RecoveringBlockProto, ReencryptEncryptionZoneRequestProto, RefreshNodesRequestProto,
+    RefreshNodesResponseProto, RemoveAclEntriesRequestProto, RemoveAclEntriesResponseProto,
+    RemoveAclRequestProto, RemoveAclResponseProto, RemoveCacheDirectiveRequestProto,
+    RemoveCacheDirectiveResponseProto, RemoveCachePoolRequestProto, RemoveCachePoolResponseProto,
+    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
+    RemoveXAttrResponseProto, RenameSnapshotRequestProto, RenameSnapshotResponseProto,
+    RenewLeaseRequestProto, RenewLeaseResponseProto, SatisfyStoragePolicyRequestProto,
+    SatisfyStoragePolicyResponseProto, SetAclRequestProto, SetAclResponseProto,
+    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
     SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
     SetReplicationRequestProto, SetReplicationResponseProto, SetStoragePolicyRequestProto,
     SetStoragePolicyResponseProto, SetTimesRequestProto, SetTimesResponseProto,
@@ -108,6 +115,14 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "refreshCallQueue"
             | "refresh"
             | "getDatanodeStorageReport"
+            | "addCachePool"
+            | "modifyCachePool"
+            | "removeCachePool"
+            | "addCacheDirective"
+            | "modifyCacheDirective"
+            | "removeCacheDirective"
+            | "listCachePools"
+            | "listCacheDirectives"
             | "setQuota"
             | "setReplication"
             | "setStoragePolicy"
@@ -221,6 +236,8 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getSnapshotListing"
             | "getSnapshotDiffReport"
             | "getSnapshotDiffReportListing"
+            | "listCachePools"
+            | "listCacheDirectives"
             | "msync"
     )
 }
@@ -710,6 +727,66 @@ pub fn dispatch_readonly_with_auth(
     pqe_binding: Option<&hdfs_pqe::PeerBinding>,
 ) -> Result<Vec<u8>, HdfsError> {
     match method {
+        "listCachePools" => {
+            let request = ListCachePoolsRequestProto::decode(body).map_err(proto)?;
+            let (entries, has_more) = process.list_cache_pools(&request.prev_pool_name, caller)?;
+            let entries = entries
+                .into_iter()
+                .map(|entry| CachePoolEntryProto {
+                    info: match entry.full {
+                        Some(pool) => CachePoolInfoProto {
+                            pool_name: Some(entry.name),
+                            owner_name: pool.owner,
+                            group_name: pool.group,
+                            mode: pool.mode.map(i32::from),
+                            limit: pool.limit,
+                            max_relative_expiry: pool.max_relative_expiry_ms,
+                            default_replication: pool.default_replication.map(u32::from),
+                        },
+                        None => CachePoolInfoProto {
+                            pool_name: Some(entry.name),
+                            ..Default::default()
+                        },
+                    },
+                    stats: CachePoolStatsProto {
+                        bytes_needed: entry.stats.bytes_needed,
+                        bytes_cached: entry.stats.bytes_cached,
+                        bytes_overlimit: entry.stats.bytes_overlimit,
+                        files_needed: entry.stats.files_needed,
+                        files_cached: entry.stats.files_cached,
+                    },
+                })
+                .collect();
+            let mut out = Vec::new();
+            ListCachePoolsResponseProto { entries, has_more }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "listCacheDirectives" => {
+            let request = ListCacheDirectivesRequestProto::decode(body).map_err(proto)?;
+            let filter = crate::cache::DirectiveRequest::from_proto(&request.filter);
+            let (entries, has_more) =
+                process.list_cache_directives(request.prev_id, &filter, caller)?;
+            let elements = entries
+                .into_iter()
+                .map(|(directive, stats)| CacheDirectiveEntryProto {
+                    info: crate::cache::directive_proto(&directive),
+                    stats: CacheDirectiveStatsProto {
+                        bytes_needed: stats.bytes_needed,
+                        bytes_cached: stats.bytes_cached,
+                        files_needed: stats.files_needed,
+                        files_cached: stats.files_cached,
+                        has_expired: stats.has_expired,
+                    },
+                })
+                .collect();
+            let mut out = Vec::new();
+            ListCacheDirectivesResponseProto { elements, has_more }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
         "getAclStatus" => {
             let request = GetAclStatusRequestProto::decode(body).map_err(proto)?;
             let result = process.get_acl_status(&request.src)?;
@@ -1491,6 +1568,82 @@ pub fn dispatch(
         return Ok((bytes, Vec::new()));
     }
     match method {
+        "addCachePool" => {
+            let request = AddCachePoolRequestProto::decode(body).map_err(proto)?;
+            let caller = crate::client::create_owner();
+            let edits = process.add_cache_pool(
+                &crate::cache::PoolRequest::from_proto(&request.info),
+                Some(&caller),
+            )?;
+            let mut out = Vec::new();
+            AddCachePoolResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "modifyCachePool" => {
+            let request = ModifyCachePoolRequestProto::decode(body).map_err(proto)?;
+            let caller = crate::client::create_owner();
+            let edits = process.modify_cache_pool(
+                &crate::cache::PoolRequest::from_proto(&request.info),
+                Some(&caller),
+            )?;
+            let mut out = Vec::new();
+            ModifyCachePoolResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "removeCachePool" => {
+            let request = RemoveCachePoolRequestProto::decode(body).map_err(proto)?;
+            let caller = crate::client::create_owner();
+            let edits = process.remove_cache_pool(&request.pool_name, Some(&caller))?;
+            let mut out = Vec::new();
+            RemoveCachePoolResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "addCacheDirective" => {
+            let request = AddCacheDirectiveRequestProto::decode(body).map_err(proto)?;
+            let caller = crate::client::create_owner();
+            let force = request.cache_flags.unwrap_or(0) & 0x01 != 0;
+            let (id, edits) = process.add_cache_directive(
+                &crate::cache::DirectiveRequest::from_proto(&request.info),
+                force,
+                Some(&caller),
+            )?;
+            let mut out = Vec::new();
+            AddCacheDirectiveResponseProto { id }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "modifyCacheDirective" => {
+            let request = ModifyCacheDirectiveRequestProto::decode(body).map_err(proto)?;
+            let caller = crate::client::create_owner();
+            let force = request.cache_flags.unwrap_or(0) & 0x01 != 0;
+            let edits = process.modify_cache_directive(
+                &crate::cache::DirectiveRequest::from_proto(&request.info),
+                force,
+                Some(&caller),
+            )?;
+            let mut out = Vec::new();
+            ModifyCacheDirectiveResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "removeCacheDirective" => {
+            let request = RemoveCacheDirectiveRequestProto::decode(body).map_err(proto)?;
+            let caller = crate::client::create_owner();
+            let edits = process.remove_cache_directive(request.id, Some(&caller))?;
+            let mut out = Vec::new();
+            RemoveCacheDirectiveResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
         "setQuota" => {
             let request = SetQuotaRequestProto::decode(body).map_err(proto)?;
             let ns_quota = crate::quota::quota_from_wire(request.namespace_quota);
