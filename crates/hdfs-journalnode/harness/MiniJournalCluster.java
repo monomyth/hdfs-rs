@@ -395,8 +395,11 @@ public final class MiniJournalCluster implements Closeable {
     public void start() throws java.io.IOException {
       org.apache.hadoop.conf.Configuration conf = getConf();
       String edits = conf.get(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_EDITS_DIR_KEY);
-      String rpc = bind(conf.get(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_RPC_ADDRESS_KEY));
-      String http = bind(conf.get(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_HTTP_ADDRESS_KEY));
+      String[] ports = bindPair(
+          conf.get(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_RPC_ADDRESS_KEY),
+          conf.get(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_HTTP_ADDRESS_KEY));
+      String rpc = ports[0];
+      String http = ports[1];
       conf.set(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_RPC_ADDRESS_KEY, rpc);
       conf.set(org.apache.hadoop.hdfs.DFSConfigKeys.DFS_JOURNALNODE_HTTP_ADDRESS_KEY, http);
       this.ipc = org.apache.hadoop.net.NetUtils.createSocketAddr(rpc);
@@ -442,18 +445,46 @@ public final class MiniJournalCluster implements Closeable {
       throw new java.io.IOException("rust journalnode did not listen on " + rpc);
     }
 
-    private static String bind(String address) throws java.io.IOException {
-      String host = "127.0.0.1";
-      int port = 0;
+    private static int configuredPort(String address) {
       if (address != null && address.contains(":")) {
-        port = Integer.parseInt(address.substring(address.lastIndexOf(':') + 1));
+        return Integer.parseInt(address.substring(address.lastIndexOf(':') + 1));
       }
-      if (port == 0) {
-        try (java.net.ServerSocket socket = new java.net.ServerSocket(0)) {
-          port = socket.getLocalPort();
+      return 0;
+    }
+
+    /**
+     * Pick the RPC and HTTP ports together. Choosing them one at a time closed
+     * the first probe socket before the second probe opened, so the kernel could
+     * hand out the same ephemeral port twice. The JournalNode then failed with
+     * "cannot bind ... Address already in use" and the test saw
+     * "rust journalnode exited". Holding the RPC probe open while the HTTP probe
+     * binds keeps the two ports distinct.
+     */
+    private static String[] bindPair(String rpcAddress, String httpAddress)
+        throws java.io.IOException {
+      String host = "127.0.0.1";
+      int rpcPort = configuredPort(rpcAddress);
+      int httpPort = configuredPort(httpAddress);
+      java.net.ServerSocket rpcProbe = null;
+      java.net.ServerSocket httpProbe = null;
+      try {
+        if (rpcPort == 0) {
+          rpcProbe = new java.net.ServerSocket(0);
+          rpcPort = rpcProbe.getLocalPort();
+        }
+        if (httpPort == 0) {
+          httpProbe = new java.net.ServerSocket(0);
+          httpPort = httpProbe.getLocalPort();
+        }
+      } finally {
+        if (rpcProbe != null) {
+          rpcProbe.close();
+        }
+        if (httpProbe != null) {
+          httpProbe.close();
         }
       }
-      return host + ":" + port;
+      return new String[] {host + ":" + rpcPort, host + ":" + httpPort};
     }
 
     @Override
