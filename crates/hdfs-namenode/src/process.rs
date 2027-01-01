@@ -3725,7 +3725,9 @@ impl NameNodeProcess {
         path: &str,
     ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>, HdfsError> {
         self.require_readable("getErasureCodingPolicy")?;
-        self.ns.effective_ec_policy_for_path(path)
+        // Java resolves /.reserved/raw paths before the lookup (FSDirectory.resolvePath).
+        let (clean, _) = crate::encryption::strip_reserved_raw(path);
+        self.ns.effective_ec_policy_for_path(clean)
     }
 
     pub fn set_erasure_coding_policy(
@@ -6288,5 +6290,41 @@ mod placement_webhdfs_tests {
             standby.holders(b1.id).contains(&"dn3".to_string()),
             "dn3 holder of b1 must survive promotion"
         );
+    }
+
+    #[test]
+    fn ec_policy_lookup_resolves_reserved_raw_paths() {
+        let mut proc = NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.mkdirs("/rawec", 0o755).unwrap();
+        proc.set_erasure_coding_policy("/rawec", Some("RS-6-3-1024k"))
+            .unwrap();
+        proc.create("/rawec/f", "c", 3, 0o644, false, 1024 * 1024)
+            .unwrap();
+        proc.mkdirs("/rawplain", 0o755).unwrap();
+        for (plain, raw) in [
+            ("/rawec", "/.reserved/raw/rawec"),
+            ("/rawec/f", "/.reserved/raw/rawec/f"),
+            ("/rawplain", "/.reserved/raw/rawplain"),
+        ] {
+            let want = proc.get_erasure_coding_policy(plain).unwrap();
+            let got = proc.get_erasure_coding_policy(raw).unwrap();
+            assert_eq!(
+                got.as_ref().and_then(|p| p.name.clone()),
+                want.as_ref().and_then(|p| p.name.clone()),
+                "{raw}"
+            );
+        }
+        assert!(proc
+            .get_erasure_coding_policy("/rawec/f")
+            .unwrap()
+            .is_some());
+        assert!(proc
+            .get_erasure_coding_policy("/.reserved/raw/rawplain")
+            .unwrap()
+            .is_none());
+        assert!(proc
+            .get_erasure_coding_policy("/.reserved/raw/missing")
+            .is_err());
     }
 }
