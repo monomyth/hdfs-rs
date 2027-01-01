@@ -1488,10 +1488,30 @@ impl ReplicaSet {
     }
 
     /// Invalidate a block only when it belongs to `pool_id` (if non-empty).
-    /// Stored generation of the replica with this id, if it has a sidecar.
-    fn stored_generation(&self, block_id: u64) -> Option<u64> {
+    /// Sidecar paths of the replica actually stored for this id.
+    ///
+    /// On a Java-layout volume `sidecar_file`/`rbw_sidecar` follow
+    /// `pending_generation`, which a refused write, append, or transfer of an
+    /// adopted block sets before the protection check rejects it. After that
+    /// they name a `.meta` that does not exist, so the stamp and pool checks
+    /// would see no sidecar and the delete would leave the real `.meta`.
+    /// Prefer the indexed replica's own meta file.
+    fn stored_sidecars(&self, block_id: u64) -> (std::path::PathBuf, std::path::PathBuf) {
         let side = self.storage.sidecar_file(block_id).unwrap_or_default();
         let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
+        let Some(indexed) = self.storage.current_meta(block_id) else {
+            return (side, rbw_side);
+        };
+        if indexed.parent().is_some_and(|dir| dir.ends_with("rbw")) {
+            (side, indexed)
+        } else {
+            (indexed, rbw_side)
+        }
+    }
+
+    /// Stored generation of the replica with this id, if it has a sidecar.
+    fn stored_generation(&self, block_id: u64) -> Option<u64> {
+        let (side, rbw_side) = self.stored_sidecars(block_id);
         read_sidecar(&side)
             .or_else(|| read_sidecar(&rbw_side))
             .map(|meta| meta.generation)
@@ -1528,8 +1548,7 @@ impl ReplicaSet {
         generation: Option<u64>,
     ) -> bool {
         if !pool_id.is_empty() {
-            let side = self.storage.sidecar_file(block_id).unwrap_or_default();
-            let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
+            let (side, rbw_side) = self.stored_sidecars(block_id);
             if let Some(meta) = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side)) {
                 if !meta.block_pool_id.is_empty() && meta.block_pool_id != pool_id {
                     tracing::warn!(
@@ -1579,11 +1598,9 @@ impl ReplicaSet {
         // authoritative, as on a Java DataNode (`FsDatasetImpl.invalidate`).
         // Refusing it left excess replicas on disk forever (fsck
         // over-replicated blocks never cleared after DataNode restarts).
-        self.storage.release_protection(block_id);
         let data = self.storage.block_file(block_id).unwrap_or_default();
-        let side = self.storage.sidecar_file(block_id).unwrap_or_default();
+        let (side, rbw_side) = self.stored_sidecars(block_id);
         let rbw = self.storage.rbw_file(block_id).unwrap_or_default();
-        let rbw_side = self.storage.rbw_sidecar(block_id).unwrap_or_default();
         let meta = read_sidecar(&side).or_else(|| read_sidecar(&rbw_side));
         let existed = data.exists() || side.exists() || rbw.exists() || rbw_side.exists();
         let mut deletion = self.storage.disk_space().begin_deletion(block_id);
@@ -1599,6 +1616,10 @@ impl ReplicaSet {
         }
         self.clear_native_cache();
         self.forget_adoption(block_id);
+        // Release only after the files are gone, so rewrite protection stays
+        // in place while the adopted bytes are still on disk; `forget` needs
+        // the id unprotected to drop it from the index.
+        self.storage.release_protection(block_id);
         self.storage.forget(block_id);
         drop(deletion);
         if existed {

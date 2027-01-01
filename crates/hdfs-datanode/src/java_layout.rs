@@ -4,7 +4,8 @@
 //! process reads that file and every `current/BP-*/current/VERSION`, then
 //! serves the `blk_<id>` and `blk_<id>_<generation>.meta` files already under
 //! `finalized/subdir*/subdir*` and `rbw/`. Block files found at startup are
-//! not moved, deleted, or rewritten. File names use Java's signed block id,
+//! not moved or rewritten, and are deleted only when the NameNode
+//! invalidates them. File names use Java's signed block id,
 //! so a positive id is unchanged and an erasure-coding id keeps its minus sign.
 //!
 //! New blocks are written in that same layout: `BlockMetadataHeader` version
@@ -2225,7 +2226,6 @@ mod tests {
             .block_report()
             .iter()
             .all(|block| block.block_id != sample.existing_id));
-        let _ = before_data;
         let fresh = 76_290u64;
         replicas
             .storage()
@@ -2233,6 +2233,47 @@ mod tests {
             .unwrap();
         assert!(replicas.invalidate(fresh));
         assert!(replicas.storage().locate(fresh).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopted_invalidate_checks_stamp_and_pool_after_a_refused_write() {
+        let dir = scratch("adopted-invalidate-stamp");
+        let sample = write_sample_volume(&dir);
+        let storage =
+            crate::storage::BlockStorage::open(dir.to_string_lossy().to_string(), "CRC32C")
+                .prepare()
+                .unwrap();
+        let replicas = crate::replica::ReplicaSet::new(storage);
+        let id = sample.existing_id;
+        let stamp = sample.existing_generation;
+        assert!(replicas.storage().is_protected(id));
+        // A refused write of an adopted block records a pending generation.
+        replicas.storage().note_generation(id, stamp + 50);
+
+        // Wrong stamp: keep the replica, its meta, and its report entry.
+        assert!(!replicas.invalidate_in_pool(&sample.pool_id, id, Some(1)));
+        assert!(sample.existing_data.is_file());
+        assert!(sample.existing_meta.is_file());
+        assert!(replicas.storage().is_protected(id));
+        assert!(replicas
+            .block_report()
+            .iter()
+            .any(|block| block.block_id == id));
+
+        // Wrong pool: keep the replica.
+        assert!(!replicas.invalidate_in_pool("BP-other-pool", id, Some(stamp)));
+        assert!(sample.existing_data.is_file());
+        assert!(sample.existing_meta.is_file());
+
+        // Matching stamp and pool: delete data and the real meta, drop the report entry.
+        assert!(replicas.invalidate_in_pool(&sample.pool_id, id, Some(stamp)));
+        assert!(!sample.existing_data.exists());
+        assert!(!sample.existing_meta.exists());
+        assert!(replicas
+            .block_report()
+            .iter()
+            .all(|block| block.block_id != id));
         let _ = fs::remove_dir_all(&dir);
     }
 
