@@ -497,7 +497,17 @@ fn build_snapshot_image_plan(
                 if namespace.nodes.contains_key(&sn.id) || extra.contains_key(&sn.id) {
                     continue;
                 }
-                let mut temp = sn.to_temp_node();
+                // The deleted inode keeps the state it had when it was deleted,
+                // which can be newer than the snapshot copy in snap.tree.
+                let mut temp = match namespace.snapshot_deleted.get(&sn.id) {
+                    Some(saved) => {
+                        let mut t = saved.clone();
+                        t.parent = None;
+                        t.child_ids.clear();
+                        t
+                    }
+                    None => sn.to_temp_node(),
+                };
                 if sn.kind == Kind::Directory {
                     for child_name in &sn.children {
                         let child_rel = if cur_rel.is_empty() {
@@ -747,6 +757,7 @@ fn build_snapshot_image_plan(
                     } else if let Some(live_node) = namespace
                         .nodes
                         .get(&bfile.id)
+                        .or_else(|| namespace.snapshot_deleted.get(&bfile.id))
                         .filter(|n| n.kind == Kind::File)
                     {
                         live_temp = crate::snapshot::SnapshotNode::from_node(live_node, Vec::new());

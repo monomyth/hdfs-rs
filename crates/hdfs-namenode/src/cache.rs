@@ -557,15 +557,9 @@ fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
                 .map(|n| n.blocks.clone())
                 .unwrap_or_else(|| snap.blocks.clone());
             let mut children = Vec::new();
-            if let Some(deleted) = current.filter(|n| n.kind == Kind::Directory) {
-                for cid in &deleted.child_ids {
-                    if let Some(child) = ns.snapshot_deleted.get(cid) {
-                        children.push((child.kind, child.blocks.clone()));
-                    } else if let Ok(child) = ns.node(*cid) {
-                        children.push((child.kind, child.blocks.clone()));
-                    }
-                }
-            } else if snap.kind == Kind::Directory {
+            // A deleted directory keeps only the children it had in the snapshot:
+            // DirectoryWithSnapshotFeature.cleanDirectory destroys the created list.
+            if snap.kind == Kind::Directory {
                 if let Some(ParsedSnapshotPath::SnapshotPath {
                     root,
                     snap_name,
