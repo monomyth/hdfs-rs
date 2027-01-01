@@ -2131,7 +2131,9 @@ fn load_snapshots(
             }
         }
         for id in to_remove {
-            namespace.nodes.remove(&id);
+            if let Some(node) = namespace.nodes.remove(&id) {
+                namespace.snapshot_deleted.insert(id, node);
+            }
             namespace.children.remove(&id);
         }
     }

@@ -153,6 +153,10 @@ pub struct Namespace {
     /// Live `INodeReference.DstReference` entries: inode_id -> dstSnapshotId.
     /// Populated when a snapshotted inode is renamed or loaded from `INODE_REFERENCE`.
     pub(crate) dst_references: BTreeMap<u64, u32>,
+    /// Last live state of inodes deleted while a snapshot still named them.
+    /// Hadoop keeps these inodes in the snapshot diff's deleted list, and
+    /// cache stats read that inode's current blocks and children.
+    pub(crate) snapshot_deleted: BTreeMap<u64, Node>,
 }
 
 /// One ACL entry. Ordinals match `AclEntryType`, `AclEntryScope`, and `FsAction`.
@@ -420,6 +424,7 @@ impl Namespace {
             snapshot_diff_headers: Vec::new(),
             snapshot_diff_loaded: false,
             dst_references: BTreeMap::new(),
+            snapshot_deleted: BTreeMap::new(),
         }
     }
 
@@ -2681,6 +2686,22 @@ impl Namespace {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
         }
         self.detach(id)?;
+        let keep_deleted = self.has_snapshots() && {
+            let mut subtree = std::collections::HashSet::new();
+            let mut walk = vec![id];
+            while let Some(cur) = walk.pop() {
+                if subtree.insert(cur) {
+                    if let Ok(n) = self.node(cur) {
+                        walk.extend(n.child_ids.iter().copied());
+                    }
+                }
+            }
+            self.nodes.values().any(|n| {
+                n.snapshots
+                    .iter()
+                    .any(|snap| snap.tree.values().any(|sn| subtree.contains(&sn.id)))
+            })
+        };
         let mut gone = Vec::new();
         let mut stack = vec![id];
         let mut guard = 0usize;
@@ -2694,6 +2715,12 @@ impl Namespace {
             let Some(node) = self.nodes.remove(&current) else {
                 continue;
             };
+            // Keep every inode removed by this delete when the deleted subtree is
+            // named by a snapshot, including children created after the snapshot:
+            // Hadoop keeps them under the deleted directory in the snapshot diff.
+            if self.has_snapshots() && keep_deleted {
+                self.snapshot_deleted.insert(current, node.clone());
+            }
             if self.open_inodes.remove(&current) {
                 for block in &node.blocks {
                     if self.uc_blocks.get(&block.id) == Some(&current) {

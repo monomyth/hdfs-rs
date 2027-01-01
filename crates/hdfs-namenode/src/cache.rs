@@ -525,22 +525,44 @@ fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
             })
         }
         Ok(Some(ResolvedSnapshot::Node(snap))) => {
-            let mut children = Vec::new();
-            // Snapshot.Root.getChildrenList returns the parent directory's children in
-            // the current state, not the snapshot's children.
-            if snap.kind == Kind::Directory
-                && matches!(
-                    crate::snapshot::parse_snapshot_path(path),
-                    Some(ParsedSnapshotPath::SnapshotPath { ref rel, .. }) if rel.is_empty()
-                )
-            {
-                if let Some(ParsedSnapshotPath::SnapshotPath { root, .. }) =
-                    crate::snapshot::parse_snapshot_path(path)
-                {
+            // Hadoop resolves the snapshot path to the inode, then reads that
+            // inode's current state: INodeDirectory.getChildrenList(CURRENT_STATE_ID)
+            // and the file's current blocks. A deleted inode stays in the snapshot
+            // diff with the state it had when it was deleted.
+            let parsed = crate::snapshot::parse_snapshot_path(path);
+            let is_root = matches!(
+                parsed,
+                Some(ParsedSnapshotPath::SnapshotPath { ref rel, .. }) if rel.is_empty()
+            );
+            if is_root {
+                let mut children = Vec::new();
+                if let Some(ParsedSnapshotPath::SnapshotPath { root, .. }) = parsed {
                     if let Ok(Some(id)) = ns.lookup(&root) {
                         if let Some(live) = live_target(ns, id) {
                             children = live.children;
                         }
+                    }
+                }
+                return Some(CacheTarget {
+                    kind: snap.kind,
+                    blocks: snap.blocks.clone(),
+                    children,
+                });
+            }
+            if let Some(live) = live_target(ns, snap.id) {
+                return Some(live);
+            }
+            let current = ns.snapshot_deleted.get(&snap.id);
+            let blocks = current
+                .map(|n| n.blocks.clone())
+                .unwrap_or_else(|| snap.blocks.clone());
+            let mut children = Vec::new();
+            if let Some(deleted) = current.filter(|n| n.kind == Kind::Directory) {
+                for cid in &deleted.child_ids {
+                    if let Some(child) = ns.snapshot_deleted.get(cid) {
+                        children.push((child.kind, child.blocks.clone()));
+                    } else if let Ok(child) = ns.node(*cid) {
+                        children.push((child.kind, child.blocks.clone()));
                     }
                 }
             } else if snap.kind == Kind::Directory {
@@ -550,26 +572,27 @@ fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
                     rel,
                 }) = crate::snapshot::parse_snapshot_path(path)
                 {
-                    let root_id = ns.lookup(&root).ok()??;
-                    let root_node = ns.node(root_id).ok()?;
-                    if let Some(taken) = root_node.snapshots.iter().find(|s| s.name == snap_name) {
-                        for name in &snap.children {
-                            let child_rel = if rel.is_empty() {
-                                name.clone()
-                            } else {
-                                format!("{rel}/{name}")
-                            };
-                            if let Some(child) = taken.tree.get(&child_rel) {
-                                children.push((child.kind, child.blocks.clone()));
-                            } else if taken.tree.is_empty() {
-                                let live = if root == "/" {
-                                    format!("/{child_rel}")
-                                } else {
-                                    format!("{root}/{child_rel}")
-                                };
-                                if let Ok(Some(id)) = ns.lookup(&live) {
-                                    if let Ok(n) = ns.node(id) {
-                                        children.push((n.kind, n.blocks.clone()));
+                    if let Ok(Some(root_id)) = ns.lookup(&root) {
+                        if let Ok(root_node) = ns.node(root_id) {
+                            if let Some(taken) =
+                                root_node.snapshots.iter().find(|s| s.name == snap_name)
+                            {
+                                for name in &snap.children {
+                                    let child_rel = if rel.is_empty() {
+                                        name.clone()
+                                    } else {
+                                        format!("{rel}/{name}")
+                                    };
+                                    let Some(child) = taken.tree.get(&child_rel) else {
+                                        continue;
+                                    };
+                                    if let Some(live) = live_target(ns, child.id) {
+                                        children.push((live.kind, live.blocks));
+                                    } else if let Some(deleted) = ns.snapshot_deleted.get(&child.id)
+                                    {
+                                        children.push((deleted.kind, deleted.blocks.clone()));
+                                    } else {
+                                        children.push((child.kind, child.blocks.clone()));
                                     }
                                 }
                             }
@@ -579,7 +602,7 @@ fn cache_target(ns: &Namespace, path: &str) -> Option<CacheTarget> {
             }
             Some(CacheTarget {
                 kind: snap.kind,
-                blocks: snap.blocks.clone(),
+                blocks,
                 children,
             })
         }
