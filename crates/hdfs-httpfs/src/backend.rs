@@ -144,6 +144,22 @@ impl Blocks for TcpBlocks {
         )
     }
 
+    fn file_block_checksum(
+        &mut self,
+        located: &hdfs_proto::vendor::hadoop::hdfs::LocatedBlockProto,
+        requested: u64,
+        ec: Option<&hdfs_proto::vendor::hadoop::hdfs::ErasureCodingPolicyProto>,
+        mode: hdfs_proto::file_checksum::ChecksumCombineMode,
+    ) -> Result<hdfs_client::BlockChecksum, HdfsError> {
+        let c = hdfs_datanode::client_file_block_checksum(located, requested, ec, mode)?;
+        Ok(hdfs_client::BlockChecksum {
+            bytes_per_crc: c.bytes_per_crc,
+            crc_per_block: c.crc_per_block,
+            digest: c.digest,
+            crc_type: c.crc_type,
+        })
+    }
+
     fn checksum(&mut self, loc: &BlockLoc) -> Result<hdfs_client::BlockChecksum, HdfsError> {
         hdfs_datanode::set_transfer_token(loc.token.clone());
         let (bytes_per_crc, crc_per_block, digest, crc_type) = client_block_checksum(
@@ -189,6 +205,7 @@ pub struct HttpFsBackend {
     pub observer: Option<ObserverConfig>,
     pub short_circuit: ShortCircuitClientConfig,
     pub trash_interval_min: u64,
+    pub checksum_mode: hdfs_proto::file_checksum::ChecksumCombineMode,
 }
 
 impl HttpFsBackend {
@@ -226,6 +243,12 @@ impl HttpFsBackend {
             .unwrap_or(0);
 
         Ok(Self {
+            checksum_mode: hdfs_proto::file_checksum::ChecksumCombineMode::from_config(
+                loaded
+                    .extra
+                    .get("dfs.checksum.combine.mode")
+                    .map(String::as_str),
+            ),
             endpoints,
             nameservice,
             observer,
@@ -695,132 +718,11 @@ pub fn get_trash_root<R: Rpc>(names: &mut Names<'_, R>, path: &str) -> Result<St
     Ok(format!("/user/{}/.Trash", names.user))
 }
 
-/// Compute Hadoop 3.5.0 `MD5MD5CRC32FileChecksum` matching
-/// `org.apache.hadoop.hdfs.FileChecksumHelper.makeMd5CrcResult()` (lines 247-282).
-///
-/// Hadoop's `DataOutputBuffer` starts with a 32-byte backing array and doubles
-/// capacity whenever writes exceed it; `MD5Hash.digest(blockChecksumBuf.getData())`
-/// hashes the entire zero-padded backing array, not just `0..len`.
 pub fn hadoop_file_checksum<R: Rpc, B: Blocks>(
     names: &mut Names<'_, R>,
     blocks: &mut B,
     path: &str,
+    mode: hdfs_proto::file_checksum::ChecksumCombineMode,
 ) -> Result<hdfs_client::FileChecksum, HdfsError> {
-    let st = get_file_info(names, path)?;
-    if st.file_type
-        == hdfs_proto::vendor::hadoop::hdfs::hdfs_file_status_proto::FileType::IsDir as i32
-    {
-        return Err(HdfsError::NotAFile(path.to_string()));
-    }
-    let defaults = get_server_defaults(names)?;
-    let lbs = get_block_locations_raw(names, path, 0, st.length)?;
-    let mut cap = 32usize;
-    let mut combined = Vec::with_capacity(cap);
-    let mut bytes_per_crc = defaults.bytes_per_checksum;
-    let mut crc_per_block = 0u64;
-    let mut crc_type = "CRC32C".to_string();
-
-    for lb in &lbs.blocks {
-        let loc = located_to_block_loc(lb, defaults.bytes_per_checksum);
-        let bc = blocks.checksum(&loc)?;
-        bytes_per_crc = bc.bytes_per_crc;
-        let block_size = st.blocksize.unwrap_or(defaults.block_size);
-        if crc_per_block == 0 && (lbs.blocks.len() > 1 || st.length >= block_size) {
-            crc_per_block = bc.crc_per_block;
-        }
-        crc_type = bc.crc_type;
-        let new_len = combined.len() + bc.digest.len();
-        while new_len > cap {
-            cap *= 2;
-        }
-        combined.extend_from_slice(&bc.digest);
-    }
-    // Zero-pad to Hadoop DataOutputBuffer backing capacity (min 32, power of 2).
-    combined.resize(cap, 0u8);
-    let md5 = md5_digest(&combined);
-
-    let mut bytes = Vec::with_capacity(28);
-    bytes.extend_from_slice(&(bytes_per_crc as i32).to_be_bytes());
-    bytes.extend_from_slice(&crc_per_block.to_be_bytes());
-    bytes.extend_from_slice(&md5);
-    let algorithm = if lbs.blocks.is_empty() {
-        "MD5-of-0MD5-of-0CRC32".to_string()
-    } else {
-        format!("MD5-of-{crc_per_block}MD5-of-{bytes_per_crc}{crc_type}")
-    };
-    Ok(hdfs_client::FileChecksum { algorithm, bytes })
-}
-
-/// Pure-Rust RFC 1321 MD5 (used for Hadoop MD5MD5CRC32FileChecksum parity).
-fn md5_digest(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
-        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
-        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
-        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
-        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
-        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
-        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-        0xeb86d391,
-    ];
-    let mut a0: u32 = 0x67452301;
-    let mut b0: u32 = 0xefcdab89;
-    let mut c0: u32 = 0x98badcfe;
-    let mut d0: u32 = 0x10325476;
-
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut m = [0u32; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            *w = u32::from_le_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let tmp = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(
-                a.wrapping_add(f)
-                    .wrapping_add(K[i])
-                    .wrapping_add(m[g])
-                    .rotate_left(S[i]),
-            );
-            a = tmp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
-    }
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    out
+    hdfs_client::resolved_file_checksum(names, blocks, path, mode)
 }

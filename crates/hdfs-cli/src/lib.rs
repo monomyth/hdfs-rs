@@ -275,6 +275,12 @@ pub fn run() -> Result<(), CliError> {
                 allow_xml: false,
             })?;
             let mut blocks = TcpBlocks {
+                checksum_mode: hdfs_proto::file_checksum::ChecksumCombineMode::from_config(
+                    loaded
+                        .extra
+                        .get("dfs.checksum.combine.mode")
+                        .map(String::as_str),
+                ),
                 client_name: client_name.clone(),
                 short_circuit: hdfs_client::ShortCircuitClientConfig::from_extra(
                     &loaded.extra,

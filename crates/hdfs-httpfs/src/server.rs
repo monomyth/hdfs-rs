@@ -966,7 +966,7 @@ fn dispatch_get(
                 return HttpResponse::json(200, json!({ "Location": loc }).to_string());
             }
             match backend.with_session(user, |names, blocks| {
-                hadoop_file_checksum(names, blocks, fs_path)
+                hadoop_file_checksum(names, blocks, fs_path, backend.checksum_mode)
             }) {
                 Ok(c) => HttpResponse::json(200, file_checksum_json(&c)),
                 Err(e) => hdfs_err_resp(&e),

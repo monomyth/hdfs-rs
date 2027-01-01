@@ -167,7 +167,7 @@ pub fn file_checksum_json(c: &FileChecksum) -> String {
         "FileChecksum": {
             "algorithm": c.algorithm,
             "bytes": hex,
-            "length": c.bytes.len()
+            "length": hdfs_proto::file_checksum::logical_length(&c.bytes)
         }
     })
     .to_string()
