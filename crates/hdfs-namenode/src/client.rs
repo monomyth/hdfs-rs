@@ -3929,9 +3929,25 @@ impl ClientNamesystem {
             .is_some_and(|client| !client.is_empty());
         let last = node.blocks.len().saturating_sub(1);
         let replication = node.replication;
+        let striped_policy = if node.ec_policy_id > 0 {
+            crate::erasure_coding::get_by_id(&self.namespace, node.ec_policy_id)
+                .and_then(|p| crate::erasure_coding::proto_to_policy(&p))
+        } else {
+            None
+        };
         let blocks = node.blocks.clone();
         for (index, block) in blocks.iter().enumerate() {
             let complete = !(open && index == last);
+            if let Some(pol) = &striped_policy {
+                self.blocks.remember_striped_block(
+                    block.id,
+                    pol.clone(),
+                    block.num_bytes,
+                    block.gen_stamp,
+                    complete,
+                );
+                continue;
+            }
             self.blocks.remember_block(
                 block.id,
                 replication,

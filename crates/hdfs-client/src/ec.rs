@@ -189,7 +189,7 @@ fn extract_ec_params(
 
 /// Write a file using HDFS erasure coding striping (`DFSStripedOutputStream`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_striped_file<R: Rpc, B: Blocks>(
+pub fn write_striped_file<R: Rpc, B: Blocks>(
     names: &mut Names<'_, R>,
     blocks: &mut B,
     remote: &str,

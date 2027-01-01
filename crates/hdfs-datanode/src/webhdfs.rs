@@ -166,6 +166,32 @@ fn on_create(
         }
     }
 
+    // Refuse erasure-coded targets before create, because an overwrite create
+    // deletes the existing file's blocks.
+    for probe in [fs_path.to_string(), {
+        let trimmed = fs_path.trim_end_matches('/');
+        match trimmed.rsplit_once('/') {
+            Some((p, _)) if !p.is_empty() => p.to_string(),
+            _ => "/".to_string(),
+        }
+    }] {
+        let info: GetFileInfoResponseProto = rpc_call_retry(
+            &nn_addr,
+            &user,
+            &mut conn,
+            "getFileInfo",
+            &GetFileInfoRequestProto { src: probe.clone() },
+        )?;
+        if info.fs.as_ref().is_some_and(|fs| fs.ec_policy.is_some()) {
+            return Err(HdfsError::Remote {
+                class: "java.lang.UnsupportedOperationException".into(),
+                message: format!(
+                    "CREATE of erasure coded file {fs_path} is not supported by this DataNode"
+                ),
+            });
+        }
+    }
+
     let client_name = next_webhdfs_client_name(&state.uuid);
     let create_req = CreateRequestProto {
         src: fs_path.to_string(),

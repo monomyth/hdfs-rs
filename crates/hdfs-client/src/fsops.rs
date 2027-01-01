@@ -531,6 +531,18 @@ pub fn put_bytes<R: Rpc, B: Blocks>(
             return write_new_file(names, blocks, &remote, file_id, &enc, &defaults);
         }
     }
+    if let Some(ec_policy) = created.fs.as_ref().and_then(|s| s.ec_policy.clone()) {
+        return crate::ec::write_striped_file(
+            names,
+            blocks,
+            &remote,
+            file_id,
+            &ec_policy,
+            data,
+            defaults.block_size,
+            defaults.bytes_per_checksum,
+        );
+    }
     write_new_file(names, blocks, &remote, file_id, data, &defaults)
 }
 
