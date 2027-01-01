@@ -512,18 +512,66 @@ fn build_snapshot_image_plan(
                     None => sn.to_temp_node(),
                 };
                 if sn.kind == Kind::Directory {
-                    for child_name in &sn.children {
-                        let child_rel = if cur_rel.is_empty() {
-                            child_name.clone()
-                        } else {
-                            format!("{cur_rel}/{child_name}")
-                        };
-                        if let Some(child_sn) = tree.get(&child_rel) {
-                            if !namespace.nodes.contains_key(&child_sn.id)
-                                && !extra.contains_key(&child_sn.id)
-                            {
-                                temp.child_ids.insert(child_sn.id);
-                                stack.push(child_rel);
+                    let saved_children = namespace
+                        .snapshot_deleted
+                        .get(&sn.id)
+                        .map(|saved| saved.child_ids.clone());
+                    if let Some(mut saved_children) = saved_children {
+                        // Children created after the latest snapshot are destroyed
+                        // with the directory, so they are not written.
+                        let latest = namespace.nodes.values().find_map(|n| {
+                            n.snapshots
+                                .last()
+                                .filter(|last| last.tree.values().any(|c| c.id == sn.id))
+                        });
+                        if let Some(last) = latest {
+                            if !last.tree.is_empty() {
+                                let ids: std::collections::HashSet<u64> =
+                                    last.tree.values().map(|c| c.id).collect();
+                                saved_children.retain(|cid| ids.contains(cid));
+                            }
+                        }
+                        // Children the deleted directory still had when it was
+                        // deleted, including ones created after the snapshot.
+                        for cid in saved_children {
+                            if namespace.nodes.contains_key(&cid) {
+                                continue;
+                            }
+                            temp.child_ids.insert(cid);
+                            if extra.contains_key(&cid) {
+                                continue;
+                            }
+                            if let Some((child_rel, _)) = tree.iter().find(|(_, c)| c.id == cid) {
+                                stack.push(child_rel.clone());
+                            } else if let Some(child) = namespace.snapshot_deleted.get(&cid) {
+                                let mut ct = child.clone();
+                                ct.parent = None;
+                                if ct.kind == Kind::Directory {
+                                    let kids = ct.child_ids.clone();
+                                    ct.child_ids.clear();
+                                    for kid in kids {
+                                        if !namespace.nodes.contains_key(&kid) {
+                                            ct.child_ids.insert(kid);
+                                        }
+                                    }
+                                }
+                                extra.insert(cid, ct);
+                            }
+                        }
+                    } else {
+                        for child_name in &sn.children {
+                            let child_rel = if cur_rel.is_empty() {
+                                child_name.clone()
+                            } else {
+                                format!("{cur_rel}/{child_name}")
+                            };
+                            if let Some(child_sn) = tree.get(&child_rel) {
+                                if !namespace.nodes.contains_key(&child_sn.id)
+                                    && !extra.contains_key(&child_sn.id)
+                                {
+                                    temp.child_ids.insert(child_sn.id);
+                                    stack.push(child_rel);
+                                }
                             }
                         }
                     }

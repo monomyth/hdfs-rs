@@ -1064,6 +1064,19 @@ impl Namespace {
                 }
             }
         }
+        for (id, node) in &self.snapshot_deleted {
+            let named = self.nodes.values().any(|live| {
+                live.snapshots
+                    .iter()
+                    .any(|snap| snap.tree.values().any(|sn| sn.id == *id))
+            });
+            if !named {
+                continue;
+            }
+            for b in &node.blocks {
+                referenced.insert(b.id);
+            }
+        }
         block_ids
             .iter()
             .copied()
@@ -2681,6 +2694,40 @@ impl Namespace {
         Ok(())
     }
 
+    /// Hadoop `FileWithSnapshotFeature.collectBlocksAndClear`: when the current
+    /// file is deleted, its blocks are cut back to the snapshot prefix. If the
+    /// snapshot diff did not store blocks, the cut is by the snapshot file size
+    /// (`collectBlocksBeyondMax`). A block that was grown in place stays, so a
+    /// partial snapshot block that an append filled is kept at its grown length.
+    fn truncate_deleted_snapshot_file(&self, saved: &mut Node) {
+        let mut latest: Option<&crate::snapshot::SnapshotNode> = None;
+        let mut latest_id = 0u32;
+        for node in self.nodes.values() {
+            for snap in &node.snapshots {
+                if snap.id < latest_id {
+                    continue;
+                }
+                if let Some(sn) = snap.tree.values().find(|sn| sn.id == saved.id) {
+                    latest = Some(sn);
+                    latest_id = snap.id;
+                }
+            }
+        }
+        let Some(sn) = latest else {
+            return;
+        };
+        let max: u64 = sn.blocks.iter().map(|b| b.num_bytes).sum();
+        let mut n = 0usize;
+        let mut size = 0u64;
+        while n < saved.blocks.len() && max > size {
+            size = size.saturating_add(saved.blocks[n].num_bytes);
+            n += 1;
+        }
+        if n < saved.blocks.len() {
+            saved.blocks.truncate(n);
+        }
+    }
+
     fn unlink(&mut self, id: u64) -> Result<Vec<u64>, HdfsError> {
         if id == ROOT_INODE_ID {
             return Err(HdfsError::Protocol("refusing to delete /".into()));
@@ -2719,7 +2766,11 @@ impl Namespace {
             // named by a snapshot, including children created after the snapshot:
             // Hadoop keeps them under the deleted directory in the snapshot diff.
             if self.has_snapshots() && keep_deleted {
-                self.snapshot_deleted.insert(current, node.clone());
+                let mut saved = node.clone();
+                if saved.kind == Kind::File {
+                    self.truncate_deleted_snapshot_file(&mut saved);
+                }
+                self.snapshot_deleted.insert(current, saved);
             }
             if self.open_inodes.remove(&current) {
                 for block in &node.blocks {
