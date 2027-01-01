@@ -503,6 +503,9 @@ fn build_snapshot_image_plan(
                     Some(saved) => {
                         let mut t = saved.clone();
                         t.parent = None;
+                        // The name in the snapshot is the one recorded there; a
+                        // rename before deletion changes the live name only.
+                        t.name = sn.name.clone();
                         t.child_ids.clear();
                         t
                     }
