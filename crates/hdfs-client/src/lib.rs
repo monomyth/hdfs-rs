@@ -53,14 +53,15 @@ pub use fsck::{
 };
 pub use fsops::{
     allow_snapshot, append_bytes, check_access, concat_files, content_summary, create_empty,
-    create_snapshot, delete_snapshot, disallow_snapshot, file_checksum, file_stat, fs_stats,
-    get_acl_status, get_file_storage_policy_id, get_snapshot_diff_report,
+    create_snapshot, delete_snapshot, disallow_snapshot, file_checksum, file_checksum_with_mode,
+    file_stat, fs_stats, get_acl_status, get_file_storage_policy_id, get_snapshot_diff_report,
     get_snapshot_diff_report_listing, get_snapshot_listing, get_snapshottable_dir_listing,
     get_storage_policies, get_storage_policy, get_xattrs, list_xattrs, modify_acl_entries,
     put_bytes, quota_usage, read_local, read_range, remove_acl, remove_acl_entries,
-    remove_default_acl, remove_xattr, rename, rename_snapshot, satisfy_storage_policy, set_acl,
-    set_owner, set_permission, set_storage_policy, set_times, set_xattr, truncate_file,
-    unset_storage_policy, write_local, ContentSummary, FileChecksum, FsStats, QuotaUsage,
+    remove_default_acl, remove_xattr, rename, rename_snapshot, resolved_file_checksum,
+    satisfy_storage_policy, set_acl, set_owner, set_permission, set_storage_policy, set_times,
+    set_xattr, truncate_file, unset_storage_policy, write_local, ContentSummary, FileChecksum,
+    FsStats, QuotaUsage,
 };
 pub use ha::{ha_text, zkfc_graceful_failover, HaAction};
 pub use observer::{
