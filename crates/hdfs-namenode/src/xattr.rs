@@ -195,6 +195,30 @@ pub(crate) fn encode_xattr_edit(path: &str, xattrs: &[XAttrRecord]) -> Vec<u8> {
 
 /// Decode `EditLogProtos.XAttrEditLogProto` (delimited) from `OP_SET_XATTR` / `OP_REMOVE_XATTR`
 /// (with trailing RPC ids) or from `OP_ADD` / `OP_MKDIR` (without trailing RPC ids).
+/// Encode delimited `EditLogProtos.XAttrEditLogProto` (without trailing RPC ids)
+/// for `OP_ADD` / `OP_MKDIR`.
+#[must_use]
+pub(crate) fn encode_xattr_edit_proto(xattrs: &[XAttrRecord]) -> Vec<u8> {
+    use prost::encoding::{encode_key, encode_varint, WireType};
+    use prost::Message;
+
+    if xattrs.is_empty() {
+        return vec![0];
+    }
+    let mut msg = Vec::new();
+    for rec in xattrs {
+        let proto = record_to_proto(rec, true);
+        let len = proto.encoded_len();
+        encode_key(2, WireType::LengthDelimited, &mut msg);
+        encode_varint(len as u64, &mut msg);
+        let _ = proto.encode(&mut msg);
+    }
+    let mut out = Vec::with_capacity(msg.len() + 4);
+    encode_varint(msg.len() as u64, &mut out);
+    out.extend_from_slice(&msg);
+    out
+}
+
 pub(crate) fn decode_xattr_edit_proto(
     data: &[u8],
 ) -> Result<(String, Vec<XAttrRecord>, usize), HdfsError> {
@@ -320,30 +344,50 @@ mod tests {
         let mut all_edits = Vec::new();
         all_edits.extend(proc.mkdirs("/xdir", 0o755).unwrap());
 
-        for (ns, name, val) in [
-            (XAttrNamespaceProto::User, "tag", b"v1".as_slice()),
-            (XAttrNamespaceProto::Trusted, "owner", b"ops".as_slice()),
-            (XAttrNamespaceProto::Security, "label", b"s0".as_slice()),
-            (XAttrNamespaceProto::Raw, "crypto", b"\x01\x02".as_slice()),
+        for (ns, name, val, path) in [
+            (XAttrNamespaceProto::User, "tag", b"v1".as_slice(), "/xdir"),
+            (
+                XAttrNamespaceProto::Trusted,
+                "owner",
+                b"ops".as_slice(),
+                "/xdir",
+            ),
+            (
+                XAttrNamespaceProto::Security,
+                "label",
+                b"s0".as_slice(),
+                "/xdir",
+            ),
+            (
+                XAttrNamespaceProto::Raw,
+                "crypto",
+                b"\x01\x02".as_slice(),
+                "/.reserved/raw/xdir",
+            ),
         ] {
             let x = XAttrProto {
                 namespace: ns as i32,
                 name: name.into(),
                 value: Some(val.to_vec()),
             };
-            all_edits.extend(proc.set_xattr("/xdir", &x, FLAG_CREATE).unwrap());
+            all_edits.extend(proc.set_xattr(path, &x, FLAG_CREATE).unwrap());
         }
 
+        // Non-raw path hides raw.* xattrs (Hadoop 3.5.0 parity); /.reserved/raw exposes all 4.
         let listed = proc.list_xattrs("/xdir").unwrap();
-        assert_eq!(listed.len(), 4);
-        assert!(listed.iter().all(|x| x.value.is_none()));
+        assert_eq!(listed.len(), 3);
+        let listed_raw = proc.list_xattrs("/.reserved/raw/xdir").unwrap();
+        assert_eq!(listed_raw.len(), 4);
+        assert!(listed_raw.iter().all(|x| x.value.is_none()));
 
         let all = proc.get_xattrs("/xdir", &[]).unwrap();
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 3);
+        let all_raw = proc.get_xattrs("/.reserved/raw/xdir", &[]).unwrap();
+        assert_eq!(all_raw.len(), 4);
 
         let one = proc
             .get_xattrs(
-                "/xdir",
+                "/.reserved/raw/xdir",
                 &[XAttrProto {
                     namespace: XAttrNamespaceProto::Raw as i32,
                     name: "crypto".into(),
@@ -392,7 +436,8 @@ mod tests {
         for edit in &rem {
             crate::edits::apply(&mut replayed, edit.code, &edit.body).unwrap();
         }
-        assert_eq!(proc.list_xattrs("/xdir").unwrap().len(), 3);
+        assert_eq!(proc.list_xattrs("/xdir").unwrap().len(), 2);
+        assert_eq!(proc.list_xattrs("/.reserved/raw/xdir").unwrap().len(), 3);
         let replayed_node = replayed
             .node(replayed.lookup("/xdir").unwrap().unwrap())
             .unwrap();

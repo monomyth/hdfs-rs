@@ -10,6 +10,7 @@ mod admin;
 mod balancer;
 mod blocks;
 mod checksum;
+pub mod crypto;
 mod dfs;
 mod fsck;
 mod fsops;

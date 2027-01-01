@@ -238,6 +238,7 @@ pub fn read_image(path: &Path) -> Result<Namespace, HdfsError> {
         }
     }
     namespace.rebuild_uc_index();
+    namespace.rebuild_encryption_zones();
     Ok(namespace)
 }
 

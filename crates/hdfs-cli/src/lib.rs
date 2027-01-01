@@ -6,6 +6,7 @@
 mod acl_cli;
 mod balancer;
 mod connect;
+mod crypto;
 mod dfs;
 mod dfs_fmt;
 mod dfs_help;
@@ -78,6 +79,11 @@ enum Command {
     Journalnode(ServerArgs),
     /// Administrator commands: -report, -safemode, -rollEdits, and quota commands.
     Dfsadmin {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Transparent encryption zone commands (-createZone, -listZones, -getFileEncryptionInfo, -provisionTrash, -reencryptZone).
+    Crypto {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
@@ -301,6 +307,18 @@ pub fn run() -> Result<(), CliError> {
         Command::Namenode { args } => namenode_cmd::run_namenode_command(&args),
         Command::Datanode(args) => run_datanode(&args),
         Command::Journalnode(args) => run_journalnode(&args),
+        Command::Crypto { args } => {
+            let (nameservice, endpoints) = client_config()?;
+            let user = ha_login_user();
+            let mut peers =
+                connect_peers(&endpoints, &user, CLIENT_PROTOCOL, CLIENT_PROTOCOL_VERSION)?;
+            let client_name = format!("hdfs-rs-{}", std::process::id());
+            let mut dial = authority_dial(user.clone());
+            let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
+            let out = crypto::execute(&mut names, &args)?;
+            print!("{out}");
+            Ok(())
+        }
         Command::Storagepolicies { args } => {
             let (nameservice, endpoints) = client_config()?;
             let user = ha_login_user();

@@ -234,6 +234,10 @@ pub fn set_served_topology(extra: &std::collections::BTreeMap<String, String>) {
         eprintln!("{err}");
         std::process::exit(1);
     }
+    if let Err(err) = crate::encryption::configure(extra) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
     let configured = extra
         .get("dfs.ha.zkfc.promotion-token")
         .map(|value| value.trim().to_string())
@@ -1658,9 +1662,21 @@ impl NameNodeProcess {
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("setXAttr")?;
         self.require_xattrs_enabled()?;
+        let (clean, is_raw) = crate::encryption::strip_reserved_raw(path);
         let rec = crate::xattr::proto_to_record(xattr)?;
+        if rec.namespace == crate::xattr::NS_RAW && !is_raw {
+            return Err(crate::encryption::io_error(
+                "Attempt to access raw.* XAttr without /.reserved/raw prefix.",
+            ));
+        }
+        if crate::encryption::is_crypto_xattr(rec.namespace, &rec.name) {
+            return Err(crate::encryption::io_error(format!(
+                "Attempt to set internal crypto XAttr raw.{}.",
+                rec.name
+            )));
+        }
         self.ns.set_xattr(
-            path,
+            clean,
             &rec,
             flag,
             self.max_xattrs_per_inode,
@@ -1668,7 +1684,7 @@ impl NameNodeProcess {
         )?;
         Ok(vec![PendingEdit {
             code: OP_SET_XATTR,
-            body: crate::xattr::encode_xattr_edit(path, &[rec]),
+            body: crate::xattr::encode_xattr_edit(clean, &[rec]),
         }])
     }
 
@@ -1680,18 +1696,25 @@ impl NameNodeProcess {
     ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
         self.require_readable("getXAttrs")?;
         self.require_xattrs_enabled()?;
-        let node = self.resolve_node_for_read(path)?;
+        let (clean, is_raw) = crate::encryption::strip_reserved_raw(path);
+        let node = self.resolve_node_for_read(clean)?;
         if filter.is_empty() {
             return Ok(node
                 .xattrs
                 .iter()
-                .filter(|x| x.namespace != crate::xattr::NS_SYSTEM)
+                .filter(|x| {
+                    x.namespace != crate::xattr::NS_SYSTEM
+                        && (is_raw || x.namespace != crate::xattr::NS_RAW)
+                })
                 .map(|x| crate::xattr::record_to_proto(x, true))
                 .collect());
         }
         let mut out = Vec::new();
         for req in filter {
             let ns = u8::try_from(req.namespace).unwrap_or(255);
+            if ns == crate::xattr::NS_RAW && !is_raw {
+                continue;
+            }
             if let Some(found) = node
                 .xattrs
                 .iter()
@@ -1710,11 +1733,15 @@ impl NameNodeProcess {
     ) -> Result<Vec<hdfs_proto::vendor::hadoop::hdfs::XAttrProto>, HdfsError> {
         self.require_readable("listXAttrs")?;
         self.require_xattrs_enabled()?;
-        let node = self.resolve_node_for_read(path)?;
+        let (clean, is_raw) = crate::encryption::strip_reserved_raw(path);
+        let node = self.resolve_node_for_read(clean)?;
         Ok(node
             .xattrs
             .iter()
-            .filter(|x| x.namespace != crate::xattr::NS_SYSTEM)
+            .filter(|x| {
+                x.namespace != crate::xattr::NS_SYSTEM
+                    && (is_raw || x.namespace != crate::xattr::NS_RAW)
+            })
             .map(|x| crate::xattr::record_to_proto(x, false))
             .collect())
     }
@@ -1727,11 +1754,23 @@ impl NameNodeProcess {
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("removeXAttr")?;
         self.require_xattrs_enabled()?;
+        let (clean, is_raw) = crate::encryption::strip_reserved_raw(path);
         let rec = crate::xattr::proto_to_record(xattr)?;
-        self.ns.remove_xattr(path, rec.namespace, &rec.name)?;
+        if rec.namespace == crate::xattr::NS_RAW && !is_raw {
+            return Err(crate::encryption::io_error(
+                "Attempt to access raw.* XAttr without /.reserved/raw prefix.",
+            ));
+        }
+        if crate::encryption::is_crypto_xattr(rec.namespace, &rec.name) {
+            return Err(crate::encryption::io_error(format!(
+                "Attempt to remove internal crypto XAttr raw.{}.",
+                rec.name
+            )));
+        }
+        self.ns.remove_xattr(clean, rec.namespace, &rec.name)?;
         Ok(vec![PendingEdit {
             code: OP_REMOVE_XATTR,
-            body: crate::xattr::encode_xattr_edit(path, &[rec]),
+            body: crate::xattr::encode_xattr_edit(clean, &[rec]),
         }])
     }
 
@@ -3006,6 +3045,58 @@ impl NameNodeProcess {
         Ok(edits)
     }
 
+    pub fn create_encryption_zone(
+        &mut self,
+        path: &str,
+        suite: i32,
+        version: i32,
+        key_name: &str,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.require_active("createEncryptionZone")?;
+        let xattr = self
+            .ns
+            .create_encryption_zone(path, suite, version, key_name)?;
+        Ok(vec![PendingEdit {
+            code: OP_SET_XATTR,
+            body: crate::xattr::encode_xattr_edit(path, &[xattr]),
+        }])
+    }
+
+    pub fn list_encryption_zones(
+        &self,
+        prev_id: i64,
+    ) -> Result<
+        (
+            Vec<hdfs_proto::vendor::hadoop::hdfs::EncryptionZoneProto>,
+            bool,
+        ),
+        HdfsError,
+    > {
+        self.require_readable("listEncryptionZones")?;
+        let max_responses = crate::encryption::config().max_list_zones_responses;
+        Ok(self.ns.list_encryption_zones(prev_id, max_responses))
+    }
+
+    pub fn get_ez_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::EncryptionZoneProto>, HdfsError> {
+        self.require_readable("getEZForPath")?;
+        self.ns.get_ez_for_path(path)
+    }
+
+    pub fn file_encryption_info_for_path(
+        &self,
+        path: &str,
+    ) -> Result<Option<hdfs_proto::vendor::hadoop::hdfs::FileEncryptionInfoProto>, HdfsError> {
+        self.ns.file_encryption_info_for_path(path)
+    }
+
+    #[must_use]
+    pub fn encryption_zone_paths(&self) -> Vec<String> {
+        self.ns.encryption_zone_paths()
+    }
+
     pub fn create(
         &mut self,
         path: &str,
@@ -3060,6 +3151,32 @@ impl NameNodeProcess {
         block_size: u64,
         machine: &str,
         overwrite: bool,
+    ) -> Result<Vec<PendingEdit>, HdfsError> {
+        self.create_with_options_and_encryption(
+            path,
+            client,
+            replication,
+            mode,
+            create_parent,
+            block_size,
+            machine,
+            overwrite,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_options_and_encryption(
+        &mut self,
+        path: &str,
+        client: &str,
+        replication: u32,
+        mode: u16,
+        create_parent: bool,
+        block_size: u64,
+        machine: &str,
+        overwrite: bool,
+        encryption: Option<&crate::encryption::PreparedFileEncryption>,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.touch_clock();
         self.require_active("create")?;
@@ -3121,6 +3238,12 @@ impl NameNodeProcess {
         if !inherited_acls.is_empty() {
             self.ns.set_node_acls(path, inherited_acls.clone())?;
         }
+        let mut file_xattrs = Vec::new();
+        if let Some(enc) = encryption {
+            let xattr = enc.to_file_xattr();
+            self.ns.set_node_xattr_internal(path, xattr.clone())?;
+            file_xattrs.push(xattr);
+        }
         self.ns.set_block_size(path, block_size)?;
         let id = self.ns.inode_id(path)?;
         let stored = self
@@ -3130,7 +3253,7 @@ impl NameNodeProcess {
         let created_node = self.ns.node_by_path(path)?;
         edits.push(PendingEdit {
             code: OP_ADD,
-            body: add_body_with_acls(
+            body: add_body_with_acls_and_xattrs(
                 id,
                 path,
                 stored.replication,
@@ -3140,6 +3263,7 @@ impl NameNodeProcess {
                 client,
                 stored.block_size,
                 &inherited_acls,
+                &file_xattrs,
                 created_node.storage_policy as u8,
             ),
         });
@@ -3821,7 +3945,7 @@ fn mkdir_body_with_acls(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn add_body_with_acls(
+fn add_body_with_acls_and_xattrs(
     id: u64,
     path: &str,
     replication: u32,
@@ -3831,6 +3955,7 @@ fn add_body_with_acls(
     client: &str,
     block_size: u64,
     acls: &[crate::namespace::AclRecord],
+    xattrs: &[crate::namespace::XAttrRecord],
     storage_policy: u8,
 ) -> Vec<u8> {
     let mut body = Vec::new();
@@ -3843,7 +3968,7 @@ fn add_body_with_acls(
     body.extend_from_slice(&0u32.to_be_bytes());
     put_perm(&mut body, owner, group, mode);
     put_acl_edit_entries(&mut body, acls);
-    body.push(0);
+    body.extend_from_slice(&crate::xattr::encode_xattr_edit_proto(xattrs));
     put_utf8(&mut body, client);
     put_utf8(&mut body, "127.0.0.1");
     body.push(0);

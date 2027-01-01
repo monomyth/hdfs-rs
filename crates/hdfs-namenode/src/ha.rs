@@ -2772,7 +2772,11 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
     {
         let caller_name = if matches!(
             request.method_name.as_str(),
-            "checkAccess" | "getSnapshottableDirListing"
+            "checkAccess"
+                | "getSnapshottableDirListing"
+                | "listEncryptionZones"
+                | "getEZForPath"
+                | "listReencryptionStatus"
         ) {
             caller.lock().unwrap_or_else(|err| err.into_inner()).clone()
         } else {

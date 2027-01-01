@@ -444,8 +444,39 @@ fn handle_get<C: FailoverController>(
             write_text(stream, "application/json", &body, head_only)
         }
         "GETTRASHROOT" => {
-            let trash = snapshot_trash_root(service, &fs_path, &caller)
-                .unwrap_or_else(|| format!("/user/{caller}/.Trash"));
+            let ss_trash = snapshot_trash_root(service, &fs_path, &caller);
+            let ez_trash = {
+                let guard = service.read().unwrap_or_else(|err| err.into_inner());
+                let nn = guard.namesystem_read();
+                let parent = if fs_path == "/" {
+                    "/"
+                } else {
+                    match fs_path.trim_end_matches('/').rsplit_once('/') {
+                        Some(("", _)) => "/",
+                        Some((p, _)) => p,
+                        None => "/",
+                    }
+                };
+                nn.get_ez_for_path(parent).ok().flatten().map(|ez| {
+                    if ez.path == "/" {
+                        format!("/.Trash/{caller}")
+                    } else {
+                        format!("{}/.Trash/{caller}", ez.path.trim_end_matches('/'))
+                    }
+                })
+            };
+            let trash = match (ss_trash, ez_trash) {
+                (Some(s), Some(e)) => {
+                    if s.len() > e.len() {
+                        s
+                    } else {
+                        e
+                    }
+                }
+                (Some(s), None) => s,
+                (None, Some(e)) => e,
+                (None, None) => format!("/user/{caller}/.Trash"),
+            };
             let body = format!("{{\"Path\":\"{}\"}}", json_escape(&trash));
             write_text(stream, "application/json", &body, head_only)
         }
@@ -470,6 +501,35 @@ fn handle_get<C: FailoverController>(
                 let tp = format!("/user/{caller}/.Trash");
                 if let Ok(Some(st)) = nn.ui_status(&tp) {
                     found.push((tp, st));
+                }
+            }
+            for dir in nn.encryption_zone_paths() {
+                let base = if dir == "/" {
+                    "/.Trash".to_string()
+                } else {
+                    format!("{dir}/.Trash")
+                };
+                if !matches!(nn.ui_status(&base), Ok(Some(_))) {
+                    continue;
+                }
+                if all_users {
+                    if let Ok(children) = nn.ui_listing(&base) {
+                        for c in children {
+                            let tp = format!("{base}/{}", c.path_suffix);
+                            if !found.iter().any(|(p, _)| p == &tp) {
+                                if let Ok(Some(st)) = nn.ui_status(&tp) {
+                                    found.push((tp, st));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let tp = format!("{base}/{caller}");
+                    if !found.iter().any(|(p, _)| p == &tp) {
+                        if let Ok(Some(st)) = nn.ui_status(&tp) {
+                            found.push((tp, st));
+                        }
+                    }
                 }
             }
             if crate::trash::config().snapshot_trash_root_enabled {
@@ -587,8 +647,12 @@ fn handle_get<C: FailoverController>(
                 "CRC32" => 1,
                 _ => 2, // CRC32C
             };
+            let kp_json = match crate::encryption::config().key_provider_uri {
+                Some(ref u) => format!("\"{}\"", json_escape(u)),
+                None => "null".to_string(),
+            };
             let body = format!(
-                "{{\"FsServerDefaults\":{{\"blockSize\":{},\"bytesPerChecksum\":{},\"checksumType\":{},\"defaultStoragePolicyId\":7,\"encryptDataTransfer\":false,\"fileBufferSize\":4096,\"keyProviderUri\":null,\"replication\":{},\"trashInterval\":{},\"writePacketSize\":65536}}}}",
+                "{{\"FsServerDefaults\":{{\"blockSize\":{},\"bytesPerChecksum\":{},\"checksumType\":{},\"defaultStoragePolicyId\":7,\"encryptDataTransfer\":false,\"fileBufferSize\":4096,\"keyProviderUri\":{kp_json},\"replication\":{},\"trashInterval\":{},\"writePacketSize\":65536}}}}",
                 d.block_size,
                 d.bytes_per_checksum,
                 checksum_id,
@@ -1992,6 +2056,11 @@ fn snapshot_dir_status_json(
     } else {
         ""
     };
+    let enc_field = if flags & 0x02 != 0 {
+        ",\"encBit\":true"
+    } else {
+        ""
+    };
     let snap_field = if flags & 0x08 != 0 {
         ",\"snapshotEnabled\":true"
     } else {
@@ -2003,7 +2072,7 @@ fn snapshot_dir_status_json(
         _ => "DIRECTORY",
     };
     format!(
-        "{{\"accessTime\":{}{acl_field},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{}{snap_field},\"storagePolicy\":{},\"type\":\"{kind}\"}}",
+        "{{\"accessTime\":{}{acl_field},\"blockSize\":{},\"childrenNum\":{}{enc_field},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{}{snap_field},\"storagePolicy\":{},\"type\":\"{kind}\"}}",
         wall_stamp(started_ms, status.access_time),
         status.blocksize.unwrap_or(0),
         status.children_num.unwrap_or(-1),
@@ -2175,6 +2244,10 @@ fn node_ui_status(node: &crate::namespace::Node, path: &str, children: u64) -> U
             None
         },
         has_acl: !node.acls.is_empty(),
+        is_encrypted: node.xattrs.iter().any(|x| {
+            x.namespace == crate::xattr::NS_RAW
+                && x.name == crate::encryption::CRYPTO_XATTR_FILE_ENCRYPTION_INFO_NAME
+        }),
     }
 }
 
@@ -2244,12 +2317,17 @@ fn web_ui_listing(nn: &NameNodeProcess, path: &str) -> Result<Vec<UiStatus>, Hdf
 
 fn file_status_json(item: &UiStatus, started_ms: u64) -> String {
     let acl_field = if item.has_acl { ",\"aclBit\":true" } else { "" };
+    let enc_field = if item.is_encrypted {
+        ",\"encBit\":true"
+    } else {
+        ""
+    };
     let symlink_field = match item.symlink.as_deref() {
         Some(target) => format!(",\"symlink\":\"{}\"", json_escape(target)),
         None => String::new(),
     };
     format!(
-        "{{\"accessTime\":{}{acl_field},\"blockSize\":{},\"childrenNum\":{},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"storagePolicy\":{}{},\"type\":\"{}\"}}",
+        "{{\"accessTime\":{}{acl_field},\"blockSize\":{},\"childrenNum\":{}{enc_field},\"fileId\":{},\"group\":\"{}\",\"length\":{},\"modificationTime\":{},\"owner\":\"{}\",\"pathSuffix\":\"{}\",\"permission\":\"{:o}\",\"replication\":{},\"storagePolicy\":{}{},\"type\":\"{}\"}}",
         wall_stamp(started_ms, item.atime),
         item.block_size,
         item.children,

@@ -19,19 +19,21 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     AllowSnapshotRequestProto, AllowSnapshotResponseProto, AppendRequestProto, AppendResponseProto,
     BlockProto, BlockStoragePolicyProto, CheckAccessRequestProto, CheckAccessResponseProto,
     ChecksumTypeProto, CompleteRequestProto, CompleteResponseProto, ConcatRequestProto,
-    ConcatResponseProto, ContentSummaryProto, CorruptFileBlocksProto, CreateFlagProto,
+    ConcatResponseProto, ContentSummaryProto, CorruptFileBlocksProto,
+    CreateEncryptionZoneRequestProto, CreateEncryptionZoneResponseProto, CreateFlagProto,
     CreateRequestProto, CreateResponseProto, CreateSnapshotRequestProto,
     CreateSnapshotResponseProto, CreateSymlinkRequestProto, CreateSymlinkResponseProto,
-    DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto, DatanodeReportTypeProto,
-    DeleteSnapshotRequestProto, DeleteSnapshotResponseProto, DisallowSnapshotRequestProto,
-    DisallowSnapshotResponseProto, ExtendedBlockProto, FsPermissionProto, FsServerDefaultsProto,
-    FsyncRequestProto, FsyncResponseProto, GetAclStatusRequestProto, GetAclStatusResponseProto,
-    GetAdditionalDatanodeRequestProto, GetAdditionalDatanodeResponseProto,
-    GetBlockLocationsRequestProto, GetBlockLocationsResponseProto, GetContentSummaryRequestProto,
-    GetContentSummaryResponseProto, GetFileInfoRequestProto, GetFileLinkInfoRequestProto,
-    GetFsStatsResponseProto, GetFsStatusRequestProto, GetLinkTargetRequestProto,
-    GetLinkTargetResponseProto, GetQuotaUsageRequestProto, GetQuotaUsageResponseProto,
-    GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
+    CryptoProtocolVersionProto, DatanodeIdProto, DatanodeInfoProto, DatanodeInfosProto,
+    DatanodeReportTypeProto, DeleteSnapshotRequestProto, DeleteSnapshotResponseProto,
+    DisallowSnapshotRequestProto, DisallowSnapshotResponseProto, ExtendedBlockProto,
+    FsPermissionProto, FsServerDefaultsProto, FsyncRequestProto, FsyncResponseProto,
+    GetAclStatusRequestProto, GetAclStatusResponseProto, GetAdditionalDatanodeRequestProto,
+    GetAdditionalDatanodeResponseProto, GetBlockLocationsRequestProto,
+    GetBlockLocationsResponseProto, GetContentSummaryRequestProto, GetContentSummaryResponseProto,
+    GetEzForPathRequestProto, GetEzForPathResponseProto, GetFileInfoRequestProto,
+    GetFileLinkInfoRequestProto, GetFsStatsResponseProto, GetFsStatusRequestProto,
+    GetLinkTargetRequestProto, GetLinkTargetResponseProto, GetQuotaUsageRequestProto,
+    GetQuotaUsageResponseProto, GetServerDefaultsRequestProto, GetServerDefaultsResponseProto,
     GetSnapshotDiffReportListingRequestProto, GetSnapshotDiffReportListingResponseProto,
     GetSnapshotDiffReportRequestProto, GetSnapshotDiffReportResponseProto,
     GetSnapshotListingRequestProto, GetSnapshotListingResponseProto,
@@ -40,17 +42,19 @@ use hdfs_proto::vendor::hadoop::hdfs::{
     GetStoragePolicyResponseProto, GetXAttrsRequestProto, GetXAttrsResponseProto,
     HaServiceStateRequestProto, HaServiceStateResponseProto, HdfsFileStatusProto,
     IsFileClosedRequestProto, IsFileClosedResponseProto, ListCorruptFileBlocksRequestProto,
-    ListCorruptFileBlocksResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
+    ListCorruptFileBlocksResponseProto, ListEncryptionZonesRequestProto,
+    ListEncryptionZonesResponseProto, ListReencryptionStatusRequestProto,
+    ListReencryptionStatusResponseProto, ListXAttrsRequestProto, ListXAttrsResponseProto,
     LocatedBlockProto, LocatedBlocksProto, MkdirsRequestProto, MkdirsResponseProto,
     ModifyAclEntriesRequestProto, ModifyAclEntriesResponseProto, NnhaStatusHeartbeatProto,
     QuotaUsageProto, RecoverLeaseRequestProto, RecoverLeaseResponseProto, RecoveringBlockProto,
-    RefreshNodesRequestProto, RefreshNodesResponseProto, RemoveAclEntriesRequestProto,
-    RemoveAclEntriesResponseProto, RemoveAclRequestProto, RemoveAclResponseProto,
-    RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto, RemoveXAttrRequestProto,
-    RemoveXAttrResponseProto, RenameSnapshotRequestProto, RenameSnapshotResponseProto,
-    RenewLeaseRequestProto, RenewLeaseResponseProto, SatisfyStoragePolicyRequestProto,
-    SatisfyStoragePolicyResponseProto, SetAclRequestProto, SetAclResponseProto,
-    SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
+    ReencryptEncryptionZoneRequestProto, RefreshNodesRequestProto, RefreshNodesResponseProto,
+    RemoveAclEntriesRequestProto, RemoveAclEntriesResponseProto, RemoveAclRequestProto,
+    RemoveAclResponseProto, RemoveDefaultAclRequestProto, RemoveDefaultAclResponseProto,
+    RemoveXAttrRequestProto, RemoveXAttrResponseProto, RenameSnapshotRequestProto,
+    RenameSnapshotResponseProto, RenewLeaseRequestProto, RenewLeaseResponseProto,
+    SatisfyStoragePolicyRequestProto, SatisfyStoragePolicyResponseProto, SetAclRequestProto,
+    SetAclResponseProto, SetOwnerRequestProto, SetOwnerResponseProto, SetPermissionRequestProto,
     SetPermissionResponseProto, SetQuotaRequestProto, SetQuotaResponseProto,
     SetReplicationRequestProto, SetReplicationResponseProto, SetStoragePolicyRequestProto,
     SetStoragePolicyResponseProto, SetTimesRequestProto, SetTimesResponseProto,
@@ -77,6 +81,9 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "getFileLinkInfo"
             | "getStoragePolicies"
             | "getStoragePolicy"
+            | "listEncryptionZones"
+            | "getEZForPath"
+            | "listReencryptionStatus"
             | "isFileClosed"
             | "getLinkTarget"
             | "createSymlink"
@@ -106,6 +113,8 @@ pub fn is_namesystem_method(method: &str) -> bool {
             | "setStoragePolicy"
             | "unsetStoragePolicy"
             | "satisfyStoragePolicy"
+            | "createEncryptionZone"
+            | "reencryptEncryptionZone"
             | "setPermission"
             | "setOwner"
             | "append"
@@ -181,6 +190,9 @@ pub fn is_readonly_method(method: &str) -> bool {
             | "getFileLinkInfo"
             | "getStoragePolicies"
             | "getStoragePolicy"
+            | "listEncryptionZones"
+            | "getEZForPath"
+            | "listReencryptionStatus"
             | "isFileClosed"
             | "getLinkTarget"
             | "getListing"
@@ -772,7 +784,7 @@ pub fn dispatch_readonly_with_auth(
                     encrypt_data_transfer: Some(crate::block_tokens::encrypt_enabled()),
                     trash_interval: Some(crate::trash::config().server_interval_minutes as u64),
                     checksum_type: Some(checksum_type_proto(&defaults.checksum_type)),
-                    key_provider_uri: None,
+                    key_provider_uri: crate::encryption::config().key_provider_uri,
                     policy_id: Some(0),
                     snapshot_trash_root_enabled: Some(
                         crate::trash::config().snapshot_trash_root_enabled,
@@ -786,7 +798,13 @@ pub fn dispatch_readonly_with_auth(
         "getBlockLocations" => {
             process.require_readable("getBlockLocations")?;
             let request = GetBlockLocationsRequestProto::decode(body).map_err(proto)?;
-            let view = process.reader_block_locations(&request.src)?;
+            let (clean_src, is_raw) = crate::encryption::strip_reserved_raw(&request.src);
+            let view = process.reader_block_locations(clean_src)?;
+            let fei = if is_raw {
+                None
+            } else {
+                process.file_encryption_info_for_path(clean_src)?
+            };
             let blocks = view.blocks;
             let mut file_length: u64 = blocks.iter().map(|(block, _)| block.num_bytes).sum();
             let is_last_block_complete = match blocks.last() {
@@ -850,7 +868,7 @@ pub fn dispatch_readonly_with_auth(
                     blocks: located,
                     under_construction: view.under_construction,
                     is_last_block_complete,
-                    file_encryption_info: None,
+                    file_encryption_info: fei,
                     ec_policy: None,
                 }),
             }
@@ -879,6 +897,39 @@ pub fn dispatch_readonly_with_auth(
             process.require_readable("getFileLinkInfo")?;
             let request = GetFileLinkInfoRequestProto::decode(body).map_err(proto)?;
             encode_get_file_info_response(process.namespace(), &request.src)
+        }
+        "listEncryptionZones" => {
+            process.require_readable("listEncryptionZones")?;
+            let request = ListEncryptionZonesRequestProto::decode(body).map_err(proto)?;
+            let (zones, has_more) = process.list_encryption_zones(request.id)?;
+            let mut out = Vec::new();
+            ListEncryptionZonesResponseProto { zones, has_more }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "getEZForPath" => {
+            process.require_readable("getEZForPath")?;
+            let request = GetEzForPathRequestProto::decode(body).map_err(proto)?;
+            let (clean_src, _) = crate::encryption::strip_reserved_raw(&request.src);
+            let zone = process.get_ez_for_path(clean_src)?;
+            let mut out = Vec::new();
+            GetEzForPathResponseProto { zone }
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok(out)
+        }
+        "listReencryptionStatus" => {
+            process.require_readable("listReencryptionStatus")?;
+            let _ = ListReencryptionStatusRequestProto::decode(body).map_err(proto)?;
+            let mut out = Vec::new();
+            ListReencryptionStatusResponseProto {
+                statuses: Vec::new(),
+                has_more: false,
+            }
+            .encode(&mut out)
+            .map_err(proto)?;
+            Ok(out)
         }
         "getStoragePolicies" => {
             process.require_readable("getStoragePolicies")?;
@@ -1426,6 +1477,35 @@ pub fn dispatch(
                 .map_err(proto)?;
             Ok((out, edits))
         }
+        "createEncryptionZone" => {
+            let request = CreateEncryptionZoneRequestProto::decode(body).map_err(proto)?;
+            let key_name = request.key_name.as_deref().unwrap_or("");
+            let meta = crate::encryption::ensure_key_is_initialized(key_name, &request.src)?;
+            let suite = crate::encryption::cipher_name_to_suite(&meta.cipher)?;
+            let edits = process.create_encryption_zone(
+                &request.src,
+                suite,
+                CryptoProtocolVersionProto::EncryptionZones as i32,
+                key_name,
+            )?;
+            let mut out = Vec::new();
+            CreateEncryptionZoneResponseProto {}
+                .encode(&mut out)
+                .map_err(proto)?;
+            Ok((out, edits))
+        }
+        "reencryptEncryptionZone" => {
+            let _ = ReencryptEncryptionZoneRequestProto::decode(body).map_err(proto)?;
+            if crate::encryption::config().key_provider_uri.is_none() {
+                return Err(crate::encryption::io_error(
+                    "No key provider configured, re-encryption operation is rejected",
+                ));
+            }
+            Err(HdfsError::Remote {
+                class: "java.lang.UnsupportedOperationException".into(),
+                message: "Re-encryption is not supported in hdfs-rs".into(),
+            })
+        }
         "satisfyStoragePolicy" => {
             let request = SatisfyStoragePolicyRequestProto::decode(body).map_err(proto)?;
             let edits = process
@@ -1603,10 +1683,15 @@ pub fn dispatch(
             let (located, info, edits) =
                 process.append(&request.src, &request.client_name, machine, new_block)?;
             let block = located.map(|ab| located_block(process, &ab.block, &ab.holders, ab.offset));
+            let mut stat = status(&info, false);
+            if let Ok(Some(fei)) = process.file_encryption_info_for_path(&request.src) {
+                stat.file_encryption_info = Some(fei);
+                stat.flags = Some(stat.flags.unwrap_or(0) | 0x02);
+            }
             let mut out = Vec::new();
             AppendResponseProto {
                 block,
-                stat: Some(status(&info, false)),
+                stat: Some(stat),
             }
             .encode(&mut out)
             .map_err(proto)?;
@@ -1834,8 +1919,28 @@ pub fn dispatch(
             let mode = request.masked.perm as u16;
             let machine = peer_ip.unwrap_or("127.0.0.1");
             let overwrite = (request.create_flag & CreateFlagProto::Overwrite as u32) != 0;
-            let edits = process.create_with_options(
-                &request.src,
+            let (clean_src, is_raw) = crate::encryption::strip_reserved_raw(&request.src);
+            let prepared_enc = if !is_raw {
+                if let Some(ez) = process.get_ez_for_path(clean_src)? {
+                    let chosen_version = crate::encryption::choose_protocol_version(
+                        ez.crypto_protocol_version,
+                        &request.crypto_protocol_version,
+                    )?;
+                    let edek = crate::encryption::generate_edek(&ez.key_name)?;
+                    Some(crate::encryption::PreparedFileEncryption {
+                        suite: ez.suite,
+                        version: chosen_version,
+                        key_name: ez.key_name,
+                        edek,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let edits = process.create_with_options_and_encryption(
+                clean_src,
                 &request.client_name,
                 request.replication,
                 mode,
@@ -1843,16 +1948,20 @@ pub fn dispatch(
                 request.block_size,
                 machine,
                 overwrite,
+                prepared_enc.as_ref(),
             )?;
             let info = process
-                .get_file_info(&request.src)?
-                .ok_or_else(|| HdfsError::NotFound(request.src.clone()))?;
-            let mut out = Vec::new();
-            CreateResponseProto {
-                fs: Some(status(&info, false)),
+                .get_file_info(clean_src)?
+                .ok_or_else(|| HdfsError::NotFound(clean_src.to_string()))?;
+            let mut fs_proto = status(&info, false);
+            if let Some(ref enc) = prepared_enc {
+                fs_proto.file_encryption_info = Some(enc.to_proto());
+                fs_proto.flags = Some(fs_proto.flags.unwrap_or(0) | 0x02);
             }
-            .encode(&mut out)
-            .map_err(proto)?;
+            let mut out = Vec::new();
+            CreateResponseProto { fs: Some(fs_proto) }
+                .encode(&mut out)
+                .map_err(proto)?;
             Ok((out, edits))
         }
         "addBlock" => {
@@ -2672,7 +2781,7 @@ fn build_located_blocks_for_node(
         under_construction,
         last_block,
         is_last_block_complete: !under_construction,
-        file_encryption_info: None,
+        file_encryption_info: process.namespace().file_encryption_info(node.id),
         ec_policy: None,
     }
 }
@@ -2689,6 +2798,7 @@ fn encoded_len_node_status(
     node: &crate::namespace::Node,
     local_name: &[u8],
     locations_bytes: Option<&[u8]>,
+    fei_bytes: Option<&[u8]>,
     storage_policy: u8,
 ) -> (usize, u64) {
     use prost::encoding::encoded_len_varint;
@@ -2716,10 +2826,13 @@ fn encoded_len_node_status(
     if let Some(loc) = locations_bytes {
         total += 1 + encoded_len_varint(loc.len() as u64) + loc.len();
     }
+    if let Some(fei) = fei_bytes {
+        total += prost::encoding::key_len(15) + encoded_len_varint(fei.len() as u64) + fei.len();
+    }
     if storage_policy != 0 {
         total += prost::encoding::key_len(16) + encoded_len_varint(u64::from(storage_policy));
     }
-    let flags = node_status_flags(node);
+    let flags = node_status_flags(node, fei_bytes.is_some());
     if flags != 0 {
         total += prost::encoding::key_len(18) + encoded_len_varint(u64::from(flags));
     }
@@ -2731,6 +2844,7 @@ fn encode_node_status(
     local_name: &[u8],
     len: u64,
     locations_bytes: Option<&[u8]>,
+    fei_bytes: Option<&[u8]>,
     storage_policy: u8,
     out: &mut Vec<u8>,
 ) {
@@ -2789,13 +2903,19 @@ fn encode_node_status(
         encode_varint(loc.len() as u64, out);
         out.extend_from_slice(loc);
     }
+    // tag 15: file_encryption_info (optional FileEncryptionInfoProto)
+    if let Some(fei) = fei_bytes {
+        encode_key(15, WireType::LengthDelimited, out);
+        encode_varint(fei.len() as u64, out);
+        out.extend_from_slice(fei);
+    }
     // tag 16: storage_policy (optional, default 0)
     if storage_policy != 0 {
         encode_key(16, WireType::Varint, out);
         encode_varint(u64::from(storage_policy), out);
     }
-    // tag 18: flags (HAS_ACL = 0x01, SNAPSHOT_ENABLED = 0x08)
-    let flags = node_status_flags(node);
+    // tag 18: flags (HAS_ACL = 0x01, HAS_CRYPT = 0x02, SNAPSHOT_ENABLED = 0x08)
+    let flags = node_status_flags(node, fei_bytes.is_some());
     if flags != 0 {
         encode_key(18, WireType::Varint, out);
         encode_varint(u64::from(flags), out);
@@ -2810,21 +2930,22 @@ fn encode_get_file_info_response(
     src: &str,
 ) -> Result<Vec<u8>, HdfsError> {
     use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
-    if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, src)? {
+    let (clean_src, is_raw) = crate::encryption::strip_reserved_raw(src);
+    if let Some(resolved) = crate::snapshot::resolve_snapshot_path(ns, clean_src)? {
         let temp_node = match resolved {
             crate::snapshot::ResolvedSnapshot::DotSnapshotDir { root_node, .. } => root_node,
             crate::snapshot::ResolvedSnapshot::Node(snap) => snap.to_temp_node(),
         };
         let sp = temp_node.storage_policy as u8;
-        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[], None, sp);
+        let (status_len, file_len) = encoded_len_node_status(&temp_node, &[], None, None, sp);
         let total = 1 + encoded_len_varint(status_len as u64) + status_len;
         let mut out = Vec::with_capacity(total);
         encode_key(1, WireType::LengthDelimited, &mut out);
         encode_varint(status_len as u64, &mut out);
-        encode_node_status(&temp_node, &[], file_len, None, sp, &mut out);
+        encode_node_status(&temp_node, &[], file_len, None, None, sp, &mut out);
         return Ok(out);
     }
-    let Some(id) = ns.lookup(src)? else {
+    let Some(id) = ns.lookup(clean_src)? else {
         return Ok(Vec::new());
     };
     let node = ns.node(id)?;
@@ -2833,12 +2954,25 @@ fn encode_get_file_info_response(
     } else {
         ns.storage_policy_id(id).unwrap_or(0)
     };
-    let (status_len, file_len) = encoded_len_node_status(node, &[], None, sp);
+    let fei_bytes = if is_raw {
+        None
+    } else {
+        ns.file_encryption_info(id).map(|p| p.encode_to_vec())
+    };
+    let (status_len, file_len) = encoded_len_node_status(node, &[], None, fei_bytes.as_deref(), sp);
     let total = 1 + encoded_len_varint(status_len as u64) + status_len;
     let mut out = Vec::with_capacity(total);
     encode_key(1, WireType::LengthDelimited, &mut out);
     encode_varint(status_len as u64, &mut out);
-    encode_node_status(node, &[], file_len, None, sp, &mut out);
+    encode_node_status(
+        node,
+        &[],
+        file_len,
+        None,
+        fei_bytes.as_deref(),
+        sp,
+        &mut out,
+    );
     Ok(out)
 }
 
@@ -2855,7 +2989,12 @@ fn encode_single_node_listing(
         .namespace()
         .storage_policy_id(node.id)
         .unwrap_or(node.storage_policy as u8);
-    let (status_len, file_len) = encoded_len_node_status(node, &[], loc_bytes.as_deref(), sp);
+    let fei_bytes = process
+        .namespace()
+        .file_encryption_info(node.id)
+        .map(|p| p.encode_to_vec());
+    let (status_len, file_len) =
+        encoded_len_node_status(node, &[], loc_bytes.as_deref(), fei_bytes.as_deref(), sp);
     let dir_list_len = 1 + encoded_len_varint(status_len as u64) + status_len + 2;
     let total = 1 + encoded_len_varint(dir_list_len as u64) + dir_list_len;
     let mut out = Vec::with_capacity(total);
@@ -2863,7 +3002,15 @@ fn encode_single_node_listing(
     encode_varint(dir_list_len as u64, &mut out);
     encode_key(1, WireType::LengthDelimited, &mut out);
     encode_varint(status_len as u64, &mut out);
-    encode_node_status(node, &[], file_len, loc_bytes.as_deref(), sp, &mut out);
+    encode_node_status(
+        node,
+        &[],
+        file_len,
+        loc_bytes.as_deref(),
+        fei_bytes.as_deref(),
+        sp,
+        &mut out,
+    );
     out.extend_from_slice(&[0x10, 0x00]);
     out
 }
@@ -2988,7 +3135,7 @@ fn encode_get_listing_response(
                 .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
             let sp = node.storage_policy as u8;
             let (slen, flen) =
-                encoded_len_node_status(node, name.as_bytes(), loc_bytes.as_deref(), sp);
+                encoded_len_node_status(node, name.as_bytes(), loc_bytes.as_deref(), None, sp);
             dir_list_len += 1 + encoded_len_varint(slen as u64) + slen;
             encoded_items.push((name.as_bytes(), node, slen, flen, loc_bytes, sp));
         }
@@ -2999,7 +3146,15 @@ fn encode_get_listing_response(
         for (name_bytes, node, slen, flen, loc_bytes, sp) in encoded_items {
             encode_key(1, WireType::LengthDelimited, &mut out);
             encode_varint(slen as u64, &mut out);
-            encode_node_status(node, name_bytes, flen, loc_bytes.as_deref(), sp, &mut out);
+            encode_node_status(
+                node,
+                name_bytes,
+                flen,
+                loc_bytes.as_deref(),
+                None,
+                sp,
+                &mut out,
+            );
         }
         encode_remaining_entries(remaining, &mut out);
         return Ok(out);
@@ -3035,6 +3190,7 @@ fn encode_get_listing_response(
         file_len: u64,
         storage_policy: u8,
         loc_bytes: Option<Vec<u8>>,
+        fei_bytes: Option<Vec<u8>>,
     }
     let mut items: Vec<ListingEntry<'_>> = Vec::with_capacity(entries.len());
 
@@ -3073,8 +3229,17 @@ fn encode_get_listing_response(
         let loc_bytes = (need_location && node.kind == crate::namespace::Kind::File)
             .then(|| build_located_blocks_for_node(process, node, peer_ip).encode_to_vec());
         let sp = process.namespace().storage_policy_id(node.id).unwrap_or(0);
-        let (status_len, file_len) =
-            encoded_len_node_status(node, name_bytes, loc_bytes.as_deref(), sp);
+        let fei_bytes = process
+            .namespace()
+            .file_encryption_info(node.id)
+            .map(|p| p.encode_to_vec());
+        let (status_len, file_len) = encoded_len_node_status(
+            node,
+            name_bytes,
+            loc_bytes.as_deref(),
+            fei_bytes.as_deref(),
+            sp,
+        );
         dir_list_len += 1 + encoded_len_varint(status_len as u64) + status_len;
         items.push(ListingEntry {
             name: name_bytes,
@@ -3083,6 +3248,7 @@ fn encode_get_listing_response(
             file_len,
             storage_policy: sp,
             loc_bytes,
+            fei_bytes,
         });
     }
 
@@ -3100,6 +3266,7 @@ fn encode_get_listing_response(
             item.name,
             item.file_len,
             item.loc_bytes.as_deref(),
+            item.fei_bytes.as_deref(),
             item.storage_policy,
             &mut out,
         );
@@ -3108,10 +3275,13 @@ fn encode_get_listing_response(
     Ok(out)
 }
 
-fn node_status_flags(node: &crate::namespace::Node) -> u32 {
+fn node_status_flags(node: &crate::namespace::Node, has_crypt: bool) -> u32 {
     let mut flags = 0u32;
     if !node.acls.is_empty() {
         flags |= 0x01; // HdfsFileStatusProto.Flags.HAS_ACL
+    }
+    if has_crypt {
+        flags |= 0x02; // HdfsFileStatusProto.Flags.HAS_CRYPT
     }
     if node.snapshottable {
         flags |= 0x08; // HdfsFileStatusProto.Flags.SNAPSHOT_ENABLED

@@ -17,6 +17,7 @@ mod duration;
 mod editcommit;
 mod editlog;
 mod edits;
+pub(crate) mod encryption;
 mod follow;
 mod fsck;
 mod fsimage;

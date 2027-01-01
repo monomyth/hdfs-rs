@@ -8,7 +8,10 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aes = "0.9"
 base64 = "0.22"
+cipher = "0.5"
+ctr = "0.10"
 crc32c = "0.6.9"
 crc32fast = "1.5.6"
 hdfs-pqe = { workspace = true }
@@ -17,6 +20,7 @@ prost = { workspace = true }
 rustix = { version = "1", default-features = false, features = ["fs", "net", "std"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
+zeroize = "1.9"
 
 [dev-dependencies]
 hdfs-datanode = { workspace = true }
