@@ -28,10 +28,10 @@ use hdfs_proto::vendor::hadoop::hdfs::{
 };
 use hdfs_proto::{HdfsError, INodeKind};
 
-use crate::blocks::{fit, BlockChecksum, BlockLoc, Blocks};
+use crate::blocks::{fit, BlockLoc, Blocks};
 use crate::dfs::{
-    add_block, block_loc, complete, entry_at, file_info, locations_at, perm, prepare,
-    server_defaults, Entry, CREATE_FLAG, FILE_PERM, NEW_BLOCK_FLAG, OVERWRITE_FLAG,
+    add_block, block_loc, complete, entry_at, file_info, perm, prepare, server_defaults, Entry,
+    CREATE_FLAG, FILE_PERM, NEW_BLOCK_FLAG, OVERWRITE_FLAG,
 };
 use crate::rpc::{request, Names, Rpc};
 
@@ -826,45 +826,95 @@ pub fn concat_files<R: Rpc>(
     Ok(())
 }
 
-/// Combine DataNode `MD5CRC` block checksums the way `DFSClient` does.
+/// Combine DataNode block checksums the way Hadoop 3.5.0 `DFSClient` does.
 pub fn file_checksum<R: Rpc, B: Blocks>(
     names: &mut Names<'_, R>,
     blocks: &mut B,
     raw: &str,
 ) -> Result<FileChecksum, HdfsError> {
+    file_checksum_with_mode(
+        names,
+        blocks,
+        raw,
+        hdfs_proto::file_checksum::ChecksumCombineMode::Md5Md5Crc,
+    )
+}
+
+pub fn file_checksum_with_mode<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    raw: &str,
+    mode: hdfs_proto::file_checksum::ChecksumCombineMode,
+) -> Result<FileChecksum, HdfsError> {
     let path = prepare(names, raw)?;
     let status = file_info(names, &path)?;
-    let entry = entry_at(&path, &status)?;
+    compute_checked_file_checksum(names, blocks, &path, &status, mode)
+}
+
+/// Same computation for a path already normalized by the caller.
+pub fn resolved_file_checksum<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    path: &str,
+    mode: hdfs_proto::file_checksum::ChecksumCombineMode,
+) -> Result<FileChecksum, HdfsError> {
+    let status = file_info(names, path).map_err(|err| match err {
+        HdfsError::NotFound(_) => HdfsError::NotFound(format!("File does not exist: {path}")),
+        other => other,
+    })?;
+    compute_checked_file_checksum(names, blocks, path, &status, mode)
+}
+
+fn compute_checked_file_checksum<R: Rpc, B: Blocks>(
+    names: &mut Names<'_, R>,
+    blocks: &mut B,
+    path: &str,
+    status: &hdfs_proto::vendor::hadoop::hdfs::HdfsFileStatusProto,
+    mode: hdfs_proto::file_checksum::ChecksumCombineMode,
+) -> Result<FileChecksum, HdfsError> {
+    use hdfs_proto::vendor::hadoop::hdfs::{
+        GetBlockLocationsRequestProto, GetBlockLocationsResponseProto,
+    };
+    let entry = entry_at(path, status)?;
     if entry.kind != INodeKind::File {
-        return Err(HdfsError::NotAFile(path));
+        return Err(HdfsError::NotAFile(path.to_string()));
     }
-    let defaults = server_defaults(names)?;
-    let locations = locations_at(names, &path, entry.length)?;
-    let mut combined = Vec::new();
-    let mut bytes_per_crc = defaults.bytes_per_checksum;
-    let mut crc_type = "CRC32C".to_string();
-    for mut loc in locations {
-        if loc.bytes_per_checksum == 0 {
-            loc.bytes_per_checksum = defaults.bytes_per_checksum;
+    let locations = if entry.length == 0 {
+        None
+    } else {
+        // Preserve the client's checks on encrypted data transfer.
+        server_defaults(names)?;
+        let response: GetBlockLocationsResponseProto = request(
+            names,
+            "getBlockLocations",
+            &GetBlockLocationsRequestProto {
+                src: path.to_string(),
+                offset: 0,
+                length: entry.length,
+            },
+        )?;
+        if response.locations.is_none() {
+            return Err(HdfsError::NotFound(format!("File does not exist: {path}")));
         }
-        let BlockChecksum {
-            bytes_per_crc: bpc,
-            digest,
-            crc_type: kind,
-            ..
-        } = blocks.checksum(&loc)?;
-        bytes_per_crc = bpc;
-        crc_type = kind;
-        combined.extend_from_slice(&digest);
-    }
-    let md5 = crate::checksum::md5(&combined);
-    let mut bytes = Vec::with_capacity(28);
-    bytes.extend_from_slice(&(bytes_per_crc as i32).to_be_bytes());
-    bytes.extend_from_slice(&0u64.to_be_bytes());
-    bytes.extend_from_slice(&md5);
+        response.locations
+    };
+    let result = hdfs_proto::file_checksum::compute_file_checksum(
+        path,
+        locations.as_ref(),
+        mode,
+        |block, requested, ec, mode| {
+            let c = blocks.file_block_checksum(block, requested, ec, mode)?;
+            Ok(hdfs_proto::file_checksum::BlockDigest {
+                bytes_per_crc: c.bytes_per_crc,
+                crc_per_block: c.crc_per_block,
+                digest: c.digest,
+                crc_type: c.crc_type,
+            })
+        },
+    )?;
     Ok(FileChecksum {
-        algorithm: format!("MD5-of-0MD5-of-{bytes_per_crc}{crc_type}"),
-        bytes,
+        algorithm: result.algorithm,
+        bytes: result.bytes,
     })
 }
 

@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 
 use hdfs_client::{
     append_bytes, cat, concat_files, content_summary, create_empty, create_snapshot,
-    delete_snapshot, file_checksum, file_stat, fs_stats, get, list_status, mkdir, put_with,
-    quota_usage, read_local, read_range, remove, rename, rename_snapshot, set_owner,
-    set_permission, set_replication, set_times, truncate_file, write_local, Blocks, Entry, Names,
-    Rpc,
+    delete_snapshot, file_stat, fs_stats, get, list_status, mkdir, put_with, quota_usage,
+    read_local, read_range, remove, rename, rename_snapshot, set_owner, set_permission,
+    set_replication, set_times, truncate_file, write_local, Blocks, Entry, Names, Rpc,
 };
 use hdfs_proto::HdfsError;
 use hdfs_proto::INodeKind;
@@ -1667,7 +1666,12 @@ fn checksum_text<R: Rpc, B: Blocks>(
 ) -> Result<String, HdfsError> {
     let mut out = String::new();
     for path in expand_paths(names, paths, false)? {
-        let checksum = file_checksum(names, blocks, &path)?;
+        let checksum = hdfs_client::file_checksum_with_mode(
+            names,
+            blocks,
+            &path,
+            blocks.checksum_combine_mode(),
+        )?;
         if verbose {
             let entry = file_stat(names, &path)?;
             out.push_str(&format!(

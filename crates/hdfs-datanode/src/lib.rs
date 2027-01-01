@@ -45,6 +45,7 @@ pub use block_report::BlockReports;
 pub use block_tokens::{check_token, install_exported_keys, tokens_required};
 pub use checksum::{checksum_bytes, ChecksumKind};
 pub use commands::{CommandEffect, CommandHandler, RecoveryRequest, TransferJob};
+pub use data_xceiver::client_file_block_checksum;
 pub use data_xceiver::{
     client_append_block, client_block_checksum, client_copy_block, client_read_block,
     client_replace_block, client_transfer_block, client_write_block, set_transfer_token,
