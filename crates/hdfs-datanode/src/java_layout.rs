@@ -949,6 +949,44 @@ impl JavaVolume {
         Ok(())
     }
 
+    /// Drop one slot of a block from the index and leave the other slot.
+    /// Used when invalidation removes only the replica whose stamp the
+    /// NameNode named and a copy with a different stamp stays on disk.
+    pub fn forget_slot(&self, block_id: u64, state: ReplicaState) {
+        let mut inner = self.lock();
+        if let Some(slot) = inner.replicas.get_mut(&block_id) {
+            match state {
+                ReplicaState::Finalized => slot.finalized = None,
+                ReplicaState::Rbw => slot.rbw = None,
+            }
+            if slot.finalized.is_none() && slot.rbw.is_none() {
+                inner.replicas.remove(&block_id);
+            }
+        }
+    }
+
+    /// Other `blk_<id>_*.meta` files in the same directory as `meta`, which
+    /// startup did not index (it keeps the highest generation per slot).
+    pub fn other_metas(&self, block_id: u64, meta: &Path) -> Vec<PathBuf> {
+        let Some(dir) = meta.parent() else {
+            return Vec::new();
+        };
+        let prefix = format!("blk_{}_", block_id as i64);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path != meta)
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".meta"))
+            })
+            .collect()
+    }
+
     pub fn forget(&self, block_id: u64) {
         let mut inner = self.lock();
         if inner.protected_ids.contains(&block_id) {
@@ -2312,9 +2350,20 @@ mod tests {
         assert!(sample.existing_data.is_file());
         assert!(rbw_meta.is_file());
 
+        // The RBW copy carries stamp + 1, which the NameNode did not name.
+        // Only the finalized copy with the named stamp is removed.
         assert!(replicas.invalidate_in_pool(&sample.pool_id, id, Some(stamp)));
         assert!(!sample.existing_data.exists());
         assert!(!sample.existing_meta.exists());
+        assert!(rbw_data.is_file());
+        assert!(rbw_meta.is_file());
+        assert!(replicas
+            .block_report()
+            .iter()
+            .any(|block| block.block_id == id));
+
+        // Naming the RBW stamp removes the RBW copy.
+        assert!(replicas.invalidate_in_pool(&sample.pool_id, id, Some(stamp + 1)));
         assert!(!rbw_data.exists());
         assert!(!rbw_meta.exists());
         drop(replicas);
@@ -2341,153 +2390,261 @@ mod tests {
             Rbw,
             Both,
         }
+        // Stamp the invalidation names.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Ask {
+            Finalized,
+            Rbw,
+            Neither,
+        }
         let mut failures = Vec::new();
         let mut cases = 0;
         for layout_java in [true, false] {
             for slots in [Slots::Finalized, Slots::Rbw, Slots::Both] {
-                for pending in [false, true] {
-                    for stale in [false, true] {
-                        for wrong_pool in [false, true] {
-                            cases += 1;
-                            let dir = scratch(&format!(
-                                "invalidate-matrix-{layout_java}-{slots:?}-{pending}-{stale}-{wrong_pool}"
-                            ));
-                            let id = 76_288u64;
-                            let stamp = 1_239u64;
-                            let pool = "BP-200-192.0.2.20-2000".to_string();
-                            let mut files: Vec<PathBuf> = Vec::new();
-                            let storage = if layout_java {
-                                let sample = write_sample_volume(&dir);
-                                let current = sample
-                                    .root
-                                    .join("current")
-                                    .join(&sample.pool_id)
-                                    .join("current");
-                                let rbw_dir = current.join("rbw");
-                                // The sample RBW block (id 42) is unrelated; drop it so the
-                                // case controls exactly which slots hold `id`.
-                                fs::remove_file(rbw_dir.join(block_name(sample.rbw_id))).unwrap();
-                                fs::remove_file(
-                                    rbw_dir.join(meta_name(sample.rbw_id, sample.rbw_generation)),
-                                )
-                                .unwrap();
-                                let fin =
-                                    (sample.existing_data.clone(), sample.existing_meta.clone());
-                                let rbw = (
-                                    rbw_dir.join(block_name(id)),
-                                    rbw_dir.join(meta_name(id, stamp)),
-                                );
-                                match slots {
-                                    Slots::Finalized => files.extend([fin.0, fin.1]),
-                                    Slots::Rbw => {
-                                        fs::rename(&fin.0, &rbw.0).unwrap();
-                                        fs::rename(&fin.1, &rbw.1).unwrap();
-                                        files.extend([rbw.0, rbw.1]);
-                                    }
-                                    Slots::Both => {
-                                        fs::copy(&fin.0, &rbw.0).unwrap();
-                                        fs::copy(&fin.1, &rbw.1).unwrap();
-                                        files.extend([fin.0, fin.1, rbw.0, rbw.1]);
-                                    }
-                                }
-                                crate::storage::BlockStorage::open(
-                                    dir.to_string_lossy().to_string(),
-                                    "CRC32C",
-                                )
-                                .prepare()
-                                .unwrap()
-                            } else {
-                                let storage = crate::storage::BlockStorage::open(
-                                    dir.to_string_lossy().to_string(),
-                                    "CRC32C",
-                                )
-                                .prepare_native()
-                                .unwrap();
-                                let blocks = storage.root().join("blocks");
-                                let rbw = storage.root().join("rbw");
-                                fs::create_dir_all(&blocks).unwrap();
-                                fs::create_dir_all(&rbw).unwrap();
-                                let side = crate::replica::Sidecar {
-                                    generation: stamp,
-                                    kind: ChecksumKind::Crc32c,
-                                    bpc: 512,
-                                    len: 9,
-                                    crcs: checksum_bytes(ChecksumKind::Crc32c, 512, b"123456789"),
-                                    crc_base: 0,
-                                    block_pool_id: pool.clone(),
-                                };
-                                let fin = (
-                                    blocks.join(id.to_string()),
-                                    blocks.join(format!("{id}.chk")),
-                                );
-                                let rb = (rbw.join(id.to_string()), rbw.join(format!("{id}.chk")));
-                                let put = |pair: &(PathBuf, PathBuf)| {
-                                    fs::write(&pair.0, b"123456789").unwrap();
-                                    crate::replica::write_sidecar(&pair.1, &side).unwrap();
-                                };
-                                match slots {
-                                    Slots::Finalized => {
-                                        put(&fin);
-                                        files.extend([fin.0, fin.1]);
-                                    }
-                                    Slots::Rbw => {
-                                        put(&rb);
-                                        files.extend([rb.0, rb.1]);
-                                    }
-                                    Slots::Both => {
-                                        put(&fin);
-                                        put(&rb);
-                                        files.extend([fin.0, fin.1, rb.0, rb.1]);
-                                    }
-                                }
-                                storage
-                            };
-                            let replicas = crate::replica::ReplicaSet::new(storage);
-                            if pending {
-                                replicas.storage().note_generation(id, stamp + 50);
+                // RBW stamp offset from the finalized stamp; only meaningful for Both.
+                for rbw_delta in [0u64, 1] {
+                    if slots != Slots::Both && rbw_delta != 0 {
+                        continue;
+                    }
+                    for pending in [false, true] {
+                        for extra_meta in [false, true] {
+                            if extra_meta && !layout_java {
+                                continue;
                             }
-                            let before_report = replicas
-                                .block_report()
-                                .iter()
-                                .any(|block| block.block_id == id);
-                            let request_pool = if wrong_pool {
-                                "BP-other-pool"
-                            } else {
-                                pool.as_str()
-                            };
-                            let request_stamp = if stale { stamp + 7 } else { stamp };
-                            replicas.invalidate_in_pool(request_pool, id, Some(request_stamp));
-                            let should_delete = !stale && !wrong_pool;
-                            let left: Vec<String> = files
-                                .iter()
-                                .filter(|p| p.exists())
-                                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
-                                .collect();
-                            let after_report = replicas
-                                .block_report()
-                                .iter()
-                                .any(|block| block.block_id == id);
-                            let ok = before_report
-                                && if should_delete {
-                                    left.is_empty() && !after_report
-                                } else {
-                                    left.len() == files.len() && after_report
-                                };
-                            if !ok {
-                                failures.push(format!(
-                                    "layout={} slots={slots:?} pending={pending} stale={stale} wrong_pool={wrong_pool}: before_report={before_report} files_left={left:?} of {} after_report={after_report}",
-                                    if layout_java { "java" } else { "native" },
-                                    files.len()
-                                ));
+                            for ask in [Ask::Finalized, Ask::Rbw, Ask::Neither] {
+                                if ask == Ask::Rbw && (slots != Slots::Both || rbw_delta == 0) {
+                                    continue;
+                                }
+                                for wrong_pool in [false, true] {
+                                    cases += 1;
+                                    let label = format!(
+                                        "layout={} slots={slots:?} rbw_delta={rbw_delta} pending={pending} extra_meta={extra_meta} ask={ask:?} wrong_pool={wrong_pool}",
+                                        if layout_java { "java" } else { "native" }
+                                    );
+                                    let dir = scratch(&format!("invalidate-matrix-{cases}"));
+                                    let id = 76_288u64;
+                                    let stamp = 1_239u64;
+                                    let rbw_stamp = stamp + rbw_delta;
+                                    let pool = "BP-200-192.0.2.20-2000".to_string();
+                                    // (data, meta, stamp, is_rbw)
+                                    let mut files: Vec<(PathBuf, PathBuf, u64, bool)> = Vec::new();
+                                    let mut extra: Option<PathBuf> = None;
+                                    let storage = if layout_java {
+                                        let sample = write_sample_volume(&dir);
+                                        let current = sample
+                                            .root
+                                            .join("current")
+                                            .join(&sample.pool_id)
+                                            .join("current");
+                                        let rbw_dir = current.join("rbw");
+                                        fs::remove_file(rbw_dir.join(block_name(sample.rbw_id)))
+                                            .unwrap();
+                                        fs::remove_file(
+                                            rbw_dir.join(meta_name(
+                                                sample.rbw_id,
+                                                sample.rbw_generation,
+                                            )),
+                                        )
+                                        .unwrap();
+                                        let fin = (
+                                            sample.existing_data.clone(),
+                                            sample.existing_meta.clone(),
+                                        );
+                                        let rbw = (
+                                            rbw_dir.join(block_name(id)),
+                                            rbw_dir.join(meta_name(id, rbw_stamp)),
+                                        );
+                                        match slots {
+                                            Slots::Finalized => {
+                                                files.push((fin.0, fin.1, stamp, false));
+                                            }
+                                            Slots::Rbw => {
+                                                fs::rename(&fin.0, &rbw.0).unwrap();
+                                                fs::rename(&fin.1, &rbw.1).unwrap();
+                                                files.push((rbw.0, rbw.1, stamp, true));
+                                            }
+                                            Slots::Both => {
+                                                fs::copy(&fin.0, &rbw.0).unwrap();
+                                                fs::copy(&fin.1, &rbw.1).unwrap();
+                                                files.push((fin.0, fin.1, stamp, false));
+                                                files.push((rbw.0, rbw.1, rbw_stamp, true));
+                                            }
+                                        }
+                                        if extra_meta {
+                                            // A lower-generation meta in the same directory,
+                                            // which startup does not index.
+                                            let anchor = &files[0];
+                                            let path = anchor
+                                                .1
+                                                .parent()
+                                                .unwrap()
+                                                .join(meta_name(id, stamp - 5));
+                                            fs::copy(&anchor.1, &path).unwrap();
+                                            extra = Some(path);
+                                        }
+                                        crate::storage::BlockStorage::open(
+                                            dir.to_string_lossy().to_string(),
+                                            "CRC32C",
+                                        )
+                                        .prepare()
+                                        .unwrap()
+                                    } else {
+                                        let storage = crate::storage::BlockStorage::open(
+                                            dir.to_string_lossy().to_string(),
+                                            "CRC32C",
+                                        )
+                                        .prepare_native()
+                                        .unwrap();
+                                        let blocks = storage.root().join("blocks");
+                                        let rbw = storage.root().join("rbw");
+                                        fs::create_dir_all(&blocks).unwrap();
+                                        fs::create_dir_all(&rbw).unwrap();
+                                        let side = |generation: u64| crate::replica::Sidecar {
+                                            generation,
+                                            kind: ChecksumKind::Crc32c,
+                                            bpc: 512,
+                                            len: 9,
+                                            crcs: checksum_bytes(
+                                                ChecksumKind::Crc32c,
+                                                512,
+                                                b"123456789",
+                                            ),
+                                            crc_base: 0,
+                                            block_pool_id: pool.clone(),
+                                        };
+                                        let fin = (
+                                            blocks.join(id.to_string()),
+                                            blocks.join(format!("{id}.chk")),
+                                        );
+                                        let rb = (
+                                            rbw.join(id.to_string()),
+                                            rbw.join(format!("{id}.chk")),
+                                        );
+                                        let put = |pair: &(PathBuf, PathBuf), generation: u64| {
+                                            fs::write(&pair.0, b"123456789").unwrap();
+                                            crate::replica::write_sidecar(
+                                                &pair.1,
+                                                &side(generation),
+                                            )
+                                            .unwrap();
+                                        };
+                                        match slots {
+                                            Slots::Finalized => {
+                                                put(&fin, stamp);
+                                                files.push((fin.0, fin.1, stamp, false));
+                                            }
+                                            Slots::Rbw => {
+                                                put(&rb, stamp);
+                                                files.push((rb.0, rb.1, stamp, true));
+                                            }
+                                            Slots::Both => {
+                                                put(&fin, stamp);
+                                                put(&rb, rbw_stamp);
+                                                files.push((fin.0, fin.1, stamp, false));
+                                                files.push((rb.0, rb.1, rbw_stamp, true));
+                                            }
+                                        }
+                                        storage
+                                    };
+                                    let replicas = crate::replica::ReplicaSet::new(storage);
+                                    if pending {
+                                        replicas.storage().note_generation(id, stamp + 50);
+                                    }
+                                    let before_report = replicas
+                                        .block_report()
+                                        .iter()
+                                        .any(|block| block.block_id == id);
+                                    let request_pool = if wrong_pool {
+                                        "BP-other-pool"
+                                    } else {
+                                        pool.as_str()
+                                    };
+                                    let request_stamp = match ask {
+                                        Ask::Finalized => stamp,
+                                        Ask::Rbw => rbw_stamp,
+                                        Ask::Neither => stamp + 7,
+                                    };
+                                    replicas.invalidate_in_pool(
+                                        request_pool,
+                                        id,
+                                        Some(request_stamp),
+                                    );
+                                    // Expected: a slot is deleted exactly when the pool
+                                    // matches and the named stamp equals that slot's stamp.
+                                    let mut expect_left = Vec::new();
+                                    let mut deleted_slots = Vec::new();
+                                    for (data, meta, slot_stamp, is_rbw) in &files {
+                                        let deleted = !wrong_pool && *slot_stamp == request_stamp;
+                                        if deleted {
+                                            deleted_slots.push(*is_rbw);
+                                        } else {
+                                            expect_left.push(data.clone());
+                                            expect_left.push(meta.clone());
+                                        }
+                                    }
+                                    let mut left = Vec::new();
+                                    for (data, meta, _, _) in &files {
+                                        for p in [data, meta] {
+                                            if p.exists() {
+                                                left.push(p.clone());
+                                            }
+                                        }
+                                    }
+                                    let survivors = files.len() - deleted_slots.len();
+                                    let after_report = replicas
+                                        .block_report()
+                                        .iter()
+                                        .any(|block| block.block_id == id);
+                                    // An unindexed extra meta goes only with the slot in
+                                    // its own directory.
+                                    let extra_should_stay = extra.as_ref().map(|_| {
+                                        let extra_is_rbw = files[0].3;
+                                        !deleted_slots.contains(&extra_is_rbw)
+                                    });
+                                    let extra_stays = extra.as_ref().map(|p| p.exists());
+                                    drop(replicas);
+                                    // Restart: the id is protected again only if some
+                                    // file of it is still on disk.
+                                    let reopened = if layout_java {
+                                        crate::storage::BlockStorage::open(
+                                            dir.to_string_lossy().to_string(),
+                                            "CRC32C",
+                                        )
+                                        .prepare()
+                                        .unwrap()
+                                    } else {
+                                        crate::storage::BlockStorage::open(
+                                            dir.to_string_lossy().to_string(),
+                                            "CRC32C",
+                                        )
+                                        .prepare_native()
+                                        .unwrap()
+                                    };
+                                    let protected_after_restart =
+                                        layout_java && reopened.is_protected(id);
+                                    let any_left = !left.is_empty() || extra_stays == Some(true);
+                                    let ok = before_report
+                                        && left == expect_left
+                                        && after_report == (survivors > 0)
+                                        && extra_stays == extra_should_stay
+                                        && (!layout_java || protected_after_restart == any_left);
+                                    if !ok {
+                                        failures.push(format!(
+                                            "{label}: before_report={before_report} left={:?} expected={:?} after_report={after_report} survivors={survivors} extra_stays={extra_stays:?} extra_should_stay={extra_should_stay:?} protected_after_restart={protected_after_restart}",
+                                            left.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                                            expect_left.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                                        ));
+                                    }
+                                    drop(reopened);
+                                    let _ = fs::remove_dir_all(&dir);
+                                }
                             }
-                            drop(replicas);
-                            let _ = fs::remove_dir_all(&dir);
                         }
                     }
                 }
             }
         }
-        assert_eq!(cases, 48);
+        assert_eq!(cases, 108);
         assert!(
             failures.is_empty(),
             "{} of {cases} cases wrong:\n{}",

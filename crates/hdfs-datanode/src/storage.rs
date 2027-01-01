@@ -359,6 +359,23 @@ impl BlockStorage {
         }
     }
 
+    pub fn forget_slot(&self, block_id: u64, state: crate::java_layout::ReplicaState) {
+        if let Layout::Java(volume) = &self.layout {
+            volume.forget_slot(block_id, state);
+        }
+    }
+
+    pub fn other_metas(&self, block_id: u64, meta: &Path) -> Vec<PathBuf> {
+        match &self.layout {
+            Layout::Java(volume) => volume.other_metas(block_id, meta),
+            Layout::Native => Vec::new(),
+        }
+    }
+
+    pub fn is_java_layout(&self) -> bool {
+        matches!(self.layout, Layout::Java(_))
+    }
+
     #[must_use]
     pub fn locate(&self, block_id: u64) -> Option<StoredReplica> {
         match &self.layout {
