@@ -182,6 +182,14 @@ fn on_create(
     };
     let created: CreateResponseProto = rpc_call(&mut conn.client, "create", &create_req)?;
     let file_id = created.fs.as_ref().and_then(|s| s.file_id);
+    if created.fs.as_ref().is_some_and(|fs| fs.ec_policy.is_some()) {
+        return Err(HdfsError::Remote {
+            class: "java.lang.UnsupportedOperationException".into(),
+            message: format!(
+                "CREATE of erasure coded file {fs_path} is not supported by this DataNode"
+            ),
+        });
+    }
 
     if expects_continue(head) {
         let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -546,6 +554,20 @@ fn on_open(
             "File does not exist: {fs_path}"
         )));
     };
+    if locations
+        .blocks
+        .iter()
+        .any(|lb| hdfs_ec::is_striped_block_id(lb.b.block_id))
+    {
+        // Serving a striped group as one contiguous replica would return the
+        // wrong bytes. Fail closed instead.
+        return Err(HdfsError::Remote {
+            class: "java.lang.UnsupportedOperationException".into(),
+            message: format!(
+                "OPEN of erasure coded file {fs_path} is not supported by this DataNode"
+            ),
+        });
+    }
     let file_len = resolve_visible_webhdfs_length(state, &mut locations)?;
     if offset > file_len {
         return Err(HdfsError::InvalidArgument(format!(

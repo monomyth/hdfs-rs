@@ -650,6 +650,18 @@ pub fn read_range<R: Rpc, B: Blocks>(
     if length == 0 {
         return Ok(Vec::new());
     }
+    if status.ec_policy.is_some() {
+        // Striped groups are not contiguous replicas: decode the file, then slice.
+        let mut all = crate::ec::read_striped_file(names, blocks, &remote, entry.length)?;
+        if let Some(ref fei) = crate::crypto::get_file_encryption_info(names, &remote)? {
+            let dek = crate::crypto::decrypt_file_key(names, fei)?;
+            crate::crypto::aes_ctr_crypt_at_offset(&dek, &fei.iv, 0, &mut all)?;
+        }
+        let start = usize::try_from(offset.min(all.len() as u64)).unwrap_or(all.len());
+        let end = usize::try_from(offset.saturating_add(length).min(all.len() as u64))
+            .unwrap_or(all.len());
+        return Ok(all[start..end.max(start)].to_vec());
+    }
     let (locations, open) = crate::dfs::visible_locations_at(names, blocks, &remote, entry.length)?;
     let readable = if open {
         locations
