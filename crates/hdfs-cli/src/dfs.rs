@@ -1677,14 +1677,20 @@ fn checksum_text<R: Rpc, B: Blocks>(
             out.push_str(&format!(
                 "{path}\t{}\t{}\tBlockSize={}\n",
                 checksum.algorithm,
-                hex_bytes(&checksum.bytes),
+                hex_bytes(
+                    &checksum.bytes[..hdfs_proto::file_checksum::logical_length(&checksum.bytes)
+                        .min(checksum.bytes.len())]
+                ),
                 entry.block_size
             ));
         } else {
             out.push_str(&format!(
                 "{path}\t{}\t{}\n",
                 checksum.algorithm,
-                hex_bytes(&checksum.bytes)
+                hex_bytes(
+                    &checksum.bytes[..hdfs_proto::file_checksum::logical_length(&checksum.bytes)
+                        .min(checksum.bytes.len())]
+                )
             ));
         }
     }

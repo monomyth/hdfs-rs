@@ -67,6 +67,8 @@ struct Logger {
     out_of_sync: bool,
     /// Set by this journal's worker when a request actually fails.
     failed: Arc<AtomicBool>,
+    /// True while this journal's worker is actively executing a job.
+    busy: Arc<AtomicBool>,
     /// Bytes of journal edits queued for this journal and not yet finished.
     queued_bytes: Arc<AtomicUsize>,
     /// One queue per journal. Requests are sent in call order, matching
@@ -122,6 +124,7 @@ impl QJournal {
                 format!("{}:{}", logger.host, logger.rpc_port),
                 index,
                 Arc::clone(&logger.failed),
+                Arc::clone(&logger.busy),
                 Arc::clone(&logger.queued_bytes),
             );
         }
@@ -337,10 +340,14 @@ impl QJournal {
             HdfsError::InvalidArgument(format!("edit batch has more than {} ops", u32::MAX))
         })?;
         let owned = records.to_vec();
+        let mut was_out_of_sync = Vec::with_capacity(self.loggers.len());
         for logger in &mut self.loggers {
-            if logger.failed.load(Ordering::SeqCst) {
+            if !logger.out_of_sync && logger.failed.load(Ordering::SeqCst) {
                 logger.out_of_sync = true;
+                let node = format!("{}:{}", logger.host, logger.rpc_port);
+                crate::metrics::nn_metrics().record_journal_node_failure(&node);
             }
+            was_out_of_sync.push(logger.out_of_sync);
         }
         let sync_started = std::time::Instant::now();
         let results = self.fanout("journal", false, move |journal, index| {
@@ -359,11 +366,13 @@ impl QJournal {
             if matches!(result, JournalAnswer::Failed(_)) {
                 self.loggers[index].out_of_sync = true;
                 self.loggers[index].failed.store(true, Ordering::SeqCst);
-                let node = format!(
-                    "{}:{}",
-                    self.loggers[index].host, self.loggers[index].rpc_port
-                );
-                crate::metrics::nn_metrics().record_journal_node_failure(&node);
+                if !was_out_of_sync[index] {
+                    let node = format!(
+                        "{}:{}",
+                        self.loggers[index].host, self.loggers[index].rpc_port
+                    );
+                    crate::metrics::nn_metrics().record_journal_node_failure(&node);
+                }
             }
         }
         if let Err(err) = require_majority("journal", self.loggers.len(), &results) {
@@ -519,6 +528,16 @@ impl QJournal {
                 )));
                 continue;
             }
+            if method == "startLogSegment"
+                && (self.loggers[index].out_of_sync
+                    || self.loggers[index].failed.load(Ordering::SeqCst))
+                && self.loggers[index].busy.load(Ordering::SeqCst)
+            {
+                results[index] = Some(JournalAnswer::Failed(HdfsError::Protocol(
+                    "journal reconnect already in progress".into(),
+                )));
+                continue;
+            }
             match build(self, index) {
                 Ok(bytes) => {
                     let queued = if method == "journal" { bytes.len() } else { 0 };
@@ -589,16 +608,36 @@ impl QJournal {
     }
 
     /// A `journal` call can return at majority while one logger is still
-    /// writing. Segment rolls wait until those queued edits finish.
+    /// writing. Segment rolls wait until healthy loggers finish queued edits,
+    /// without blocking for the full RPC timeout on a dead or blackholed one.
     fn wait_for_queued_edits(&self) {
+        let need = hdfs_journalnode::Quorum::write_majority(self.loggers.len());
         let deadline = std::time::Instant::now() + RPC_TIMEOUT;
+        let mut grace_deadline: Option<std::time::Instant> = None;
         while std::time::Instant::now() < deadline {
-            if self
+            let all_active_drained = self.loggers.iter().all(|logger| {
+                logger.out_of_sync
+                    || logger.failed.load(Ordering::SeqCst)
+                    || logger.queued_bytes.load(Ordering::SeqCst) == 0
+            });
+            if all_active_drained {
+                return;
+            }
+            let drained = self
                 .loggers
                 .iter()
-                .all(|logger| logger.queued_bytes.load(Ordering::SeqCst) == 0)
-            {
-                return;
+                .filter(|logger| {
+                    !logger.out_of_sync
+                        && !logger.failed.load(Ordering::SeqCst)
+                        && logger.queued_bytes.load(Ordering::SeqCst) == 0
+                })
+                .count();
+            if drained >= need {
+                let grace = *grace_deadline
+                    .get_or_insert_with(|| std::time::Instant::now() + MAJORITY_GRACE);
+                if std::time::Instant::now() >= grace {
+                    return;
+                }
             }
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -609,12 +648,14 @@ fn start_journal_worker(
     addr: String,
     index: usize,
     failed: Arc<AtomicBool>,
+    busy: Arc<AtomicBool>,
     queued_bytes: Arc<AtomicUsize>,
 ) -> Sender<JournalJob> {
     let (tx, rx) = mpsc::channel::<JournalJob>();
     std::thread::spawn(move || {
         let mut rpc: Option<RpcClient<TcpStream>> = None;
         while let Ok(job) = rx.recv() {
+            busy.store(true, Ordering::SeqCst);
             let answer = match rpc_persistent(&mut rpc, &addr, index, &job.method, &job.request) {
                 Ok(bytes) => JournalAnswer::Ok(bytes),
                 Err(err) => {
@@ -622,6 +663,7 @@ fn start_journal_worker(
                     JournalAnswer::Failed(err)
                 }
             };
+            busy.store(false, Ordering::SeqCst);
             if job.queued > 0 {
                 queued_bytes.fetch_sub(job.queued, Ordering::SeqCst);
             }
@@ -1271,6 +1313,7 @@ fn parse_quorum(uri: &str) -> Result<(Vec<Logger>, String), HdfsError> {
             serial: 0,
             out_of_sync: false,
             failed: Arc::new(AtomicBool::new(false)),
+            busy: Arc::new(AtomicBool::new(false)),
             queued_bytes: Arc::new(AtomicUsize::new(0)),
             jobs: mpsc::channel().0,
         });
@@ -1832,6 +1875,51 @@ mod tests {
         let edit = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, txid);
         writer.journal(1, txid, &edit).unwrap();
         TEST_QUEUE_LIMIT.store(QUEUED_EDITS_LIMIT, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn blackholed_journal_does_not_stall_sync_or_segment_roll() {
+        let scratch = Scratch::new("qwriter-blackhole-latency");
+        let format = JournalFormat::hadoop_3_5(7, "CID-test");
+        let mut rpc_ports = Vec::new();
+        for index in 0..2 {
+            let edits = scratch.0.join(format!("jn{index}"));
+            fs::create_dir_all(&edits).unwrap();
+            let (rpc, _http) = hdfs_journalnode::serve_loopback(&edits).unwrap();
+            format_journal(rpc, &format);
+            rpc_ports.push(rpc.port());
+        }
+        // Blackholed third JournalNode: accepts TCP and never replies.
+        let blackhole = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let blackhole_port = blackhole.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in blackhole.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let uri = format!(
+            "qjournal://127.0.0.1:{};127.0.0.1:{};127.0.0.1:{blackhole_port}/ns1",
+            rpc_ports[0], rpc_ports[1]
+        );
+        let mut writer = QJournal::open(&uri, &format).unwrap();
+        writer.fence().unwrap();
+        writer.start_segment(1).unwrap();
+        let start = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 1);
+        writer.journal(1, 1, &start).unwrap();
+        // Syncs and segment rolls must stay near healthy quorum latency, not RPC_TIMEOUT (20s).
+        let t0 = std::time::Instant::now();
+        let end = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::End, 2);
+        writer.journal(1, 2, &end).unwrap();
+        writer.finalize_segment(1, 2).unwrap();
+        writer.start_segment(3).unwrap();
+        let next = hdfs_journalnode::encode_marker(hdfs_journalnode::SegmentMarker::Start, 3);
+        writer.journal(3, 3, &next).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "sync + roll with one blackholed journal took {elapsed:?} (expected < 3s)"
+        );
     }
 
     fn boot_journals(scratch: &Scratch, format: &JournalFormat) -> (Vec<u16>, String) {

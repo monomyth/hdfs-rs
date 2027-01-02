@@ -30,6 +30,10 @@ impl<'a> JournalDir<'a> {
         self.label
     }
 
+    pub(crate) fn try_clone_fd(&self) -> Result<File, HdfsError> {
+        self.file.try_clone().map_err(|err| self.err(&err))
+    }
+
     pub(crate) fn sync(&self) -> Result<(), HdfsError> {
         fsync(self.file).map_err(|err| self.err(&std::io::Error::from(err)))
     }

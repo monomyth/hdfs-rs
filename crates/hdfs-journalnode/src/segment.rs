@@ -656,6 +656,44 @@ pub(crate) fn copy_journaled_edits_in(
     max_txns: u32,
     max_bytes: usize,
 ) -> Result<JournaledEdits, HdfsError> {
+    copy_journaled_edits_from_names(dir, since, max_txns, max_bytes, None)
+}
+
+pub(crate) fn copy_journaled_edits_with_hint(
+    dir: &JournalDir<'_>,
+    since: u64,
+    max_txns: u32,
+    max_bytes: usize,
+    open_segment: Option<u64>,
+) -> Result<JournaledEdits, HdfsError> {
+    if let Some(start) = open_segment {
+        if since >= start {
+            let candidate = in_progress_name(start);
+            if dir.is_file(&candidate) {
+                if let Ok(batch) = copy_journaled_edits_from_names(
+                    dir,
+                    since,
+                    max_txns,
+                    max_bytes,
+                    Some(vec![candidate]),
+                ) {
+                    if batch.txn_count > 0 || max_txns == 0 {
+                        return Ok(batch);
+                    }
+                }
+            }
+        }
+    }
+    copy_journaled_edits_in(dir, since, max_txns, max_bytes)
+}
+
+fn copy_journaled_edits_from_names(
+    dir: &JournalDir<'_>,
+    since: u64,
+    max_txns: u32,
+    max_bytes: usize,
+    explicit: Option<Vec<String>>,
+) -> Result<JournaledEdits, HdfsError> {
     let mut out = Vec::new();
     let mut count = 0u32;
     let mut expected = since;
@@ -666,12 +704,21 @@ pub(crate) fn copy_journaled_edits_in(
             bytes: out,
         });
     }
-    for name in logical_names(dir)? {
+    let candidates = match explicit {
+        Some(names) => names,
+        None => logical_names(dir)?,
+    };
+    for name in candidates {
         if count >= max_txns {
             break;
         }
+        if let Some((_start, end)) = parse_finalized_name(&name) {
+            if end < since {
+                continue;
+            }
+        }
         let label = Path::new(&name);
-        let mut file = dir.open_rw(&name)?;
+        let mut file = dir.open_ro(&name)?;
         let scan = scan_file(&mut file, true)?;
         if scan.last_txid.is_some_and(|last| last < since) {
             continue;
@@ -1923,6 +1970,17 @@ mod tests {
         let view = crate::dirfd::borrow_dir(&held, "current");
         let err = copy_journaled_edits_in(&view, 50, 10, JOURNALED_EDITS_BUDGET).unwrap_err();
         assert!(err.to_string().contains("cache miss"), "{err}");
+    }
+
+    #[test]
+    fn copy_journaled_edits_skips_old_finalized_segments_without_opening() {
+        let dir = write_segment("skip-old", 101);
+        // Place a corrupt finalized segment for txids 1..=2; since=101 must skip it without opening.
+        fs::write(dir.join(finalized_name(1, 2)), b"not a valid edit log").unwrap();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let batch = copy_journaled_edits_in(&view, 101, 10, JOURNALED_EDITS_BUDGET).unwrap();
+        assert_eq!(batch.txn_count, 1);
     }
 
     fn write_segment(name: &str, start: u64) -> PathBuf {

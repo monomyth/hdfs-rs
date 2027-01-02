@@ -568,6 +568,14 @@ impl Journal {
         self.lock().writing_segment()
     }
 
+    pub(crate) fn open_segment_start(&self) -> Option<u64> {
+        self.lock().open_segment_start()
+    }
+
+    pub(crate) fn clone_current_dir_fd(&self) -> Result<File, HdfsError> {
+        self.with_current(|dir| dir.try_clone_fd())
+    }
+
     pub(crate) fn resume_sync(&self) -> Result<(), HdfsError> {
         self.lock().resume_sync()
     }
@@ -1259,6 +1267,10 @@ impl JournalCore {
         self.current_in_progress
     }
 
+    pub(crate) fn open_segment_start(&self) -> Option<u64> {
+        self.segment.as_ref().map(OpenSegment::start_txid)
+    }
+
     /// Drop the writer only when `start_txid` is the segment this process
     /// started. `Journal.java` 637-643 and `FileJournalManager.java` 158-160.
     fn release_writer(&mut self, start_txid: u64) {
@@ -1530,26 +1542,34 @@ fn dir_stamp(dir: &Path) -> Option<(i64, i64)> {
 
 fn highest_txid(current: &crate::dirfd::JournalDir<'_>) -> Result<u64, HdfsError> {
     let mut highest = 0u64;
-    for name in edit_names(current)? {
-        let mut file = current.open_rw(&name)?;
+    let mut in_progress = Vec::new();
+    let mut finalized = Vec::new();
+    for name in current.file_names()? {
+        if let Some((_start, end)) = segment::parse_finalized_name(&name) {
+            finalized.push((end, name));
+        } else if segment::parse_in_progress_name(&name).is_some() {
+            in_progress.push(name);
+        }
+    }
+    for name in in_progress {
+        let mut file = current.open_ro(&name)?;
+        let scan = segment::scan_file(&mut file, true)?;
+        if let Some(txid) = scan.last_txid {
+            highest = highest.max(txid);
+        }
+    }
+    finalized.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (end, name) in finalized {
+        if end <= highest {
+            break;
+        }
+        let mut file = current.open_ro(&name)?;
         let scan = segment::scan_file(&mut file, true)?;
         if let Some(txid) = scan.last_txid {
             highest = highest.max(txid);
         }
     }
     Ok(highest)
-}
-
-fn edit_names(current: &crate::dirfd::JournalDir<'_>) -> Result<Vec<String>, HdfsError> {
-    let mut names = Vec::new();
-    for name in current.file_names()? {
-        if segment::parse_finalized_name(&name).is_some()
-            || segment::parse_in_progress_name(&name).is_some()
-        {
-            names.push(name);
-        }
-    }
-    Ok(names)
 }
 
 fn segment_layout_of(segment: &mut OpenSegment) -> i32 {

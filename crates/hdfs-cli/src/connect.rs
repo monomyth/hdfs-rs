@@ -308,6 +308,14 @@ fn collect_peers<T>(
 /// How long an HA-state probe may wait on one NameNode.
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Hadoop 3.5.0 ipc.client.rpc-timeout.ms default is 120000 (core-default.xml).
+/// A client waits that long for a response from a NameNode that is slow but
+/// alive, for example while an edit-log sync waits on a journal. The old 20 s
+/// limit gave up with unanswered (Resource temporarily unavailable) after the
+/// NameNode had already applied the write. The client does not resend the
+/// call, so a non-idempotent write is not applied twice.
+pub(crate) const CLIENT_RPC_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub(crate) fn dial(
     address: &str,
     user: &str,
@@ -320,7 +328,7 @@ pub(crate) fn dial(
         protocol,
         version,
         Duration::from_secs(10),
-        Duration::from_secs(20),
+        CLIENT_RPC_TIMEOUT,
     )
 }
 
@@ -503,6 +511,12 @@ fn transfer_nodes(nodes: &[DataNode]) -> Vec<TransferNode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_rpc_timeout_matches_hadoop_default() {
+        // core-default.xml ipc.client.rpc-timeout.ms = 120000.
+        assert_eq!(CLIENT_RPC_TIMEOUT, Duration::from_secs(120));
+    }
 
     #[test]
     fn would_block_is_an_unanswered_probe() {
