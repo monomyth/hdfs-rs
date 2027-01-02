@@ -7,7 +7,7 @@ The drop-in goal has three parts, and they are not the same phase:
 - **CLI compatibility** (`hdfs dfs` output and the full flag set) and **on-disk layout** come after the DataNode is on the cluster.
 - **NameNode, edit log, and QJM** come after that.
 
-The current software includes the HA NameNode, which takes over when promoted, and `hdfs-zkfc`, which elects and fences. Checkpoints fail closed on erasure-coding policy edits (ACL, xattr, snapshot, and delegation-token edits are applied). Java applies erasure-coding policy edits. They are open work, not limits Java shares. See [LIMITS.md](../LIMITS.md). Router-based federation is out of scope.
+The current software includes the HA NameNode, which takes over when promoted, and `hdfs-zkfc`, which elects and fences. The NameNode and client also support snapshots, trash, storage policies, encryption zones, observer reads, and erasure coding. Separate Rust servers provide HttpFS and key management. Checkpoints apply erasure-coding policy edits and store striped files, along with ACL, extended-attribute, snapshot, and delegation-token edits. An unknown edit still stops a checkpoint and leaves the previous image in place. See [LIMITS.md](../LIMITS.md). Router-based federation is out of scope.
 
 Where the pieces stand is in the [README](../README.md). This file is the original phase list, not a claim that every later phase is running.
 
@@ -26,7 +26,7 @@ Done when all of the following are true:
 - A Java client can read a block stored here, and a pipeline write from a Java client or Java DataNode completes, with checksums.
 - Packet bodies are streamed. Offsets and lengths are `u64`.
 - Deployed as a DataNode the Java NameNode shows as live.
-- If the cluster is HA, the DataNode uses the active NameNode address from the site XML (those keys are preserved today and not interpreted yet).
+- If the cluster is HA, the DataNode registers with each NameNode named by the site XML (`dfs.ha.namenodes.<nameservice>` and `dfs.namenode.rpc-address.<nameservice>.<nnid>`).
 
 ## Phase 2 — DataNode on-disk layout
 
@@ -52,6 +52,6 @@ Done when three JournalNodes accept a new epoch only if it fences `last-promised
 
 Done when a Hadoop client of the chosen version can `-ls`, `-put`, and `-get` against an hdfs-rs NameNode, and hdfs-rs can read an fsimage, an edit segment, and a `blk_*` / `.meta` pair produced by that version.
 
-CLI work that belongs here, not in phase 1: the rest of the `hdfs dfs` flag set. `dfs`, `dfsadmin` (`-report`, `-safemode`, `-rollEdits`), `fsck`, and `haadmin` already call the Hadoop 3.5.0 NameNode protocols. `-setrep` is refused. `hdfs fsck` uses the NameNode HTTP `/fsck` page.
+CLI work that belongs here, not in phase 1: the rest of the `hdfs dfs` flag set. `dfs`, `dfsadmin` (`-report`, `-safemode`, `-rollEdits`), `fsck`, and `haadmin` already call the Hadoop 3.5.0 NameNode protocols. `-setrep` is implemented. `hdfs fsck` uses the NameNode HTTP `/fsck` page.
 
 Config work that belongs here: the key set covers HA and the DataNode properties a real `hdfs-site.xml` uses; `hdfs config convert` round-trips that directory for the keys we model; the opt-in XML policy is covered by tests (the warn policy and the drop-in override already are).

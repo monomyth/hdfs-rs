@@ -27,16 +27,16 @@ Trunk is not a tarball on that page. It is the GitHub default branch and it was 
 - 3.3.6 is **2023 Jun 23**. The version was named; the page supplies the date.
 - The download page also lists **2.10.2 (2022 May 31)**.
 
-## What we track, and what phase 1 actually speaks
+## What we track
 
-3.5.0 is the reference tree for defaults and for on-disk names below. The DataNode proto bundle is **not** pinned to 3.5.0. The cluster version is unknown and may be older. `crates/hdfs-proto/vendor/VERSION` selects the tree that `prost` compiles. See `docs/PROTOCOL.md`.
+3.5.0 is the reference tree for defaults and for on-disk names below. The vendored protocol buffers are also Hadoop 3.5.0. `crates/hdfs-proto/vendor/VERSION` selects the tree that `prost` compiles; its default is `3.5.0`. See `docs/PROTOCOL.md`.
 
 Defaults confirmed in the 3.5.0 tag (`core-default.xml`, `hdfs-default.xml`):
 
 - `fs.defaultFS` = `file:///`
 - `hadoop.tmp.dir` = `/tmp/hadoop-${user.name}`
-- `dfs.replication` = `3`
-- `dfs.blocksize` = `134217728`
+- `dfs.replication` = `3` (replicas)
+- `dfs.blocksize` = `134217728` bytes (128 MiB)
 - `dfs.namenode.rpc-address` empty; the property text says the default RPC port is 8020
 - `dfs.namenode.name.dir` = `file://${hadoop.tmp.dir}/dfs/name`
 - `dfs.datanode.data.dir` = `file://${hadoop.tmp.dir}/dfs/data`
@@ -44,7 +44,7 @@ Defaults confirmed in the 3.5.0 tag (`core-default.xml`, `hdfs-default.xml`):
 - `dfs.datanode.ipc.address` = `0.0.0.0:9867`
 - `dfs.datanode.http.address` = `0.0.0.0:9864`
 - `dfs.datanode.hostname` empty
-- `dfs.heartbeat.interval` = `3`
+- `dfs.heartbeat.interval` = `3` s
 - `dfs.checksum.type` = `CRC32C`
 - `dfs.journalnode.rpc-address` = `0.0.0.0:8485`
 - `dfs.journalnode.http-address` = `0.0.0.0:8480`
@@ -53,24 +53,24 @@ Defaults confirmed in the 3.5.0 tag (`core-default.xml`, `hdfs-default.xml`):
 
 ## Protocols to match
 
-Phase 1, for the vendored version, not necessarily 3.5.0:
+DataNode protocols, vendored from 3.5.0:
 
 - `DatanodeProtocol.proto` — register, heartbeat, block report, incremental block report, commands
 - `datatransfer.proto` plus the packet stream — client and pipeline reads and writes
 
-Later, still against a chosen Hadoop version (3.5.0 unless we have a reason to track trunk):
+NameNode, client, and JournalNode protocols, also vendored from 3.5.0:
 
 - `ClientNamenodeProtocol.proto` (`ClientProtocol`)
 - `QJournalProtocol.proto`
-- `ClientDatanodeProtocol.proto`, `InterDatanodeProtocol.proto`
-- `NamenodeProtocol.proto` when a standby NameNode exists (not scheduled)
-- `DatanodeLifelineProtocol.proto`
+- `ClientDatanodeProtocol.proto` (also contains the inter-DataNode protocol)
+- `NamenodeProtocol.proto`
+- `HAServiceProtocol.proto`, `fsimage.proto`, `encryption.proto`, `erasurecoding.proto`
 
 Those files were present on the 3.5.0 tag under `hadoop-hdfs-project/hadoop-hdfs/src/main/proto` and `hadoop-hdfs-project/hadoop-hdfs-client/src/main/proto`.
 
-## On-disk formats to match later
+## On-disk formats
 
-Not phase 1. Phase 1 starts from an empty data directory.
+The NameNode, DataNode, and JournalNode use the 3.5.0 formats below, subject to the limits in [LIMITS.md](../LIMITS.md).
 
 NameNode image and edits, from the 3.5.0 sources:
 
