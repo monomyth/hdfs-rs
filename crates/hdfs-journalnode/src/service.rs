@@ -401,6 +401,7 @@ impl Node {
                 committed,
                 highest,
                 current_dir,
+                dir_fd,
                 batches_written,
                 txns_written,
                 bytes_written,
@@ -411,20 +412,27 @@ impl Node {
                 let committed = live.journal.stored_committed().unwrap_or(0);
                 let highest = live.journal.highest_txid();
                 let current_dir = live.journal.current_dir();
+                let dir_fd = live.journal.clone_current_dir_fd().ok();
                 (
                     state,
                     committed,
                     highest,
                     current_dir,
+                    dir_fd,
                     live.batches_written,
                     live.txns_written,
                     live.bytes_written,
                     live.last_journal_timestamp_ms,
                 )
             };
-            // Scan segment files outside the per-journal RPC mutex so HTTP
-            // /jmx and /prom scrapes never stall active journal() writes.
-            let segments = snapshot_segments_path(&current_dir).unwrap_or_default();
+            // Scan segment files outside the per-journal RPC mutex using the
+            // cloned pinned directory fd so /jmx and /prom scrapes never stall writes.
+            let segments = dir_fd
+                .and_then(|held| {
+                    let dir = crate::dirfd::borrow_dir(&held, "current");
+                    snapshot_segments(&dir).ok()
+                })
+                .unwrap_or_default();
             let lag = committed.saturating_sub(highest);
             journals.push(JournalSnapshot {
                 journal_id: jid,
@@ -881,16 +889,14 @@ impl Node {
             // Finalized-only manifests (used by JournalNodeSyncer) only read
             // immutable filenames, so run the directory scan outside live.lock().
             let live_arc = self.get_or_open(jid(&request.jid), ns(&request.name_service_id))?;
-            let (current_dir, highest, committed) = {
+            let (held, highest, committed) = {
                 let live = Self::lock_live_for_rpc(&live_arc)?;
                 (
-                    live.journal.current_dir(),
+                    live.journal.clone_current_dir_fd().map_err(map_err)?,
                     live.journal.highest_txid(),
                     live.journal.stored_committed(),
                 )
             };
-            let held = File::open(&current_dir)
-                .map_err(|err| map_err(storage::io_err(&current_dir, &err)))?;
             let dir = crate::dirfd::borrow_dir(&held, "current");
             let logs = list_logs(&dir, since, false, highest, committed).map_err(map_err)?;
             let committed_txn_id = match committed {
@@ -978,7 +984,7 @@ impl Node {
                     "The journal edits cache does not contain the requested txid".into(),
                 ));
             }
-            let writing = live.journal.writing_segment();
+            let open_segment = live.journal.open_segment_start();
             let batch = live
                 .journal
                 .with_current(|dir| {
@@ -987,7 +993,7 @@ impl Node {
                         since,
                         request.max_txns,
                         segment::JOURNALED_EDITS_BUDGET,
-                        writing,
+                        open_segment,
                     )
                 })
                 .map_err(map_err)?;
@@ -2208,12 +2214,6 @@ fn disk_space(path: &Path) -> (u64, u64) {
     let total = stat.f_blocks.saturating_mul(frsize);
     let avail = stat.f_bavail.saturating_mul(frsize);
     (total, avail)
-}
-
-fn snapshot_segments_path(current_dir: &Path) -> Result<Vec<SegmentSnapshot>, HdfsError> {
-    let held = File::open(current_dir).map_err(|err| storage::io_err(current_dir, &err))?;
-    let dir = crate::dirfd::borrow_dir(&held, "current");
-    snapshot_segments(&dir)
 }
 
 fn snapshot_segments(dir: &JournalDir<'_>) -> Result<Vec<SegmentSnapshot>, HdfsError> {

@@ -342,8 +342,10 @@ impl QJournal {
         let owned = records.to_vec();
         let mut was_out_of_sync = Vec::with_capacity(self.loggers.len());
         for logger in &mut self.loggers {
-            if logger.failed.load(Ordering::SeqCst) {
+            if !logger.out_of_sync && logger.failed.load(Ordering::SeqCst) {
                 logger.out_of_sync = true;
+                let node = format!("{}:{}", logger.host, logger.rpc_port);
+                crate::metrics::nn_metrics().record_journal_node_failure(&node);
             }
             was_out_of_sync.push(logger.out_of_sync);
         }
@@ -526,7 +528,7 @@ impl QJournal {
                 )));
                 continue;
             }
-            if every_logger
+            if method == "startLogSegment"
                 && (self.loggers[index].out_of_sync
                     || self.loggers[index].failed.load(Ordering::SeqCst))
                 && self.loggers[index].busy.load(Ordering::SeqCst)

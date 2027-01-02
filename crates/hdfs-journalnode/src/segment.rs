@@ -650,14 +650,13 @@ pub(crate) const JOURNALED_EDITS_BUDGET: usize = 8 * 1024 * 1024;
 
 // java: FileJournalManager.getRemoteEditLogs
 // java: FileJournalManager.selectInputStreams
-#[cfg(test)]
 pub(crate) fn copy_journaled_edits_in(
     dir: &JournalDir<'_>,
     since: u64,
     max_txns: u32,
     max_bytes: usize,
 ) -> Result<JournaledEdits, HdfsError> {
-    copy_journaled_edits_with_hint(dir, since, max_txns, max_bytes, None)
+    copy_journaled_edits_from_names(dir, since, max_txns, max_bytes, None)
 }
 
 pub(crate) fn copy_journaled_edits_with_hint(
@@ -665,7 +664,35 @@ pub(crate) fn copy_journaled_edits_with_hint(
     since: u64,
     max_txns: u32,
     max_bytes: usize,
-    writing_segment: Option<u64>,
+    open_segment: Option<u64>,
+) -> Result<JournaledEdits, HdfsError> {
+    if let Some(start) = open_segment {
+        if since >= start {
+            let candidate = in_progress_name(start);
+            if dir.is_file(&candidate) {
+                if let Ok(batch) = copy_journaled_edits_from_names(
+                    dir,
+                    since,
+                    max_txns,
+                    max_bytes,
+                    Some(vec![candidate]),
+                ) {
+                    if batch.txn_count > 0 || max_txns == 0 {
+                        return Ok(batch);
+                    }
+                }
+            }
+        }
+    }
+    copy_journaled_edits_in(dir, since, max_txns, max_bytes)
+}
+
+fn copy_journaled_edits_from_names(
+    dir: &JournalDir<'_>,
+    since: u64,
+    max_txns: u32,
+    max_bytes: usize,
+    explicit: Option<Vec<String>>,
 ) -> Result<JournaledEdits, HdfsError> {
     let mut out = Vec::new();
     let mut count = 0u32;
@@ -677,18 +704,9 @@ pub(crate) fn copy_journaled_edits_with_hint(
             bytes: out,
         });
     }
-    // Fast path: when `since` falls in the active in-progress segment, read
-    // it directly without scanning the whole directory.
-    let candidates: Vec<String> = match writing_segment {
-        Some(start) if since >= start => {
-            let candidate = in_progress_name(start);
-            if dir.is_file(&candidate) {
-                vec![candidate]
-            } else {
-                logical_names(dir)?
-            }
-        }
-        _ => logical_names(dir)?,
+    let candidates = match explicit {
+        Some(names) => names,
+        None => logical_names(dir)?,
     };
     for name in candidates {
         if count >= max_txns {

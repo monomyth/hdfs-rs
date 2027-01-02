@@ -568,6 +568,14 @@ impl Journal {
         self.lock().writing_segment()
     }
 
+    pub(crate) fn open_segment_start(&self) -> Option<u64> {
+        self.lock().open_segment_start()
+    }
+
+    pub(crate) fn clone_current_dir_fd(&self) -> Result<File, HdfsError> {
+        self.with_current(|dir| dir.try_clone_fd())
+    }
+
     pub(crate) fn resume_sync(&self) -> Result<(), HdfsError> {
         self.lock().resume_sync()
     }
@@ -1257,6 +1265,10 @@ impl JournalCore {
     /// stream does not clear this.
     pub(crate) fn writing_segment(&self) -> Option<u64> {
         self.current_in_progress
+    }
+
+    pub(crate) fn open_segment_start(&self) -> Option<u64> {
+        self.segment.as_ref().map(OpenSegment::start_txid)
     }
 
     /// Drop the writer only when `start_txid` is the segment this process
