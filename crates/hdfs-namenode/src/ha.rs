@@ -2925,6 +2925,8 @@ fn handle_parsed_frame<C: FailoverController + Clone>(
                 | "listEncryptionZones"
                 | "getEZForPath"
                 | "listReencryptionStatus"
+                | "listCachePools"
+                | "listCacheDirectives"
         ) {
             caller.lock().unwrap_or_else(|err| err.into_inner()).clone()
         } else {
@@ -3695,7 +3697,13 @@ fn encode_rpc_frame(
         server_ipc_version_num: Some(u32::from(RPC_VERSION)),
         exception_class_name: class_name,
         error_msg,
-        error_detail: None,
+        // Hadoop 3.5.0 Server.populateResponseParamsOnError sets ERROR_APPLICATION
+        // on application errors; without it the Java client logs
+        // "Detailed error code not set by server on rpc error".
+        error_detail: (status == rpc_response_header_proto::RpcStatusProto::Error as i32).then_some(
+            hdfs_proto::vendor::hadoop::common::rpc_response_header_proto::RpcErrorCodeProto::ErrorApplication
+                as i32,
+        ),
         client_id: None,
         retry_count: None,
         state_id,

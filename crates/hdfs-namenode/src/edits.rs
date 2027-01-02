@@ -700,7 +700,7 @@ fn read_cache_pool(cursor: &mut Cursor<'_>) -> Result<CachePool, HdfsError> {
         None
     };
     let mode = if flags & 0x4 != 0 {
-        Some(cursor.u16()?)
+        Some(cursor.u16()? & 0o1777)
     } else {
         None
     };
