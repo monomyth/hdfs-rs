@@ -439,11 +439,18 @@ pub(crate) fn visible_locations_at<R: Rpc, B: Blocks>(
             open = true;
         }
     }
+    let file_len = locations.file_length;
     let result = locations
         .blocks
         .iter()
-        .map(|block| block_loc(block, 0))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|block| {
+            let mut loc = block_loc(block, 0)?;
+            if !open && loc.offset.saturating_add(loc.length) > file_len {
+                loc.length = file_len.saturating_sub(loc.offset);
+            }
+            Ok(loc)
+        })
+        .collect::<Result<Vec<_>, HdfsError>>()?;
     Ok((result, open))
 }
 

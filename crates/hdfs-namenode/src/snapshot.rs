@@ -1502,27 +1502,26 @@ mod tests {
         let live_tr = proc.reader_block_locations("/data/tr.txt").unwrap().blocks;
         assert_eq!(live_tr.len(), 1);
 
-        // Append /data/ap.txt without NEW_BLOCK: must NOT mutate partial snapshotted block b_ap1
+        // Append /data/ap.txt without NEW_BLOCK: Hadoop 3.5.0 reopens the partial
+        // last block even when a snapshot still names it, and grows that block.
         let (append_blk, _, _) = proc
             .append("/data/ap.txt", "c4", "127.0.0.1", false)
             .unwrap();
-        assert!(
-            append_blk.is_none(),
-            "append on snapshotted partial block must force new block allocation"
-        );
-        let (b_ap2, _, _) = proc.add_block("/data/ap.txt", "c4", None, &[]).unwrap();
-        let _ = proc.received("dn1", "s1", b_ap2.id, 50, b_ap2.gen_stamp);
-        let _ = proc.complete("/data/ap.txt", "c4", Some(50)).unwrap();
+        let append_blk =
+            append_blk.expect("append on snapshotted partial block must reopen that block");
+        assert_eq!(append_blk.block.id, b_ap1.id);
+        let _ = proc.received("dn1", "s1", b_ap1.id, 150, append_blk.block.gen_stamp);
+        let _ = proc.complete("/data/ap.txt", "c4", Some(150)).unwrap();
         let snap_ap = proc
             .reader_block_locations("/data/.snapshot/s1/ap.txt")
             .unwrap()
             .blocks;
         assert_eq!(snap_ap.len(), 1);
         assert_eq!(snap_ap[0].0.id, b_ap1.id);
-        assert_eq!(snap_ap[0].0.num_bytes, 100);
         let live_ap = proc.reader_block_locations("/data/ap.txt").unwrap().blocks;
-        assert_eq!(live_ap.len(), 2);
-        assert_eq!(live_ap[1].0.id, b_ap2.id);
+        assert_eq!(live_ap.len(), 1);
+        assert_eq!(live_ap[0].0.id, b_ap1.id);
+        assert_eq!(live_ap[0].0.num_bytes, 150);
 
         // Concat on snapshotted target or source -> SnapshotException
         let err = proc
@@ -1635,5 +1634,199 @@ mod tests {
             .lookup("/outside_f1/d_live/added.txt")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn copy_on_truncate_then_delete_and_child_deleted_before_parent_roundtrip_fsimage() {
+        let mut proc = crate::process::NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.register("dn1");
+        let _ = proc.mkdirs("/snap", 0o755).unwrap();
+        let _ = proc.allow_snapshot("/snap").unwrap();
+
+        // File tr1: snap s1 -> copy-on-truncate -> delete (no s2)
+        let _ = proc
+            .create("/snap/tr1.txt", "c1", 1, 0o644, false, 65_536)
+            .unwrap();
+        let (b_tr1, _, _) = proc.add_block("/snap/tr1.txt", "c1", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_tr1.id, 100, b_tr1.gen_stamp);
+        let _ = proc.complete("/snap/tr1.txt", "c1", Some(100)).unwrap();
+
+        // File tr2: snap s1 -> copy-on-truncate -> snap s2 -> delete
+        let _ = proc
+            .create("/snap/tr2.txt", "c2", 1, 0o644, false, 65_536)
+            .unwrap();
+        let (b_tr2_s1, _, _) = proc.add_block("/snap/tr2.txt", "c2", None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b_tr2_s1.id, 100, b_tr2_s1.gen_stamp);
+        let _ = proc.complete("/snap/tr2.txt", "c2", Some(100)).unwrap();
+
+        // Dir parent with c1.txt and c2.txt: delete c1.txt BEFORE deleting parent
+        let _ = proc.mkdirs("/snap/parent", 0o755).unwrap();
+        let _ = proc
+            .create("/snap/parent/c1.txt", "c3", 1, 0o644, false, 65_536)
+            .unwrap();
+        let (b_c1, _, _) = proc
+            .add_block("/snap/parent/c1.txt", "c3", None, &[])
+            .unwrap();
+        let _ = proc.received("dn1", "s1", b_c1.id, 10, b_c1.gen_stamp);
+        let _ = proc
+            .complete("/snap/parent/c1.txt", "c3", Some(10))
+            .unwrap();
+
+        let _ = proc
+            .create("/snap/parent/c2.txt", "c4", 1, 0o644, false, 65_536)
+            .unwrap();
+        let (b_c2, _, _) = proc
+            .add_block("/snap/parent/c2.txt", "c4", None, &[])
+            .unwrap();
+        let _ = proc.received("dn1", "s1", b_c2.id, 20, b_c2.gen_stamp);
+        let _ = proc
+            .complete("/snap/parent/c2.txt", "c4", Some(20))
+            .unwrap();
+
+        let _ = proc.create_snapshot("/snap", Some("s1")).unwrap();
+
+        // Copy-on-truncate tr1 to 40 B, then delete
+        let tr1_res = proc
+            .truncate("/snap/tr1.txt", 40, "c5", "127.0.0.1")
+            .unwrap();
+        assert!(!tr1_res.0);
+        let tr1_id = proc.namespace().lookup("/snap/tr1.txt").unwrap().unwrap();
+        let b_tr1_cot = proc.namespace().node(tr1_id).unwrap().blocks[0].clone();
+        assert_ne!(b_tr1_cot.id, b_tr1.id);
+        let _ = proc.received("dn1", "s1", b_tr1_cot.id, 40, b_tr1_cot.gen_stamp);
+        let _ = proc
+            .commit_block_synchronization(
+                b_tr1.id,
+                b_tr1_cot.gen_stamp,
+                40,
+                true,
+                false,
+                &["dn1".to_string()],
+                &["s1".to_string()],
+            )
+            .unwrap();
+        let _ = proc.delete("/snap/tr1.txt", false).unwrap();
+
+        // tr1's copy-on-truncate block (b_tr1_cot) is unreferenced because s1 holds b_tr1
+        let unref_tr1 = proc
+            .namespace()
+            .filter_unreferenced_blocks(&[b_tr1.id, b_tr1_cot.id]);
+        assert_eq!(unref_tr1, vec![b_tr1_cot.id]);
+
+        // Copy-on-truncate tr2 to 40 B, take s2, then delete
+        let tr2_res = proc
+            .truncate("/snap/tr2.txt", 40, "c6", "127.0.0.1")
+            .unwrap();
+        assert!(!tr2_res.0);
+        let tr2_id = proc.namespace().lookup("/snap/tr2.txt").unwrap().unwrap();
+        let b_tr2_s2 = proc.namespace().node(tr2_id).unwrap().blocks[0].clone();
+        assert_ne!(b_tr2_s2.id, b_tr2_s1.id);
+        let _ = proc.received("dn1", "s1", b_tr2_s2.id, 40, b_tr2_s2.gen_stamp);
+        let _ = proc
+            .commit_block_synchronization(
+                b_tr2_s1.id,
+                b_tr2_s2.gen_stamp,
+                40,
+                true,
+                false,
+                &["dn1".to_string()],
+                &["s1".to_string()],
+            )
+            .unwrap();
+        let _ = proc.create_snapshot("/snap", Some("s2")).unwrap();
+        let _ = proc.delete("/snap/tr2.txt", false).unwrap();
+
+        // Both b_tr2_s1 (in s1) and b_tr2_s2 (in s2) remain referenced
+        let unref_tr2 = proc
+            .namespace()
+            .filter_unreferenced_blocks(&[b_tr2_s1.id, b_tr2_s2.id]);
+        assert!(
+            unref_tr2.is_empty(),
+            "expected both snapshot blocks retained, got {unref_tr2:?}"
+        );
+
+        // Create post-snapshot c3.txt, delete c1.txt first, then delete /snap/parent
+        let _ = proc
+            .create("/snap/parent/c3.txt", "c7", 1, 0o644, false, 65_536)
+            .unwrap();
+        let _ = proc.complete("/snap/parent/c3.txt", "c7", Some(0)).unwrap();
+        let _ = proc.delete("/snap/parent/c1.txt", false).unwrap();
+        let _ = proc.delete("/snap/parent", true).unwrap();
+
+        // Checkpoint round-trip
+        let img = std::env::temp_dir().join(format!(
+            "hdfs-rs-se136-{}-fsimage_0000000000000000100",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&img).unwrap();
+            crate::fsimage::write_image(proc.namespace(), &mut f).unwrap();
+        }
+        let loaded = crate::fsimage::read_image(&img).unwrap();
+        let _ = std::fs::remove_file(&img);
+
+        // Verify tr1 in s1 still has b_tr1 (100 B)
+        match resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/tr1.txt")
+            .unwrap()
+            .unwrap()
+        {
+            ResolvedSnapshot::Node(sn) => {
+                assert_eq!(sn.blocks.len(), 1);
+                assert_eq!(sn.blocks[0].id, b_tr1.id);
+                assert_eq!(sn.blocks[0].num_bytes, 100);
+            }
+            _ => panic!("expected tr1 in s1"),
+        }
+        // Verify tr2 in s1 has b_tr2_s1 (100 B) and in s2 has b_tr2_s2 (40 B)
+        match resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/tr2.txt")
+            .unwrap()
+            .unwrap()
+        {
+            ResolvedSnapshot::Node(sn) => assert_eq!(sn.blocks[0].id, b_tr2_s1.id),
+            _ => panic!("expected tr2 in s1"),
+        }
+        match resolve_snapshot_path(&loaded, "/snap/.snapshot/s2/tr2.txt")
+            .unwrap()
+            .unwrap()
+        {
+            ResolvedSnapshot::Node(sn) => assert_eq!(sn.blocks[0].id, b_tr2_s2.id),
+            _ => panic!("expected tr2 in s2"),
+        }
+        // Verify /snap/.snapshot/s1/parent STILL has both c1.txt and c2.txt (and not c3.txt)
+        match resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/parent")
+            .unwrap()
+            .unwrap()
+        {
+            ResolvedSnapshot::Node(sn) => {
+                assert_eq!(
+                    sn.children,
+                    vec!["c1.txt".to_string(), "c2.txt".to_string()]
+                );
+            }
+            _ => panic!("expected parent dir in s1"),
+        }
+        assert!(
+            resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/parent/c1.txt")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/parent/c2.txt")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve_snapshot_path(&loaded, "/snap/.snapshot/s1/parent/c3.txt")
+                .unwrap()
+                .is_none()
+        );
+
+        // Deleting s2 releases b_tr2_s2 while keeping b_tr2_s1 for s1
+        let _ = proc.delete_snapshot("/snap", "s2").unwrap();
+        let unref_after_s2 = proc
+            .namespace()
+            .filter_unreferenced_blocks(&[b_tr2_s1.id, b_tr2_s2.id]);
+        assert_eq!(unref_after_s2, vec![b_tr2_s2.id]);
     }
 }

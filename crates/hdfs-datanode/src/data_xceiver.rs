@@ -2762,7 +2762,11 @@ fn read_block(
     };
     let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
     let end = op.offset.saturating_add(op.len);
-    if op.header.base_header.block.generation_stamp != meta.generation
+    // Hadoop 3.5.0 BlockSender.java:274-284: reject when the replica's
+    // generation stamp is behind the request, and allow reading when the
+    // replica has a newer generation stamp (e.g. a snapshotted partial block
+    // that was appended in place).
+    if meta.generation < op.header.base_header.block.generation_stamp
         || op.offset > file_len
         || end > file_len
     {
