@@ -650,11 +650,22 @@ pub(crate) const JOURNALED_EDITS_BUDGET: usize = 8 * 1024 * 1024;
 
 // java: FileJournalManager.getRemoteEditLogs
 // java: FileJournalManager.selectInputStreams
+#[cfg(test)]
 pub(crate) fn copy_journaled_edits_in(
     dir: &JournalDir<'_>,
     since: u64,
     max_txns: u32,
     max_bytes: usize,
+) -> Result<JournaledEdits, HdfsError> {
+    copy_journaled_edits_with_hint(dir, since, max_txns, max_bytes, None)
+}
+
+pub(crate) fn copy_journaled_edits_with_hint(
+    dir: &JournalDir<'_>,
+    since: u64,
+    max_txns: u32,
+    max_bytes: usize,
+    writing_segment: Option<u64>,
 ) -> Result<JournaledEdits, HdfsError> {
     let mut out = Vec::new();
     let mut count = 0u32;
@@ -666,12 +677,30 @@ pub(crate) fn copy_journaled_edits_in(
             bytes: out,
         });
     }
-    for name in logical_names(dir)? {
+    // Fast path: when `since` falls in the active in-progress segment, read
+    // it directly without scanning the whole directory.
+    let candidates: Vec<String> = match writing_segment {
+        Some(start) if since >= start => {
+            let candidate = in_progress_name(start);
+            if dir.is_file(&candidate) {
+                vec![candidate]
+            } else {
+                logical_names(dir)?
+            }
+        }
+        _ => logical_names(dir)?,
+    };
+    for name in candidates {
         if count >= max_txns {
             break;
         }
+        if let Some((_start, end)) = parse_finalized_name(&name) {
+            if end < since {
+                continue;
+            }
+        }
         let label = Path::new(&name);
-        let mut file = dir.open_rw(&name)?;
+        let mut file = dir.open_ro(&name)?;
         let scan = scan_file(&mut file, true)?;
         if scan.last_txid.is_some_and(|last| last < since) {
             continue;
@@ -1923,6 +1952,17 @@ mod tests {
         let view = crate::dirfd::borrow_dir(&held, "current");
         let err = copy_journaled_edits_in(&view, 50, 10, JOURNALED_EDITS_BUDGET).unwrap_err();
         assert!(err.to_string().contains("cache miss"), "{err}");
+    }
+
+    #[test]
+    fn copy_journaled_edits_skips_old_finalized_segments_without_opening() {
+        let dir = write_segment("skip-old", 101);
+        // Place a corrupt finalized segment for txids 1..=2; since=101 must skip it without opening.
+        fs::write(dir.join(finalized_name(1, 2)), b"not a valid edit log").unwrap();
+        let held = File::open(&dir).unwrap();
+        let view = crate::dirfd::borrow_dir(&held, "current");
+        let batch = copy_journaled_edits_in(&view, 101, 10, JOURNALED_EDITS_BUDGET).unwrap();
+        assert_eq!(batch.txn_count, 1);
     }
 
     fn write_segment(name: &str, start: u64) -> PathBuf {

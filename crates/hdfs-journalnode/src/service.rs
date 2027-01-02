@@ -396,16 +396,36 @@ impl Node {
 
         let mut journals = Vec::with_capacity(live_entries.len());
         for (jid, live_arc) in live_entries {
-            let live = live_arc.lock().unwrap_or_else(|err| err.into_inner());
-            let state = live.journal.state();
-            let committed = live.journal.stored_committed().unwrap_or(0);
-            let highest = live.journal.highest_txid();
+            let (
+                state,
+                committed,
+                highest,
+                current_dir,
+                batches_written,
+                txns_written,
+                bytes_written,
+                last_journal_timestamp_ms,
+            ) = {
+                let live = live_arc.lock().unwrap_or_else(|err| err.into_inner());
+                let state = live.journal.state();
+                let committed = live.journal.stored_committed().unwrap_or(0);
+                let highest = live.journal.highest_txid();
+                let current_dir = live.journal.current_dir();
+                (
+                    state,
+                    committed,
+                    highest,
+                    current_dir,
+                    live.batches_written,
+                    live.txns_written,
+                    live.bytes_written,
+                    live.last_journal_timestamp_ms,
+                )
+            };
+            // Scan segment files outside the per-journal RPC mutex so HTTP
+            // /jmx and /prom scrapes never stall active journal() writes.
+            let segments = snapshot_segments_path(&current_dir).unwrap_or_default();
             let lag = committed.saturating_sub(highest);
-            let current_dir = live.journal.current_dir();
-            let segments = live
-                .journal
-                .with_current(snapshot_segments)
-                .unwrap_or_default();
             journals.push(JournalSnapshot {
                 journal_id: jid,
                 formatted: true,
@@ -418,10 +438,10 @@ impl Node {
                 committed_txid: committed,
                 highest_txid: highest,
                 current_lag_txns: lag,
-                batches_written: live.batches_written,
-                txns_written: live.txns_written,
-                bytes_written: live.bytes_written,
-                last_journal_timestamp_ms: live.last_journal_timestamp_ms,
+                batches_written,
+                txns_written,
+                bytes_written,
+                last_journal_timestamp_ms,
                 storage_dir: current_dir.display().to_string(),
                 segments,
                 syncs_60s_num_ops: 0,
@@ -855,9 +875,38 @@ impl Node {
     // java: JournalNodeRpcServer.getEditLogManifest
     // java: JournalNodeRpcServer.getEditLogManifestFromJournal
     fn manifest(&self, request: &qj::GetEditLogManifestRequestProto) -> Result<Vec<u8>, RpcError> {
+        let in_progress_ok = request.in_progress_ok.unwrap_or(false);
+        let since = request.since_tx_id;
+        if !in_progress_ok {
+            // Finalized-only manifests (used by JournalNodeSyncer) only read
+            // immutable filenames, so run the directory scan outside live.lock().
+            let live_arc = self.get_or_open(jid(&request.jid), ns(&request.name_service_id))?;
+            let (current_dir, highest, committed) = {
+                let live = Self::lock_live_for_rpc(&live_arc)?;
+                (
+                    live.journal.current_dir(),
+                    live.journal.highest_txid(),
+                    live.journal.stored_committed(),
+                )
+            };
+            let held = File::open(&current_dir)
+                .map_err(|err| map_err(storage::io_err(&current_dir, &err)))?;
+            let dir = crate::dirfd::borrow_dir(&held, "current");
+            let logs = list_logs(&dir, since, false, highest, committed).map_err(map_err)?;
+            let committed_txn_id = match committed {
+                None => INVALID_TXID,
+                Some(value) => value,
+            };
+            return Ok(encoded(&qj::GetEditLogManifestResponseProto {
+                manifest: RemoteEditLogManifestProto {
+                    logs,
+                    committed_txn_id: Some(committed_txn_id),
+                },
+                http_port: self.http_port,
+                from_url: self.from_url.clone(),
+            }));
+        }
         self.with_live(jid(&request.jid), ns(&request.name_service_id), |live| {
-            let in_progress_ok = request.in_progress_ok.unwrap_or(false);
-            let since = request.since_tx_id;
             let highest = live.journal.highest_txid();
             let committed = live.journal.stored_committed();
             let logs = live
@@ -929,14 +978,16 @@ impl Node {
                     "The journal edits cache does not contain the requested txid".into(),
                 ));
             }
+            let writing = live.journal.writing_segment();
             let batch = live
                 .journal
                 .with_current(|dir| {
-                    segment::copy_journaled_edits_in(
+                    segment::copy_journaled_edits_with_hint(
                         dir,
                         since,
                         request.max_txns,
                         segment::JOURNALED_EDITS_BUDGET,
+                        writing,
                     )
                 })
                 .map_err(map_err)?;
@@ -2157,6 +2208,12 @@ fn disk_space(path: &Path) -> (u64, u64) {
     let total = stat.f_blocks.saturating_mul(frsize);
     let avail = stat.f_bavail.saturating_mul(frsize);
     (total, avail)
+}
+
+fn snapshot_segments_path(current_dir: &Path) -> Result<Vec<SegmentSnapshot>, HdfsError> {
+    let held = File::open(current_dir).map_err(|err| storage::io_err(current_dir, &err))?;
+    let dir = crate::dirfd::borrow_dir(&held, "current");
+    snapshot_segments(&dir)
 }
 
 fn snapshot_segments(dir: &JournalDir<'_>) -> Result<Vec<SegmentSnapshot>, HdfsError> {
