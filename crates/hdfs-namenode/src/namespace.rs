@@ -157,6 +157,12 @@ pub struct Namespace {
     /// Hadoop keeps these inodes in the snapshot diff's deleted list, and
     /// cache stats read that inode's current blocks and children.
     pub(crate) snapshot_deleted: BTreeMap<u64, Node>,
+    /// Current (post-append) metadata of blocks that only snapshots still
+    /// name, as stored in the loaded image: deleted snapshot files keep their
+    /// grown blocks, and a copy-on-truncate FileDiff stores the snapshot's
+    /// blocks with their shared BlockInfo length and generation stamp.
+    /// Hadoop shares BlockInfo, so the block map uses these after a restart.
+    pub(crate) image_block_meta: BTreeMap<u64, BlockMeta>,
 }
 
 /// One ACL entry. Ordinals match `AclEntryType`, `AclEntryScope`, and `FsAction`.
@@ -425,6 +431,7 @@ impl Namespace {
             snapshot_diff_loaded: false,
             dst_references: BTreeMap::new(),
             snapshot_deleted: BTreeMap::new(),
+            image_block_meta: BTreeMap::new(),
         }
     }
 
@@ -577,7 +584,7 @@ impl Namespace {
         node.mode = file.mode;
         node.client_name = None;
         node.client_machine = None;
-        self.pending_truncates.remove(&id);
+        self.forget_pending_truncate(id);
         // CloseOp does not carry a storage policy. FSEditLogLoader leaves the
         // policy from create or setStoragePolicy.
         Ok(())
@@ -1427,7 +1434,7 @@ impl Namespace {
     }
 
     pub(crate) fn clear_pending_truncate(&mut self, id: u64) {
-        self.pending_truncates.remove(&id);
+        self.forget_pending_truncate(id);
     }
 
     pub(crate) fn update_pending_truncate_stamp(&mut self, id: u64, new_stamp: u64) {
@@ -1948,6 +1955,17 @@ impl Namespace {
     /// restore a smaller file than Java does before recovery finishes. A new
     /// block id is copy-on-truncate and is refused so the checkpoint is not
     /// published.
+    /// Drop a pending truncate, remembering the snapshot-held old block's
+    /// current length and generation stamp (Hadoop's shared BlockInfo).
+    pub(crate) fn forget_pending_truncate(&mut self, id: u64) {
+        if let Some(entry) = self.pending_truncates.remove(&id) {
+            if entry.old_block.id != entry.truncate_block.id {
+                self.image_block_meta
+                    .insert(entry.old_block.id, entry.old_block);
+            }
+        }
+    }
+
     pub(crate) fn truncate(
         &mut self,
         path: &str,
@@ -1993,7 +2011,7 @@ impl Namespace {
             node.blocks = kept;
             node.client_name = None;
             node.client_machine = None;
-            self.pending_truncates.remove(&id);
+            self.forget_pending_truncate(id);
             self.unindex_uc_file(id);
             return Ok(());
         }
@@ -2825,7 +2843,7 @@ impl Namespace {
             }
             gone.extend(node.blocks.iter().map(|b| b.id));
             self.children.remove(&current);
-            self.pending_truncates.remove(&current);
+            self.forget_pending_truncate(current);
             self.encryption_zones.remove(&current);
             stack.extend(node.child_ids);
         }

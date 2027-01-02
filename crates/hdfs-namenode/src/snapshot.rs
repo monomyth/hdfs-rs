@@ -1829,4 +1829,134 @@ mod tests {
             .filter_unreferenced_blocks(&[b_tr2_s1.id, b_tr2_s2.id]);
         assert_eq!(unref_after_s2, vec![b_tr2_s2.id]);
     }
+
+    fn se136_roundtrip(
+        proc: &crate::process::NameNodeProcess,
+        tag: &str,
+    ) -> Result<crate::namespace::Namespace, String> {
+        let img = std::env::temp_dir().join(format!(
+            "hdfs-rs-se136-repro-{}-{}-fsimage_0000000000000000200",
+            tag,
+            std::process::id()
+        ));
+        let res = (|| {
+            let mut f = std::fs::File::create(&img).map_err(|e| e.to_string())?;
+            crate::fsimage::write_image(proc.namespace(), &mut f)
+                .map_err(|e| format!("write: {e:?}"))?;
+            drop(f);
+            crate::fsimage::read_image(&img).map_err(|e| format!("read: {e:?}"))
+        })();
+        let _ = std::fs::remove_file(&img);
+        res
+    }
+
+    fn se136_base() -> crate::process::NameNodeProcess {
+        let mut proc = crate::process::NameNodeProcess::new();
+        proc.become_active(1).unwrap();
+        proc.register("dn1");
+        let _ = proc.mkdirs("/snap", 0o755).unwrap();
+        let _ = proc.allow_snapshot("/snap").unwrap();
+        proc
+    }
+
+    fn se136_file(
+        proc: &mut crate::process::NameNodeProcess,
+        path: &str,
+        client: &str,
+        len: u64,
+    ) -> crate::namespace::BlockMeta {
+        let _ = proc.create(path, client, 1, 0o644, false, 65_536).unwrap();
+        let (b, _, _) = proc.add_block(path, client, None, &[]).unwrap();
+        let _ = proc.received("dn1", "s1", b.id, len, b.gen_stamp);
+        let _ = proc.complete(path, client, Some(len)).unwrap();
+        b
+    }
+
+    fn se136_children(ns: &crate::namespace::Namespace, path: &str) -> Vec<String> {
+        match resolve_snapshot_path(ns, path).unwrap() {
+            Some(ResolvedSnapshot::Node(sn)) => sn.children.clone(),
+            _ => panic!("{path} is not a snapshot directory"),
+        }
+    }
+
+    #[test]
+    fn se136_review_findings_survive_checkpoint_reload() {
+        // Chown then delete: the deleted inode's new owner must be in the string table.
+        {
+            let mut p = se136_base();
+            se136_file(&mut p, "/snap/f", "c1", 100);
+            p.create_snapshot("/snap", Some("s1")).unwrap();
+            p.set_owner("/snap/f", Some("bob"), None).unwrap();
+            p.delete("/snap/f", false).unwrap();
+            let ns = se136_roundtrip(&p, "f4").expect("chown-delete image");
+            assert!(resolve_snapshot_path(&ns, "/snap/.snapshot/s1/f")
+                .unwrap()
+                .is_some());
+        }
+        // Nested children created after the snapshot, parent deleted, later snapshot.
+        {
+            let mut p = se136_base();
+            p.mkdirs("/snap/d", 0o755).unwrap();
+            p.create_snapshot("/snap", Some("s1")).unwrap();
+            p.mkdirs("/snap/d/e", 0o755).unwrap();
+            se136_file(&mut p, "/snap/d/e/f", "c2", 10);
+            p.delete("/snap/d", true).unwrap();
+            p.create_snapshot("/snap", Some("s2")).unwrap();
+            let ns = se136_roundtrip(&p, "f2").expect("nested image");
+            assert!(se136_children(&ns, "/snap/.snapshot/s1/d").is_empty());
+        }
+        // Move a snapshotted file into a directory, then delete the directory.
+        {
+            let mut p = se136_base();
+            se136_file(&mut p, "/snap/x", "c3", 10);
+            p.mkdirs("/snap/d", 0o755).unwrap();
+            p.create_snapshot("/snap", Some("s1")).unwrap();
+            p.rename("/snap/x", "/snap/d/y", false, false).unwrap();
+            p.delete("/snap/d", true).unwrap();
+            let ns = se136_roundtrip(&p, "f3a").expect("move-in image");
+            assert!(se136_children(&ns, "/snap/.snapshot/s1/d").is_empty());
+            assert!(resolve_snapshot_path(&ns, "/snap/.snapshot/s1/x")
+                .unwrap()
+                .is_some());
+        }
+        // Rename inside a directory, then delete the directory.
+        {
+            let mut p = se136_base();
+            p.mkdirs("/snap/d", 0o755).unwrap();
+            se136_file(&mut p, "/snap/d/a", "c4", 10);
+            p.create_snapshot("/snap", Some("s1")).unwrap();
+            p.rename("/snap/d/a", "/snap/d/b", false, false).unwrap();
+            p.delete("/snap/d", true).unwrap();
+            let ns = se136_roundtrip(&p, "f3b").expect("rename image");
+            assert_eq!(se136_children(&ns, "/snap/.snapshot/s1/d"), vec!["a"]);
+        }
+        // Append in place, then delete or truncate away, then reload: the
+        // grown replica must not be marked corrupt, and the snapshot view
+        // stays at the snapshot length.
+        for truncate in [false, true] {
+            let mut p = se136_base();
+            let b = se136_file(&mut p, "/snap/f", "c5", 100);
+            p.create_snapshot("/snap", Some("s1")).unwrap();
+            let (ab, _, _) = p.append("/snap/f", "c5", "127.0.0.1", false).unwrap();
+            let ab = ab.expect("reopen");
+            let _ = p.received("dn1", "s1", b.id, 150, ab.block.gen_stamp);
+            let _ = p.complete("/snap/f", "c5", Some(150)).unwrap();
+            if truncate {
+                let _ = p.truncate("/snap/f", 10, "c6", "127.0.0.1").unwrap();
+            } else {
+                p.delete("/snap/f", false).unwrap();
+            }
+            let ns = se136_roundtrip(&p, "f1").expect("append image");
+            let mut q = crate::process::NameNodeProcess::new();
+            q.become_active(1).unwrap();
+            q.ns.install_namespace(ns);
+            q.register("dn1");
+            q.ns.block_report("dn1", "s1", &[(b.id, 150, ab.block.gen_stamp)])
+                .unwrap();
+            assert!(!q.block_corrupt(b.id), "truncate={truncate}");
+            assert!(!q.replica_corrupt(b.id, "dn1"), "truncate={truncate}");
+            let snap = q.reader_block_locations("/snap/.snapshot/s1/f").unwrap();
+            assert_eq!(snap.file_length, Some(100), "truncate={truncate}");
+        }
+    }
 }

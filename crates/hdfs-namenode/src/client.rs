@@ -518,6 +518,20 @@ impl ClientNamesystem {
             }
         }
         if self.namespace.has_snapshots() {
+            // Blocks only a snapshot still names: prefer the current metadata
+            // kept by a deleted snapshot file or recorded in the image.
+            let mut current: BTreeMap<u64, crate::namespace::BlockMeta> =
+                self.namespace.image_block_meta.clone();
+            for node in self.namespace.snapshot_deleted.values() {
+                if node.kind == Kind::File {
+                    for block in &node.blocks {
+                        current.insert(block.id, block.clone());
+                    }
+                }
+            }
+            for entry in self.namespace.pending_truncates.values() {
+                current.insert(entry.old_block.id, entry.old_block.clone());
+            }
             for node in self.namespace.nodes.values() {
                 for snap in &node.snapshots {
                     for sn in snap.tree.values() {
@@ -530,7 +544,8 @@ impl ClientNamesystem {
                         } else {
                             None
                         };
-                        for block in &sn.blocks {
+                        for snap_block in &sn.blocks {
+                            let block = current.get(&snap_block.id).unwrap_or(snap_block);
                             if keep.insert(block.id) {
                                 if let Some(pol) = &snap_policy {
                                     self.blocks.remember_striped_block(
@@ -3768,6 +3783,7 @@ impl ClientNamesystem {
                             let resolved_block = current_blocks
                                 .and_then(|cb| cb.iter().find(|b| b.id == block.id))
                                 .cloned()
+                                .or_else(|| self.namespace.image_block_meta.get(&block.id).cloned())
                                 .unwrap_or_else(|| block.clone());
                             (resolved_block, self.blocks.readable_holders(block.id))
                         })
@@ -3829,6 +3845,9 @@ impl ClientNamesystem {
                                 let resolved_block = current_blocks
                                     .and_then(|cb| cb.iter().find(|b| b.id == block.id))
                                     .cloned()
+                                    .or_else(|| {
+                                        self.namespace.image_block_meta.get(&block.id).cloned()
+                                    })
                                     .unwrap_or_else(|| block.clone());
                                 (resolved_block, self.reader_holders(block.id))
                             })

@@ -413,6 +413,81 @@ struct SnapshotImagePlan {
     has_rich_diffs: bool,
 }
 
+/// Children of a deleted directory that Hadoop keeps in the image.
+///
+/// DirectoryWithSnapshotFeature.cleanDirectory destroys the created list of
+/// the directory's last diff when the current directory is deleted. The last
+/// diff belongs to the newest snapshot that contains the directory, so a child
+/// survives only if that snapshot listed it under this directory with the same
+/// name. Children created after that snapshot, moved in, or renamed are gone.
+fn deleted_directory_kept_children(namespace: &Namespace, dir_id: u64) -> Vec<u64> {
+    let Some(saved) = namespace.snapshot_deleted.get(&dir_id) else {
+        return Vec::new();
+    };
+    let mut newest: Option<&TakenSnapshot> = None;
+    for node in namespace.nodes.values() {
+        for snap in &node.snapshots {
+            if snap.tree.values().any(|c| c.id == dir_id) && newest.is_none_or(|n| snap.id > n.id) {
+                newest = Some(snap);
+            }
+        }
+    }
+    let Some(snap) = newest else {
+        return Vec::new();
+    };
+    let Some((dir_rel, dir_sn)) = snap.tree.iter().find(|(_, c)| c.id == dir_id) else {
+        return Vec::new();
+    };
+    let mut kept = Vec::new();
+    for &cid in &saved.child_ids {
+        if namespace.nodes.contains_key(&cid) {
+            continue;
+        }
+        let child_name = namespace
+            .snapshot_deleted
+            .get(&cid)
+            .map(|c| c.name.as_str());
+        let in_snapshot = dir_sn.children.iter().any(|cname| {
+            let crel = if dir_rel.is_empty() {
+                cname.clone()
+            } else {
+                format!("{dir_rel}/{cname}")
+            };
+            snap.tree
+                .get(&crel)
+                .is_some_and(|csn| csn.id == cid && child_name == Some(cname.as_str()))
+        });
+        if in_snapshot {
+            kept.push(cid);
+        }
+    }
+    kept
+}
+
+/// Current metadata of a block id from live files, deleted snapshot files, or
+/// a pending copy-on-truncate.
+fn current_block_meta(namespace: &Namespace, id: u64) -> Option<crate::namespace::BlockMeta> {
+    if let Some(b) = namespace.image_block_meta.get(&id) {
+        return Some(b.clone());
+    }
+    for node in namespace
+        .nodes
+        .values()
+        .chain(namespace.snapshot_deleted.values())
+    {
+        if node.kind == Kind::File {
+            if let Some(b) = node.blocks.iter().find(|b| b.id == id) {
+                return Some(b.clone());
+            }
+        }
+    }
+    namespace
+        .pending_truncates
+        .values()
+        .find(|e| e.old_block.id == id)
+        .map(|e| e.old_block.clone())
+}
+
 fn build_snapshot_image_plan(
     namespace: &Namespace,
     strings: &StringIds,
@@ -516,23 +591,11 @@ fn build_snapshot_image_plan(
                         .snapshot_deleted
                         .get(&sn.id)
                         .map(|saved| saved.child_ids.clone());
-                    if let Some(mut saved_children) = saved_children {
-                        // Children created after the latest snapshot are destroyed
+                    if saved_children.is_some() {
+                        // Children created after the directory's last snapshot
+                        // (including ones moved in or renamed) are destroyed
                         // with the directory, so they are not written.
-                        let latest = namespace.nodes.values().find_map(|n| {
-                            n.snapshots
-                                .last()
-                                .filter(|last| last.tree.values().any(|c| c.id == sn.id))
-                        });
-                        if let Some(last) = latest {
-                            if !last.tree.is_empty() {
-                                let ids: std::collections::HashSet<u64> =
-                                    last.tree.values().map(|c| c.id).collect();
-                                saved_children.retain(|cid| ids.contains(cid));
-                            }
-                        }
-                        // Children the deleted directory still had when it was
-                        // deleted, including ones created after the snapshot.
+                        let saved_children = deleted_directory_kept_children(namespace, sn.id);
                         for cid in saved_children {
                             if namespace.nodes.contains_key(&cid) {
                                 continue;
@@ -547,11 +610,15 @@ fn build_snapshot_image_plan(
                                 let mut ct = child.clone();
                                 ct.parent = None;
                                 if ct.kind == Kind::Directory {
-                                    let kids = ct.child_ids.clone();
                                     ct.child_ids.clear();
-                                    for kid in kids {
-                                        if !namespace.nodes.contains_key(&kid) {
-                                            ct.child_ids.insert(kid);
+                                    for kid in deleted_directory_kept_children(namespace, cid) {
+                                        ct.child_ids.insert(kid);
+                                        if !extra.contains_key(&kid) {
+                                            if let Some((kid_rel, _)) =
+                                                tree.iter().find(|(_, c)| c.id == kid)
+                                            {
+                                                stack.push(kid_rel.clone());
+                                            }
                                         }
                                     }
                                 }
@@ -702,28 +769,13 @@ fn build_snapshot_image_plan(
                         // that set emits deleted_i_node for children deleted before
                         // this parent directory and WithName for renamed-out live
                         // children.
-                        let latest_ids: Option<std::collections::HashSet<u64>> =
-                            namespace.nodes.values().find_map(|n| {
-                                n.snapshots
-                                    .last()
-                                    .filter(|last| {
-                                        !last.tree.is_empty()
-                                            && last.tree.values().any(|c| c.id == before_dir.id)
-                                    })
-                                    .map(|last| last.tree.values().map(|c| c.id).collect())
-                            });
                         let mut map = BTreeMap::new();
-                        for &cid in &del_dir.child_ids {
-                            if namespace.nodes.contains_key(&cid) {
-                                continue;
-                            }
-                            if latest_ids.as_ref().is_some_and(|ids| !ids.contains(&cid)) {
-                                continue;
-                            }
+                        for cid in deleted_directory_kept_children(namespace, before_dir.id) {
                             if let Some(cn) = namespace.snapshot_deleted.get(&cid) {
                                 map.insert(cn.name.as_str(), cid);
                             }
                         }
+                        let _ = del_dir;
                         Some(map)
                     } else {
                         None
@@ -911,10 +963,18 @@ fn build_snapshot_image_plan(
                     bfile
                         .blocks
                         .iter()
-                        .map(|b| BlockProto {
-                            block_id: b.id,
-                            gen_stamp: b.gen_stamp,
-                            num_bytes: Some(b.num_bytes),
+                        .map(|b| {
+                            // Hadoop stores the shared BlockInfo, whose length
+                            // and generation stamp may have grown after the
+                            // snapshot (append in place before the truncate).
+                            let cur = current_block_meta(namespace, b.id)
+                                .filter(|c| c.num_bytes >= b.num_bytes)
+                                .unwrap_or_else(|| b.clone());
+                            BlockProto {
+                                block_id: b.id,
+                                gen_stamp: cur.gen_stamp,
+                                num_bytes: Some(cur.num_bytes),
+                            }
                         })
                         .collect()
                 } else {
@@ -1613,6 +1673,23 @@ impl StringIds {
                 }
             }
         }
+        for node in namespace.snapshot_deleted.values() {
+            add_user(&node.user)?;
+            add_group(&node.group)?;
+            if node.kind == Kind::Directory && node.storage_policy != 0 {
+                add_xattr(STORAGE_POLICY_XATTR)?;
+            }
+            for entry in &node.acls {
+                match entry.kind {
+                    0 if !entry.name.is_empty() => add_user(&entry.name)?,
+                    1 if !entry.name.is_empty() => add_group(&entry.name)?,
+                    _ => {}
+                }
+            }
+            for item in &node.xattrs {
+                add_xattr(&item.name)?;
+            }
+        }
         let known: std::collections::BTreeSet<u32> =
             saved.iter().flatten().map(|(id, _)| *id).collect();
         let mut extra = Vec::new();
@@ -1989,7 +2066,16 @@ fn load_snapshots(
                             num_bytes: b.num_bytes.unwrap_or(0),
                             gen_stamp: b.gen_stamp,
                         })
-                        .collect();
+                        .collect::<Vec<crate::namespace::BlockMeta>>();
+                    for b in &blocks {
+                        let slot = namespace
+                            .image_block_meta
+                            .entry(b.id)
+                            .or_insert_with(|| b.clone());
+                        if b.num_bytes > slot.num_bytes {
+                            *slot = b.clone();
+                        }
+                    }
                     file_diffs.entry(id).or_default().push(LoadedFileDiff {
                         snapshot_id: fd.snapshot_id.unwrap_or(0),
                         file_size: fd.file_size,
@@ -2204,7 +2290,13 @@ fn load_snapshots(
                 for fd in matching {
                     if let Some(sn) = working.get_mut(&rel) {
                         if !fd.blocks.is_empty() {
+                            // Diverged snapshot blocks carry the shared
+                            // BlockInfo length, which an in-place append may
+                            // have grown. The snapshot view ends at file_size.
                             sn.blocks = fd.blocks.clone();
+                            if let Some(fsize) = fd.file_size {
+                                truncate_snapshot_blocks(&mut sn.blocks, fsize);
+                            }
                         } else if let Some(fsize) = fd.file_size {
                             truncate_snapshot_blocks(&mut sn.blocks, fsize);
                         }
