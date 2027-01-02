@@ -1462,6 +1462,29 @@ fn run_ls_snapshottable_dir() -> Result<(), CliError> {
     print_text(&out)
 }
 
+/// Hadoop 3.5.0 SnapshotDiff.getSnapshotName: "." is the current state
+/// (sent as the empty name), and a .snapshot/ or /.snapshot/ prefix is dropped.
+fn snapshot_diff_label(name: &str) -> String {
+    if name.is_empty() {
+        "current directory".to_string()
+    } else {
+        format!("snapshot {name}")
+    }
+}
+
+fn snapshot_diff_name(name: &str) -> String {
+    if name == "." {
+        return String::new();
+    }
+    if let Some(rest) = name.strip_prefix(".snapshot/") {
+        return rest.to_string();
+    }
+    if let Some(rest) = name.strip_prefix("/.snapshot/") {
+        return rest.to_string();
+    }
+    name.to_string()
+}
+
 fn run_snapshot_diff(args: &[String]) -> Result<(), CliError> {
     let [dir, from, to] = args else {
         return Err(CliError::Usage(
@@ -1474,19 +1497,16 @@ fn run_snapshot_diff(args: &[String]) -> Result<(), CliError> {
     let client_name = format!("hdfs-rs-{}", std::process::id());
     let mut dial = authority_dial(user.clone());
     let mut names = filesystem(&client_name, &user, &nameservice, &mut peers, &mut dial);
-    let report = hdfs_client::get_snapshot_diff_report(&mut names, dir, from, to)?;
+    let from = snapshot_diff_name(from);
+    let to = snapshot_diff_name(to);
+    let report = hdfs_client::get_snapshot_diff_report(&mut names, dir, &from, &to)?;
     let mut out = format!(
-        "Difference between snapshot {} and snapshot {} under directory {}:\n",
-        if report.from_snapshot.is_empty() {
-            "current directory"
-        } else {
-            &report.from_snapshot
-        },
-        if report.to_snapshot.is_empty() {
-            "current directory"
-        } else {
-            &report.to_snapshot
-        },
+        "Difference between {} and {} under directory {}:
+",
+        // Hadoop 3.5.0 SnapshotDiffReport.toString: "snapshot <name>", or
+        // "current directory" when the name is empty.
+        snapshot_diff_label(&report.from_snapshot),
+        snapshot_diff_label(&report.to_snapshot),
         report.snapshot_root
     );
     for entry in &report.diff_report_entries {
@@ -1781,5 +1801,16 @@ mod secret_file_tests {
         let settings = hdfs_config::HdfsSettings::default();
         super::install_client_security(&settings).unwrap();
         assert!(!hdfs_pqe::current_transfer_security().encrypt);
+    }
+}
+
+#[cfg(test)]
+mod se138_snapshot_diff_name_tests {
+    #[test]
+    fn dot_means_current_state_and_snapshot_prefix_is_dropped() {
+        assert_eq!(super::snapshot_diff_name("."), "");
+        assert_eq!(super::snapshot_diff_name(".snapshot/s1"), "s1");
+        assert_eq!(super::snapshot_diff_name("/.snapshot/s1"), "s1");
+        assert_eq!(super::snapshot_diff_name("s1"), "s1");
     }
 }

@@ -1027,7 +1027,10 @@ impl Namespace {
         let mut stack = vec![root_id];
         while let Some(id) = stack.pop() {
             if let Some(node) = self.nodes.get(&id) {
-                if node.snapshottable || !node.snapshots.is_empty() {
+                // Hadoop 3.5.0 FSDirSnapshotOp.checkSnapshot refuses the
+                // delete only when a snapshottable directory has snapshots.
+                // A snapshottable directory with no snapshots is deleted.
+                if !node.snapshots.is_empty() {
                     return Err(crate::snapshot::snapshot_exception(format!(
                         "The directory {path} cannot be deleted since {} is snapshottable and already has snapshots",
                         self.path_of(id).unwrap_or_else(|_| path.to_string())
@@ -3166,5 +3169,44 @@ mod tests {
         assert_eq!(open.blocks[1].num_bytes, 100);
         assert_eq!(open.blocks[1].gen_stamp, 1002);
         assert_eq!(again.genstamp_v2, 1003);
+    }
+}
+
+#[cfg(test)]
+mod se138_snapshottable_delete_tests {
+    use super::*;
+
+    #[test]
+    fn snapshottable_directory_without_snapshots_can_be_deleted() {
+        let mut ns = Namespace::new();
+        ns.mkdir(10, "/snapdir", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        ns.allow_snapshot("/snapdir").unwrap();
+        ns.delete_returning_blocks("/snapdir", 2).unwrap();
+        assert!(ns.find("/snapdir").unwrap().is_none());
+    }
+
+    #[test]
+    fn snapshottable_directory_with_snapshots_is_not_deleted() {
+        let mut ns = Namespace::new();
+        ns.mkdir(10, "/snapdir", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        ns.allow_snapshot("/snapdir").unwrap();
+        ns.create_snapshot("/snapdir", "s1", 1).unwrap();
+        let err = ns.delete_returning_blocks("/snapdir", 2).unwrap_err();
+        assert!(err.to_string().contains("already has snapshots"), "{err}");
+        assert!(ns.find("/snapdir").unwrap().is_some());
+    }
+
+    #[test]
+    fn parent_of_snapshottable_child_without_snapshots_can_be_deleted() {
+        let mut ns = Namespace::new();
+        ns.mkdir(10, "/parent", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        ns.mkdir(11, "/parent/child", 1, "hdfs", "supergroup", 0o755)
+            .unwrap();
+        ns.allow_snapshot("/parent/child").unwrap();
+        ns.delete_returning_blocks("/parent", 2).unwrap();
+        assert!(ns.find("/parent").unwrap().is_none());
     }
 }
