@@ -3749,7 +3749,7 @@ impl NameNodeProcess {
         policy_name: Option<&str>,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("setErasureCodingPolicy")?;
-        let target_name = match policy_name.filter(|s| !s.is_empty()) {
+        let target_name = match policy_name {
             Some(name) => name.to_string(),
             None => "RS-6-3-1024k".to_string(),
         };

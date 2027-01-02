@@ -588,12 +588,20 @@ pub(crate) fn check_client_rpc_permissions(
             let req =
                 hdfs_proto::vendor::hadoop::hdfs::GetErasureCodingPolicyRequestProto::decode(body)
                     .map_err(|_| access_denied("invalid getErasureCodingPolicy request"))?;
-            check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+            // Let a standby return StandbyException so the client fails over.
+            if nn.require_readable(method).is_err() {
+                return Ok(());
+            }
+            let (clean, _) = crate::encryption::strip_reserved_raw(&req.src);
+            check_path_access(nn, clean, FsAccess::Read, user, &groups)?;
         }
         "setErasureCodingPolicy" => {
             let req =
                 hdfs_proto::vendor::hadoop::hdfs::SetErasureCodingPolicyRequestProto::decode(body)
                     .map_err(|_| access_denied("invalid setErasureCodingPolicy request"))?;
+            if nn.require_active(method).is_err() {
+                return Ok(());
+            }
             let name = req.ec_policy_name.as_deref().unwrap_or("RS-6-3-1024k");
             // Hadoop FSDirErasureCodingOp resolves and validates the policy
             // before checking write access to the directory.
@@ -606,6 +614,9 @@ pub(crate) fn check_client_rpc_permissions(
                     body,
                 )
                 .map_err(|_| access_denied("invalid unsetErasureCodingPolicy request"))?;
+            if nn.require_active(method).is_err() {
+                return Ok(());
+            }
             check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
         }
         "satisfyStoragePolicy" => {
@@ -1511,5 +1522,60 @@ mod tests {
             "supergroup"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn erasure_coding_permissions_cover_raw_paths_and_standby() {
+        use hdfs_proto::vendor::hadoop::hdfs::{
+            GetErasureCodingPolicyRequestProto, SetErasureCodingPolicyRequestProto,
+            UnsetErasureCodingPolicyRequestProto,
+        };
+        let mut nn = crate::process::NameNodeProcess::new();
+        nn.become_active_logged().unwrap();
+        nn.mkdirs("/secret", 0o700).unwrap();
+        nn.set_owner("/secret", Some("bob"), Some("bobgroup"))
+            .unwrap();
+        let call = |nn: &crate::process::NameNodeProcess, method: &str, body: &[u8], user: &str| {
+            check_client_rpc_permissions(nn, method, body, Some(user), None, "supergroup")
+        };
+        for path in ["/secret", "/.reserved/raw/secret"] {
+            let body = GetErasureCodingPolicyRequestProto { src: path.into() }.encode_to_vec();
+            assert!(
+                call(&nn, "getErasureCodingPolicy", &body, "alice").is_err(),
+                "{path}"
+            );
+            assert!(
+                call(&nn, "getErasureCodingPolicy", &body, "bob").is_ok(),
+                "{path}"
+            );
+        }
+        let set = SetErasureCodingPolicyRequestProto {
+            src: "/secret".into(),
+            ec_policy_name: Some("RS-6-3-1024k".into()),
+        }
+        .encode_to_vec();
+        let unset = UnsetErasureCodingPolicyRequestProto {
+            src: "/secret".into(),
+        }
+        .encode_to_vec();
+        assert!(call(&nn, "setErasureCodingPolicy", &set, "alice").is_err());
+        assert!(call(&nn, "unsetErasureCodingPolicy", &unset, "alice").is_err());
+        assert!(call(&nn, "setErasureCodingPolicy", &set, "bob").is_ok());
+
+        let standby = crate::process::NameNodeProcess::new();
+        assert!(standby.require_active("test").is_err());
+        let bad = SetErasureCodingPolicyRequestProto {
+            src: "/secret".into(),
+            ec_policy_name: Some("bogus".into()),
+        }
+        .encode_to_vec();
+        assert!(call(&standby, "setErasureCodingPolicy", &bad, "alice").is_ok());
+
+        for method in ["enableErasureCodingPolicy", "disableErasureCodingPolicy"] {
+            assert!(
+                check_method_policy(method, &[], Some("alice"), None, "supergroup", true).is_err(),
+                "{method} must be superuser-only"
+            );
+        }
     }
 }

@@ -2331,6 +2331,47 @@ pub fn dispatch(
             } else {
                 None
             };
+            // Enforce the DataNode WebHDFS pre-create check before overwriting,
+            // including when the caller cannot read the parent to probe its policy.
+            if request.client_name.starts_with("WebHDFS_DN_") {
+                process.require_active("create")?;
+                let trimmed = clean_src.trim_end_matches('/');
+                let parent = trimmed
+                    .rsplit_once('/')
+                    .map(|(p, _)| p)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or("/");
+                let mut coded = process
+                    .ns
+                    .effective_ec_policy_for_path(clean_src)
+                    .is_ok_and(|p| p.is_some());
+                let mut probe = parent;
+                loop {
+                    match process.ns.effective_ec_policy_for_path(probe) {
+                        Ok(p) => {
+                            coded |= p.is_some();
+                            break;
+                        }
+                        Err(_) if probe == "/" => break,
+                        Err(_) => {
+                            probe = probe
+                                .rsplit_once('/')
+                                .map(|(p, _)| p)
+                                .filter(|p| !p.is_empty())
+                                .unwrap_or("/");
+                        }
+                    }
+                }
+                if coded {
+                    return Err(HdfsError::Remote {
+                        class: "java.lang.UnsupportedOperationException".into(),
+                        message: format!(
+                            "CREATE of erasure coded file {} is not supported by this DataNode",
+                            request.src
+                        ),
+                    });
+                }
+            }
             let edits = process.create_with_options_and_encryption(
                 clean_src,
                 &request.client_name,

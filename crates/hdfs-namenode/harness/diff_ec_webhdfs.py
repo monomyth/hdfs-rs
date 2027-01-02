@@ -295,6 +295,21 @@ def scenario(c, kind):
     call("get", "GET", "/d", "GETECPOLICY")
     setup("PUT", "/d/child", "MKDIRS", permission="755")
     call("get inherited", "GET", "/d/child", "GETECPOLICY")
+    for label, raw_path, u in [
+        ("raw get", "/d", c.user),
+        ("raw get private as non-admin", "/private", "alice"),
+        ("raw get public as non-admin", "/d", "alice"),
+        ("raw get private erasure-coded path", "/d/child/private", "alice"),
+    ]:
+        if raw_path == "/d/child/private":
+            setup("PUT", "/d/child/private", "MKDIRS", permission="700")
+        r = request(base, "GET", "/.reserved/raw" + root + raw_path, "GETECPOLICY", u)
+        msg = r.get("body")
+        if isinstance(msg, dict) and "RemoteException" in msg:
+            m = msg["RemoteException"].get("message")
+            if isinstance(m, str):
+                msg["RemoteException"]["message"] = m.replace('":' + c.user + ":", '":<admin>:')
+        out[kind + ": " + label] = r
     call("replace policy", "PUT", "/d", "SETECPOLICY", ecpolicy="RS-6-3-1024k")
     call("get replaced", "GET", "/d", "GETECPOLICY")
     call("set missing parameter", "PUT", "/d", "SETECPOLICY")
@@ -333,6 +348,40 @@ def scenario(c, kind):
     call("set before restart", "PUT", "/d", "SETECPOLICY", ecpolicy="XOR-2-1-1024k")
     setup("PUT", None, "DISABLEECPOLICY", ecpolicy="XOR-2-1-1024k")
     return out
+
+def dn_overwrite_guard(c):
+    """Rust DataNode WebHDFS must refuse EC creates before deleting existing data."""
+    def ok(method, path, op, **params):
+        r = request(c.web, method, path, op, c.user, params)
+        assert r["status"] < 300, (op, path, r)
+        return r
+
+    ok("PUT", "/drop", "MKDIRS", permission="777")
+    r = subprocess.run(
+        c.java("org.apache.hadoop.fs.FsShell", "-touchz", "hdfs://127.0.0.1:%d/drop/f" % c.rpc),
+        env=c.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+    )
+    assert r.returncode == 0, r.stdout
+    before = ok("GET", "/drop/f", "GETFILESTATUS")["body"]["FileStatus"]["fileId"]
+    ok("PUT", "/drop", "SETECPOLICY", ecpolicy="RS-6-3-1024k")
+    ok("PUT", "/drop", "SETPERMISSION", permission="733")
+    dn = "http://127.0.0.1:%d/webhdfs/v1" % c.dnhttp
+    for path in ["/drop/f", "/drop/new"]:
+        r = request(dn, "PUT", path, "CREATE", "alice", {"overwrite": "true"})
+        assert r["status"] >= 400, (path, r)
+        assert "UnsupportedOperationException" in json.dumps(r), (path, r)
+    after = ok("GET", "/drop/f", "GETFILESTATUS")["body"]["FileStatus"]["fileId"]
+    assert before == after, (before, after)
+    for path in ["/drop/new", "/drop/missing"]:
+        r = request(c.web, "GET", path, "GETFILESTATUS", c.user)
+        assert r["status"] == 404, (path, r)
+    r = subprocess.run(
+        c.java("org.apache.hadoop.fs.FsShell", "-touchz", "hdfs://127.0.0.1:%d/replicated-after" % c.rpc),
+        env=c.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
+    )
+    assert r.returncode == 0, r.stdout
+    print("Rust DataNode WebHDFS overwrite guard: existing file preserved")
+
 
 def persisted(c):
     out = {}
@@ -379,6 +428,8 @@ def main():
             c.activate()
             c.start_httpfs()
             res.update(persisted(c))
+            if kind == "rust":
+                dn_overwrite_guard(c)
             results[kind] = res
             (root / (kind + ".json")).write_text(json.dumps(res, indent=2, sort_keys=True))
         except Exception:
