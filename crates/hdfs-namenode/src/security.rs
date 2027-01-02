@@ -588,10 +588,8 @@ pub(crate) fn check_client_rpc_permissions(
             let req =
                 hdfs_proto::vendor::hadoop::hdfs::GetErasureCodingPolicyRequestProto::decode(body)
                     .map_err(|_| access_denied("invalid getErasureCodingPolicy request"))?;
-            // Let a standby return StandbyException so the client fails over.
-            if nn.require_readable(method).is_err() {
-                return Ok(());
-            }
+            // Reject immediately: the node may be promoted before dispatch.
+            nn.require_readable(method)?;
             let (clean, _) = crate::encryption::strip_reserved_raw(&req.src);
             check_path_access(nn, clean, FsAccess::Read, user, &groups)?;
         }
@@ -599,9 +597,7 @@ pub(crate) fn check_client_rpc_permissions(
             let req =
                 hdfs_proto::vendor::hadoop::hdfs::SetErasureCodingPolicyRequestProto::decode(body)
                     .map_err(|_| access_denied("invalid setErasureCodingPolicy request"))?;
-            if nn.require_active(method).is_err() {
-                return Ok(());
-            }
+            nn.require_active(method)?;
             let name = req.ec_policy_name.as_deref().unwrap_or("RS-6-3-1024k");
             // Hadoop FSDirErasureCodingOp resolves and validates the policy
             // before checking write access to the directory.
@@ -614,9 +610,7 @@ pub(crate) fn check_client_rpc_permissions(
                     body,
                 )
                 .map_err(|_| access_denied("invalid unsetErasureCodingPolicy request"))?;
-            if nn.require_active(method).is_err() {
-                return Ok(());
-            }
+            nn.require_active(method)?;
             check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
         }
         "satisfyStoragePolicy" => {
@@ -1569,7 +1563,23 @@ mod tests {
             ec_policy_name: Some("bogus".into()),
         }
         .encode_to_vec();
-        assert!(call(&standby, "setErasureCodingPolicy", &bad, "alice").is_ok());
+        let get = GetErasureCodingPolicyRequestProto {
+            src: "/secret".into(),
+        }
+        .encode_to_vec();
+        for (method, body) in [
+            ("setErasureCodingPolicy", &bad),
+            ("setErasureCodingPolicy", &set),
+            ("unsetErasureCodingPolicy", &unset),
+            ("getErasureCodingPolicy", &get),
+        ] {
+            match call(&standby, method, body, "alice") {
+                Err(hdfs_proto::HdfsError::Remote { class, .. }) => {
+                    assert_eq!(class, "org.apache.hadoop.ipc.StandbyException", "{method}");
+                }
+                other => panic!("standby must reject {method}: {other:?}"),
+            }
+        }
 
         for method in ["enableErasureCodingPolicy", "disableErasureCodingPolicy"] {
             assert!(

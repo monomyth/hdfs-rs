@@ -310,6 +310,11 @@ def scenario(c, kind):
             if isinstance(m, str):
                 msg["RemoteException"]["message"] = m.replace('":' + c.user + ":", '":<admin>:')
         out[kind + ": " + label] = r
+    # Rust-only hardening: reject non-canonical WebHDFS prefixes that would
+    # otherwise check a different path from the one the handler reads.
+    if c.kind == "rust" and kind == "webhdfs":
+        odd = request(base[:-len("/webhdfs/v1")], "GET", "/webhdfs/v1.reserved/raw" + root + "/private", "GETECPOLICY", "alice")
+        assert odd["status"] == 403, odd
     call("replace policy", "PUT", "/d", "SETECPOLICY", ecpolicy="RS-6-3-1024k")
     call("get replaced", "GET", "/d", "GETECPOLICY")
     call("set missing parameter", "PUT", "/d", "SETECPOLICY")
@@ -375,11 +380,10 @@ def dn_overwrite_guard(c):
     for path in ["/drop/new", "/drop/missing"]:
         r = request(c.web, "GET", path, "GETFILESTATUS", c.user)
         assert r["status"] == 404, (path, r)
-    r = subprocess.run(
-        c.java("org.apache.hadoop.fs.FsShell", "-touchz", "hdfs://127.0.0.1:%d/replicated-after" % c.rpc),
-        env=c.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60,
-    )
-    assert r.returncode == 0, r.stdout
+    r = request(dn, "PUT", "/replicated-after", "CREATE", c.user)
+    assert r["status"] == 201, r
+    st = ok("GET", "/replicated-after", "GETFILESTATUS")["body"]["FileStatus"]
+    assert st["type"] == "FILE", st
     print("Rust DataNode WebHDFS overwrite guard: existing file preserved")
 
 

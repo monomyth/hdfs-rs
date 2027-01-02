@@ -1668,10 +1668,13 @@ fn file_status_json(item: &crate::client::UiStatus, started_ms: u64) -> String {
 fn webhdfs_path(path: &str) -> String {
     let rest = path.strip_prefix("/webhdfs/v1").unwrap_or(path);
     let decoded = url_decode(rest);
+    // Resolve the same filesystem path as the WebHDFS handlers.
     if decoded.is_empty() {
         "/".to_string()
-    } else {
+    } else if decoded.starts_with('/') {
         decoded
+    } else {
+        format!("/{decoded}")
     }
 }
 
