@@ -2408,7 +2408,9 @@ fn located_blocks_json(
 
     Ok(format!(
         "{{\"LocatedBlocks\":{{\"fileLength\":{},\"isLastBlockComplete\":{},\"isUnderConstruction\":{},\"lastLocatedBlock\":{},\"locatedBlocks\":[{}]}}}}",
-        if is_last_complete || blocks.is_empty() {
+        if let Some(len) = view.file_length {
+            len
+        } else if is_last_complete || blocks.is_empty() {
             cur_off
         } else {
             cur_off.saturating_sub(blocks.last().map(|(b, _)| b.num_bytes).unwrap_or(0))
