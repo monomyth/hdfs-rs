@@ -965,7 +965,9 @@ pub fn dispatch_readonly_with_auth(
             };
             let is_striped = ec_policy.is_some();
             let blocks = view.blocks;
-            let mut file_length: u64 = blocks.iter().map(|(block, _)| block.num_bytes).sum();
+            let mut file_length: u64 = view
+                .file_length
+                .unwrap_or_else(|| blocks.iter().map(|(block, _)| block.num_bytes).sum());
             let is_last_block_complete = match blocks.last() {
                 Some((block, _)) => view.in_snapshot || process.block_complete_flag(block.id),
                 None => false,
@@ -4480,7 +4482,10 @@ mod tests {
         assert!(!saved.under_construction);
         assert!(saved.is_last_block_complete);
         assert_eq!(saved.blocks.len(), 1);
-        assert_eq!(saved.blocks[0].b.num_bytes, Some(700));
+        // Hadoop shares BlockInfo between live INodeFile and snapshot diff:
+        // file_length stays at the snapshot length (700) while the shared
+        // block reports its current num_bytes (900).
+        assert_eq!(saved.blocks[0].b.num_bytes, Some(900));
         assert_eq!(saved.blocks[0].locs.len(), 1);
         assert_eq!(saved.blocks[0].locs[0].id.datanode_uuid, "dn-a");
 

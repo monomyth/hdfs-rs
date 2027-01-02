@@ -31,14 +31,6 @@ Checkpoints read only uncompressed images. Loading an image refuses the
 sections, as well as unknown sections. A partial image is not published over
 a Java checkpoint.
 
-Appending to a file whose last block is in a snapshot starts a new block.
-Hadoop `FSDirAppendOp.prepareFileForAppend` reuses the last block unless
-`NEW_BLOCK` is set or the block is full, and the DataNode copies that replica
-before changing it, so the snapshot keeps the old bytes. Here the DataNode
-cannot yet keep the snapshot's copy of a reused block across an append: reusing
-it made the snapshot unreadable. The appended file's content is correct either
-way; only the block layout differs. With `NEW_BLOCK` both behave the same.
-
 ## DataNode
 
 The DataNode reserves disk space for each replica being written. Hadoop's round-robin volume chooser additionally requires 1 GiB of free space by default. Here that extra margin is zero unless dfs.datanode.round-robin-volume-choosing-policy.additional-available-space is set, so DataNodes on 512 MB boards can accept writes. Unlike Hadoop 3.5.0, a write that grows past its reserved block length extends the reservation or fails, and checksum metadata must also fit on disk.

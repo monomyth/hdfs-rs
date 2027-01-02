@@ -251,6 +251,7 @@ pub struct FileInfo {
 
 pub(crate) struct ReaderBlockLocations {
     pub blocks: Vec<(crate::namespace::BlockMeta, Vec<String>)>,
+    pub file_length: Option<u64>,
     pub under_construction: bool,
     pub in_snapshot: bool,
     pub ec_policy_id: u8,
@@ -3081,11 +3082,9 @@ impl ClientNamesystem {
         }
         let block_size = node.block_size;
         let blocks = node.blocks.clone();
-        let last_in_snapshot = blocks
-            .last()
-            .is_some_and(|last| self.namespace.is_block_in_snapshot(last.id));
+        // Hadoop 3.5.0 BlockManager.convertLastBlockToUnderConstruction reopens
+        // a partial last block even when a snapshot still names it.
         if new_block
-            || last_in_snapshot
             || blocks
                 .last()
                 .is_some_and(|last| last.num_bytes >= block_size)
@@ -3115,7 +3114,7 @@ impl ClientNamesystem {
                     offset,
                     holders: Vec::new(),
                 })
-            } else if last.num_bytes < block_size && !last_in_snapshot {
+            } else if last.num_bytes < block_size {
                 let replication = self.file_replication(path)?;
                 self.blocks.mark_under_construction(last.id, replication);
                 let mut holders: Vec<String> = self
@@ -3756,10 +3755,22 @@ impl ClientNamesystem {
                 crate::snapshot::ResolvedSnapshot::Node(snap)
                     if snap.kind == crate::namespace::Kind::File =>
                 {
+                    let current_blocks = self
+                        .namespace
+                        .nodes
+                        .get(&snap.id)
+                        .or_else(|| self.namespace.snapshot_deleted.get(&snap.id))
+                        .map(|n| n.blocks.as_slice());
                     Ok(snap
                         .blocks
                         .iter()
-                        .map(|block| (block.clone(), self.blocks.readable_holders(block.id)))
+                        .map(|block| {
+                            let resolved_block = current_blocks
+                                .and_then(|cb| cb.iter().find(|b| b.id == block.id))
+                                .cloned()
+                                .unwrap_or_else(|| block.clone());
+                            (resolved_block, self.blocks.readable_holders(block.id))
+                        })
                         .collect())
                 }
                 _ => Err(HdfsError::InvalidArgument(format!("not a file: {path}"))),
@@ -3798,12 +3809,31 @@ impl ClientNamesystem {
                 crate::snapshot::ResolvedSnapshot::Node(snap)
                     if snap.kind == crate::namespace::Kind::File =>
                 {
+                    // Hadoop shares BlockInfo between live/deleted INodeFile and
+                    // snapshot FileDiff: when a partial last block is appended in
+                    // place, LocatedBlocks reports the snapshot's file_length
+                    // while each shared block carries its current gen_stamp and
+                    // num_bytes.
+                    let snap_len: u64 = snap.blocks.iter().map(|b| b.num_bytes).sum();
+                    let current_blocks = self
+                        .namespace
+                        .nodes
+                        .get(&snap.id)
+                        .or_else(|| self.namespace.snapshot_deleted.get(&snap.id))
+                        .map(|n| n.blocks.as_slice());
                     Ok(ReaderBlockLocations {
                         blocks: snap
                             .blocks
                             .iter()
-                            .map(|block| (block.clone(), self.reader_holders(block.id)))
+                            .map(|block| {
+                                let resolved_block = current_blocks
+                                    .and_then(|cb| cb.iter().find(|b| b.id == block.id))
+                                    .cloned()
+                                    .unwrap_or_else(|| block.clone());
+                                (resolved_block, self.reader_holders(block.id))
+                            })
                             .collect(),
+                        file_length: Some(snap_len),
                         under_construction: false,
                         in_snapshot: true,
                         ec_policy_id: snap.ec_policy_id,
@@ -3820,6 +3850,7 @@ impl ClientNamesystem {
                 .iter()
                 .map(|block| (block.clone(), self.reader_holders(block.id)))
                 .collect(),
+            file_length: None,
             under_construction: node.client_name.is_some(),
             in_snapshot: false,
             ec_policy_id: node.ec_policy_id,

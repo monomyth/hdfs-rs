@@ -497,20 +497,102 @@ fn build_snapshot_image_plan(
                 if namespace.nodes.contains_key(&sn.id) || extra.contains_key(&sn.id) {
                     continue;
                 }
-                let mut temp = sn.to_temp_node();
+                // The deleted inode keeps the state it had when it was deleted,
+                // which can be newer than the snapshot copy in snap.tree.
+                let mut temp = match namespace.snapshot_deleted.get(&sn.id) {
+                    Some(saved) => {
+                        let mut t = saved.clone();
+                        t.parent = None;
+                        // The name in the snapshot is the one recorded there; a
+                        // rename before deletion changes the live name only.
+                        t.name = sn.name.clone();
+                        t.child_ids.clear();
+                        t
+                    }
+                    None => sn.to_temp_node(),
+                };
                 if sn.kind == Kind::Directory {
-                    for child_name in &sn.children {
-                        let child_rel = if cur_rel.is_empty() {
-                            child_name.clone()
-                        } else {
-                            format!("{cur_rel}/{child_name}")
-                        };
-                        if let Some(child_sn) = tree.get(&child_rel) {
-                            if !namespace.nodes.contains_key(&child_sn.id)
-                                && !extra.contains_key(&child_sn.id)
-                            {
-                                temp.child_ids.insert(child_sn.id);
-                                stack.push(child_rel);
+                    let saved_children = namespace
+                        .snapshot_deleted
+                        .get(&sn.id)
+                        .map(|saved| saved.child_ids.clone());
+                    if let Some(mut saved_children) = saved_children {
+                        // Children created after the latest snapshot are destroyed
+                        // with the directory, so they are not written.
+                        let latest = namespace.nodes.values().find_map(|n| {
+                            n.snapshots
+                                .last()
+                                .filter(|last| last.tree.values().any(|c| c.id == sn.id))
+                        });
+                        if let Some(last) = latest {
+                            if !last.tree.is_empty() {
+                                let ids: std::collections::HashSet<u64> =
+                                    last.tree.values().map(|c| c.id).collect();
+                                saved_children.retain(|cid| ids.contains(cid));
+                            }
+                        }
+                        // Children the deleted directory still had when it was
+                        // deleted, including ones created after the snapshot.
+                        for cid in saved_children {
+                            if namespace.nodes.contains_key(&cid) {
+                                continue;
+                            }
+                            temp.child_ids.insert(cid);
+                            if extra.contains_key(&cid) {
+                                continue;
+                            }
+                            if let Some((child_rel, _)) = tree.iter().find(|(_, c)| c.id == cid) {
+                                stack.push(child_rel.clone());
+                            } else if let Some(child) = namespace.snapshot_deleted.get(&cid) {
+                                let mut ct = child.clone();
+                                ct.parent = None;
+                                if ct.kind == Kind::Directory {
+                                    let kids = ct.child_ids.clone();
+                                    ct.child_ids.clear();
+                                    for kid in kids {
+                                        if !namespace.nodes.contains_key(&kid) {
+                                            ct.child_ids.insert(kid);
+                                        }
+                                    }
+                                }
+                                extra.insert(cid, ct);
+                            }
+                        }
+                        // Snapshot children deleted BEFORE this parent directory was
+                        // deleted are absent from saved_children, so they do not go
+                        // into INODE_DIRECTORY_SECTION (temp.child_ids), but they
+                        // must still be written to INODE_SECTION (extra) so this
+                        // directory's DirectoryDiff deleted_i_node can restore them
+                        // on checkpoint reload.
+                        for child_name in &sn.children {
+                            let child_rel = if cur_rel.is_empty() {
+                                child_name.clone()
+                            } else {
+                                format!("{cur_rel}/{child_name}")
+                            };
+                            if let Some(child_sn) = tree.get(&child_rel) {
+                                if !temp.child_ids.contains(&child_sn.id)
+                                    && !namespace.nodes.contains_key(&child_sn.id)
+                                    && !extra.contains_key(&child_sn.id)
+                                {
+                                    stack.push(child_rel);
+                                }
+                            }
+                        }
+                    } else {
+                        for child_name in &sn.children {
+                            let child_rel = if cur_rel.is_empty() {
+                                child_name.clone()
+                            } else {
+                                format!("{cur_rel}/{child_name}")
+                            };
+                            if let Some(child_sn) = tree.get(&child_rel) {
+                                if !namespace.nodes.contains_key(&child_sn.id)
+                                    && !extra.contains_key(&child_sn.id)
+                                {
+                                    temp.child_ids.insert(child_sn.id);
+                                    stack.push(child_rel);
+                                }
                             }
                         }
                     }
@@ -604,6 +686,41 @@ fn build_snapshot_image_plan(
                         let mut map = BTreeMap::new();
                         for &cid in &live_dir.child_ids {
                             if let Some(cn) = namespace.nodes.get(&cid) {
+                                map.insert(cn.name.as_str(), cid);
+                            }
+                        }
+                        Some(map)
+                    } else if let Some(del_dir) = namespace
+                        .snapshot_deleted
+                        .get(&before_dir.id)
+                        .filter(|n| n.kind == Kind::Directory)
+                    {
+                        // A deleted directory's INODE_DIRECTORY_SECTION holds the
+                        // children it still had when it was deleted (minus those
+                        // created after the latest snapshot, and minus children
+                        // still live elsewhere). Comparing before_children against
+                        // that set emits deleted_i_node for children deleted before
+                        // this parent directory and WithName for renamed-out live
+                        // children.
+                        let latest_ids: Option<std::collections::HashSet<u64>> =
+                            namespace.nodes.values().find_map(|n| {
+                                n.snapshots
+                                    .last()
+                                    .filter(|last| {
+                                        !last.tree.is_empty()
+                                            && last.tree.values().any(|c| c.id == before_dir.id)
+                                    })
+                                    .map(|last| last.tree.values().map(|c| c.id).collect())
+                            });
+                        let mut map = BTreeMap::new();
+                        for &cid in &del_dir.child_ids {
+                            if namespace.nodes.contains_key(&cid) {
+                                continue;
+                            }
+                            if latest_ids.as_ref().is_some_and(|ids| !ids.contains(&cid)) {
+                                continue;
+                            }
+                            if let Some(cn) = namespace.snapshot_deleted.get(&cid) {
                                 map.insert(cn.name.as_str(), cid);
                             }
                         }
@@ -747,6 +864,7 @@ fn build_snapshot_image_plan(
                     } else if let Some(live_node) = namespace
                         .nodes
                         .get(&bfile.id)
+                        .or_else(|| namespace.snapshot_deleted.get(&bfile.id))
                         .filter(|n| n.kind == Kind::File)
                     {
                         live_temp = crate::snapshot::SnapshotNode::from_node(live_node, Vec::new());
@@ -777,7 +895,19 @@ fn build_snapshot_image_plan(
                 } else {
                     None
                 };
-                let blocks = if blocks_changed {
+                // Hadoop FSImageFormatPBSnapshot: FileDiff.blocks is only
+                // populated when the snapshot's block list diverged from the
+                // next state (copy-on-truncate or block-boundary truncate).
+                // When bfile.blocks is a block-ID prefix of afile.blocks (pure
+                // append, in-place or new block), file_size alone reconstructs
+                // the snapshot view and keeps BlockInfo shared on Java reload.
+                let blocks_diverged = bfile.blocks.len() > afile.blocks.len()
+                    || bfile
+                        .blocks
+                        .iter()
+                        .zip(afile.blocks.iter())
+                        .any(|(bb, ab)| bb.id != ab.id);
+                let blocks = if blocks_diverged {
                     bfile
                         .blocks
                         .iter()
@@ -2131,7 +2261,9 @@ fn load_snapshots(
             }
         }
         for id in to_remove {
-            namespace.nodes.remove(&id);
+            if let Some(node) = namespace.nodes.remove(&id) {
+                namespace.snapshot_deleted.insert(id, node);
+            }
             namespace.children.remove(&id);
         }
     }
