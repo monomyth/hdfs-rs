@@ -584,6 +584,30 @@ pub(crate) fn check_client_rpc_permissions(
                 check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
             }
         }
+        "getErasureCodingPolicy" => {
+            let req =
+                hdfs_proto::vendor::hadoop::hdfs::GetErasureCodingPolicyRequestProto::decode(body)
+                    .map_err(|_| access_denied("invalid getErasureCodingPolicy request"))?;
+            check_path_access(nn, &req.src, FsAccess::Read, user, &groups)?;
+        }
+        "setErasureCodingPolicy" => {
+            let req =
+                hdfs_proto::vendor::hadoop::hdfs::SetErasureCodingPolicyRequestProto::decode(body)
+                    .map_err(|_| access_denied("invalid setErasureCodingPolicy request"))?;
+            let name = req.ec_policy_name.as_deref().unwrap_or("RS-6-3-1024k");
+            // Hadoop FSDirErasureCodingOp resolves and validates the policy
+            // before checking write access to the directory.
+            crate::erasure_coding::get_enabled_by_name(nn.namespace(), name)?;
+            check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+        }
+        "unsetErasureCodingPolicy" => {
+            let req =
+                hdfs_proto::vendor::hadoop::hdfs::UnsetErasureCodingPolicyRequestProto::decode(
+                    body,
+                )
+                .map_err(|_| access_denied("invalid unsetErasureCodingPolicy request"))?;
+            check_path_access(nn, &req.src, FsAccess::FileWrite, user, &groups)?;
+        }
         "satisfyStoragePolicy" => {
             if let Ok(req) =
                 hdfs_proto::vendor::hadoop::hdfs::SatisfyStoragePolicyRequestProto::decode(body)

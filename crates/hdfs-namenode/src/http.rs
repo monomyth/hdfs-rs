@@ -1909,7 +1909,6 @@ fn classify_webhdfs_op(op: &str) -> WebHdfsOpClass {
         | "GETSTATUS"
         | "GETALLSTORAGEPOLICY"
         | "GETSTORAGEPOLICY"
-        | "GETECPOLICY"
         | "GETECPOLICIES"
         | "GETECCODECS"
         | "GETDELEGATIONTOKEN"
@@ -1919,11 +1918,9 @@ fn classify_webhdfs_op(op: &str) -> WebHdfsOpClass {
         | "GETSNAPSHOTDIFFLISTING"
         | "SETSTORAGEPOLICY"
         | "SATISFYSTORAGEPOLICY"
-        | "ENABLEECPOLICY"
-        | "DISABLEECPOLICY"
-        | "SETECPOLICY"
-        | "UNSETSTORAGEPOLICY"
-        | "UNSETECPOLICY" => WebHdfsOpClass::NoPath,
+        | "UNSETSTORAGEPOLICY" => WebHdfsOpClass::NoPath,
+        "GETECPOLICY" | "SETECPOLICY" | "UNSETECPOLICY" => WebHdfsOpClass::PathCheck,
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" => WebHdfsOpClass::AdminSuperuser,
         _ => WebHdfsOpClass::Unclassified,
     }
 }
@@ -1956,6 +1953,30 @@ fn authorize_webhdfs_op<C: FailoverController>(
     let op = query_param(query, "op")
         .unwrap_or_default()
         .to_ascii_uppercase();
+    // Authorize erasure-coding requests using the same operation parser as
+    // the WebHDFS handlers.
+    let handler_op = query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.split_once('=').unwrap_or((part, "")))
+        .find(|(name, _)| name.eq_ignore_ascii_case("op"))
+        .map(|(_, value)| url_decode(value).to_ascii_uppercase())
+        .unwrap_or_default();
+    let ec_ops = [
+        "GETECPOLICY",
+        "GETECPOLICIES",
+        "GETECCODECS",
+        "SETECPOLICY",
+        "UNSETECPOLICY",
+        "ENABLEECPOLICY",
+        "DISABLEECPOLICY",
+    ];
+    if (ec_ops.contains(&handler_op.as_str()) || ec_ops.contains(&op.as_str())) && handler_op != op
+    {
+        return Err(webhdfs_denied(crate::security::access_denied(
+            "Invalid or conflicting WebHDFS op parameter",
+        )));
+    }
     let fs_path = webhdfs_path(clean_path);
     let caller = auth.caller.as_deref();
     let binding = auth.pqe_binding.as_ref();
@@ -1985,7 +2006,61 @@ fn authorize_webhdfs_op<C: FailoverController>(
         .map_err(webhdfs_denied);
     }
 
+    if op == "ENABLEECPOLICY" || op == "DISABLEECPOLICY" {
+        let Some(_) = query_param_for_ec(query) else {
+            // NamenodeWebHdfsMethods validates the parameter before the RPC.
+            return Ok(());
+        };
+        let method = if op == "ENABLEECPOLICY" {
+            "enableErasureCodingPolicy"
+        } else {
+            "disableErasureCodingPolicy"
+        };
+        if crate::security::check_method_policy(
+            method,
+            &[],
+            caller,
+            binding,
+            &auth.supergroup,
+            true,
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        let body = serde_json_denied(caller.unwrap_or("<anonymous>"), method);
+        return Err((403, body));
+    }
+
     let (method, body) = match op.as_str() {
+        "GETECPOLICY" => (
+            "getErasureCodingPolicy",
+            hdfs_proto::vendor::hadoop::hdfs::GetErasureCodingPolicyRequestProto {
+                src: fs_path.clone(),
+            }
+            .encode_to_vec(),
+        ),
+        "SETECPOLICY" => {
+            let policy = query_param_for_ec(query);
+            if policy.is_none() {
+                return Ok(());
+            }
+            (
+                "setErasureCodingPolicy",
+                hdfs_proto::vendor::hadoop::hdfs::SetErasureCodingPolicyRequestProto {
+                    src: fs_path.clone(),
+                    ec_policy_name: policy,
+                }
+                .encode_to_vec(),
+            )
+        }
+        "UNSETECPOLICY" => (
+            "unsetErasureCodingPolicy",
+            hdfs_proto::vendor::hadoop::hdfs::UnsetErasureCodingPolicyRequestProto {
+                src: fs_path.clone(),
+            }
+            .encode_to_vec(),
+        ),
         "GETFILESTATUS" | "GETFILELINKSTATUS" | "GETLINKTARGET" | "CHECKACCESS" => (
             "getFileInfo",
             GetFileInfoRequestProto {
@@ -2183,7 +2258,6 @@ fn authorize_webhdfs_op<C: FailoverController>(
         | "GETSTATUS"
         | "GETALLSTORAGEPOLICY"
         | "GETSTORAGEPOLICY"
-        | "GETECPOLICY"
         | "GETECPOLICIES"
         | "GETECCODECS"
         | "RENEWDELEGATIONTOKEN"
@@ -2221,7 +2295,58 @@ fn authorize_webhdfs_op<C: FailoverController>(
         binding,
         &auth.supergroup,
     )
-    .map_err(webhdfs_denied)
+    .map_err(|err| {
+        if ec_ops.contains(&op.as_str()) {
+            if let HdfsError::Remote { class, message } = err {
+                let simple = class.rsplit('.').next().unwrap_or(&class);
+                let status = if simple == "HadoopIllegalArgumentException" {
+                    400
+                } else {
+                    403
+                };
+                return (
+                    status,
+                    serde_json::json!({
+                        "RemoteException": {
+                            "exception": simple,
+                            "javaClassName": class,
+                            "message": message,
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            return webhdfs_denied(err);
+        }
+        webhdfs_denied(err)
+    })
+}
+
+fn query_param_for_ec(query: &str) -> Option<String> {
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (name, value) = part.split_once('=').unwrap_or((part, ""));
+        if name.eq_ignore_ascii_case("ecpolicy") {
+            let value = url_decode(value);
+            return (!value.is_empty()).then_some(value);
+        }
+    }
+    None
+}
+
+fn serde_json_denied(caller: &str, method: &str) -> String {
+    serde_json::json!({
+        "RemoteException": {
+            "exception": "AccessControlException",
+            "javaClassName": "org.apache.hadoop.security.AccessControlException",
+            "message": format!(
+                "Access denied for user {caller}. Superuser privilege is required for operation {method}"
+            ),
+        }
+    })
+    .to_string()
 }
 
 fn authorize_webhdfs_read<C: FailoverController>(

@@ -8,6 +8,7 @@
 //! vendored proto bundle. [`hadoop::HADOOP_PROTO_VERSION`] is the release in
 //! `vendor/VERSION` (Hadoop 3.5.0). See `docs/PROTOCOL.md`.
 
+pub mod ec_json;
 mod error;
 pub mod file_checksum;
 mod ids;

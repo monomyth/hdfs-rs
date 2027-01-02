@@ -142,7 +142,7 @@ Each item below was checked against the current source on `main`.
 - `hdfs namenode -format` writes Hadoop 3.5.0 `current/VERSION` (`layoutVersion=-67`), `seen_txid`, and `fsimage_0000000000000000000`; it does not format ZooKeeper or remote JournalNodes.
 - Edit replay refuses opcodes it does not apply, and the checkpoint then leaves the previous image in place (`crates/hdfs-namenode/src/edits.rs`).
 - Image load refuses `INODE_SUB`, `INODE_DIR_SUB`, `INODE_REFERENCE_SUB`, and `EXTENDED_ACL` sections, unknown sections, and compressed images (`crates/hdfs-namenode/src/fsimage.rs`).
-- Erasure-coding policies are read and changed through RPC and `hdfs ec`. WebHDFS and HttpFS do not provide the full set of erasure-coding operations; see [LIMITS.md](LIMITS.md#webhdfs).
+- Erasure-coding policies are read and changed through RPC, `hdfs ec`, WebHDFS, and HttpFS; see [LIMITS.md](LIMITS.md#webhdfs).
 - Block tokens appear in located blocks only when `dfs.block.access.token.enable=true`.
 - Authentication is Hadoop `SIMPLE` or PQE. Kerberos is not implemented. When `hadoop.security.authentication=pqe`, `getDelegationToken`, `renewDelegationToken`, and `cancelDelegationToken` issue and verify ML-DSA-87 + HMAC-SHA-512 tokens only. Classical HMAC-SHA1, MD5, RSA, ECDSA, and unsigned tokens are rejected. `hdfs fetchdt` writes a JSON PQE token file.
 - Safe-mode tip strings and striped safe-block counts are not implemented (`crates/hdfs-namenode/src/blockmap.rs`). `dfs.namenode.safemode.min.datanodes` is enforced alongside the block threshold.
