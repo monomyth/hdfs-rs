@@ -112,8 +112,8 @@ dispatch.
 
 The following counts are for the NameNode WebHDFS endpoint.
 
-Supported WebHDFS operations (58 of 65 Hadoop 3.5.0 ops match Hadoop):
-- GET (27 of 30): `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
+Supported WebHDFS operations (65 of 65 Hadoop 3.5.0 ops match Hadoop):
+- GET (30 of 30): `GETECPOLICY`, `GETECPOLICIES`, `GETECCODECS`, `OPEN`, `GETFILESTATUS`, `GETFILELINKSTATUS`, `LISTSTATUS`,
   `LISTSTATUS_BATCH`, `GETCONTENTSUMMARY`, `GETQUOTAUSAGE`,
   `GETFILECHECKSUM`, `GETHOMEDIRECTORY`, `GETDELEGATIONTOKEN`,
   `GET_BLOCK_LOCATIONS`, `GETFILEBLOCKLOCATIONS`, `GETACLSTATUS`,
@@ -122,31 +122,20 @@ Supported WebHDFS operations (58 of 65 Hadoop 3.5.0 ops match Hadoop):
   `GETSERVERDEFAULTS`, `GETLINKTARGET`, `GETSTATUS`,
   `GETSNAPSHOTDIFF`, `GETSNAPSHOTDIFFLISTING`,
   `GETSNAPSHOTTABLEDIRECTORYLIST`, `GETSNAPSHOTLIST`.
-- PUT (25 of 28): `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
+- PUT (28 of 28): `SETECPOLICY`, `ENABLEECPOLICY`, `DISABLEECPOLICY`, `CREATE`, `MKDIRS`, `CREATESYMLINK`, `RENAME` (with
   `renameoptions`), `SETREPLICATION`, `SETOWNER`, `SETPERMISSION`,
   `SETTIMES`, `RENEWDELEGATIONTOKEN`, `CANCELDELEGATIONTOKEN`, `SETACL`,
   `MODIFYACLENTRIES`, `REMOVEACLENTRIES`, `REMOVEDEFAULTACL`, `REMOVEACL`,
   `SETXATTR`, `REMOVEXATTR`, `SETQUOTA`, `SETQUOTABYSTORAGETYPE`,
   `ALLOWSNAPSHOT`, `DISALLOWSNAPSHOT`, `CREATESNAPSHOT`, `RENAMESNAPSHOT`,
   `SETSTORAGEPOLICY`, `SATISFYSTORAGEPOLICY`.
-- POST (4 of 5): `APPEND`, `CONCAT`, `TRUNCATE`, `UNSETSTORAGEPOLICY`.
+- POST (5 of 5): `UNSETECPOLICY`, `APPEND`, `CONCAT`, `TRUNCATE`, `UNSETSTORAGEPOLICY`.
 - DELETE (2 of 2): `DELETE`, `DELETESNAPSHOT`.
 
 `GETFILESTATUS`, `LISTSTATUS`, `OPEN`, and `GETFILECHECKSUM` resolve
 Hadoop `.snapshot` paths the same way the RPC `getFileInfo` and
 `getListing` calls do. `GETCONTENTSUMMARY` reports the snapshot counts
 from the same `snapshot_content_summary` used by RPC.
-
-Answered, but not matching a default Hadoop 3.5.0 cluster (3 of 65, not counted):
-- `GETECPOLICIES` returns `{"ErasureCodingPolicies":{"ErasureCodingPolicyInfo":null}}`.
-  A default cluster lists the built-in policies (`RS-6-3-1024k`, `RS-3-2-1024k`,
-  `RS-LEGACY-6-3-1024k`, `XOR-2-1-1024k`, `RS-10-4-1024k`).
-- `GETECCODECS` returns `{"ErasureCodingCodecs":{}}`. A default cluster lists
-  the registered codecs and their coders.
-- `GETECPOLICY` returns `{"ErasureCodingPolicy":null}` for every existing
-  path. That is what a default cluster returns for a replicated file or
-  directory, but not for a path with an erasure-coding policy. The RPC
-  `getErasureCodingPolicy` and `hdfs ec -getPolicy` return the actual policy.
 
 `GETSTORAGEPOLICY` returns the stored policy, `HOT` when none is set, and
 `GETALLSTORAGEPOLICY` lists the eight built-in policies.
@@ -156,16 +145,12 @@ NameNode and in safe mode, and its edits are appended to the edit log or the
 journal quorum and synced, the same as the RPC path. `CREATE` and `APPEND`
 are redirected to a DataNode, which performs them through NameNode RPC.
 
-Remaining WebHDFS operations (4 of 65) return 400 `UnsupportedOperationException`.
-The NameNode serves these changes through RPC and `hdfs ec`, but not through
-WebHDFS:
-- Erasure coding writes: `ENABLEECPOLICY`, `DISABLEECPOLICY`, `SETECPOLICY`,
-  `UNSETECPOLICY`.
-
 ## HttpFS
 
-`hdfs-httpfs` refuses the erasure-coding operations `GETECPOLICY`,
-`GETECPOLICIES`, `GETECCODECS`, `SETECPOLICY`, and `UNSETECPOLICY`.
+`hdfs-httpfs` serves `GETECPOLICY`, `GETECPOLICIES`, `GETECCODECS`,
+`SETECPOLICY`, and `UNSETECPOLICY`. Like Hadoop 3.5.0 HttpFS, it rejects
+`ENABLEECPOLICY` and `DISABLEECPOLICY`; those two operations are available on
+the NameNode WebHDFS endpoint and are restricted to superusers.
 
 ## What this repository is not
 

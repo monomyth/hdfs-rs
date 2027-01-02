@@ -3727,7 +3727,20 @@ impl NameNodeProcess {
         self.require_readable("getErasureCodingPolicy")?;
         // Java resolves /.reserved/raw paths before the lookup (FSDirectory.resolvePath).
         let (clean, _) = crate::encryption::strip_reserved_raw(path);
-        self.ns.effective_ec_policy_for_path(clean)
+        self.ns
+            .effective_ec_policy_for_path(clean)
+            .map_err(|err| match err {
+                HdfsError::Remote { class, message }
+                    if class == "java.io.FileNotFoundException"
+                        && message == format!("File does not exist: {clean}") =>
+                {
+                    HdfsError::Remote {
+                        class,
+                        message: format!("Path not found: {clean}"),
+                    }
+                }
+                other => other,
+            })
     }
 
     pub fn set_erasure_coding_policy(
@@ -3736,6 +3749,11 @@ impl NameNodeProcess {
         policy_name: Option<&str>,
     ) -> Result<Vec<PendingEdit>, HdfsError> {
         self.require_active("setErasureCodingPolicy")?;
+        let target_name = match policy_name {
+            Some(name) => name.to_string(),
+            None => "RS-6-3-1024k".to_string(),
+        };
+        let policy = crate::erasure_coding::get_enabled_by_name(self.ns.namespace(), &target_name)?;
         let node = self.ns.node_by_path(path).map_err(|_| HdfsError::Remote {
             class: "java.io.FileNotFoundException".into(),
             message: format!("Path not found: {path}"),
@@ -3745,11 +3763,6 @@ impl NameNodeProcess {
                 "Attempt to set an erasure coding policy for a file {path}"
             )));
         }
-        let target_name = match policy_name.filter(|s| !s.is_empty()) {
-            Some(name) => name.to_string(),
-            None => "RS-6-3-1024k".to_string(),
-        };
-        let policy = crate::erasure_coding::get_enabled_by_name(self.ns.namespace(), &target_name)?;
         let resolved_name = policy.name.as_deref().unwrap_or(&target_name);
         let xattr = crate::erasure_coding::ec_xattr_record(resolved_name);
         self.ns.set_node_xattr_internal(path, xattr.clone())?;
@@ -3770,7 +3783,7 @@ impl NameNodeProcess {
         })?;
         if node.kind != crate::namespace::Kind::Directory {
             return Err(crate::erasure_coding::io_error(format!(
-                "Attempt to unset an erasure coding policy for a file {path}"
+                "Cannot unset an erasure coding policy on a file {path}"
             )));
         }
         let existing = node

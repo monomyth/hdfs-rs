@@ -26,6 +26,13 @@ pub fn io_error(message: impl Into<String>) -> HdfsError {
     }
 }
 
+pub fn invalid_policy_error(message: impl Into<String>) -> HdfsError {
+    HdfsError::Remote {
+        class: "org.apache.hadoop.HadoopIllegalArgumentException".into(),
+        message: message.into(),
+    }
+}
+
 pub fn no_ec_policy_set_error(path: &str) -> HdfsError {
     HdfsError::Remote {
         class: "org.apache.hadoop.hdfs.protocol.NoECPolicySetException".into(),
@@ -250,7 +257,7 @@ pub fn get_enabled_by_name(
         return Ok(p.clone());
     }
     let names: Vec<&str> = enabled.iter().filter_map(|p| p.name.as_deref()).collect();
-    Err(io_error(format!(
+    Err(invalid_policy_error(format!(
         "Policy '{}' does not match any enabled erasure coding policies: [{}]. An erasure coding policy can be enabled by enableErasureCodingPolicy API.",
         name,
         names.join(", ")

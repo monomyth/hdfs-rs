@@ -1623,7 +1623,7 @@ impl Namespace {
             .iter_mut()
             .find(|p| p.name.as_deref() == Some(name))
         else {
-            return Err(crate::erasure_coding::io_error(format!(
+            return Err(crate::erasure_coding::invalid_policy_error(format!(
                 "The policy name {name} does not exist"
             )));
         };
@@ -1656,7 +1656,7 @@ impl Namespace {
             .iter_mut()
             .find(|p| p.name.as_deref() == Some(name))
         else {
-            return Err(crate::erasure_coding::io_error(format!(
+            return Err(crate::erasure_coding::invalid_policy_error(format!(
                 "The policy name {name} does not exist"
             )));
         };

@@ -785,6 +785,56 @@ fn hdfs_err_resp(err: &HdfsError) -> HttpResponse {
     HttpResponse::json(status, body)
 }
 
+/// Hadoop 3.5.0 HttpFSServer defines no ENABLEECPOLICY or DISABLEECPOLICY operation.
+fn ec_toggle_unsupported(method: &str) -> HttpResponse {
+    if method == "DELETE" {
+        HttpResponse::json(
+            500,
+            remote_exception_json(
+                "NotAllowedException",
+                "javax.ws.rs.NotAllowedException",
+                "HTTP 405 Method Not Allowed",
+            ),
+        )
+    } else {
+        HttpResponse::json(
+            500,
+            remote_exception_json(
+                "QueryParamException",
+                "org.glassfish.jersey.server.ParamException$QueryParamException",
+                "HTTP 404 Not Found",
+            ),
+        )
+    }
+}
+
+/// Hadoop IPC rebuilds only some server exceptions as their original class;
+/// HadoopIllegalArgumentException remains a generic RemoteException.
+fn ec_err_resp(err: &HdfsError) -> HttpResponse {
+    match err {
+        HdfsError::Remote { class, message }
+            if class == "org.apache.hadoop.HadoopIllegalArgumentException"
+                || class == "java.io.IOException" =>
+        {
+            HttpResponse::json(
+                500,
+                remote_exception_json(
+                    "RemoteException",
+                    "org.apache.hadoop.ipc.RemoteException",
+                    message,
+                ),
+            )
+        }
+        _ => hdfs_err_resp(err),
+    }
+}
+
+fn ec_empty_ok() -> HttpResponse {
+    let mut resp = HttpResponse::empty(200);
+    resp.content_type = "text/plain;charset=utf-8";
+    resp
+}
+
 fn bad_req(msg: &str) -> HttpResponse {
     HttpResponse::json(
         400,
@@ -1153,9 +1203,34 @@ fn dispatch_get(
                 Err(e) => hdfs_err_resp(&e),
             }
         }
-        "GETECPOLICY" | "GETECPOLICIES" | "GETECCODECS" => unsupported_op(&format!(
-            "Erasure coding operation [{op}] is not supported by hdfs-rs"
-        )),
+        "GETECPOLICY" => {
+            match backend.with_session(user, |names, _| hdfs_client::get_ec_policy(names, fs_path))
+            {
+                Ok(policy) => {
+                    let body = policy
+                        .filter(|p| p.id != 0)
+                        .map(|p| hdfs_proto::ec_json::policy(&p))
+                        .unwrap_or(serde_json::Value::Null);
+                    HttpResponse::json(200, body.to_string())
+                }
+                Err(e) => ec_err_resp(&e),
+            }
+        }
+        "GETECPOLICIES" => {
+            match backend.with_session(user, |names, _| hdfs_client::get_ec_policies(names)) {
+                Ok(list) => {
+                    HttpResponse::json(200, hdfs_proto::ec_json::policies(&list).to_string())
+                }
+                Err(e) => ec_err_resp(&e),
+            }
+        }
+        "GETECCODECS" => {
+            match backend.with_session(user, |names, _| hdfs_client::get_ec_codecs(names)) {
+                Ok(list) => HttpResponse::json(200, hdfs_proto::ec_json::codecs(&list).to_string()),
+                Err(e) => ec_err_resp(&e),
+            }
+        }
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" => ec_toggle_unsupported("GET"),
         "CREATE"
         | "MKDIRS"
         | "RENAME"
@@ -1522,8 +1597,17 @@ fn dispatch_put<S: Read + Write>(
             }
         }
         "SETECPOLICY" => {
-            unsupported_op("Erasure coding operation [SETECPOLICY] is not supported by hdfs-rs")
+            // Hadoop HttpFS passes an absent or empty policy through as null,
+            // which selects the NameNode's default policy.
+            let policy = query_param_ci(query, "ecpolicy").filter(|p| !p.is_empty());
+            match backend.with_session(user, |names, _| {
+                hdfs_client::set_ec_policy(names, fs_path, policy.as_deref())
+            }) {
+                Ok(()) => ec_empty_ok(),
+                Err(e) => ec_err_resp(&e),
+            }
         }
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" => ec_toggle_unsupported("PUT"),
         "OPEN"
         | "GETFILESTATUS"
         | "LISTSTATUS"
@@ -1653,8 +1737,14 @@ fn dispatch_post<S: Read + Write>(
             }
         }
         "UNSETECPOLICY" => {
-            unsupported_op("Erasure coding operation [UNSETECPOLICY] is not supported by hdfs-rs")
+            match backend.with_session(user, |names, _| {
+                hdfs_client::unset_ec_policy(names, fs_path)
+            }) {
+                Ok(()) => ec_empty_ok(),
+                Err(e) => ec_err_resp(&e),
+            }
         }
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" => ec_toggle_unsupported("POST"),
         "OPEN"
         | "GETFILESTATUS"
         | "LISTSTATUS"
@@ -1730,6 +1820,7 @@ fn dispatch_delete(
                 Err(e) => hdfs_err_resp(&e),
             }
         }
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" => ec_toggle_unsupported("DELETE"),
         "DELETESNAPSHOT" => {
             let Some(snap_name) = query_param_ci(query, "snapshotname").filter(|s| !s.is_empty())
             else {

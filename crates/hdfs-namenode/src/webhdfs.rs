@@ -37,6 +37,29 @@ pub(crate) fn handle_request<C: FailoverController>(
     _head: &str,
 ) -> Result<bool, HdfsError> {
     let head_only = method == "HEAD";
+    let ec_op = query_param_ci(query, "op")
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let ec_method = match ec_op.as_str() {
+        "GETECPOLICY" | "GETECPOLICIES" | "GETECCODECS" => Some("GET"),
+        "SETECPOLICY" | "ENABLEECPOLICY" | "DISABLEECPOLICY" => Some("PUT"),
+        "UNSETECPOLICY" => Some("POST"),
+        _ => None,
+    };
+    if let Some(expected) = ec_method {
+        let actual = if method == "HEAD" { "GET" } else { method };
+        if matches!(actual, "GET" | "PUT" | "POST" | "DELETE") && actual != expected {
+            return write_webhdfs_error(
+                stream,
+                400,
+                "IllegalArgumentException",
+                "java.lang.IllegalArgumentException",
+                &format!(
+                    "Invalid value for webhdfs parameter \"op\": java.lang.IllegalArgumentException: {ec_op} is not a valid {actual} operation."
+                ),
+            );
+        }
+    }
     match method {
         "GET" | "HEAD" => handle_get(stream, service, path, query, head_only),
         "PUT" => handle_put(stream, service, path, query),
@@ -703,35 +726,43 @@ fn handle_get<C: FailoverController>(
         "GETECPOLICY" => {
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
-            match nn.path_exists(&fs_path) {
-                Ok(true) => write_text(
+            match nn.get_erasure_coding_policy(&fs_path) {
+                Ok(policy) => {
+                    let body = policy
+                        .filter(|p| p.id != 0)
+                        .map(|p| hdfs_proto::ec_json::policy(&p))
+                        .unwrap_or(serde_json::Value::Null);
+                    write_text(stream, "application/json", &body.to_string(), head_only)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
+        "GETECPOLICIES" => {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_erasure_coding_policies() {
+                Ok(list) => write_text(
                     stream,
                     "application/json",
-                    "{\"ErasureCodingPolicy\":null}",
+                    &hdfs_proto::ec_json::policies(&list).to_string(),
                     head_only,
-                ),
-                Ok(false) => write_webhdfs_error(
-                    stream,
-                    404,
-                    "FileNotFoundException",
-                    "java.io.FileNotFoundException",
-                    &format!("File does not exist: {fs_path}"),
                 ),
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        "GETECPOLICIES" => write_text(
-            stream,
-            "application/json",
-            "{\"ErasureCodingPolicies\":{\"ErasureCodingPolicyInfo\":null}}",
-            head_only,
-        ),
-        "GETECCODECS" => write_text(
-            stream,
-            "application/json",
-            "{\"ErasureCodingCodecs\":{}}",
-            head_only,
-        ),
+        "GETECCODECS" => {
+            let guard = service.read().unwrap_or_else(|err| err.into_inner());
+            let nn = guard.namesystem_read();
+            match nn.get_erasure_coding_codecs() {
+                Ok(list) => write_text(
+                    stream,
+                    "application/json",
+                    &hdfs_proto::ec_json::codecs(&list).to_string(),
+                    head_only,
+                ),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         "GETACLSTATUS" => {
             let guard = service.read().unwrap_or_else(|err| err.into_inner());
             let nn = guard.namesystem_read();
@@ -1666,14 +1697,31 @@ fn handle_put<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        // Ops whose server-side feature is not implemented:
-        "ENABLEECPOLICY" | "DISABLEECPOLICY" | "SETECPOLICY" => write_webhdfs_error(
-            stream,
-            400,
-            "UnsupportedOperationException",
-            "java.lang.UnsupportedOperationException",
-            &format!("WebHDFS PUT operation {op_upper} is not yet implemented on this NameNode"),
-        ),
+        "ENABLEECPOLICY" | "DISABLEECPOLICY" | "SETECPOLICY" => {
+            let Some(policy) = query_param_ci(query, "ecpolicy").filter(|p| !p.is_empty()) else {
+                return write_webhdfs_error(
+                    stream,
+                    400,
+                    "IllegalArgumentException",
+                    "java.lang.IllegalArgumentException",
+                    &format!("Required param ecpolicy for op: {op_upper} is null or empty"),
+                );
+            };
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = match op_upper.as_str() {
+                    "ENABLEECPOLICY" => nn.enable_erasure_coding_policy(&policy)?,
+                    "DISABLEECPOLICY" => nn.disable_erasure_coding_policy(&policy)?,
+                    _ => nn.set_erasure_coding_policy(&fs_path, Some(&policy))?,
+                };
+                Ok(((), edits))
+            }) {
+                Ok(()) => {
+                    write_resp(stream, 200, "application/octet-stream", b"")?;
+                    Ok(true)
+                }
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         _ => write_webhdfs_error(
             stream,
             400,
@@ -1839,13 +1887,15 @@ fn handle_post<C: FailoverController>(
                 Err(err) => write_webhdfs_hdfs_error(stream, &err),
             }
         }
-        "UNSETECPOLICY" => write_webhdfs_error(
-            stream,
-            400,
-            "UnsupportedOperationException",
-            "java.lang.UnsupportedOperationException",
-            &format!("WebHDFS POST operation {op_upper} is not yet implemented on this NameNode"),
-        ),
+        "UNSETECPOLICY" => {
+            match crate::ha::run_write_op(service, |nn| {
+                let edits = nn.unset_erasure_coding_policy(&fs_path)?;
+                Ok(((), edits))
+            }) {
+                Ok(()) => write_empty_ok(stream),
+                Err(err) => write_webhdfs_hdfs_error(stream, &err),
+            }
+        }
         _ => write_webhdfs_error(
             stream,
             400,
@@ -1949,6 +1999,16 @@ fn write_temp_redirect(stream: &mut TcpStream, location: &str) -> Result<(), Hdf
     stream
         .write_all(header.as_bytes())
         .map_err(|err| HdfsError::Protocol(err.to_string()))
+}
+
+/// Hadoop's Response.ok().build() has no content type (UNSETECPOLICY).
+fn write_empty_ok(stream: &mut TcpStream) -> Result<bool, HdfsError> {
+    let conn = crate::http::http_connection_header();
+    let header = format!("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: {conn}\r\n\r\n");
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|err| HdfsError::Protocol(err.to_string()))?;
+    Ok(true)
 }
 
 fn write_webhdfs_error(
@@ -3236,10 +3296,7 @@ mod tests {
             "{h} {b}"
         );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETECPOLICY");
-        assert!(
-            h.contains("200 OK") && b == "{\"ErasureCodingPolicy\":null}",
-            "{h} {b}"
-        );
+        assert!(h.contains("200 OK") && b == "null", "{h} {b}");
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETECPOLICIES");
         assert!(
             h.contains("200 OK") && b.contains("\"ErasureCodingPolicies\""),
@@ -3247,7 +3304,9 @@ mod tests {
         );
         let (h, b) = send_req(&service, "GET", "/webhdfs/v1/?op=GETECCODECS");
         assert!(
-            h.contains("200 OK") && b == "{\"ErasureCodingCodecs\":{}}",
+            h.contains("200 OK")
+                && serde_json::from_str::<serde_json::Value>(&b).unwrap()
+                    == hdfs_proto::ec_json::codecs(&crate::erasure_coding::supported_codecs()),
             "{h} {b}"
         );
 
